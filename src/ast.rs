@@ -1,0 +1,155 @@
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capacidades {
+    pub consola: bool,
+    pub teclado: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tipo {
+    Entero,
+    Booleano,
+    Texto,
+    Vacio,
+}
+
+impl std::fmt::Display for Tipo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Tipo::Entero => write!(f, "entero"),
+            Tipo::Booleano => write!(f, "booleano"),
+            Tipo::Texto => write!(f, "texto"),
+            Tipo::Vacio => write!(f, "vacio"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Programa {
+    pub sentencias: Vec<Sentencia>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Parametro {
+    pub nombre: String,
+    pub tipo: Tipo,
+}
+
+#[derive(Debug, Clone)]
+pub enum Sentencia {
+    Pide {
+        capacidad: String,
+        #[allow(dead_code)]
+        recurso: Option<String>,
+        linea: usize,
+    },
+    Declaracion {
+        nombre: String,
+        tipo: Option<Tipo>,
+        valor: Expr,
+        linea: usize,
+    },
+    Asignacion {
+        nombre: String,
+        valor: Expr,
+        linea: usize,
+    },
+    Muestra {
+        valor: Expr,
+        linea: usize,
+    },
+    Si {
+        condicion: Expr,
+        bloque_si: Vec<Sentencia>,
+        ramas_sino_si: Vec<(Expr, Vec<Sentencia>)>,
+        bloque_sino: Option<Vec<Sentencia>>,
+        linea: usize,
+    },
+    Mientras {
+        condicion: Expr,
+        cuerpo: Vec<Sentencia>,
+        linea: usize,
+    },
+    Funcion {
+        nombre: String,
+        parametros: Vec<Parametro>,
+        tipo_retorno: Option<Tipo>,
+        cuerpo: Vec<Sentencia>,
+        linea: usize,
+    },
+    Retorna {
+        valor: Option<Expr>,
+        linea: usize,
+    },
+    Romper {
+        linea: usize,
+    },
+    Continuar {
+        linea: usize,
+    },
+    Expresion {
+        expr: Expr,
+        #[allow(dead_code)]
+        linea: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Entero(i64, usize),
+    Booleano(bool, usize),
+    Texto(String, usize),
+    Variable(String, usize),
+    Binaria {
+        izq: Box<Expr>,
+        op: OpBinario,
+        der: Box<Expr>,
+        linea: usize,
+    },
+    Unaria {
+        op: OpUnario,
+        expr: Box<Expr>,
+        linea: usize,
+    },
+    Llamada {
+        nombre: String,
+        argumentos: Vec<Expr>,
+        linea: usize,
+    },
+}
+
+impl Expr {
+    pub fn linea(&self) -> usize {
+        match self {
+            Expr::Entero(_, l)
+            | Expr::Booleano(_, l)
+            | Expr::Texto(_, l)
+            | Expr::Variable(_, l)
+            | Expr::Binaria { linea: l, .. }
+            | Expr::Unaria { linea: l, .. }
+            | Expr::Llamada { linea: l, .. } => *l,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpBinario {
+    Suma,
+    Resta,
+    Mult,
+    Div,
+    Mod,
+    Igual,
+    Diferente,
+    Menor,
+    MenorIgual,
+    Mayor,
+    MayorIgual,
+    Y,
+    O,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpUnario {
+    Negar,
+    No,
+}

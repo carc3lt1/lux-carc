@@ -1,0 +1,462 @@
+mod ast;
+mod codegen;
+mod parser;
+mod verificador;
+
+use std::env;
+use std::fs;
+use std::process;
+
+fn main() {
+    if let Err(e) = ejecutar_cli() {
+        eprintln!("\x1b[31mError:\x1b[0m {}", e);
+        process::exit(1);
+    }
+}
+
+fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
+    let programa = parser::parsear(codigo)?;
+    let caps = verificador::verificar(&programa)?;
+    let wasm_bytes = codegen::compilar(&programa, &caps)?;
+    Ok((wasm_bytes, caps))
+}
+
+fn ejecutar_cli() -> Result<(), String> {
+    let args: Vec<String> = env::args().collect();
+
+    match args.get(1).map(|s| s.as_str()) {
+        Some("ayuda" | "--help" | "-h") => {
+            mostrar_ayuda();
+            Ok(())
+        }
+        Some("inspeccionar") => {
+            let ruta = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "salida.wasm".to_string());
+            let bytes = fs::read(&ruta)
+                .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+            let reporte = inspeccionar_wasm(&bytes)?;
+            imprimir_reporte(&ruta, &reporte);
+            Ok(())
+        }
+        Some("web") => {
+            let entrada = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "programa.lux".to_string());
+            compilar_archivo(&entrada, "salida.wasm", true)
+        }
+        Some("compilar") => {
+            let entrada = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "programa.lux".to_string());
+            let salida = args
+                .get(3)
+                .cloned()
+                .unwrap_or_else(|| "salida.wasm".to_string());
+            compilar_archivo(&entrada, &salida, false)
+        }
+        Some(archivo) => compilar_archivo(archivo, "salida.wasm", false),
+        None => compilar_archivo("programa.lux", "salida.wasm", false),
+    }
+}
+
+fn mostrar_ayuda() {
+    println!(
+        "Lux v1.0 - Compilador seguro a WebAssembly (WASI + Web)\n\n\
+         Uso:\n\
+           lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
+           lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
+           lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\
+           lux ayuda                                  Muestra esta ayuda"
+    );
+}
+
+fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), String> {
+    let codigo = fs::read_to_string(entrada)
+        .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
+
+    println!("1. Parseando {}...", entrada);
+    println!("2. Verificando tipos y permisos (pide)...");
+    println!("3. Compilando a WebAssembly nativo...");
+
+    let (wasm_bytes, caps) = compilar_fuente(&codigo)?;
+
+    fs::write(salida, &wasm_bytes)
+        .map_err(|e| format!("No se pudo escribir '{}': {}", salida, e))?;
+
+    let mut permisos = Vec::new();
+    if caps.consola {
+        permisos.push("consola");
+    }
+    if caps.teclado {
+        permisos.push("teclado");
+    }
+    let resumen = if permisos.is_empty() {
+        "ninguno (caja cerrada pura, 0 imports)".to_string()
+    } else {
+        permisos.join(", ")
+    };
+
+    println!(
+        "¡Listo! Generado {} ({} bytes) | Permisos: {}",
+        salida,
+        wasm_bytes.len(),
+        resumen
+    );
+
+    if modo_web {
+        generar_html(&wasm_bytes, &resumen)?;
+        println!("¡Listo! Generado index.html (funciona en cualquier navegador sin servidor).");
+    }
+
+    Ok(())
+}
+
+// ======================== AUDITOR DE BINARIOS WASM ========================
+
+#[derive(Debug)]
+struct WasmReporte {
+    tamano: usize,
+    permisos_lux: Option<String>,
+    imports: Vec<String>,
+    exports: Vec<String>,
+}
+
+fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
+        return Err("El archivo no es un módulo WebAssembly válido".to_string());
+    }
+
+    let mut pos = 8usize;
+    let mut permisos_lux = None;
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+
+    while pos < bytes.len() {
+        let id = bytes[pos];
+        pos += 1;
+        let sec_len = leer_u32_leb(bytes, &mut pos)? as usize;
+        let sec_fin = pos
+            .checked_add(sec_len)
+            .ok_or("Desbordamiento de sección WASM")?;
+        if sec_fin > bytes.len() {
+            return Err("Sección WASM truncada".to_string());
+        }
+
+        let mut sec_pos = pos;
+        match id {
+            0 => {
+                // Custom section
+                let nombre = leer_cadena_wasm(bytes, &mut sec_pos)?;
+                if nombre == "lux.permisos" {
+                    let datos = &bytes[sec_pos..sec_fin];
+                    permisos_lux = Some(String::from_utf8_lossy(datos).to_string());
+                }
+            }
+            2 => {
+                // Import section
+                let count = leer_u32_leb(bytes, &mut sec_pos)?;
+                for _ in 0..count {
+                    let modulo = leer_cadena_wasm(bytes, &mut sec_pos)?;
+                    let campo = leer_cadena_wasm(bytes, &mut sec_pos)?;
+                    let kind = *bytes.get(sec_pos).ok_or("Import WASM truncado")?;
+                    sec_pos += 1;
+                    match kind {
+                        0x00 => {
+                            let _ = leer_u32_leb(bytes, &mut sec_pos)?;
+                        }
+                        0x01 => {
+                            sec_pos += 1;
+                            saltar_limites(bytes, &mut sec_pos)?;
+                        }
+                        0x02 => saltar_limites(bytes, &mut sec_pos)?,
+                        0x03 => sec_pos += 2,
+                        otro => return Err(format!("Tipo de import desconocido: 0x{:02x}", otro)),
+                    }
+                    imports.push(format!("{}.{}", modulo, campo));
+                }
+            }
+            7 => {
+                // Export section
+                let count = leer_u32_leb(bytes, &mut sec_pos)?;
+                for _ in 0..count {
+                    let nombre = leer_cadena_wasm(bytes, &mut sec_pos)?;
+                    let kind = *bytes.get(sec_pos).ok_or("Export WASM truncado")?;
+                    sec_pos += 1;
+                    let _ = leer_u32_leb(bytes, &mut sec_pos)?;
+                    let etiqueta = match kind {
+                        0x00 => "funcion",
+                        0x01 => "tabla",
+                        0x02 => "memoria",
+                        0x03 => "global",
+                        _ => "otro",
+                    };
+                    exports.push(format!("{} ({})", nombre, etiqueta));
+                }
+            }
+            _ => {}
+        }
+
+        pos = sec_fin;
+    }
+
+    Ok(WasmReporte {
+        tamano: bytes.len(),
+        permisos_lux,
+        imports,
+        exports,
+    })
+}
+
+fn imprimir_reporte(ruta: &str, r: &WasmReporte) {
+    println!("=== Auditoría de seguridad WASM: {} ===", ruta);
+    println!("Tamaño: {} bytes", r.tamano);
+    println!(
+        "Metadatos lux.permisos: {}",
+        r.permisos_lux
+            .as_deref()
+            .unwrap_or("(sin metadatos de Lux)")
+    );
+
+    if r.imports.is_empty() {
+        println!("Imports reales del SO: NINGUNO (100% caja cerrada)");
+    } else {
+        println!("Imports reales del SO ({}):", r.imports.len());
+        for imp in &r.imports {
+            println!("  - {}", imp);
+        }
+    }
+
+    println!("Exports ({}):", r.exports.len());
+    for exp in &r.exports {
+        println!("  - {}", exp);
+    }
+}
+
+fn leer_u32_leb(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut res = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let b = *bytes.get(*pos).ok_or("WASM truncado al leer LEB128")?;
+        *pos += 1;
+        res |= ((b & 0x7f) as u32) << shift;
+        if b & 0x80 == 0 {
+            return Ok(res);
+        }
+        shift += 7;
+        if shift >= 35 {
+            return Err("Entero LEB128 inválido".to_string());
+        }
+    }
+}
+
+fn leer_cadena_wasm(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    let len = leer_u32_leb(bytes, pos)? as usize;
+    let fin = pos.checked_add(len).ok_or("Desbordamiento en cadena WASM")?;
+    let slice = bytes.get(*pos..fin).ok_or("Cadena WASM truncada")?;
+    *pos = fin;
+    String::from_utf8(slice.to_vec()).map_err(|_| "Cadena UTF-8 inválida en WASM".to_string())
+}
+
+fn saltar_limites(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
+    let flags = *bytes.get(*pos).ok_or("Límites WASM truncados")?;
+    *pos += 1;
+    let _ = leer_u32_leb(bytes, pos)?;
+    if flags & 0x01 != 0 {
+        let _ = leer_u32_leb(bytes, pos)?;
+    }
+    Ok(())
+}
+
+// ======================== GENERADOR WEB AUTOCONTENIDO ========================
+
+fn generar_html(wasm_bytes: &[u8], permisos: &str) -> Result<(), String> {
+    let bytes_js = wasm_bytes
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lux WASM</title>
+<style>
+  body {{ background: #0d1117; color: #e6edf3; font-family: monospace; padding: 1.5rem; margin: 0; }}
+  .badge {{ display: inline-block; background: #1f2937; border: 1px solid #30363d; padding: 0.3rem 0.6rem; border-radius: 6px; color: #58a6ff; margin-bottom: 1rem; }}
+  pre {{ background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem; white-space: pre-wrap; color: #3fb950; font-size: 1rem; min-height: 6rem; }}
+</style>
+</head>
+<body>
+<h3>Lux WebAssembly Runtime</h3>
+<div class="badge">Permisos: {permisos}</div>
+<pre id="out"></pre>
+<script>
+const wasmBytes = new Uint8Array([{bytes_js}]);
+const out = document.getElementById("out");
+let memory;
+let inputBuf = new Uint8Array(0);
+let inputPos = 0;
+
+const imports = {{
+  wasi_snapshot_preview1: {{
+    fd_write(fd, iovs, iovs_len, nwritten) {{
+      const view = new DataView(memory.buffer);
+      let written = 0;
+      const dec = new TextDecoder();
+      for (let i = 0; i < iovs_len; i++) {{
+        const ptr = view.getUint32(iovs + i * 8, true);
+        const len = view.getUint32(iovs + i * 8 + 4, true);
+        out.textContent += dec.decode(new Uint8Array(memory.buffer, ptr, len));
+        written += len;
+      }}
+      view.setUint32(nwritten, written, true);
+      return 0;
+    }},
+    fd_read(fd, iovs, iovs_len, nread) {{
+      const view = new DataView(memory.buffer);
+      if (inputPos >= inputBuf.length) {{
+        const linea = window.prompt("Entrada para Lux:");
+        if (linea === null) {{
+          view.setUint32(nread, 0, true);
+          return 0;
+        }}
+        out.textContent += "> " + linea + "\n";
+        inputBuf = new TextEncoder().encode(linea + "\n");
+        inputPos = 0;
+      }}
+      let total = 0;
+      const memBytes = new Uint8Array(memory.buffer);
+      for (let i = 0; i < iovs_len && inputPos < inputBuf.length; i++) {{
+        const ptr = view.getUint32(iovs + i * 8, true);
+        const len = view.getUint32(iovs + i * 8 + 4, true);
+        const n = Math.min(len, inputBuf.length - inputPos);
+        memBytes.set(inputBuf.subarray(inputPos, inputPos + n), ptr);
+        inputPos += n;
+        total += n;
+      }}
+      view.setUint32(nread, total, true);
+      return 0;
+    }}
+  }}
+}};
+
+WebAssembly.instantiate(wasmBytes, imports).then(({{ instance }}) => {{
+  memory = instance.exports.memory;
+  instance.exports._start();
+}});
+</script>
+</body>
+</html>"#
+    );
+
+    fs::write("index.html", html).map_err(|e| format!("No se pudo escribir index.html: {}", e))
+}
+
+// ======================== PRUEBAS AUTOMÁTICAS ========================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compila_modulo_puro_sin_imports() {
+        let codigo = r#"
+            funcion sumar(a: entero, b: entero) -> entero {
+                retorna a + b
+            }
+            sea x = sumar(10, 32)
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        assert!(!caps.consola && !caps.teclado);
+
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
+        assert!(rep.imports.is_empty(), "un módulo puro no debe tener imports");
+        assert_eq!(
+            rep.permisos_lux.as_deref(),
+            Some("ninguno (caja cerrada pura)")
+        );
+        assert!(rep.exports.iter().any(|e| e == "sumar (funcion)"));
+    }
+
+    #[test]
+    fn rechaza_muestra_sin_pide_consola() {
+        let res = compilar_fuente(r#"muestra "hola""#);
+        let err = res.unwrap_err();
+        assert!(err.contains("pide consola"), "error inesperado: {}", err);
+    }
+
+    #[test]
+    fn rechaza_leer_sin_pide_teclado() {
+        let res = compilar_fuente(r#"sea nombre = leer()"#);
+        let err = res.unwrap_err();
+        assert!(err.contains("pide teclado"), "error inesperado: {}", err);
+    }
+
+    #[test]
+    fn compila_imports_exactos_para_consola_y_teclado() {
+        let codigo = r#"
+            pide consola
+            pide teclado
+            sea nombre = leer()
+            muestra "Hola, " + nombre
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        assert!(caps.consola && caps.teclado);
+
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
+        assert_eq!(
+            rep.imports,
+            vec![
+                "wasi_snapshot_preview1.fd_write",
+                "wasi_snapshot_preview1.fd_read"
+            ]
+        );
+        assert_eq!(rep.permisos_lux.as_deref(), Some("consola,teclado"));
+    }
+
+    #[test]
+    fn rechaza_error_de_tipos() {
+        let res = compilar_fuente(
+            r#"
+            sea edad: entero = "veinte"
+            "#,
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn rechaza_romper_fuera_de_bucle() {
+        let res = compilar_fuente("romper");
+        assert!(res.unwrap_err().contains("mientras"));
+    }
+
+    #[test]
+    fn compila_control_de_flujo_completo() {
+        let codigo = r#"
+            pide consola
+            funcion fib(n: entero) -> entero {
+                si n <= 1 { retorna n }
+                retorna fib(n - 1) + fib(n - 2)
+            }
+            sea i = 0
+            mientras i < 10 {
+                i = i + 1
+                si i % 2 == 0 { continuar }
+                si i > 7 { romper }
+                muestra "fib(" + i + ") = " + fib(i)
+            }
+            sea num = a_entero("  -42")
+            muestra num + longitud("Lux")
+        "#;
+        let (bytes, _) = compilar_fuente(codigo).expect("debería compilar");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
+        assert_eq!(rep.imports, vec!["wasi_snapshot_preview1.fd_write"]);
+    }
+}

@@ -1,0 +1,19 @@
+pide consola
+
+funcion es_primo(n: entero) -> booleano {
+    si n < 2 { retorna falso }
+    sea d = 2
+    mientras d * d <= n {
+        si n % d == 0 { retorna falso }
+        d = d + 1
+    }
+    retorna verdadero
+}
+
+muestra "=== Números primos hasta 30 ==="
+sea i = 1
+mientras i < 30 {
+    i = i + 1
+    si no es_primo(i) { continuar }
+    muestra "Primo: " + i
+}

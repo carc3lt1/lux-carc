@@ -1,0 +1,4 @@
+/target
+*.wasm
+index.html
+*.bak

@@ -1,0 +1,19 @@
+// Módulo 100% puro: 0 permisos, 0 imports del sistema operativo.
+// Sus funciones quedan exportadas en el .wasm para llamarse desde cualquier host.
+
+funcion fibonacci(n: entero) -> entero {
+    si n <= 1 {
+        retorna n
+    }
+    retorna fibonacci(n - 1) + fibonacci(n - 2)
+}
+
+funcion factorial(n: entero) -> entero {
+    sea acc = 1
+    sea i = 2
+    mientras i <= n {
+        acc = acc * i
+        i = i + 1
+    }
+    retorna acc
+}

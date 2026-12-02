@@ -1,0 +1,16 @@
+pide consola
+pide teclado
+
+muestra "¿Cómo te llamas?"
+sea nombre = leer()
+
+muestra "¿Qué edad tienes?"
+sea edad = a_entero(leer())
+
+muestra "Hola, " + nombre + " (tu nombre tiene " + longitud(nombre) + " letras)."
+
+si edad >= 18 {
+    muestra "Acceso completo concedido."
+} sino {
+    muestra "Te faltan " + (18 - edad) + " años para ser mayor de edad."
+}
