@@ -1,0 +1,43 @@
+name: CI de Lux
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-y-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Ejecutar pruebas unitarias (cargo test)
+        run: cargo test
+
+      - name: Compilar Lux en modo release
+        run: cargo build --release
+
+      - name: Instalar Wasmtime
+        run: |
+          curl https://wasmtime.dev/install.sh -sSf | bash
+          echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
+
+      - name: Verificar caja cerrada (0 imports en puro.lux)
+        run: |
+          ./target/release/lux-compiler compilar ejemplos/puro.lux puro.wasm
+          ./target/release/lux-compiler inspeccionar puro.wasm | tee reporte_puro.txt
+          grep -q "NINGUNO (100% caja cerrada)" reporte_puro.txt
+
+      - name: Ejecutar demo.wasm con Wasmtime
+        run: |
+          ./target/release/lux-compiler compilar ejemplos/demo.lux demo.wasm
+          wasmtime demo.wasm | tee salida_demo.txt
+          grep -q "Primo: 29" salida_demo.txt
+
+      - name: Ejecutar juego interactivo (fd_read + fd_write)
+        run: |
+          ./target/release/lux-compiler compilar ejemplos/adivina.lux adivina.wasm
+          printf "20\n70\n42\n" | wasmtime adivina.wasm | tee salida_adivina.txt
+          grep -q "¡Correcto! Lo lograste en 3 intento(s)." salida_adivina.txt

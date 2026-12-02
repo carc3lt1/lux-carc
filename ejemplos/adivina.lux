@@ -1,0 +1,31 @@
+pide consola
+pide teclado
+
+// Juego interactivo: demuestra entrada por teclado, conversión a entero,
+// bucles infinitos controlados y salida limpia con 'romper'.
+sea secreto = 42
+sea intentos = 0
+
+muestra "=== Adivina el número secreto (1 al 100) ==="
+
+mientras verdadero {
+    muestra "Escribe tu intento:"
+    sea entrada = leer()
+
+    si longitud(entrada) == 0 {
+        muestra "Juego cancelado."
+        romper
+    }
+
+    sea numero = a_entero(entrada)
+    intentos = intentos + 1
+
+    si numero == secreto {
+        muestra "¡Correcto! Lo lograste en " + intentos + " intento(s)."
+        romper
+    } sino si numero < secreto {
+        muestra "Muy bajo, intenta con un número mayor."
+    } sino {
+        muestra "Muy alto, intenta con un número menor."
+    }
+}

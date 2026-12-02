@@ -1,3 +1,5 @@
+[![CI](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml)
+
 # Lux
 
 Lenguaje de programación en español compilado directamente a **WebAssembly (WASI + Web)**, escrito en Rust.
