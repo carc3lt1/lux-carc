@@ -1,3 +1,5 @@
+[![CI](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml)
+
 # Lux v1.3
 
 Lenguaje de programación en español compilado directamente a **WebAssembly (WASM)** nativo, con seguridad basada en capacidades explícitas (`pide`) y motor de ejecución integrado.
