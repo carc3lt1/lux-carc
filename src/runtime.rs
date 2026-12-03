@@ -336,7 +336,7 @@ pub fn runtime_f64_to_str(fn_alloc: u32, fn_i64_to_str: u32) -> Function {
 
     // Signo y valor absoluto
     f.instruction(&Instruction::LocalGet(0));
-    f.instruction(&Instruction::F64Const(0.0_f64.into()));
+    f.instruction(&Instruction::F64Const(0.0_f64));
     f.instruction(&Instruction::F64Lt);
     f.instruction(&Instruction::LocalSet(2));
 
@@ -346,7 +346,7 @@ pub fn runtime_f64_to_str(fn_alloc: u32, fn_i64_to_str: u32) -> Function {
 
     // Infinito o fuera de rango i64
     f.instruction(&Instruction::LocalGet(1));
-    f.instruction(&Instruction::F64Const(9_000_000_000_000_000_000.0_f64.into()));
+    f.instruction(&Instruction::F64Const(9_000_000_000_000_000_000.0_f64));
     f.instruction(&Instruction::F64Ge);
     f.instruction(&Instruction::If(BlockType::Empty));
     f.instruction(&Instruction::LocalGet(2));
@@ -360,7 +360,7 @@ pub fn runtime_f64_to_str(fn_alloc: u32, fn_i64_to_str: u32) -> Function {
 
     // Separar parte entera y fraccionaria (6 decimales redondeados)
     f.instruction(&Instruction::LocalGet(1));
-    f.instruction(&Instruction::F64Const(1_000_000_000_000.0_f64.into()));
+    f.instruction(&Instruction::F64Const(1_000_000_000_000.0_f64));
     f.instruction(&Instruction::F64Ge);
     f.instruction(&Instruction::If(BlockType::Empty));
     f.instruction(&Instruction::LocalGet(1));
@@ -370,9 +370,9 @@ pub fn runtime_f64_to_str(fn_alloc: u32, fn_i64_to_str: u32) -> Function {
     f.instruction(&Instruction::LocalSet(12));
     f.instruction(&Instruction::Else);
     f.instruction(&Instruction::LocalGet(1));
-    f.instruction(&Instruction::F64Const(1_000_000.0_f64.into()));
+    f.instruction(&Instruction::F64Const(1_000_000.0_f64));
     f.instruction(&Instruction::F64Mul);
-    f.instruction(&Instruction::F64Const(0.5_f64.into()));
+    f.instruction(&Instruction::F64Const(0.5_f64));
     f.instruction(&Instruction::F64Add);
     f.instruction(&Instruction::I64TruncF64U);
     f.instruction(&Instruction::LocalTee(10));
@@ -893,7 +893,7 @@ pub fn runtime_str_to_f64() -> Function {
     f.instruction(&Instruction::LocalSet(2));
     f.instruction(&Instruction::I32Const(0));
     f.instruction(&Instruction::LocalSet(3));
-    f.instruction(&Instruction::F64Const(0.0_f64.into()));
+    f.instruction(&Instruction::F64Const(0.0_f64));
     f.instruction(&Instruction::LocalSet(5));
 
     // Saltar espacios iniciales
@@ -988,7 +988,7 @@ pub fn runtime_str_to_f64() -> Function {
     f.instruction(&Instruction::BrIf(1));
 
     f.instruction(&Instruction::LocalGet(5));
-    f.instruction(&Instruction::F64Const(10.0_f64.into()));
+    f.instruction(&Instruction::F64Const(10.0_f64));
     f.instruction(&Instruction::F64Mul);
     f.instruction(&Instruction::LocalGet(4));
     f.instruction(&Instruction::F64ConvertI32U);
@@ -1022,7 +1022,7 @@ pub fn runtime_str_to_f64() -> Function {
     f.instruction(&Instruction::I32Const(1));
     f.instruction(&Instruction::I32Add);
     f.instruction(&Instruction::LocalSet(2));
-    f.instruction(&Instruction::F64Const(10.0_f64.into()));
+    f.instruction(&Instruction::F64Const(10.0_f64));
     f.instruction(&Instruction::LocalSet(6));
 
     f.instruction(&Instruction::Block(BlockType::Empty));
@@ -1054,7 +1054,7 @@ pub fn runtime_str_to_f64() -> Function {
     f.instruction(&Instruction::LocalSet(5));
 
     f.instruction(&Instruction::LocalGet(6));
-    f.instruction(&Instruction::F64Const(10.0_f64.into()));
+    f.instruction(&Instruction::F64Const(10.0_f64));
     f.instruction(&Instruction::F64Mul);
     f.instruction(&Instruction::LocalSet(6));
 

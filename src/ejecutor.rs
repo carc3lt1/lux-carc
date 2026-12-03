@@ -204,7 +204,11 @@ fn ejecutar_interno(
                 |caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
-                    if fs::write(&ruta, cont).is_ok() { 1 } else { 0 }
+                    if fs::write(&ruta, cont).is_ok() {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando escribir_archivo: {}", e))?;
@@ -222,7 +226,11 @@ fn ejecutar_interno(
                         .open(&ruta)
                         .and_then(|mut f| f.write_all(cont.as_bytes()))
                         .is_ok();
-                    if ok { 1 } else { 0 }
+                    if ok {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando agregar_archivo: {}", e))?;
@@ -233,7 +241,11 @@ fn ejecutar_interno(
                 "existe_archivo",
                 |caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    if Path::new(&ruta).exists() { 1 } else { 0 }
+                    if Path::new(&ruta).exists() {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando existe_archivo: {}", e))?;
@@ -250,7 +262,11 @@ fn ejecutar_interno(
                     } else {
                         fs::remove_file(p).is_ok()
                     };
-                    if ok { 1 } else { 0 }
+                    if ok {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando borrar_archivo: {}", e))?;
@@ -261,7 +277,11 @@ fn ejecutar_interno(
                 "crear_carpeta",
                 |caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    if fs::create_dir_all(&ruta).is_ok() { 1 } else { 0 }
+                    if fs::create_dir_all(&ruta).is_ok() {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando crear_carpeta: {}", e))?;
@@ -303,7 +323,11 @@ fn ejecutar_interno(
                 |caller: Caller<'_, EstadoHost>, ruta_ptr: i32, datos_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let datos = leer_bytes_wasm(&caller, datos_ptr);
-                    if fs::write(&ruta, datos).is_ok() { 1 } else { 0 }
+                    if fs::write(&ruta, datos).is_ok() {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando escribir_bytes: {}", e))?;
@@ -386,12 +410,16 @@ fn ejecutar_interno(
     // ---- LUX HOST: tiempo ----
     if caps.tiempo {
         linker
-            .func_wrap("lux", "ahora_ms", |_caller: Caller<'_, EstadoHost>| -> i64 {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0)
-            })
+            .func_wrap(
+                "lux",
+                "ahora_ms",
+                |_caller: Caller<'_, EstadoHost>| -> i64 {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0)
+                },
+            )
             .map_err(|e| format!("Error enlazando ahora_ms: {}", e))?;
 
         linker
@@ -476,7 +504,11 @@ fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoHost>, bytes: &[u8]) -> i32
         return 20;
     };
     if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
-        let _ = mem.write(&mut *caller, ptr as usize, &(bytes.len() as u32).to_le_bytes());
+        let _ = mem.write(
+            &mut *caller,
+            ptr as usize,
+            &(bytes.len() as u32).to_le_bytes(),
+        );
         let _ = mem.write(&mut *caller, (ptr + 4) as usize, bytes);
     }
     ptr

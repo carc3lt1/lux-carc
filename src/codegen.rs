@@ -408,7 +408,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         }
         match ret {
             Tipo::Entero => ctx.instrs.push(Instruction::I64Const(0)),
-            Tipo::Decimal => ctx.instrs.push(Instruction::F64Const(0.0_f64.into())),
+            Tipo::Decimal => ctx.instrs.push(Instruction::F64Const(0.0_f64)),
             Tipo::Booleano => ctx.instrs.push(Instruction::I32Const(0)),
             Tipo::Texto | Tipo::Bytes => ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR)),
             Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
@@ -448,11 +448,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             );
         }
         if caps.teclado {
-            imports.import(
-                "wasi_snapshot_preview1",
-                "fd_read",
-                EntityType::Function(0),
-            );
+            imports.import("wasi_snapshot_preview1", "fd_read", EntityType::Function(0));
         }
         for &(modulo, nombre, ty, _, _) in &host_imports {
             imports.import(modulo, nombre, EntityType::Function(ty));
@@ -1054,16 +1050,16 @@ impl Generador {
                 ctx.instrs.push(Instruction::I64Add);
                 ctx.instrs.push(Instruction::LocalSet(i_idx));
                 ctx.instrs.push(Instruction::Br(0));
-             ctx.profundidad_bloques -= 1;
-             ctx.instrs.push(Instruction::End);
-             ctx.profundidad_bloques -= 1;
-             ctx.instrs.push(Instruction::End);
-         }
-         Sentencia::Romper { .. } => {
-             let (d_romper, _) = *ctx.pila_bucles.last().unwrap();
-             let salto = ctx.profundidad_bloques - d_romper;
-             ctx.instrs.push(Instruction::Br(salto));
-         }
+                ctx.profundidad_bloques -= 1;
+                ctx.instrs.push(Instruction::End);
+                ctx.profundidad_bloques -= 1;
+                ctx.instrs.push(Instruction::End);
+            }
+            Sentencia::Romper { .. } => {
+                let (d_romper, _) = *ctx.pila_bucles.last().unwrap();
+                let salto = ctx.profundidad_bloques - d_romper;
+                ctx.instrs.push(Instruction::Br(salto));
+            }
             Sentencia::Intentar {
                 cuerpo,
                 variable_error,
@@ -1122,9 +1118,9 @@ impl Generador {
                 ctx.instrs.push(Instruction::I32Const(1));
                 ctx.instrs.push(Instruction::I32Store(mem(2)));
 
-             self.emitir_propagar_error(ctx);
-         }
-         Sentencia::Continuar { .. } => {
+                self.emitir_propagar_error(ctx);
+            }
+            Sentencia::Continuar { .. } => {
                 let (_, d_continuar) = *ctx.pila_bucles.last().unwrap();
                 let salto = ctx.profundidad_bloques - d_continuar;
                 ctx.instrs.push(Instruction::Br(salto));
@@ -1187,7 +1183,7 @@ impl Generador {
         } else {
             match &ctx.retorno_fn {
                 Tipo::Entero => ctx.instrs.push(Instruction::I64Const(0)),
-                Tipo::Decimal => ctx.instrs.push(Instruction::F64Const(0.0_f64.into())),
+                Tipo::Decimal => ctx.instrs.push(Instruction::F64Const(0.0_f64)),
                 Tipo::Booleano => ctx.instrs.push(Instruction::I32Const(0)),
                 Tipo::Texto | Tipo::Bytes => ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR)),
                 Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
@@ -1226,7 +1222,13 @@ impl Generador {
         }
     }
 
-    fn emitir_guardar_global(&mut self, addr: u32, tipo: &Tipo, valor: &Expr, ctx: &mut ContextoFn) {
+    fn emitir_guardar_global(
+        &mut self,
+        addr: u32,
+        tipo: &Tipo,
+        valor: &Expr,
+        ctx: &mut ContextoFn,
+    ) {
         ctx.instrs.push(Instruction::I32Const(addr as i32));
         self.emitir_expr(valor, ctx);
         match tipo {
@@ -1293,8 +1295,10 @@ impl Generador {
     fn emitir_expr(&mut self, expr: &Expr, ctx: &mut ContextoFn) {
         match expr {
             Expr::Entero(n, _) => ctx.instrs.push(Instruction::I64Const(*n)),
-            Expr::Decimal(n, _) => ctx.instrs.push(Instruction::F64Const((*n).into())),
-            Expr::Booleano(b, _) => ctx.instrs.push(Instruction::I32Const(if *b { 1 } else { 0 })),
+            Expr::Decimal(n, _) => ctx.instrs.push(Instruction::F64Const(*n)),
+            Expr::Booleano(b, _) => ctx
+                .instrs
+                .push(Instruction::I32Const(if *b { 1 } else { 0 })),
             Expr::Texto(s, _) => {
                 let addr = self.registrar_texto(s);
                 ctx.instrs.push(Instruction::I32Const(addr as i32));
@@ -1313,7 +1317,7 @@ impl Generador {
                             | Tipo::Lista(_)
                             | Tipo::Mapa(_)
                             | Tipo::Estructura(_)
-            | Tipo::Bytes => ctx.instrs.push(Instruction::I32Load(mem(2))),
+                            | Tipo::Bytes => ctx.instrs.push(Instruction::I32Load(mem(2))),
                             Tipo::Vacio => {}
                         }
                     }
@@ -1573,7 +1577,7 @@ impl Generador {
                                 Instruction::I32Ne
                             }),
                             Tipo::Texto | Tipo::Bytes => {
-    ctx.instrs.push(Instruction::Call(self.rt.str_eq));
+                                ctx.instrs.push(Instruction::Call(self.rt.str_eq));
                                 if *op == OpBinario::Diferente {
                                     ctx.instrs.push(Instruction::I32Eqz);
                                 }

@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 
 pub fn cargar_desde_archivo(ruta: &str) -> Result<Programa, String> {
     let path = Path::new(ruta);
-    let canon = fs::canonicalize(path)
-        .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
-    let codigo = fs::read_to_string(&canon)
-        .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+    let canon = fs::canonicalize(path).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+    let codigo =
+        fs::read_to_string(&canon).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
 
     let mut importados = HashSet::new();
     importados.insert(canon.clone());
@@ -43,9 +42,8 @@ fn procesar_fuente(
         match s {
             Sentencia::Importar { ruta, linea } => {
                 let destino = dir_base.join(&ruta);
-                let canon = fs::canonicalize(&destino).map_err(|_| {
-                    format!("Línea {}: no se encontró el módulo '{}'", linea, ruta)
-                })?;
+                let canon = fs::canonicalize(&destino)
+                    .map_err(|_| format!("Línea {}: no se encontró el módulo '{}'", linea, ruta))?;
 
                 if pila.contains(&canon) {
                     return Err(format!(
@@ -57,9 +55,8 @@ fn procesar_fuente(
                     continue;
                 }
 
-                let mod_codigo = fs::read_to_string(&canon).map_err(|e| {
-                    format!("Línea {}: no se pudo leer '{}': {}", linea, ruta, e)
-                })?;
+                let mod_codigo = fs::read_to_string(&canon)
+                    .map_err(|e| format!("Línea {}: no se pudo leer '{}': {}", linea, ruta, e))?;
 
                 importados.insert(canon.clone());
                 pila.push(canon.clone());

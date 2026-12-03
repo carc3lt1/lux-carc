@@ -94,7 +94,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
-                Rule::sentencia_importar => {
+        Rule::sentencia_importar => {
             let mut ruta = String::new();
             for p in comando.into_inner() {
                 if p.as_rule() == Rule::texto {
@@ -156,7 +156,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
-                Rule::asignacion_acceso => {
+        Rule::asignacion_acceso => {
             let mut nombre = String::new();
             let mut accesos = Vec::new();
             let mut valor = None;
@@ -262,7 +262,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
-                Rule::bucle_para => {
+        Rule::bucle_para => {
             let mut variable = String::new();
             let mut exprs = Vec::new();
             let mut cuerpo = Vec::new();
@@ -342,7 +342,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
             }
             Ok(Sentencia::Retorna { valor, linea })
         }
-                Rule::bloque_intentar => {
+        Rule::bloque_intentar => {
             let mut bloques = Vec::new();
             let mut variable_error = String::new();
             for p in comando.into_inner() {
@@ -419,7 +419,7 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
                 parsear_expr(primero)
             }
         }
-                Rule::postfijo => {
+        Rule::postfijo => {
             let mut inner = pair.into_inner();
             let mut expr = parsear_expr(inner.next().unwrap())?;
             for acc_pair in inner {
@@ -490,7 +490,7 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
                 linea,
             })
         }
-                Rule::numero_hex => {
+        Rule::numero_hex => {
             let sin_prefijo = &pair.as_str()[2..];
             let n = u64::from_str_radix(sin_prefijo, 16)
                 .map_err(|_| format!("Línea {}: hexadecimal fuera de rango", linea))?;

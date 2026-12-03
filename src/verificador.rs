@@ -22,17 +22,37 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("leer", vec![], Tipo::Texto),
         // archivos
         ("leer_archivo", vec![Tipo::Texto], Tipo::Texto),
-        ("escribir_archivo", vec![Tipo::Texto, Tipo::Texto], Tipo::Booleano),
-        ("agregar_archivo", vec![Tipo::Texto, Tipo::Texto], Tipo::Booleano),
+        (
+            "escribir_archivo",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "agregar_archivo",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
         ("existe_archivo", vec![Tipo::Texto], Tipo::Booleano),
         ("borrar_archivo", vec![Tipo::Texto], Tipo::Booleano),
         ("crear_carpeta", vec![Tipo::Texto], Tipo::Booleano),
-        ("listar_carpeta", vec![Tipo::Texto], Tipo::Lista(Box::new(Tipo::Texto))),
-       ("leer_bytes", vec![Tipo::Texto], Tipo::Bytes),
-        ("escribir_bytes", vec![Tipo::Texto, Tipo::Bytes], Tipo::Booleano),
-        ("crear_bytes", vec![Tipo::Entero], Tipo::Bytes),        
+        (
+            "listar_carpeta",
+            vec![Tipo::Texto],
+            Tipo::Lista(Box::new(Tipo::Texto)),
+        ),
+        ("leer_bytes", vec![Tipo::Texto], Tipo::Bytes),
+        (
+            "escribir_bytes",
+            vec![Tipo::Texto, Tipo::Bytes],
+            Tipo::Booleano,
+        ),
+        ("crear_bytes", vec![Tipo::Entero], Tipo::Bytes),
         // sistema
-        ("ejecutar_comando", vec![Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))], Tipo::Texto),
+        (
+            "ejecutar_comando",
+            vec![Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            Tipo::Texto,
+        ),
         ("ejecutar_shell", vec![Tipo::Texto], Tipo::Texto),
         ("var_entorno", vec![Tipo::Texto], Tipo::Texto),
         ("argumentos", vec![], Tipo::Lista(Box::new(Tipo::Texto))),
@@ -230,9 +250,10 @@ impl Verificador {
     }
 
     fn buscar_campo(&self, estructura: &str, campo: &str, linea: usize) -> Result<Tipo, String> {
-        let campos = self.estructuras.get(estructura).ok_or_else(|| {
-            format!("Línea {}: estructura '{}' no definida", linea, estructura)
-        })?;
+        let campos = self
+            .estructuras
+            .get(estructura)
+            .ok_or_else(|| format!("Línea {}: estructura '{}' no definida", linea, estructura))?;
         campos
             .iter()
             .find(|(n, _)| n == campo)
@@ -361,7 +382,7 @@ impl Verificador {
                                     }
                                     tipo_actual = *interno;
                                 }
-                                                                Tipo::Bytes => {
+                                Tipo::Bytes => {
                                     if ti != Tipo::Entero {
                                         return Err(format!(
                                             "Línea {}: el índice de bytes debe ser 'entero', no '{}'",
@@ -474,7 +495,7 @@ impl Verificador {
                 self.profundidad_bucle -= 1;
                 res
             }
-                        Sentencia::ParaRango {
+            Sentencia::ParaRango {
                 variable,
                 inicio,
                 fin,
@@ -625,7 +646,7 @@ impl Verificador {
         }
     }
 
-        fn verificar_expr_con_esperado(
+    fn verificar_expr_con_esperado(
         &self,
         expr: &Expr,
         esperado: Option<&Tipo>,
@@ -635,19 +656,19 @@ impl Verificador {
                 if let Some(Tipo::Lista(interno)) = esperado {
                     return Ok(Tipo::Lista(interno.clone()));
                 }
-                return Err(format!(
+                Err(format!(
                     "Línea {}: una lista vacía '[]' necesita tipo explícito (ej. sea datos: lista<entero> = [])",
                     linea
-                ));
+                ))
             }
             Expr::Mapa(pares, linea) if pares.is_empty() => {
                 if let Some(Tipo::Mapa(interno)) = esperado {
                     return Ok(Tipo::Mapa(interno.clone()));
                 }
-                return Err(format!(
+                Err(format!(
                     "Línea {}: un mapa vacío '{{}}' necesita tipo explícito (ej. sea m: mapa<entero> = {{}})",
                     linea
-                ));
+                ))
             }
             _ => self.verificar_expr(expr),
         }
@@ -812,7 +833,7 @@ impl Verificador {
                         }
                         Ok(*interno)
                     }
-                                        Tipo::Bytes => {
+                    Tipo::Bytes => {
                         if ti != Tipo::Entero {
                             return Err(format!(
                                 "Línea {}: el índice de bytes debe ser 'entero', no '{}'",
@@ -855,12 +876,20 @@ impl Verificador {
                     )),
                 }
             }
-            Expr::Binaria { izq, op, der, linea } => {
+            Expr::Binaria {
+                izq,
+                op,
+                der,
+                linea,
+            } => {
                 let ti = self.verificar_expr(izq)?;
                 let td = self.verificar_expr(der)?;
                 let es_num = |t: &Tipo| matches!(t, Tipo::Entero | Tipo::Decimal);
                 let es_imprimible = |t: &Tipo| {
-                    matches!(t, Tipo::Texto | Tipo::Entero | Tipo::Decimal | Tipo::Booleano)
+                    matches!(
+                        t,
+                        Tipo::Texto | Tipo::Entero | Tipo::Decimal | Tipo::Booleano
+                    )
                 };
 
                 match op {
@@ -934,7 +963,7 @@ impl Verificador {
                             ))
                         }
                     }
-                                        OpBinario::BitY
+                    OpBinario::BitY
                     | OpBinario::BitO
                     | OpBinario::BitXor
                     | OpBinario::DespIzq
@@ -999,7 +1028,10 @@ impl Verificador {
                     }
                     "claves" => {
                         if argumentos.len() != 1 {
-                            return Err(format!("Línea {}: 'claves' espera 1 argumento (mapa)", linea));
+                            return Err(format!(
+                                "Línea {}: 'claves' espera 1 argumento (mapa)",
+                                linea
+                            ));
                         }
                         let tm = self.verificar_expr(&argumentos[0])?;
                         if !matches!(tm, Tipo::Mapa(_)) {
@@ -1041,7 +1073,10 @@ impl Verificador {
                     }
                     "sacar" => {
                         if argumentos.len() != 1 {
-                            return Err(format!("Línea {}: 'sacar' espera 1 argumento (lista)", linea));
+                            return Err(format!(
+                                "Línea {}: 'sacar' espera 1 argumento (lista)",
+                                linea
+                            ));
                         }
                         match self.verificar_expr(&argumentos[0])? {
                             Tipo::Lista(t) => return Ok(*t),
@@ -1106,9 +1141,7 @@ impl Verificador {
                         let t = self.verificar_expr(&argumentos[0])?;
                         match t {
                             Tipo::Texto | Tipo::Bytes => return Ok(Tipo::Bytes),
-                            Tipo::Lista(inner) if *inner == Tipo::Entero => {
-                                return Ok(Tipo::Bytes)
-                            }
+                            Tipo::Lista(inner) if *inner == Tipo::Entero => return Ok(Tipo::Bytes),
                             otro => {
                                 return Err(format!(
                                     "Línea {}: no se puede convertir '{}' a 'bytes' (espera texto, bytes o lista<entero>)",

@@ -67,7 +67,7 @@ pub enum Sentencia {
         recurso: Option<String>,
         linea: usize,
     },
-        Importar {
+    Importar {
         ruta: String,
         linea: usize,
     },
@@ -133,7 +133,7 @@ pub enum Sentencia {
         valor: Option<Expr>,
         linea: usize,
     },
-        Intentar {
+    Intentar {
         cuerpo: Vec<Sentencia>,
         variable_error: String,
         capturar: Vec<Sentencia>,

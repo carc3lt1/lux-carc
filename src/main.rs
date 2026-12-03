@@ -57,8 +57,8 @@ fn ejecutar_cli() -> Result<(), String> {
                 .get(2)
                 .cloned()
                 .unwrap_or_else(|| "salida.wasm".to_string());
-            let bytes = fs::read(&ruta)
-                .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+            let bytes =
+                fs::read(&ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
             let reporte = inspeccionar_wasm(&bytes)?;
             imprimir_reporte(&ruta, &reporte);
             Ok(())
@@ -321,7 +321,9 @@ fn leer_u32_leb(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
 
 fn leer_cadena_wasm(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     let len = leer_u32_leb(bytes, pos)? as usize;
-    let fin = pos.checked_add(len).ok_or("Desbordamiento en cadena WASM")?;
+    let fin = pos
+        .checked_add(len)
+        .ok_or("Desbordamiento en cadena WASM")?;
     let slice = bytes.get(*pos..fin).ok_or("Cadena WASM truncada")?;
     *pos = fin;
     String::from_utf8(slice.to_vec()).map_err(|_| "Cadena UTF-8 inválida en WASM".to_string())
@@ -443,7 +445,10 @@ mod tests {
         assert!(!caps.consola && !caps.teclado);
 
         let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
-        assert!(rep.imports.is_empty(), "un módulo puro no debe tener imports");
+        assert!(
+            rep.imports.is_empty(),
+            "un módulo puro no debe tener imports"
+        );
         assert_eq!(
             rep.permisos_lux.as_deref(),
             Some("ninguno (caja cerrada pura)")
@@ -580,7 +585,7 @@ mod tests {
         let res = compilar_fuente("sea x = []");
         assert!(res.unwrap_err().contains("tipo explícito"));
     }
-        #[test]
+    #[test]
     fn ejecuta_codigo_completo_con_motor_integrado() {
         let codigo = r#"
             pide consola
@@ -626,9 +631,8 @@ mod tests {
             muestra ejecutar_shell("echo ok_shell")
         "#;
         let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
-        let salida =
-            ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec!["hola".to_string()], "")
-                .expect("debería ejecutar host lux");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec!["hola".to_string()], "")
+            .expect("debería ejecutar host lux");
         assert!(salida.contains("verdadero\n"));
         assert!(salida.contains("linea1\nlinea2\n"));
         assert!(salida.contains("falso\n"));
@@ -647,7 +651,7 @@ mod tests {
         let res = compilar_fuente(r#"sea salida = ejecutar_shell("ls")"#);
         assert!(res.unwrap_err().contains("pide sistema"));
     }
-        #[test]
+    #[test]
     fn ejecuta_estructuras_y_mapas() {
         let codigo = r#"
             pide consola
@@ -713,9 +717,8 @@ mod tests {
         )
         .unwrap();
 
-        let res = compilar_desde_archivo(main_path).and_then(|(bytes, caps)| {
-            ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
-        });
+        let res = compilar_desde_archivo(main_path)
+            .and_then(|(bytes, caps)| ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], ""));
 
         let _ = fs::remove_file(mod_path);
         let _ = fs::remove_file(main_path);
