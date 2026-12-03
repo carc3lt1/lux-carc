@@ -16,21 +16,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         profundidad_bucle: 0,
     };
 
-    // Funciones nativas integradas
-    v.funciones.insert(
-        "longitud".to_string(),
-        FirmaFuncion {
-            parametros: vec![Tipo::Texto],
-            retorno: Tipo::Entero,
-        },
-    );
-    v.funciones.insert(
-        "a_entero".to_string(),
-        FirmaFuncion {
-            parametros: vec![Tipo::Texto],
-            retorno: Tipo::Entero,
-        },
-    );
+    // Función nativa de entrada
     v.funciones.insert(
         "leer".to_string(),
         FirmaFuncion {
@@ -67,9 +53,13 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         linea, nombre
                     ));
                 }
-                if v.funciones.contains_key(nombre) {
+                if matches!(
+                    nombre.as_str(),
+                    "longitud" | "agregar" | "sacar" | "a_entero" | "a_decimal" | "a_texto"
+                ) || v.funciones.contains_key(nombre)
+                {
                     return Err(format!(
-                        "Línea {}: la función '{}' ya está definida",
+                        "Línea {}: la función '{}' ya está definida o es nativa",
                         linea, nombre
                     ));
                 }
@@ -159,7 +149,7 @@ impl Verificador {
                 valor,
                 linea,
             } => {
-                let tipo_val = self.verificar_expr(valor)?;
+                let tipo_val = self.verificar_expr_con_esperado(valor, tipo.as_ref())?;
                 if tipo_val == Tipo::Vacio {
                     return Err(format!(
                         "Línea {}: no se puede asignar 'vacio' a '{}'",
@@ -191,11 +181,49 @@ impl Verificador {
                         linea, nombre
                     )
                 })?;
-                let tipo_val = self.verificar_expr(valor)?;
+                let tipo_val = self.verificar_expr_con_esperado(valor, Some(&esperado))?;
                 if esperado != tipo_val {
                     return Err(format!(
                         "Línea {}: '{}' es de tipo '{}', no puedes asignarle '{}'",
                         linea, nombre, esperado, tipo_val
+                    ));
+                }
+                Ok(())
+            }
+            Sentencia::AsignacionIndice {
+                nombre,
+                indices,
+                valor,
+                linea,
+            } => {
+                let mut tipo_actual = self.buscar_var(nombre).ok_or_else(|| {
+                    format!("Línea {}: la variable '{}' no existe", linea, nombre)
+                })?;
+                for idx in indices {
+                    let ti = self.verificar_expr(idx)?;
+                    if ti != Tipo::Entero {
+                        return Err(format!(
+                            "Línea {}: el índice de lista debe ser 'entero', no '{}'",
+                            idx.linea(),
+                            ti
+                        ));
+                    }
+                    match tipo_actual {
+                        Tipo::Lista(interno) => tipo_actual = *interno,
+                        otro => {
+                            return Err(format!(
+                                "Línea {}: no se puede indexar un valor de tipo '{}'",
+                                idx.linea(),
+                                otro
+                            ));
+                        }
+                    }
+                }
+                let tipo_val = self.verificar_expr_con_esperado(valor, Some(&tipo_actual))?;
+                if tipo_actual != tipo_val {
+                    return Err(format!(
+                        "Línea {}: la posición espera '{}' pero recibió '{}'",
+                        linea, tipo_actual, tipo_val
                     ));
                 }
                 Ok(())
@@ -212,6 +240,12 @@ impl Verificador {
                     return Err(format!(
                         "Línea {}: 'muestra' no puede imprimir un valor 'vacio'",
                         linea
+                    ));
+                }
+                if matches!(t, Tipo::Lista(_)) {
+                    return Err(format!(
+                        "Línea {}: no se puede imprimir '{}' directamente (recorre sus elementos con 'para')",
+                        linea, t
                     ));
                 }
                 Ok(())
@@ -264,6 +298,67 @@ impl Verificador {
                 self.profundidad_bucle -= 1;
                 res
             }
+                        Sentencia::ParaRango {
+                variable,
+                inicio,
+                fin,
+                cuerpo,
+                linea,
+            } => {
+                let ti = self.verificar_expr(inicio)?;
+                let tf = self.verificar_expr(fin)?;
+                if ti != Tipo::Entero || tf != Tipo::Entero {
+                    return Err(format!(
+                        "Línea {}: el rango de 'para' requiere enteros, recibió '{}' y '{}'",
+                        linea, ti, tf
+                    ));
+                }
+                let mut ambito = HashMap::new();
+                ambito.insert(variable.clone(), Tipo::Entero);
+                self.ambitos.push(ambito);
+                self.profundidad_bucle += 1;
+                let mut res = Ok(());
+                for instr in cuerpo {
+                    if let Err(e) = self.verificar_sentencia(instr) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                self.profundidad_bucle -= 1;
+                self.ambitos.pop();
+                res
+            }
+            Sentencia::ParaLista {
+                variable,
+                iterable,
+                cuerpo,
+                linea,
+            } => {
+                let tipo_it = self.verificar_expr(iterable)?;
+                let tipo_elem = match tipo_it {
+                    Tipo::Lista(t) => *t,
+                    otro => {
+                        return Err(format!(
+                            "Línea {}: 'para ... en' espera una lista o rango, recibió '{}'",
+                            linea, otro
+                        ));
+                    }
+                };
+                let mut ambito = HashMap::new();
+                ambito.insert(variable.clone(), tipo_elem);
+                self.ambitos.push(ambito);
+                self.profundidad_bucle += 1;
+                let mut res = Ok(());
+                for instr in cuerpo {
+                    if let Err(e) = self.verificar_sentencia(instr) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                self.profundidad_bucle -= 1;
+                self.ambitos.pop();
+                res
+            }
             Sentencia::Funcion { linea, .. } => Err(format!(
                 "Línea {}: las funciones solo pueden declararse en el nivel principal",
                 linea
@@ -286,7 +381,7 @@ impl Verificador {
                         linea, esp
                     )),
                     (esp, Some(expr)) => {
-                        let actual = self.verificar_expr(expr)?;
+                        let actual = self.verificar_expr_con_esperado(expr, Some(&esp))?;
                         if actual != esp {
                             return Err(format!(
                                 "Línea {}: se esperaba retornar '{}', pero se retornó '{}'",
@@ -322,18 +417,88 @@ impl Verificador {
         }
     }
 
+        fn verificar_expr_con_esperado(
+        &self,
+        expr: &Expr,
+        esperado: Option<&Tipo>,
+    ) -> Result<Tipo, String> {
+        if let Expr::Lista(elems, linea) = expr {
+            if elems.is_empty() {
+                if let Some(Tipo::Lista(interno)) = esperado {
+                    return Ok(Tipo::Lista(interno.clone()));
+                }
+                return Err(format!(
+                    "Línea {}: una lista vacía '[]' necesita tipo explícito (ej. sea datos: lista<entero> = [])",
+                    linea
+                ));
+            }
+        }
+        self.verificar_expr(expr)
+    }
+
     fn verificar_expr(&self, expr: &Expr) -> Result<Tipo, String> {
         match expr {
             Expr::Entero(_, _) => Ok(Tipo::Entero),
+            Expr::Decimal(_, _) => Ok(Tipo::Decimal),
             Expr::Booleano(_, _) => Ok(Tipo::Booleano),
             Expr::Texto(_, _) => Ok(Tipo::Texto),
             Expr::Variable(nombre, linea) => self
                 .buscar_var(nombre)
                 .ok_or_else(|| format!("Línea {}: variable '{}' no declarada", linea, nombre)),
+            Expr::Lista(elementos, linea) => {
+                if elementos.is_empty() {
+                    return Err(format!(
+                        "Línea {}: una lista vacía '[]' necesita tipo explícito",
+                        linea
+                    ));
+                }
+                let primero = self.verificar_expr(&elementos[0])?;
+                if primero == Tipo::Vacio {
+                    return Err(format!(
+                        "Línea {}: una lista no puede contener valores 'vacio'",
+                        linea
+                    ));
+                }
+                for elem in &elementos[1..] {
+                    let t = self.verificar_expr_con_esperado(elem, Some(&primero))?;
+                    if t != primero {
+                        return Err(format!(
+                            "Línea {}: todos los elementos de la lista deben ser '{}', pero se encontró '{}'",
+                            elem.linea(),
+                            primero,
+                            t
+                        ));
+                    }
+                }
+                Ok(Tipo::Lista(Box::new(primero)))
+            }
+            Expr::Indice {
+                objetivo,
+                indice,
+                linea,
+            } => {
+                let to = self.verificar_expr(objetivo)?;
+                let ti = self.verificar_expr(indice)?;
+                if ti != Tipo::Entero {
+                    return Err(format!(
+                        "Línea {}: el índice debe ser 'entero', no '{}'",
+                        indice.linea(),
+                        ti
+                    ));
+                }
+                match to {
+                    Tipo::Lista(interno) => Ok(*interno),
+                    otro => Err(format!(
+                        "Línea {}: no se puede indexar un valor de tipo '{}'",
+                        linea, otro
+                    )),
+                }
+            }
             Expr::Unaria { op, expr, linea } => {
                 let t = self.verificar_expr(expr)?;
                 match (op, &t) {
                     (OpUnario::Negar, Tipo::Entero) => Ok(Tipo::Entero),
+                    (OpUnario::Negar, Tipo::Decimal) => Ok(Tipo::Decimal),
                     (OpUnario::No, Tipo::Booleano) => Ok(Tipo::Booleano),
                     _ => Err(format!(
                         "Línea {}: operador unario inválido para tipo '{}'",
@@ -344,25 +509,40 @@ impl Verificador {
             Expr::Binaria { izq, op, der, linea } => {
                 let ti = self.verificar_expr(izq)?;
                 let td = self.verificar_expr(der)?;
+                let es_num = |t: &Tipo| matches!(t, Tipo::Entero | Tipo::Decimal);
+                let es_imprimible = |t: &Tipo| {
+                    matches!(t, Tipo::Texto | Tipo::Entero | Tipo::Decimal | Tipo::Booleano)
+                };
+
                 match op {
                     OpBinario::Suma => match (&ti, &td) {
                         (Tipo::Entero, Tipo::Entero) => Ok(Tipo::Entero),
-                        (Tipo::Texto, Tipo::Texto)
-                        | (Tipo::Texto, Tipo::Entero)
-                        | (Tipo::Entero, Tipo::Texto)
-                        | (Tipo::Texto, Tipo::Booleano)
-                        | (Tipo::Booleano, Tipo::Texto) => Ok(Tipo::Texto),
+                        (a, b) if es_num(a) && es_num(b) => Ok(Tipo::Decimal),
+                        (Tipo::Texto, b) if es_imprimible(b) => Ok(Tipo::Texto),
+                        (a, Tipo::Texto) if es_imprimible(a) => Ok(Tipo::Texto),
                         _ => Err(format!(
                             "Línea {}: no se puede sumar '{}' con '{}'",
                             linea, ti, td
                         )),
                     },
-                    OpBinario::Resta | OpBinario::Mult | OpBinario::Div | OpBinario::Mod => {
+                    OpBinario::Resta | OpBinario::Mult | OpBinario::Div => {
+                        if ti == Tipo::Entero && td == Tipo::Entero {
+                            Ok(Tipo::Entero)
+                        } else if es_num(&ti) && es_num(&td) {
+                            Ok(Tipo::Decimal)
+                        } else {
+                            Err(format!(
+                                "Línea {}: operación aritmética requiere números, recibió '{}' y '{}'",
+                                linea, ti, td
+                            ))
+                        }
+                    }
+                    OpBinario::Mod => {
                         if ti == Tipo::Entero && td == Tipo::Entero {
                             Ok(Tipo::Entero)
                         } else {
                             Err(format!(
-                                "Línea {}: operación aritmética requiere 'entero', recibió '{}' y '{}'",
+                                "Línea {}: el operador '%' requiere 'entero', recibió '{}' y '{}'",
                                 linea, ti, td
                             ))
                         }
@@ -371,17 +551,19 @@ impl Verificador {
                     | OpBinario::MenorIgual
                     | OpBinario::Mayor
                     | OpBinario::MayorIgual => {
-                        if ti == Tipo::Entero && td == Tipo::Entero {
+                        if es_num(&ti) && es_num(&td) {
                             Ok(Tipo::Booleano)
                         } else {
                             Err(format!(
-                                "Línea {}: comparación numérica requiere 'entero', recibió '{}' y '{}'",
+                                "Línea {}: comparación numérica requiere 'entero' o 'decimal', recibió '{}' y '{}'",
                                 linea, ti, td
                             ))
                         }
                     }
                     OpBinario::Igual | OpBinario::Diferente => {
-                        if ti == td && ti != Tipo::Vacio {
+                        if (ti == td && ti != Tipo::Vacio && !matches!(ti, Tipo::Lista(_)))
+                            || (es_num(&ti) && es_num(&td))
+                        {
                             Ok(Tipo::Booleano)
                         } else {
                             Err(format!(
@@ -407,6 +589,108 @@ impl Verificador {
                 argumentos,
                 linea,
             } => {
+                match nombre.as_str() {
+                    "longitud" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'longitud' espera 1 argumento", linea));
+                        }
+                        let t = self.verificar_expr(&argumentos[0])?;
+                        if matches!(t, Tipo::Texto | Tipo::Lista(_)) {
+                            return Ok(Tipo::Entero);
+                        }
+                        return Err(format!(
+                            "Línea {}: 'longitud' espera texto o lista, recibió '{}'",
+                            linea, t
+                        ));
+                    }
+                    "agregar" => {
+                        if argumentos.len() != 2 {
+                            return Err(format!(
+                                "Línea {}: 'agregar' espera 2 argumentos (lista, elemento)",
+                                linea
+                            ));
+                        }
+                        let tl = self.verificar_expr(&argumentos[0])?;
+                        let interno = match tl {
+                            Tipo::Lista(t) => *t,
+                            otro => {
+                                return Err(format!(
+                                    "Línea {}: el primer argumento de 'agregar' debe ser una lista, no '{}'",
+                                    linea, otro
+                                ));
+                            }
+                        };
+                        let te =
+                            self.verificar_expr_con_esperado(&argumentos[1], Some(&interno))?;
+                        if te != interno {
+                            return Err(format!(
+                                "Línea {}: 'agregar' espera elemento de tipo '{}', recibió '{}'",
+                                argumentos[1].linea(),
+                                interno,
+                                te
+                            ));
+                        }
+                        return Ok(Tipo::Vacio);
+                    }
+                    "sacar" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'sacar' espera 1 argumento (lista)", linea));
+                        }
+                        match self.verificar_expr(&argumentos[0])? {
+                            Tipo::Lista(t) => return Ok(*t),
+                            otro => {
+                                return Err(format!(
+                                    "Línea {}: 'sacar' espera una lista, recibió '{}'",
+                                    linea, otro
+                                ));
+                            }
+                        }
+                    }
+                    "a_entero" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'a_entero' espera 1 argumento", linea));
+                        }
+                        let t = self.verificar_expr(&argumentos[0])?;
+                        if matches!(t, Tipo::Texto | Tipo::Decimal | Tipo::Entero) {
+                            return Ok(Tipo::Entero);
+                        }
+                        return Err(format!(
+                            "Línea {}: no se puede convertir '{}' a 'entero'",
+                            linea, t
+                        ));
+                    }
+                    "a_decimal" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'a_decimal' espera 1 argumento", linea));
+                        }
+                        let t = self.verificar_expr(&argumentos[0])?;
+                        if matches!(t, Tipo::Texto | Tipo::Entero | Tipo::Decimal) {
+                            return Ok(Tipo::Decimal);
+                        }
+                        return Err(format!(
+                            "Línea {}: no se puede convertir '{}' a 'decimal'",
+                            linea, t
+                        ));
+                    }
+                    "a_texto" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'a_texto' espera 1 argumento", linea));
+                        }
+                        let t = self.verificar_expr(&argumentos[0])?;
+                        if matches!(
+                            t,
+                            Tipo::Entero | Tipo::Decimal | Tipo::Booleano | Tipo::Texto
+                        ) {
+                            return Ok(Tipo::Texto);
+                        }
+                        return Err(format!(
+                            "Línea {}: no se puede convertir '{}' a 'texto'",
+                            linea, t
+                        ));
+                    }
+                    _ => {}
+                }
+
                 if nombre == "leer" && !self.capacidades.teclado {
                     return Err(format!(
                         "Línea {}: 'leer()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
@@ -427,7 +711,7 @@ impl Verificador {
                     ));
                 }
                 for (i, (arg, esperado)) in argumentos.iter().zip(&firma.parametros).enumerate() {
-                    let actual = self.verificar_expr(arg)?;
+                    let actual = self.verificar_expr_con_esperado(arg, Some(esperado))?;
                     if &actual != esperado {
                         return Err(format!(
                             "Línea {}: argumento {} de '{}' debe ser '{}', no '{}'",

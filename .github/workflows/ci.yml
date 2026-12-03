@@ -41,3 +41,10 @@ jobs:
           ./target/release/lux-compiler compilar ejemplos/adivina.lux adivina.wasm
           printf "20\n70\n42\n" | wasmtime adivina.wasm | tee salida_adivina.txt
           grep -q "¡Correcto! Lo lograste en 3 intento(s)." salida_adivina.txt
+
+      - name: Ejecutar estadisticas.wasm (decimales, listas y memory.grow)
+        run: |
+          ./target/release/lux-compiler compilar ejemplos/estadisticas.lux est.wasm
+          wasmtime est.wasm | tee salida_est.txt
+          grep -q "Promedio: 8.875" salida_est.txt
+          grep -q "Lista grande OK -> len=5000 ultimo=4999" salida_est.txt

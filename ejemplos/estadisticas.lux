@@ -1,0 +1,25 @@
+pide consola
+
+funcion promedio(datos: lista<decimal>) -> decimal {
+    sea suma = 0.0
+    para x en datos {
+        suma = suma + x
+    }
+    retorna suma / longitud(datos)
+}
+
+sea notas: lista<decimal> = []
+agregar(notas, 8.5)
+agregar(notas, 9.25)
+agregar(notas, 7.0)
+agregar(notas, 10.0)
+notas[2] = 7.75
+
+muestra "Cantidad de notas: " + longitud(notas)
+muestra "Promedio: " + promedio(notas)
+
+sea grande: lista<entero> = []
+para i en 0..5000 {
+    agregar(grande, i)
+}
+muestra "Lista grande OK -> len=" + longitud(grande) + " ultimo=" + sacar(grande)

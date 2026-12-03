@@ -1,6 +1,7 @@
 mod ast;
 mod codegen;
 mod parser;
+mod runtime;
 mod verificador;
 
 use std::env;
@@ -65,7 +66,7 @@ fn ejecutar_cli() -> Result<(), String> {
 
 fn mostrar_ayuda() {
     println!(
-        "Lux v1.0 - Compilador seguro a WebAssembly (WASI + Web)\n\n\
+        "Lux v1.1 - Compilador seguro a WebAssembly (WASI + Web)\n\n\
          Uso:\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
@@ -458,5 +459,60 @@ mod tests {
         let (bytes, _) = compilar_fuente(codigo).expect("debería compilar");
         let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
         assert_eq!(rep.imports, vec!["wasi_snapshot_preview1.fd_write"]);
+    }
+
+    #[test]
+    fn compila_decimales_y_conversiones() {
+        let codigo = r#"
+            pide consola
+            sea pi = 3.14159
+            sea radio = 5
+            sea area = pi * radio * radio
+            muestra "Area: " + area
+            muestra a_entero(area)
+            muestra a_decimal("  -12.75") + 0.25
+            muestra a_texto(area)
+        "#;
+        let (bytes, _) = compilar_fuente(codigo).expect("debería compilar decimales");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
+        assert_eq!(rep.imports, vec!["wasi_snapshot_preview1.fd_write"]);
+    }
+
+    #[test]
+    fn compila_listas_dinamicas_y_para() {
+        let codigo = r#"
+            pide consola
+            sea numeros: lista<entero> = []
+            para i en 1..6 {
+                si i == 3 { continuar }
+                agregar(numeros, i * 10)
+            }
+            numeros[0] = 99
+            sea ultimo = sacar(numeros)
+            muestra "Ultimo: " + ultimo + " | Longitud: " + longitud(numeros)
+            para n en numeros {
+                muestra n
+            }
+        "#;
+        let (bytes, _) = compilar_fuente(codigo).expect("debería compilar listas y para");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
+        assert_eq!(rep.imports, vec!["wasi_snapshot_preview1.fd_write"]);
+    }
+
+    #[test]
+    fn compila_matriz_anidada() {
+        let codigo = r#"
+            pide consola
+            sea matriz = [[1, 2], [3, 4]]
+            matriz[1][0] = 42
+            muestra matriz[1][0]
+        "#;
+        compilar_fuente(codigo).expect("debería compilar listas anidadas");
+    }
+
+    #[test]
+    fn rechaza_lista_vacia_sin_tipo() {
+        let res = compilar_fuente("sea x = []");
+        assert!(res.unwrap_err().contains("tipo explícito"));
     }
 }

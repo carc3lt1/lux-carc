@@ -27,12 +27,22 @@ fn linea_de(pair: &Pair<Rule>) -> usize {
     pair.as_span().start_pos().line_col().0
 }
 
-fn parsear_tipo(s: &str) -> Tipo {
-    match s {
-        "entero" => Tipo::Entero,
-        "booleano" => Tipo::Booleano,
-        "texto" => Tipo::Texto,
-        "vacio" => Tipo::Vacio,
+fn parsear_tipo(pair: Pair<Rule>) -> Tipo {
+    let mut inner = pair.into_inner();
+    let primero = inner.next().unwrap();
+    match primero.as_rule() {
+        Rule::kw_lista => {
+            let interno = parsear_tipo(inner.next().unwrap());
+            Tipo::Lista(Box::new(interno))
+        }
+        Rule::tipo_primitivo => match primero.as_str() {
+            "entero" => Tipo::Entero,
+            "decimal" => Tipo::Decimal,
+            "booleano" => Tipo::Booleano,
+            "texto" => Tipo::Texto,
+            "vacio" => Tipo::Vacio,
+            _ => Tipo::Entero,
+        },
         _ => Tipo::Entero,
     }
 }
@@ -76,7 +86,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
             for p in comando.into_inner() {
                 match p.as_rule() {
                     Rule::identificador => nombre = p.as_str().to_string(),
-                    Rule::tipo => tipo = Some(parsear_tipo(p.as_str())),
+                    Rule::tipo => tipo = Some(parsear_tipo(p)),
                     Rule::expresion => valor = Some(parsear_expr(p)?),
                     _ => {}
                 }
@@ -86,6 +96,24 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 nombre,
                 tipo,
                 valor: valor.unwrap(),
+                linea,
+            })
+        }
+                Rule::asignacion_indice => {
+            let mut nombre = String::new();
+            let mut exprs = Vec::new();
+            for p in comando.into_inner() {
+                match p.as_rule() {
+                    Rule::identificador => nombre = p.as_str().to_string(),
+                    Rule::expresion => exprs.push(parsear_expr(p)?),
+                    _ => {}
+                }
+            }
+            let valor = exprs.pop().unwrap();
+            Ok(Sentencia::AsignacionIndice {
+                nombre,
+                indices: exprs,
+                valor,
                 linea,
             })
         }
@@ -176,6 +204,37 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
+                Rule::bucle_para => {
+            let mut variable = String::new();
+            let mut exprs = Vec::new();
+            let mut cuerpo = Vec::new();
+            for p in comando.into_inner() {
+                match p.as_rule() {
+                    Rule::identificador => variable = p.as_str().to_string(),
+                    Rule::expresion => exprs.push(parsear_expr(p)?),
+                    Rule::bloque => cuerpo = parsear_bloque(p)?,
+                    _ => {}
+                }
+            }
+            if exprs.len() == 2 {
+                let fin = exprs.pop().unwrap();
+                let inicio = exprs.pop().unwrap();
+                Ok(Sentencia::ParaRango {
+                    variable,
+                    inicio,
+                    fin,
+                    cuerpo,
+                    linea,
+                })
+            } else {
+                Ok(Sentencia::ParaLista {
+                    variable,
+                    iterable: exprs.pop().unwrap(),
+                    cuerpo,
+                    linea,
+                })
+            }
+        }
         Rule::declaracion_funcion => {
             let mut nombre = String::new();
             let mut parametros = Vec::new();
@@ -192,7 +251,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                             for pp in param_pair.into_inner() {
                                 match pp.as_rule() {
                                     Rule::identificador => p_nombre = pp.as_str().to_string(),
-                                    Rule::tipo => p_tipo = parsear_tipo(pp.as_str()),
+                                    Rule::tipo => p_tipo = parsear_tipo(pp),
                                     _ => {}
                                 }
                             }
@@ -202,7 +261,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                             });
                         }
                     }
-                    Rule::tipo => tipo_retorno = Some(parsear_tipo(p.as_str())),
+                    Rule::tipo => tipo_retorno = Some(parsear_tipo(p)),
                     Rule::bloque => cuerpo = parsear_bloque(p)?,
                     _ => {}
                 }
@@ -265,6 +324,38 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
             } else {
                 parsear_expr(primero)
             }
+        }
+                Rule::postfijo => {
+            let mut inner = pair.into_inner();
+            let mut expr = parsear_expr(inner.next().unwrap())?;
+            for idx_pair in inner {
+                let linea_idx = linea_de(&idx_pair);
+                let indice = parsear_expr(idx_pair)?;
+                expr = Expr::Indice {
+                    objetivo: Box::new(expr),
+                    indice: Box::new(indice),
+                    linea: linea_idx,
+                };
+            }
+            Ok(expr)
+        }
+        Rule::lista_literal => {
+            let mut elementos = Vec::new();
+            for p in pair.into_inner() {
+                if p.as_rule() == Rule::lista_argumentos {
+                    for arg in p.into_inner() {
+                        elementos.push(parsear_expr(arg)?);
+                    }
+                }
+            }
+            Ok(Expr::Lista(elementos, linea))
+        }
+        Rule::decimal => {
+            let n = pair
+                .as_str()
+                .parse::<f64>()
+                .map_err(|_| format!("Línea {}: decimal inválido", linea))?;
+            Ok(Expr::Decimal(n, linea))
         }
         Rule::numero => {
             let n = pair

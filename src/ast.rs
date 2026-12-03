@@ -7,18 +7,22 @@ pub struct Capacidades {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tipo {
     Entero,
+    Decimal,
     Booleano,
     Texto,
     Vacio,
+    Lista(Box<Tipo>),
 }
 
 impl std::fmt::Display for Tipo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Tipo::Entero => write!(f, "entero"),
+            Tipo::Decimal => write!(f, "decimal"),
             Tipo::Booleano => write!(f, "booleano"),
             Tipo::Texto => write!(f, "texto"),
             Tipo::Vacio => write!(f, "vacio"),
+            Tipo::Lista(t) => write!(f, "lista<{}>", t),
         }
     }
 }
@@ -53,6 +57,12 @@ pub enum Sentencia {
         valor: Expr,
         linea: usize,
     },
+    AsignacionIndice {
+        nombre: String,
+        indices: Vec<Expr>,
+        valor: Expr,
+        linea: usize,
+    },
     Muestra {
         valor: Expr,
         linea: usize,
@@ -66,6 +76,19 @@ pub enum Sentencia {
     },
     Mientras {
         condicion: Expr,
+        cuerpo: Vec<Sentencia>,
+        linea: usize,
+    },
+    ParaRango {
+        variable: String,
+        inicio: Expr,
+        fin: Expr,
+        cuerpo: Vec<Sentencia>,
+        linea: usize,
+    },
+    ParaLista {
+        variable: String,
+        iterable: Expr,
         cuerpo: Vec<Sentencia>,
         linea: usize,
     },
@@ -96,9 +119,16 @@ pub enum Sentencia {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Entero(i64, usize),
+    Decimal(f64, usize),
     Booleano(bool, usize),
     Texto(String, usize),
     Variable(String, usize),
+    Lista(Vec<Expr>, usize),
+    Indice {
+        objetivo: Box<Expr>,
+        indice: Box<Expr>,
+        linea: usize,
+    },
     Binaria {
         izq: Box<Expr>,
         op: OpBinario,
@@ -121,9 +151,12 @@ impl Expr {
     pub fn linea(&self) -> usize {
         match self {
             Expr::Entero(_, l)
+            | Expr::Decimal(_, l)
             | Expr::Booleano(_, l)
             | Expr::Texto(_, l)
             | Expr::Variable(_, l)
+            | Expr::Lista(_, l)
+            | Expr::Indice { linea: l, .. }
             | Expr::Binaria { linea: l, .. }
             | Expr::Unaria { linea: l, .. }
             | Expr::Llamada { linea: l, .. } => *l,

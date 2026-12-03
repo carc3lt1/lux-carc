@@ -4,10 +4,12 @@ sentencia = {
     pedir_capacidad
   | declaracion_funcion
   | declaracion_sea
+  | asignacion_indice
   | asignacion
   | llamada_muestra
   | condicional
   | bucle_mientras
+  | bucle_para
   | sentencia_retorna
   | sentencia_romper
   | sentencia_continuar
@@ -24,11 +26,16 @@ declaracion_funcion = {
 lista_parametros = { parametro ~ ("," ~ parametro)* }
 parametro = { identificador ~ (":" ~ tipo)? }
 
-tipo = @{
-    ("entero" | "booleano" | "texto" | "vacio") ~ !(ASCII_ALPHANUMERIC | "_")
+tipo = {
+    kw_lista ~ "<" ~ tipo ~ ">"
+  | tipo_primitivo
+}
+tipo_primitivo = @{
+    ("entero" | "decimal" | "booleano" | "texto" | "vacio") ~ !(ASCII_ALPHANUMERIC | "_")
 }
 
 declaracion_sea = { kw_sea ~ identificador ~ (":" ~ tipo)? ~ "=" ~ expresion }
+asignacion_indice = { identificador ~ ("[" ~ expresion ~ "]")+ ~ "=" ~ expresion }
 asignacion = { identificador ~ "=" ~ expresion }
 llamada_muestra = { kw_muestra ~ expresion }
 
@@ -37,6 +44,7 @@ rama_sino_si = { kw_sino ~ kw_si ~ expresion ~ bloque }
 rama_sino = { kw_sino ~ bloque }
 
 bucle_mientras = { kw_mientras ~ expresion ~ bloque }
+bucle_para = { kw_para ~ identificador ~ kw_en ~ expresion ~ (".." ~ expresion)? ~ bloque }
 sentencia_retorna = { kw_retorna ~ expresion? }
 sentencia_romper = { kw_romper }
 sentencia_continuar = { kw_continuar }
@@ -50,16 +58,21 @@ expr_igualdad = { expr_comp ~ (op_igualdad ~ expr_comp)* }
 expr_comp = { expr_suma ~ (op_comp ~ expr_suma)* }
 expr_suma = { expr_mult ~ (op_suma ~ expr_mult)* }
 expr_mult = { expr_unaria ~ (op_mult ~ expr_unaria)* }
-expr_unaria = { op_unario ~ expr_unaria | primario }
+expr_unaria = { op_unario ~ expr_unaria | postfijo }
+postfijo = { primario ~ ("[" ~ expresion ~ "]")* }
 
 primario = {
     "(" ~ expresion ~ ")"
+  | lista_literal
   | llamada_funcion
+  | decimal
   | numero
   | booleano
   | texto
   | identificador
 }
+
+lista_literal = { "[" ~ lista_argumentos? ~ "]" }
 
 llamada_funcion = { identificador ~ "(" ~ lista_argumentos? ~ ")" }
 lista_argumentos = { expresion ~ ("," ~ expresion)* }
@@ -73,6 +86,7 @@ op_mult = { "*" | "/" | "%" }
 op_unario = @{ "-" | "!" | "no" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 booleano = @{ ("verdadero" | "falso") ~ !(ASCII_ALPHANUMERIC | "_") }
+decimal = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
 numero = @{ ASCII_DIGIT+ }
 texto = @{ "\"" ~ ("\\" ~ ANY | !"\"" ~ ANY)* ~ "\"" }
 identificador = @{ !palabra_clave ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
@@ -87,12 +101,15 @@ kw_funcion   = @{ "funcion"   ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_retorna   = @{ "retorna"   ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_romper    = @{ "romper"    ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_continuar = @{ "continuar" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_para      = @{ "para"      ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_en        = @{ "en"        ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_lista     = @{ "lista"     ~ !(ASCII_ALPHANUMERIC | "_") }
 
 palabra_clave = @{
     ("pide" | "sea" | "muestra" | "si" | "sino" | "mientras"
-   | "funcion" | "retorna" | "romper" | "continuar"
+   | "para" | "en" | "funcion" | "retorna" | "romper" | "continuar"
    | "verdadero" | "falso" | "y" | "o" | "no"
-   | "entero" | "booleano" | "texto" | "vacio") ~ !(ASCII_ALPHANUMERIC | "_")
+   | "entero" | "decimal" | "booleano" | "texto" | "vacio" | "lista") ~ !(ASCII_ALPHANUMERIC | "_")
 }
 
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
