@@ -20,9 +20,17 @@ jobs:
         run: cargo build --release
 
       - name: Instalar Wasmtime
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash
+          mkdir -p /tmp/wasmtime "$HOME/.wasmtime/bin"
+          gh release download --repo bytecodealliance/wasmtime \
+            --pattern 'wasmtime-v*-x86_64-linux.tar.xz' \
+            -D /tmp/wasmtime
+          tar -xf /tmp/wasmtime/wasmtime-v*-x86_64-linux.tar.xz -C /tmp/wasmtime
+          mv /tmp/wasmtime/wasmtime-v*-x86_64-linux/wasmtime "$HOME/.wasmtime/bin/"
           echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
+          "$HOME/.wasmtime/bin/wasmtime" --version
 
       - name: Verificar caja cerrada (0 imports en puro.lux)
         run: |
