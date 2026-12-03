@@ -1,0 +1,31 @@
+pide consola
+pide archivos
+importar "modelos.lux"
+
+funcion procesar_pkt(raw: bytes) -> entero {
+    si longitud(raw) < 2 {
+        lanzar "paquete demasiado corto"
+    }
+    sea flags = (raw[0] << 4) | (raw[1] & 0x0F)
+    retorna flags ^ 0xA5
+}
+
+sea sesion = Sesion { usuario: "Lesly", mensajes: 2, premium: verdadero }
+muestra describir(sesion)
+
+intentar {
+    sea buf = crear_bytes(2)
+    buf[0] = 0x03
+    buf[1] = 0x0A
+    sea hash_val = procesar_pkt(buf)
+    muestra "hash=" + hash_val
+
+    escribir_bytes("demo_lux.bin", buf)
+    sea disco = leer_bytes("demo_lux.bin")
+    borrar_archivo("demo_lux.bin")
+    muestra "bytes_disco=" + longitud(disco)
+
+    sea _ = procesar_pkt(crear_bytes(1))
+} capturar err {
+    muestra "error_capturado=" + err
+}

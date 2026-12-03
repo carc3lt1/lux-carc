@@ -12,7 +12,9 @@ pub const ADDR_FALSO: i32 = 40;
 pub const ADDR_NAN: i32 = 52;
 pub const ADDR_INF: i32 = 60;
 pub const ADDR_NEG_INF: i32 = 68;
-pub const STATIC_START: u32 = 80;
+pub const ADDR_ERR_FLAG: i32 = 80;
+pub const ADDR_ERR_MSG: i32 = 84;
+pub const STATIC_START: u32 = 96;
 
 pub fn mem(align: u32) -> MemArg {
     MemArg {
@@ -1385,6 +1387,705 @@ pub fn runtime_list_set() -> Function {
     f.instruction(&Instruction::I32Add);
     f.instruction(&Instruction::LocalGet(2));
     f.instruction(&Instruction::I64Store(mem(3)));
+    f.instruction(&Instruction::End);
+    f
+}
+// ======================== MAPAS DINÁMICOS (CLAVE TEXTO -> VALOR I64) ========================
+// Cabecera de mapa (16 bytes): [0: len (i32)] [4: cap (i32)] [8: keys_ptr (i32[])] [12: vals_ptr (i64[])]
+
+pub fn runtime_map_new(fn_alloc: u32) -> Function {
+    // 0: init_cap, 1: hdr, 2: keys, 3: vals
+    let mut f = Function::new(vec![(3, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32LtU);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::LocalSet(0));
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::I32Const(16));
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(1));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Store(mem_off(0, 2)));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Store(mem_off(4, 2)));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32Store(mem_off(8, 2)));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Store(mem_off(12, 2)));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_map_set(fn_alloc: u32, fn_str_eq: u32) -> Function {
+    // 0: hdr, 1: key, 2: val (i64)
+    // 3: len, 4: cap, 5: keys, 6: vals, 7: i, 8: new_cap, 9: new_keys, 10: new_vals
+    let mut f = Function::new(vec![(8, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(0, 2)));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(4, 2)));
+    f.instruction(&Instruction::LocalSet(4));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalSet(5));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(12, 2)));
+    f.instruction(&Instruction::LocalSet(6));
+
+    // Buscar si la clave ya existe y actualizar en sitio
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(7));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::Call(fn_str_eq));
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I64Store(mem(3)));
+    f.instruction(&Instruction::Return);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(7));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    // Redimensionar (x2) si está lleno
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::If(BlockType::Empty));
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::LocalTee(8));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(9));
+
+    f.instruction(&Instruction::LocalGet(8));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(10));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(7));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(9));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::LocalGet(10));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I64Load(mem(3)));
+    f.instruction(&Instruction::I64Store(mem(3)));
+
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(7));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(8));
+    f.instruction(&Instruction::I32Store(mem_off(4, 2)));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(9));
+    f.instruction(&Instruction::I32Store(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(10));
+    f.instruction(&Instruction::I32Store(mem_off(12, 2)));
+
+    f.instruction(&Instruction::LocalGet(9));
+    f.instruction(&Instruction::LocalSet(5));
+    f.instruction(&Instruction::LocalGet(10));
+    f.instruction(&Instruction::LocalSet(6));
+    f.instruction(&Instruction::End);
+
+    // Insertar nueva clave y valor al final
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I64Store(mem(3)));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Store(mem_off(0, 2)));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_map_get(fn_str_eq: u32) -> Function {
+    // 0: hdr, 1: key | 2: len, 3: keys, 4: vals, 5: i
+    let mut f = Function::new(vec![(4, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(0, 2)));
+    f.instruction(&Instruction::LocalSet(2));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(12, 2)));
+    f.instruction(&Instruction::LocalSet(4));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(5));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::Call(fn_str_eq));
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I64Load(mem(3)));
+    f.instruction(&Instruction::Return);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(5));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::Unreachable); // Error seguro: clave no encontrada en mapa
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_map_has(fn_str_eq: u32) -> Function {
+    // 0: hdr, 1: key | 2: len, 3: keys, 4: i
+    let mut f = Function::new(vec![(3, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(0, 2)));
+    f.instruction(&Instruction::LocalSet(2));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::Call(fn_str_eq));
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::Return);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_map_del(fn_str_eq: u32) -> Function {
+    // 0: hdr, 1: key | 2: len, 3: keys, 4: vals, 5: i, 6: j, 7: last
+    let mut f = Function::new(vec![(6, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(0, 2)));
+    f.instruction(&Instruction::LocalSet(2));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(12, 2)));
+    f.instruction(&Instruction::LocalSet(4));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(5));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::Call(fn_str_eq));
+    f.instruction(&Instruction::If(BlockType::Empty));
+
+    // Desplazar elementos a la izquierda para conservar orden de inserción
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::LocalSet(7));
+
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalSet(6));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I64Load(mem(3)));
+    f.instruction(&Instruction::I64Store(mem(3)));
+
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(6));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(7));
+    f.instruction(&Instruction::I32Store(mem_off(0, 2)));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::Return);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(5));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_map_keys(fn_list_new: u32, fn_list_push: u32) -> Function {
+    // 0: hdr | 1: len, 2: keys, 3: list, 4: i
+    let mut f = Function::new(vec![(4, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(0, 2)));
+    f.instruction(&Instruction::LocalSet(1));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::Call(fn_list_new));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(2));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::Call(fn_list_push));
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::End);
+    f
+}
+// ======================== BUFFERS DE BYTES ========================
+// Mismo formato en memoria que texto: [0: len (i32)] [4..4+len: bytes]
+
+pub fn runtime_bytes_new(fn_alloc: u32) -> Function {
+    // 0: n (i64) | 1: len, 2: ptr, 3: i (i32)
+    let mut f = Function::new(vec![(3, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I64Const(0));
+    f.instruction(&Instruction::I64LtS);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::Unreachable); // Error seguro: tamaño negativo
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32WrapI64);
+    f.instruction(&Instruction::LocalTee(1));
+
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Store8(mem(0)));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_bytes_clone(fn_alloc: u32) -> Function {
+    // 0: src | 1: len, 2: dst, 3: i
+    let mut f = Function::new(vec![(3, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalTee(1));
+
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load8U(mem(0)));
+    f.instruction(&Instruction::I32Store8(mem(0)));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_bytes_from_list(fn_alloc: u32) -> Function {
+    // 0: list_hdr | 1: len, 2: data_ptr, 3: dst, 4: i
+    let mut f = Function::new(vec![(4, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(0, 2)));
+    f.instruction(&Instruction::LocalSet(1));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem_off(8, 2)));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I64Load(mem(3)));
+    f.instruction(&Instruction::I32WrapI64);
+    f.instruction(&Instruction::I32Store8(mem(0)));
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_bytes_get() -> Function {
+    // 0: ptr (i32), 1: idx (i64) | 2: len (i32)
+    let mut f = Function::new(vec![(1, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I64Const(0));
+    f.instruction(&Instruction::I64LtS);
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::I64GeS);
+    f.instruction(&Instruction::I32Or);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::Unreachable);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32WrapI64);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load8U(mem(0)));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::End);
+    f
+}
+
+pub fn runtime_bytes_set() -> Function {
+    // 0: ptr (i32), 1: idx (i64), 2: val (i64) | 3: len (i32)
+    let mut f = Function::new(vec![(1, ValType::I32)]);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I64Const(0));
+    f.instruction(&Instruction::I64LtS);
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::I64GeS);
+    f.instruction(&Instruction::I32Or);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::Unreachable);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32WrapI64);
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32WrapI64);
+    f.instruction(&Instruction::I32Store8(mem(0)));
     f.instruction(&Instruction::End);
     f
 }

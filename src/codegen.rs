@@ -1,7 +1,8 @@
-use crate::ast::{Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
 use crate::runtime::{
-    self, escribir_texto_estatico, mem, ADDR_EMPTY_STR, ADDR_FALSO, ADDR_HEAP_PTR, ADDR_INF,
-    ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE, ADDR_VERDADERO, STATIC_START,
+    self, escribir_texto_estatico, mem, mem_off, ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG,
+    ADDR_FALSO, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE, ADDR_VERDADERO,
+    STATIC_START,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -29,6 +30,17 @@ struct IndicesRuntime {
     list_pop: u32,
     list_get: u32,
     list_set: u32,
+    map_new: u32,
+    map_set: u32,
+    map_get: u32,
+    map_has: u32,
+    map_del: u32,
+    map_keys: u32,
+    bytes_new: u32,
+    bytes_clone: u32,
+    bytes_from_list: u32,
+    bytes_get: u32,
+    bytes_set: u32,
     print_bytes: Option<u32>,
     print_str: Option<u32>,
     print_i64: Option<u32>,
@@ -51,24 +63,27 @@ enum Ubicacion {
 
 struct ContextoFn {
     es_global: bool,
+    retorno_fn: Tipo,
     ambitos: Vec<HashMap<String, (Ubicacion, Tipo)>>,
     locales_extra: Vec<(u32, ValType)>,
     siguiente_local: u32,
     profundidad_bloques: u32,
-    // (profundidad_romper, profundidad_continuar)
     pila_bucles: Vec<(u32, u32)>,
+    pila_intentar: Vec<u32>,
     instrs: Vec<Instruction<'static>>,
 }
 
 impl ContextoFn {
-    fn nuevo(es_global: bool, num_params: u32) -> Self {
+    fn nuevo(es_global: bool, num_params: u32, retorno_fn: Tipo) -> Self {
         Self {
             es_global,
+            retorno_fn,
             ambitos: vec![HashMap::new()],
             locales_extra: Vec::new(),
             siguiente_local: num_params,
             profundidad_bloques: 0,
             pila_bucles: Vec::new(),
+            pila_intentar: Vec::new(),
             instrs: Vec::new(),
         }
     }
@@ -124,6 +139,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("borrar_archivo", 2, Tipo::Booleano);
         add_host("crear_carpeta", 2, Tipo::Booleano);
         add_host("listar_carpeta", 2, Tipo::Lista(Box::new(Tipo::Texto)));
+        add_host("leer_bytes", 2, Tipo::Bytes);
+        add_host("escribir_bytes", 6, Tipo::Booleano);
     }
     if caps.sistema {
         add_host("ejecutar_comando", 6, Tipo::Texto);
@@ -163,6 +180,28 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let list_get = siguiente_fn;
     siguiente_fn += 1;
     let list_set = siguiente_fn;
+    siguiente_fn += 1;
+    let map_new = siguiente_fn;
+    siguiente_fn += 1;
+    let map_set = siguiente_fn;
+    siguiente_fn += 1;
+    let map_get = siguiente_fn;
+    siguiente_fn += 1;
+    let map_has = siguiente_fn;
+    siguiente_fn += 1;
+    let map_del = siguiente_fn;
+    siguiente_fn += 1;
+    let map_keys = siguiente_fn;
+    siguiente_fn += 1;
+    let bytes_new = siguiente_fn;
+    siguiente_fn += 1;
+    let bytes_clone = siguiente_fn;
+    siguiente_fn += 1;
+    let bytes_from_list = siguiente_fn;
+    siguiente_fn += 1;
+    let bytes_get = siguiente_fn;
+    siguiente_fn += 1;
+    let bytes_set = siguiente_fn;
     siguiente_fn += 1;
 
     let (print_bytes, print_str, print_i64, print_f64, print_bool) = if caps.consola {
@@ -206,6 +245,17 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         list_pop,
         list_get,
         list_set,
+        map_new,
+        map_set,
+        map_get,
+        map_has,
+        map_del,
+        map_keys,
+        bytes_new,
+        bytes_clone,
+        bytes_from_list,
+        bytes_get,
+        bytes_set,
         print_bytes,
         print_str,
         print_i64,
@@ -217,6 +267,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let mut gen = Generador {
         rt,
         funciones: HashMap::new(),
+        estructuras: HashMap::new(),
         globales: HashMap::new(),
         textos_estaticos: Vec::new(),
         cursor_estatico: STATIC_START,
@@ -231,7 +282,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             },
         );
     }
-        for &(_, nombre, _, idx, ref ret) in &host_imports {
+
+    for &(_, nombre, _, idx, ref ret) in &host_imports {
         gen.funciones.insert(
             nombre.to_string(),
             InfoFuncion {
@@ -241,23 +293,36 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         );
     }
 
-    // 2. Sección de tipos (0..15 fijos del runtime, 16.. funciones de usuario)
+    // Registrar definiciones de estructuras
+    for s in &programa.sentencias {
+        if let Sentencia::Estructura { nombre, campos, .. } = s {
+            gen.estructuras.insert(
+                nombre.clone(),
+                campos
+                    .iter()
+                    .map(|c| (c.nombre.clone(), c.tipo.clone()))
+                    .collect(),
+            );
+        }
+    }
+
+    // 2. Sección de tipos (0..18 fijos del runtime/host, 19.. funciones de usuario)
     let mut types = TypeSection::new();
     types.ty().function(
         [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
         [ValType::I32],
     ); // 0: fd_write / fd_read
     types.ty().function([], []); // 1: () -> ()
-    types.ty().function([ValType::I32], [ValType::I32]); // 2: alloc / bool_to_str / list_new
+    types.ty().function([ValType::I32], [ValType::I32]); // 2: alloc / bool_to_str / list_new / map_new / map_keys
     types.ty().function([ValType::I32, ValType::I32], []); // 3: print_bytes
     types.ty().function([ValType::I32], []); // 4: print_str / print_bool
     types.ty().function([ValType::I64], [ValType::I32]); // 5: i64_to_str
     types
         .ty()
-        .function([ValType::I32, ValType::I32], [ValType::I32]); // 6: str_concat / str_eq
-    types.ty().function([ValType::I64], []); // 7: print_i64
+        .function([ValType::I32, ValType::I32], [ValType::I32]); // 6: str_concat / str_eq / map_has / map_del
+    types.ty().function([ValType::I64], []); // 7: print_i64 / dormir
     types.ty().function([ValType::I32], [ValType::I64]); // 8: str_len / str_to_i64 / list_pop
-    types.ty().function([], [ValType::I32]); // 9: read_line
+    types.ty().function([], [ValType::I32]); // 9: read_line / argumentos
     types.ty().function([ValType::F64], [ValType::I32]); // 10: f64_to_str
     types.ty().function([ValType::I32], [ValType::F64]); // 11: str_to_f64
     types.ty().function([ValType::I32, ValType::I64], []); // 12: list_push
@@ -269,7 +334,12 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         .function([ValType::I32, ValType::I64, ValType::I64], []); // 14: list_set
     types.ty().function([ValType::F64], []); // 15: print_f64
     types.ty().function([], [ValType::I64]); // 16: ahora_ms
-        
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32, ValType::I64], []); // 17: map_set
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32], [ValType::I64]); // 18: map_get
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -310,9 +380,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let fn_start_idx = siguiente_fn;
 
     // 3. Compilar cuerpo principal (_start)
-    let mut ctx_start = ContextoFn::nuevo(true, 0);
+    let mut ctx_start = ContextoFn::nuevo(true, 0, Tipo::Vacio);
     for s in &programa.sentencias {
-        if !matches!(s, Sentencia::Funcion { .. } | Sentencia::Pide { .. }) {
+        if !matches!(
+            s,
+            Sentencia::Funcion { .. }
+                | Sentencia::Pide { .. }
+                | Sentencia::Estructura { .. }
+                | Sentencia::Importar { .. }
+        ) {
             gen.emitir_sentencia(s, &mut ctx_start);
         }
     }
@@ -320,7 +396,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     // 4. Compilar funciones de usuario
     let mut funciones_compiladas = Vec::new();
     for (_, _, params, ret, cuerpo) in &defs_usuario {
-        let mut ctx = ContextoFn::nuevo(false, params.len() as u32);
+        let mut ctx = ContextoFn::nuevo(false, params.len() as u32, ret.clone());
         for (i, p) in params.iter().enumerate() {
             ctx.ambitos[0].insert(
                 p.nombre.clone(),
@@ -334,8 +410,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             Tipo::Entero => ctx.instrs.push(Instruction::I64Const(0)),
             Tipo::Decimal => ctx.instrs.push(Instruction::F64Const(0.0_f64.into())),
             Tipo::Booleano => ctx.instrs.push(Instruction::I32Const(0)),
-            Tipo::Texto => ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR)),
-            Tipo::Lista(_) => ctx.instrs.push(Instruction::I32Const(0)),
+            Tipo::Texto | Tipo::Bytes => ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR)),
+            Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
+                ctx.instrs.push(Instruction::I32Const(0))
+            }
             Tipo::Vacio => {}
         }
         ctx.instrs.push(Instruction::End);
@@ -397,6 +475,17 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     funcs.function(8); // list_pop
     funcs.function(13); // list_get
     funcs.function(14); // list_set
+    funcs.function(2); // map_new
+    funcs.function(17); // map_set
+    funcs.function(18); // map_get
+    funcs.function(6); // map_has
+    funcs.function(6); // map_del
+    funcs.function(2); // map_keys
+    funcs.function(5); // bytes_new
+    funcs.function(2); // bytes_clone
+    funcs.function(2); // bytes_from_list
+    funcs.function(13); // bytes_get
+    funcs.function(14); // bytes_set
     if caps.consola {
         funcs.function(3); // print_bytes
         funcs.function(4); // print_str
@@ -408,7 +497,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(17 + i as u32);
+        funcs.function(19 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);
@@ -451,6 +540,17 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     code.function(&runtime::runtime_list_pop());
     code.function(&runtime::runtime_list_get());
     code.function(&runtime::runtime_list_set());
+    code.function(&runtime::runtime_map_new(rt.alloc));
+    code.function(&runtime::runtime_map_set(rt.alloc, rt.str_eq));
+    code.function(&runtime::runtime_map_get(rt.str_eq));
+    code.function(&runtime::runtime_map_has(rt.str_eq));
+    code.function(&runtime::runtime_map_del(rt.str_eq));
+    code.function(&runtime::runtime_map_keys(rt.list_new, rt.list_push));
+    code.function(&runtime::runtime_bytes_new(rt.alloc));
+    code.function(&runtime::runtime_bytes_clone(rt.alloc));
+    code.function(&runtime::runtime_bytes_from_list(rt.alloc));
+    code.function(&runtime::runtime_bytes_get());
+    code.function(&runtime::runtime_bytes_set());
     if let (Some(fd_w), Some(pb), Some(ps)) = (rt.fd_write, rt.print_bytes, rt.print_str) {
         code.function(&runtime::runtime_print_bytes(fd_w));
         code.function(&runtime::runtime_print_str(pb));
@@ -500,6 +600,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
 struct Generador {
     rt: IndicesRuntime,
     funciones: HashMap<String, InfoFuncion>,
+    estructuras: HashMap<String, Vec<(String, Tipo)>>,
     globales: HashMap<String, (u32, Tipo)>,
     textos_estaticos: Vec<(u32, String)>,
     cursor_estatico: u32,
@@ -526,6 +627,16 @@ impl Generador {
         addr
     }
 
+    fn campo_info(&self, estructura: &str, campo: &str) -> (u64, Tipo) {
+        let def = self.estructuras.get(estructura).unwrap();
+        let (idx, (_, tipo)) = def
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n == campo)
+            .unwrap();
+        ((idx * 8) as u64, tipo.clone())
+    }
+
     fn buscar_variable(&self, nombre: &str, ctx: &ContextoFn) -> (Ubicacion, Tipo) {
         if let Some(local) = ctx.buscar_local(nombre) {
             return local;
@@ -548,12 +659,27 @@ impl Generador {
                     Tipo::Lista(Box::new(Tipo::Entero))
                 }
             }
+            Expr::Mapa(pares, _) => {
+                if let Some((_, val)) = pares.first() {
+                    Tipo::Mapa(Box::new(self.inferir_tipo(val, ctx)))
+                } else {
+                    Tipo::Mapa(Box::new(Tipo::Entero))
+                }
+            }
+            Expr::CrearEstructura { nombre, .. } => Tipo::Estructura(nombre.clone()),
             Expr::Indice { objetivo, .. } => match self.inferir_tipo(objetivo, ctx) {
-                Tipo::Lista(interno) => *interno,
+                Tipo::Lista(interno) | Tipo::Mapa(interno) => *interno,
+                _ => Tipo::Entero,
+            },
+            Expr::Campo {
+                objetivo, campo, ..
+            } => match self.inferir_tipo(objetivo, ctx) {
+                Tipo::Estructura(nom) => self.campo_info(&nom, campo).1,
                 _ => Tipo::Entero,
             },
             Expr::Unaria { op, expr, .. } => match op {
                 OpUnario::Negar => self.inferir_tipo(expr, ctx),
+                OpUnario::BitNo => Tipo::Entero,
                 OpUnario::No => Tipo::Booleano,
             },
             Expr::Binaria { izq, op, der, .. } => {
@@ -563,6 +689,8 @@ impl Generador {
                     OpBinario::Suma => {
                         if ti == Tipo::Texto || td == Tipo::Texto {
                             Tipo::Texto
+                        } else if ti == Tipo::Bytes && td == Tipo::Bytes {
+                            Tipo::Bytes
                         } else if ti == Tipo::Decimal || td == Tipo::Decimal {
                             Tipo::Decimal
                         } else {
@@ -576,7 +704,12 @@ impl Generador {
                             Tipo::Entero
                         }
                     }
-                    OpBinario::Mod => Tipo::Entero,
+                    OpBinario::Mod
+                    | OpBinario::BitY
+                    | OpBinario::BitO
+                    | OpBinario::BitXor
+                    | OpBinario::DespIzq
+                    | OpBinario::DespDer => Tipo::Entero,
                     _ => Tipo::Booleano,
                 }
             }
@@ -586,6 +719,9 @@ impl Generador {
                 "longitud" | "a_entero" => Tipo::Entero,
                 "a_decimal" => Tipo::Decimal,
                 "a_texto" => Tipo::Texto,
+                "a_bytes" | "crear_bytes" => Tipo::Bytes,
+                "contiene" | "eliminar" => Tipo::Booleano,
+                "claves" => Tipo::Lista(Box::new(Tipo::Texto)),
                 "agregar" => Tipo::Vacio,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
@@ -598,7 +734,10 @@ impl Generador {
 
     fn emitir_sentencia(&mut self, s: &Sentencia, ctx: &mut ContextoFn) {
         match s {
-            Sentencia::Pide { .. } | Sentencia::Funcion { .. } => {}
+            Sentencia::Pide { .. }
+            | Sentencia::Funcion { .. }
+            | Sentencia::Importar { .. }
+            | Sentencia::Estructura { .. } => {}
             Sentencia::Declaracion {
                 nombre,
                 tipo,
@@ -639,9 +778,9 @@ impl Generador {
                     }
                 }
             }
-            Sentencia::AsignacionIndice {
+            Sentencia::AsignacionAcceso {
                 nombre,
-                indices,
+                accesos,
                 valor,
                 ..
             } => {
@@ -653,22 +792,66 @@ impl Generador {
                         ctx.instrs.push(Instruction::I32Load(mem(2)));
                     }
                 }
-                for idx_expr in &indices[..indices.len() - 1] {
-                    self.emitir_expr(idx_expr, ctx);
-                    ctx.instrs.push(Instruction::Call(self.rt.list_get));
-                    ctx.instrs.push(Instruction::I32WrapI64);
-                    if let Tipo::Lista(interno) = tipo_actual {
-                        tipo_actual = *interno;
+                for acc in &accesos[..accesos.len() - 1] {
+                    match acc {
+                        Acceso::Indice(idx_expr, _) => match tipo_actual {
+                            Tipo::Lista(interno) => {
+                                self.emitir_expr(idx_expr, ctx);
+                                ctx.instrs.push(Instruction::Call(self.rt.list_get));
+                                ctx.instrs.push(Instruction::I32WrapI64);
+                                tipo_actual = *interno;
+                            }
+                            Tipo::Mapa(interno) => {
+                                self.emitir_expr(idx_expr, ctx);
+                                ctx.instrs.push(Instruction::Call(self.rt.map_get));
+                                ctx.instrs.push(Instruction::I32WrapI64);
+                                tipo_actual = *interno;
+                            }
+                            _ => unreachable!(),
+                        },
+                        Acceso::Campo(campo, _) => {
+                            if let Tipo::Estructura(nom) = tipo_actual {
+                                let (off, c_tipo) = self.campo_info(&nom, campo);
+                                ctx.instrs.push(Instruction::I32Load(mem_off(off, 2)));
+                                tipo_actual = c_tipo;
+                            } else {
+                                unreachable!();
+                            }
+                        }
                     }
                 }
-                let tipo_elem = match tipo_actual {
-                    Tipo::Lista(interno) => *interno,
-                    _ => unreachable!(),
-                };
-                self.emitir_expr(indices.last().unwrap(), ctx);
-                self.emitir_expr(valor, ctx);
-                self.emitir_empacar_i64(&tipo_elem, ctx);
-                ctx.instrs.push(Instruction::Call(self.rt.list_set));
+
+                match accesos.last().unwrap() {
+                    Acceso::Indice(idx_expr, _) => match tipo_actual {
+                        Tipo::Lista(interno) => {
+                            self.emitir_expr(idx_expr, ctx);
+                            self.emitir_expr(valor, ctx);
+                            self.emitir_empacar_i64(&interno, ctx);
+                            ctx.instrs.push(Instruction::Call(self.rt.list_set));
+                        }
+                        Tipo::Mapa(interno) => {
+                            self.emitir_expr(idx_expr, ctx);
+                            self.emitir_expr(valor, ctx);
+                            self.emitir_empacar_i64(&interno, ctx);
+                            ctx.instrs.push(Instruction::Call(self.rt.map_set));
+                        }
+                        Tipo::Bytes => {
+                            self.emitir_expr(idx_expr, ctx);
+                            self.emitir_expr(valor, ctx);
+                            ctx.instrs.push(Instruction::Call(self.rt.bytes_set));
+                        }
+                        _ => unreachable!(),
+                    },
+                    Acceso::Campo(campo, _) => {
+                        if let Tipo::Estructura(nom) = tipo_actual {
+                            let (off, c_tipo) = self.campo_info(&nom, campo);
+                            self.emitir_expr(valor, ctx);
+                            self.emitir_store_campo(off, &c_tipo, ctx);
+                        } else {
+                            unreachable!();
+                        }
+                    }
+                }
             }
             Sentencia::Muestra { valor, .. } => {
                 let tipo = self.inferir_tipo(valor, ctx);
@@ -686,7 +869,11 @@ impl Generador {
                     Tipo::Texto => ctx
                         .instrs
                         .push(Instruction::Call(self.rt.print_str.unwrap())),
-                    Tipo::Vacio | Tipo::Lista(_) => {}
+                    Tipo::Vacio
+                    | Tipo::Lista(_)
+                    | Tipo::Mapa(_)
+                    | Tipo::Estructura(_)
+                    | Tipo::Bytes => {}
                 }
             }
             Sentencia::Si {
@@ -762,7 +949,6 @@ impl Generador {
                 ctx.instrs.push(Instruction::I64GeS);
                 ctx.instrs.push(Instruction::BrIf(1));
 
-                // Bloque interno para que 'continuar' siempre ejecute el incremento
                 ctx.instrs.push(Instruction::Block(BlockType::Empty));
                 ctx.profundidad_bloques += 1;
                 let d_continuar = ctx.profundidad_bloques;
@@ -800,8 +986,10 @@ impl Generador {
                 cuerpo,
                 ..
             } => {
-                let tipo_elem = match self.inferir_tipo(iterable, ctx) {
-                    Tipo::Lista(t) => *t,
+                let (tipo_elem, modo_it) = match self.inferir_tipo(iterable, ctx) {
+                    Tipo::Lista(t) => (*t, 0u8),
+                    Tipo::Mapa(_) => (Tipo::Texto, 1u8),
+                    Tipo::Bytes => (Tipo::Entero, 2u8),
                     _ => unreachable!(),
                 };
                 let lista_idx = ctx.alloc_local(ValType::I32);
@@ -810,6 +998,9 @@ impl Generador {
                 let elem_idx = ctx.alloc_local(valtype(&tipo_elem));
 
                 self.emitir_expr(iterable, ctx);
+                if modo_it == 1 {
+                    ctx.instrs.push(Instruction::Call(self.rt.map_keys));
+                }
                 ctx.instrs.push(Instruction::LocalTee(lista_idx));
                 ctx.instrs.push(Instruction::Call(self.rt.str_len));
                 ctx.instrs.push(Instruction::LocalSet(len_idx));
@@ -830,8 +1021,12 @@ impl Generador {
 
                 ctx.instrs.push(Instruction::LocalGet(lista_idx));
                 ctx.instrs.push(Instruction::LocalGet(i_idx));
-                ctx.instrs.push(Instruction::Call(self.rt.list_get));
-                self.emitir_desempacar_i64(&tipo_elem, ctx);
+                if modo_it == 2 {
+                    ctx.instrs.push(Instruction::Call(self.rt.bytes_get));
+                } else {
+                    ctx.instrs.push(Instruction::Call(self.rt.list_get));
+                    self.emitir_desempacar_i64(&tipo_elem, ctx);
+                }
                 ctx.instrs.push(Instruction::LocalSet(elem_idx));
 
                 ctx.instrs.push(Instruction::Block(BlockType::Empty));
@@ -859,18 +1054,77 @@ impl Generador {
                 ctx.instrs.push(Instruction::I64Add);
                 ctx.instrs.push(Instruction::LocalSet(i_idx));
                 ctx.instrs.push(Instruction::Br(0));
+             ctx.profundidad_bloques -= 1;
+             ctx.instrs.push(Instruction::End);
+             ctx.profundidad_bloques -= 1;
+             ctx.instrs.push(Instruction::End);
+         }
+         Sentencia::Romper { .. } => {
+             let (d_romper, _) = *ctx.pila_bucles.last().unwrap();
+             let salto = ctx.profundidad_bloques - d_romper;
+             ctx.instrs.push(Instruction::Br(salto));
+         }
+            Sentencia::Intentar {
+                cuerpo,
+                variable_error,
+                capturar,
+                ..
+            } => {
+                ctx.instrs.push(Instruction::Block(BlockType::Empty));
+                ctx.profundidad_bloques += 1;
+                let d_try = ctx.profundidad_bloques;
+                ctx.pila_intentar.push(d_try);
+
+                ctx.ambitos.push(HashMap::new());
+                for instr in cuerpo {
+                    self.emitir_sentencia(instr, ctx);
+                }
+                ctx.ambitos.pop();
+
+                ctx.pila_intentar.pop();
+                ctx.profundidad_bloques -= 1;
+                ctx.instrs.push(Instruction::End);
+
+                // Si hubo error lanzado, ejecutar bloque capturar
+                ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                ctx.instrs.push(Instruction::I32Load(mem(2)));
+                ctx.instrs.push(Instruction::If(BlockType::Empty));
+                ctx.profundidad_bloques += 1;
+
+                ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                ctx.instrs.push(Instruction::I32Const(0));
+                ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+                let err_idx = ctx.alloc_local(ValType::I32);
+                ctx.instrs.push(Instruction::I32Const(ADDR_ERR_MSG));
+                ctx.instrs.push(Instruction::I32Load(mem(2)));
+                ctx.instrs.push(Instruction::LocalSet(err_idx));
+
+                ctx.ambitos.push(HashMap::new());
+                ctx.ambitos.last_mut().unwrap().insert(
+                    variable_error.clone(),
+                    (Ubicacion::Local(err_idx), Tipo::Texto),
+                );
+                for instr in capturar {
+                    self.emitir_sentencia(instr, ctx);
+                }
+                ctx.ambitos.pop();
 
                 ctx.profundidad_bloques -= 1;
                 ctx.instrs.push(Instruction::End);
-                ctx.profundidad_bloques -= 1;
-                ctx.instrs.push(Instruction::End);
             }
-            Sentencia::Romper { .. } => {
-                let (d_romper, _) = *ctx.pila_bucles.last().unwrap();
-                let salto = ctx.profundidad_bloques - d_romper;
-                ctx.instrs.push(Instruction::Br(salto));
-            }
-            Sentencia::Continuar { .. } => {
+            Sentencia::Lanzar { mensaje, .. } => {
+                ctx.instrs.push(Instruction::I32Const(ADDR_ERR_MSG));
+                self.emitir_expr(mensaje, ctx);
+                ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+                ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                ctx.instrs.push(Instruction::I32Const(1));
+                ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+             self.emitir_propagar_error(ctx);
+         }
+         Sentencia::Continuar { .. } => {
                 let (_, d_continuar) = *ctx.pila_bucles.last().unwrap();
                 let salto = ctx.profundidad_bloques - d_continuar;
                 ctx.instrs.push(Instruction::Br(salto));
@@ -924,6 +1178,53 @@ impl Generador {
         ctx.profundidad_bloques -= 1;
         ctx.instrs.push(Instruction::End);
     }
+    fn emitir_propagar_error(&self, ctx: &mut ContextoFn) {
+        if let Some(&d_try) = ctx.pila_intentar.last() {
+            let salto = ctx.profundidad_bloques - d_try;
+            ctx.instrs.push(Instruction::Br(salto));
+        } else if ctx.es_global {
+            ctx.instrs.push(Instruction::Unreachable);
+        } else {
+            match &ctx.retorno_fn {
+                Tipo::Entero => ctx.instrs.push(Instruction::I64Const(0)),
+                Tipo::Decimal => ctx.instrs.push(Instruction::F64Const(0.0_f64.into())),
+                Tipo::Booleano => ctx.instrs.push(Instruction::I32Const(0)),
+                Tipo::Texto | Tipo::Bytes => ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR)),
+                Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
+                    ctx.instrs.push(Instruction::I32Const(0))
+                }
+                Tipo::Vacio => {}
+            }
+            ctx.instrs.push(Instruction::Return);
+        }
+    }
+    fn emitir_store_campo(&self, off: u64, tipo: &Tipo, ctx: &mut ContextoFn) {
+        match tipo {
+            Tipo::Entero => ctx.instrs.push(Instruction::I64Store(mem_off(off, 3))),
+            Tipo::Decimal => ctx.instrs.push(Instruction::F64Store(mem_off(off, 3))),
+            Tipo::Booleano
+            | Tipo::Texto
+            | Tipo::Lista(_)
+            | Tipo::Mapa(_)
+            | Tipo::Estructura(_)
+            | Tipo::Bytes => ctx.instrs.push(Instruction::I32Store(mem_off(off, 2))),
+            Tipo::Vacio => {}
+        }
+    }
+
+    fn emitir_load_campo(&self, off: u64, tipo: &Tipo, ctx: &mut ContextoFn) {
+        match tipo {
+            Tipo::Entero => ctx.instrs.push(Instruction::I64Load(mem_off(off, 3))),
+            Tipo::Decimal => ctx.instrs.push(Instruction::F64Load(mem_off(off, 3))),
+            Tipo::Booleano
+            | Tipo::Texto
+            | Tipo::Lista(_)
+            | Tipo::Mapa(_)
+            | Tipo::Estructura(_)
+            | Tipo::Bytes => ctx.instrs.push(Instruction::I32Load(mem_off(off, 2))),
+            Tipo::Vacio => {}
+        }
+    }
 
     fn emitir_guardar_global(&mut self, addr: u32, tipo: &Tipo, valor: &Expr, ctx: &mut ContextoFn) {
         ctx.instrs.push(Instruction::I32Const(addr as i32));
@@ -931,9 +1232,12 @@ impl Generador {
         match tipo {
             Tipo::Entero => ctx.instrs.push(Instruction::I64Store(mem(3))),
             Tipo::Decimal => ctx.instrs.push(Instruction::F64Store(mem(3))),
-            Tipo::Booleano | Tipo::Texto | Tipo::Lista(_) => {
-                ctx.instrs.push(Instruction::I32Store(mem(2)))
-            }
+            Tipo::Booleano
+            | Tipo::Texto
+            | Tipo::Lista(_)
+            | Tipo::Mapa(_)
+            | Tipo::Estructura(_)
+            | Tipo::Bytes => ctx.instrs.push(Instruction::I32Store(mem(2))),
             Tipo::Vacio => {}
         }
     }
@@ -945,7 +1249,8 @@ impl Generador {
             Tipo::Entero => ctx.instrs.push(Instruction::Call(self.rt.i64_to_str)),
             Tipo::Decimal => ctx.instrs.push(Instruction::Call(self.rt.f64_to_str)),
             Tipo::Booleano => ctx.instrs.push(Instruction::Call(self.rt.bool_to_str)),
-            Tipo::Texto | Tipo::Vacio | Tipo::Lista(_) => {}
+            Tipo::Bytes => ctx.instrs.push(Instruction::Call(self.rt.bytes_clone)),
+            Tipo::Texto | Tipo::Vacio | Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {}
         }
     }
 
@@ -961,9 +1266,12 @@ impl Generador {
         match tipo {
             Tipo::Entero => {}
             Tipo::Decimal => ctx.instrs.push(Instruction::I64ReinterpretF64),
-            Tipo::Booleano | Tipo::Texto | Tipo::Lista(_) => {
-                ctx.instrs.push(Instruction::I64ExtendI32U)
-            }
+            Tipo::Booleano
+            | Tipo::Texto
+            | Tipo::Lista(_)
+            | Tipo::Mapa(_)
+            | Tipo::Estructura(_)
+            | Tipo::Bytes => ctx.instrs.push(Instruction::I64ExtendI32U),
             Tipo::Vacio => {}
         }
     }
@@ -972,9 +1280,12 @@ impl Generador {
         match tipo {
             Tipo::Entero => {}
             Tipo::Decimal => ctx.instrs.push(Instruction::F64ReinterpretI64),
-            Tipo::Booleano | Tipo::Texto | Tipo::Lista(_) => {
-                ctx.instrs.push(Instruction::I32WrapI64)
-            }
+            Tipo::Booleano
+            | Tipo::Texto
+            | Tipo::Lista(_)
+            | Tipo::Mapa(_)
+            | Tipo::Estructura(_)
+            | Tipo::Bytes => ctx.instrs.push(Instruction::I32WrapI64),
             Tipo::Vacio => {}
         }
     }
@@ -997,9 +1308,12 @@ impl Generador {
                         match tipo {
                             Tipo::Entero => ctx.instrs.push(Instruction::I64Load(mem(3))),
                             Tipo::Decimal => ctx.instrs.push(Instruction::F64Load(mem(3))),
-                            Tipo::Booleano | Tipo::Texto | Tipo::Lista(_) => {
-                                ctx.instrs.push(Instruction::I32Load(mem(2)))
-                            }
+                            Tipo::Booleano
+                            | Tipo::Texto
+                            | Tipo::Lista(_)
+                            | Tipo::Mapa(_)
+                            | Tipo::Estructura(_)
+            | Tipo::Bytes => ctx.instrs.push(Instruction::I32Load(mem(2))),
                             Tipo::Vacio => {}
                         }
                     }
@@ -1021,17 +1335,71 @@ impl Generador {
                 }
                 ctx.instrs.push(Instruction::LocalGet(tmp_hdr));
             }
+            Expr::Mapa(pares, _) => {
+                let tmp_hdr = ctx.alloc_local(ValType::I32);
+                let init_cap = std::cmp::max(4, pares.len() as i32);
+                ctx.instrs.push(Instruction::I32Const(init_cap));
+                ctx.instrs.push(Instruction::Call(self.rt.map_new));
+                ctx.instrs.push(Instruction::LocalSet(tmp_hdr));
+
+                for (clave, val) in pares {
+                    let tv = self.inferir_tipo(val, ctx);
+                    ctx.instrs.push(Instruction::LocalGet(tmp_hdr));
+                    self.emitir_expr(clave, ctx);
+                    self.emitir_expr(val, ctx);
+                    self.emitir_empacar_i64(&tv, ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.map_set));
+                }
+                ctx.instrs.push(Instruction::LocalGet(tmp_hdr));
+            }
+            Expr::CrearEstructura { nombre, campos, .. } => {
+                let def_len = self.estructuras.get(nombre).unwrap().len();
+                let tamano = std::cmp::max(8, (def_len * 8) as i32);
+                let tmp_ptr = ctx.alloc_local(ValType::I32);
+                ctx.instrs.push(Instruction::I32Const(tamano));
+                ctx.instrs.push(Instruction::Call(self.rt.alloc));
+                ctx.instrs.push(Instruction::LocalSet(tmp_ptr));
+
+                for (c_nom, c_expr) in campos {
+                    let (off, c_tipo) = self.campo_info(nombre, c_nom);
+                    ctx.instrs.push(Instruction::LocalGet(tmp_ptr));
+                    self.emitir_expr(c_expr, ctx);
+                    self.emitir_store_campo(off, &c_tipo, ctx);
+                }
+                ctx.instrs.push(Instruction::LocalGet(tmp_ptr));
+            }
             Expr::Indice {
                 objetivo, indice, ..
+            } => match self.inferir_tipo(objetivo, ctx) {
+                Tipo::Lista(interno) => {
+                    self.emitir_expr(objetivo, ctx);
+                    self.emitir_expr(indice, ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.list_get));
+                    self.emitir_desempacar_i64(&interno, ctx);
+                }
+                Tipo::Mapa(interno) => {
+                    self.emitir_expr(objetivo, ctx);
+                    self.emitir_expr(indice, ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.map_get));
+                    self.emitir_desempacar_i64(&interno, ctx);
+                }
+                Tipo::Bytes => {
+                    self.emitir_expr(objetivo, ctx);
+                    self.emitir_expr(indice, ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.bytes_get));
+                }
+                _ => unreachable!(),
+            },
+            Expr::Campo {
+                objetivo, campo, ..
             } => {
-                let tipo_elem = match self.inferir_tipo(objetivo, ctx) {
-                    Tipo::Lista(interno) => *interno,
+                let nom = match self.inferir_tipo(objetivo, ctx) {
+                    Tipo::Estructura(n) => n,
                     _ => unreachable!(),
                 };
+                let (off, c_tipo) = self.campo_info(&nom, campo);
                 self.emitir_expr(objetivo, ctx);
-                self.emitir_expr(indice, ctx);
-                ctx.instrs.push(Instruction::Call(self.rt.list_get));
-                self.emitir_desempacar_i64(&tipo_elem, ctx);
+                self.emitir_load_campo(off, &c_tipo, ctx);
             }
             Expr::Unaria { op, expr, .. } => match op {
                 OpUnario::Negar => {
@@ -1043,6 +1411,11 @@ impl Generador {
                         self.emitir_expr(expr, ctx);
                         ctx.instrs.push(Instruction::I64Sub);
                     }
+                }
+                OpUnario::BitNo => {
+                    self.emitir_expr(expr, ctx);
+                    ctx.instrs.push(Instruction::I64Const(-1));
+                    ctx.instrs.push(Instruction::I64Xor);
                 }
                 OpUnario::No => {
                     self.emitir_expr(expr, ctx);
@@ -1074,6 +1447,10 @@ impl Generador {
                     if ti == Tipo::Texto || td == Tipo::Texto {
                         self.emitir_como_texto(izq, ctx);
                         self.emitir_como_texto(der, ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                    } else if ti == Tipo::Bytes && td == Tipo::Bytes {
+                        self.emitir_expr(izq, ctx);
+                        self.emitir_expr(der, ctx);
                         ctx.instrs.push(Instruction::Call(self.rt.str_concat));
                     } else if ti == Tipo::Decimal || td == Tipo::Decimal {
                         self.emitir_como_decimal(izq, ctx);
@@ -1114,6 +1491,31 @@ impl Generador {
                     self.emitir_expr(izq, ctx);
                     self.emitir_expr(der, ctx);
                     ctx.instrs.push(Instruction::I64RemS);
+                }
+                OpBinario::BitY => {
+                    self.emitir_expr(izq, ctx);
+                    self.emitir_expr(der, ctx);
+                    ctx.instrs.push(Instruction::I64And);
+                }
+                OpBinario::BitO => {
+                    self.emitir_expr(izq, ctx);
+                    self.emitir_expr(der, ctx);
+                    ctx.instrs.push(Instruction::I64Or);
+                }
+                OpBinario::BitXor => {
+                    self.emitir_expr(izq, ctx);
+                    self.emitir_expr(der, ctx);
+                    ctx.instrs.push(Instruction::I64Xor);
+                }
+                OpBinario::DespIzq => {
+                    self.emitir_expr(izq, ctx);
+                    self.emitir_expr(der, ctx);
+                    ctx.instrs.push(Instruction::I64Shl);
+                }
+                OpBinario::DespDer => {
+                    self.emitir_expr(izq, ctx);
+                    self.emitir_expr(der, ctx);
+                    ctx.instrs.push(Instruction::I64ShrS);
                 }
                 OpBinario::Menor
                 | OpBinario::MenorIgual
@@ -1170,8 +1572,8 @@ impl Generador {
                             } else {
                                 Instruction::I32Ne
                             }),
-                            Tipo::Texto => {
-                                ctx.instrs.push(Instruction::Call(self.rt.str_eq));
+                            Tipo::Texto | Tipo::Bytes => {
+    ctx.instrs.push(Instruction::Call(self.rt.str_eq));
                                 if *op == OpBinario::Diferente {
                                     ctx.instrs.push(Instruction::I32Eqz);
                                 }
@@ -1207,6 +1609,20 @@ impl Generador {
                     ctx.instrs.push(Instruction::Call(self.rt.list_pop));
                     self.emitir_desempacar_i64(&te, ctx);
                 }
+                "contiene" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.map_has));
+                }
+                "eliminar" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.map_del));
+                }
+                "claves" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.map_keys));
+                }
                 "a_entero" => {
                     let t = self.inferir_tipo(&argumentos[0], ctx);
                     self.emitir_expr(&argumentos[0], ctx);
@@ -1228,12 +1644,51 @@ impl Generador {
                 "a_texto" => {
                     self.emitir_como_texto(&argumentos[0], ctx);
                 }
+                "crear_bytes" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.bytes_new));
+                }
+                "a_bytes" => {
+                    let t = self.inferir_tipo(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[0], ctx);
+                    match t {
+                        Tipo::Texto | Tipo::Bytes => {
+                            ctx.instrs.push(Instruction::Call(self.rt.bytes_clone));
+                        }
+                        Tipo::Lista(_) => {
+                            ctx.instrs.push(Instruction::Call(self.rt.bytes_from_list));
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {
                     let info = self.funciones.get(nombre).unwrap().clone();
                     for arg in argumentos {
                         self.emitir_expr(arg, ctx);
                     }
                     ctx.instrs.push(Instruction::Call(info.fn_idx));
+
+                    // Propagar error si la función llamada ejecutó 'lanzar'
+                    if info.retorno == Tipo::Vacio {
+                        ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                        ctx.instrs.push(Instruction::I32Load(mem(2)));
+                        ctx.instrs.push(Instruction::If(BlockType::Empty));
+                        ctx.profundidad_bloques += 1;
+                        self.emitir_propagar_error(ctx);
+                        ctx.profundidad_bloques -= 1;
+                        ctx.instrs.push(Instruction::End);
+                    } else {
+                        let tmp = ctx.alloc_local(valtype(&info.retorno));
+                        ctx.instrs.push(Instruction::LocalSet(tmp));
+                        ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                        ctx.instrs.push(Instruction::I32Load(mem(2)));
+                        ctx.instrs.push(Instruction::If(BlockType::Empty));
+                        ctx.profundidad_bloques += 1;
+                        self.emitir_propagar_error(ctx);
+                        ctx.profundidad_bloques -= 1;
+                        ctx.instrs.push(Instruction::End);
+                        ctx.instrs.push(Instruction::LocalGet(tmp));
+                    }
                 }
             },
         }
@@ -1254,7 +1709,13 @@ impl Generador {
         for (addr, texto) in &self.textos_estaticos {
             escribir_texto_estatico(f, *addr, texto);
         }
+        f.instruction(&Instruction::I32Const(ADDR_ERR_FLAG));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(2)));
 
+        f.instruction(&Instruction::I32Const(ADDR_ERR_MSG));
+        f.instruction(&Instruction::I32Const(ADDR_EMPTY_STR));
+        f.instruction(&Instruction::I32Store(mem(2)));
         f.instruction(&Instruction::I32Const(ADDR_HEAP_PTR));
         f.instruction(&Instruction::I32Const(heap_inicio as i32));
         f.instruction(&Instruction::I32Store(mem(2)));
@@ -1265,6 +1726,12 @@ fn valtype(t: &Tipo) -> ValType {
     match t {
         Tipo::Entero => ValType::I64,
         Tipo::Decimal => ValType::F64,
-        Tipo::Booleano | Tipo::Texto | Tipo::Lista(_) | Tipo::Vacio => ValType::I32,
+        Tipo::Booleano
+        | Tipo::Texto
+        | Tipo::Bytes
+        | Tipo::Lista(_)
+        | Tipo::Mapa(_)
+        | Tipo::Estructura(_)
+        | Tipo::Vacio => ValType::I32,
     }
 }

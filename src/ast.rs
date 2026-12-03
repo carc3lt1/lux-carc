@@ -19,8 +19,11 @@ pub enum Tipo {
     Decimal,
     Booleano,
     Texto,
+    Bytes,
     Vacio,
     Lista(Box<Tipo>),
+    Mapa(Box<Tipo>),
+    Estructura(String),
 }
 
 impl std::fmt::Display for Tipo {
@@ -30,10 +33,19 @@ impl std::fmt::Display for Tipo {
             Tipo::Decimal => write!(f, "decimal"),
             Tipo::Booleano => write!(f, "booleano"),
             Tipo::Texto => write!(f, "texto"),
+            Tipo::Bytes => write!(f, "bytes"),
             Tipo::Vacio => write!(f, "vacio"),
             Tipo::Lista(t) => write!(f, "lista<{}>", t),
+            Tipo::Mapa(t) => write!(f, "mapa<{}>", t),
+            Tipo::Estructura(n) => write!(f, "{}", n),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum Acceso {
+    Indice(Expr, usize),
+    Campo(String, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +67,15 @@ pub enum Sentencia {
         recurso: Option<String>,
         linea: usize,
     },
+        Importar {
+        ruta: String,
+        linea: usize,
+    },
+    Estructura {
+        nombre: String,
+        campos: Vec<Parametro>,
+        linea: usize,
+    },
     Declaracion {
         nombre: String,
         tipo: Option<Tipo>,
@@ -66,9 +87,9 @@ pub enum Sentencia {
         valor: Expr,
         linea: usize,
     },
-    AsignacionIndice {
+    AsignacionAcceso {
         nombre: String,
-        indices: Vec<Expr>,
+        accesos: Vec<Acceso>,
         valor: Expr,
         linea: usize,
     },
@@ -112,6 +133,17 @@ pub enum Sentencia {
         valor: Option<Expr>,
         linea: usize,
     },
+        Intentar {
+        cuerpo: Vec<Sentencia>,
+        variable_error: String,
+        capturar: Vec<Sentencia>,
+        #[allow(dead_code)]
+        linea: usize,
+    },
+    Lanzar {
+        mensaje: Expr,
+        linea: usize,
+    },
     Romper {
         linea: usize,
     },
@@ -133,9 +165,20 @@ pub enum Expr {
     Texto(String, usize),
     Variable(String, usize),
     Lista(Vec<Expr>, usize),
+    Mapa(Vec<(Expr, Expr)>, usize),
+    CrearEstructura {
+        nombre: String,
+        campos: Vec<(String, Expr)>,
+        linea: usize,
+    },
     Indice {
         objetivo: Box<Expr>,
         indice: Box<Expr>,
+        linea: usize,
+    },
+    Campo {
+        objetivo: Box<Expr>,
+        campo: String,
         linea: usize,
     },
     Binaria {
@@ -165,7 +208,10 @@ impl Expr {
             | Expr::Texto(_, l)
             | Expr::Variable(_, l)
             | Expr::Lista(_, l)
+            | Expr::Mapa(_, l)
+            | Expr::CrearEstructura { linea: l, .. }
             | Expr::Indice { linea: l, .. }
+            | Expr::Campo { linea: l, .. }
             | Expr::Binaria { linea: l, .. }
             | Expr::Unaria { linea: l, .. }
             | Expr::Llamada { linea: l, .. } => *l,
@@ -188,10 +234,16 @@ pub enum OpBinario {
     MayorIgual,
     Y,
     O,
+    BitY,
+    BitO,
+    BitXor,
+    DespIzq,
+    DespDer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpUnario {
     Negar,
     No,
+    BitNo,
 }

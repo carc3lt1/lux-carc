@@ -1,5 +1,5 @@
-use crate::ast::{Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
-use std::collections::HashMap;
+use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 struct FirmaFuncion {
@@ -11,6 +11,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
     let mut v = Verificador {
         capacidades: Capacidades::default(),
         funciones: HashMap::new(),
+        estructuras: HashMap::new(),
         ambitos: vec![HashMap::new()],
         retorno_actual: None,
         profundidad_bucle: 0,
@@ -27,6 +28,9 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("borrar_archivo", vec![Tipo::Texto], Tipo::Booleano),
         ("crear_carpeta", vec![Tipo::Texto], Tipo::Booleano),
         ("listar_carpeta", vec![Tipo::Texto], Tipo::Lista(Box::new(Tipo::Texto))),
+       ("leer_bytes", vec![Tipo::Texto], Tipo::Bytes),
+        ("escribir_bytes", vec![Tipo::Texto, Tipo::Bytes], Tipo::Booleano),
+        ("crear_bytes", vec![Tipo::Entero], Tipo::Bytes),        
         // sistema
         ("ejecutar_comando", vec![Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))], Tipo::Texto),
         ("ejecutar_shell", vec![Tipo::Texto], Tipo::Texto),
@@ -64,6 +68,30 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                     ));
                 }
             },
+            Sentencia::Estructura {
+                nombre,
+                campos,
+                linea,
+            } => {
+                if v.estructuras.contains_key(nombre) {
+                    return Err(format!(
+                        "Línea {}: la estructura '{}' ya está definida",
+                        linea, nombre
+                    ));
+                }
+                let mut vistos = HashSet::new();
+                let mut lista = Vec::new();
+                for c in campos {
+                    if !vistos.insert(c.nombre.clone()) {
+                        return Err(format!(
+                            "Línea {}: el campo '{}' está repetido en la estructura '{}'",
+                            linea, c.nombre, nombre
+                        ));
+                    }
+                    lista.push((c.nombre.clone(), c.tipo.clone()));
+                }
+                v.estructuras.insert(nombre.clone(), lista);
+            }
             Sentencia::Funcion {
                 nombre,
                 parametros,
@@ -79,7 +107,16 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 }
                 if matches!(
                     nombre.as_str(),
-                    "longitud" | "agregar" | "sacar" | "a_entero" | "a_decimal" | "a_texto"
+                    "longitud"
+                        | "agregar"
+                        | "sacar"
+                        | "a_entero"
+                        | "a_decimal"
+                        | "a_texto"
+                        | "contiene"
+                        | "eliminar"
+                        | "claves"
+                        | "a_bytes"
                 ) || v.funciones.contains_key(nombre)
                 {
                     return Err(format!(
@@ -99,9 +136,40 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         }
     }
 
+    // Validar que los tipos declarados en estructuras y funciones existan
+    for s in &programa.sentencias {
+        match s {
+            Sentencia::Estructura { campos, linea, .. } => {
+                for c in campos {
+                    v.validar_tipo(&c.tipo, *linea)?;
+                }
+            }
+            Sentencia::Funcion {
+                parametros,
+                tipo_retorno,
+                linea,
+                ..
+            } => {
+                for p in parametros {
+                    v.validar_tipo(&p.tipo, *linea)?;
+                }
+                if let Some(rt) = tipo_retorno {
+                    v.validar_tipo(rt, *linea)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Pasada 2: verificar sentencias del nivel principal (puebla variables globales)
     for s in &programa.sentencias {
-        if !matches!(s, Sentencia::Funcion { .. } | Sentencia::Pide { .. }) {
+        if !matches!(
+            s,
+            Sentencia::Funcion { .. }
+                | Sentencia::Pide { .. }
+                | Sentencia::Estructura { .. }
+                | Sentencia::Importar { .. }
+        ) {
             v.verificar_sentencia(s)?;
         }
     }
@@ -137,12 +205,46 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
 struct Verificador {
     capacidades: Capacidades,
     funciones: HashMap<String, FirmaFuncion>,
+    estructuras: HashMap<String, Vec<(String, Tipo)>>,
     ambitos: Vec<HashMap<String, Tipo>>,
     retorno_actual: Option<Tipo>,
     profundidad_bucle: usize,
 }
 
 impl Verificador {
+    fn validar_tipo(&self, tipo: &Tipo, linea: usize) -> Result<(), String> {
+        match tipo {
+            Tipo::Lista(t) | Tipo::Mapa(t) => self.validar_tipo(t, linea),
+            Tipo::Estructura(nombre) => {
+                if self.estructuras.contains_key(nombre) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Línea {}: el tipo o estructura '{}' no está definido",
+                        linea, nombre
+                    ))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn buscar_campo(&self, estructura: &str, campo: &str, linea: usize) -> Result<Tipo, String> {
+        let campos = self.estructuras.get(estructura).ok_or_else(|| {
+            format!("Línea {}: estructura '{}' no definida", linea, estructura)
+        })?;
+        campos
+            .iter()
+            .find(|(n, _)| n == campo)
+            .map(|(_, t)| t.clone())
+            .ok_or_else(|| {
+                format!(
+                    "Línea {}: la estructura '{}' no tiene el campo '{}'",
+                    linea, estructura, campo
+                )
+            })
+    }
+
     fn buscar_var(&self, nombre: &str) -> Option<Tipo> {
         for ambito in self.ambitos.iter().rev() {
             if let Some(t) = ambito.get(nombre) {
@@ -167,12 +269,23 @@ impl Verificador {
                 "Línea {}: 'pide' solo puede declararse en el nivel principal del programa",
                 linea
             )),
+            Sentencia::Importar { linea, .. } => Err(format!(
+                "Línea {}: 'importar' solo puede declararse en el nivel principal del programa",
+                linea
+            )),
+            Sentencia::Estructura { linea, .. } => Err(format!(
+                "Línea {}: 'estructura' solo puede declararse en el nivel principal",
+                linea
+            )),
             Sentencia::Declaracion {
                 nombre,
                 tipo,
                 valor,
                 linea,
             } => {
+                if let Some(esperado) = tipo {
+                    self.validar_tipo(esperado, *linea)?;
+                }
                 let tipo_val = self.verificar_expr_con_esperado(valor, tipo.as_ref())?;
                 if tipo_val == Tipo::Vacio {
                     return Err(format!(
@@ -214,39 +327,75 @@ impl Verificador {
                 }
                 Ok(())
             }
-            Sentencia::AsignacionIndice {
+            Sentencia::AsignacionAcceso {
                 nombre,
-                indices,
+                accesos,
                 valor,
                 linea,
             } => {
                 let mut tipo_actual = self.buscar_var(nombre).ok_or_else(|| {
                     format!("Línea {}: la variable '{}' no existe", linea, nombre)
                 })?;
-                for idx in indices {
-                    let ti = self.verificar_expr(idx)?;
-                    if ti != Tipo::Entero {
-                        return Err(format!(
-                            "Línea {}: el índice de lista debe ser 'entero', no '{}'",
-                            idx.linea(),
-                            ti
-                        ));
-                    }
-                    match tipo_actual {
-                        Tipo::Lista(interno) => tipo_actual = *interno,
-                        otro => {
-                            return Err(format!(
-                                "Línea {}: no se puede indexar un valor de tipo '{}'",
-                                idx.linea(),
-                                otro
-                            ));
+                for acc in accesos {
+                    match acc {
+                        Acceso::Indice(idx, l) => {
+                            let ti = self.verificar_expr(idx)?;
+                            match tipo_actual {
+                                Tipo::Lista(interno) => {
+                                    if ti != Tipo::Entero {
+                                        return Err(format!(
+                                            "Línea {}: el índice de lista debe ser 'entero', no '{}'",
+                                            idx.linea(),
+                                            ti
+                                        ));
+                                    }
+                                    tipo_actual = *interno;
+                                }
+                                Tipo::Mapa(interno) => {
+                                    if ti != Tipo::Texto {
+                                        return Err(format!(
+                                            "Línea {}: la clave de mapa debe ser 'texto', no '{}'",
+                                            idx.linea(),
+                                            ti
+                                        ));
+                                    }
+                                    tipo_actual = *interno;
+                                }
+                                                                Tipo::Bytes => {
+                                    if ti != Tipo::Entero {
+                                        return Err(format!(
+                                            "Línea {}: el índice de bytes debe ser 'entero', no '{}'",
+                                            idx.linea(),
+                                            ti
+                                        ));
+                                    }
+                                    tipo_actual = Tipo::Entero;
+                                }
+                                otro => {
+                                    return Err(format!(
+                                        "Línea {}: no se puede indexar un valor de tipo '{}'",
+                                        l, otro
+                                    ));
+                                }
+                            }
                         }
+                        Acceso::Campo(campo, l) => match tipo_actual {
+                            Tipo::Estructura(ref nom) => {
+                                tipo_actual = self.buscar_campo(nom, campo, *l)?;
+                            }
+                            otro => {
+                                return Err(format!(
+                                    "Línea {}: '{}' no es una estructura, no tiene campo '{}'",
+                                    l, otro, campo
+                                ));
+                            }
+                        },
                     }
                 }
                 let tipo_val = self.verificar_expr_con_esperado(valor, Some(&tipo_actual))?;
                 if tipo_actual != tipo_val {
                     return Err(format!(
-                        "Línea {}: la posición espera '{}' pero recibió '{}'",
+                        "Línea {}: el destino espera '{}' pero recibió '{}'",
                         linea, tipo_actual, tipo_val
                     ));
                 }
@@ -266,9 +415,12 @@ impl Verificador {
                         linea
                     ));
                 }
-                if matches!(t, Tipo::Lista(_)) {
+                if matches!(
+                    t,
+                    Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) | Tipo::Bytes
+                ) {
                     return Err(format!(
-                        "Línea {}: no se puede imprimir '{}' directamente (recorre sus elementos con 'para')",
+                        "Línea {}: no se puede imprimir '{}' directamente (accede a sus campos o recórrelo con 'para')",
                         linea, t
                     ));
                 }
@@ -361,9 +513,11 @@ impl Verificador {
                 let tipo_it = self.verificar_expr(iterable)?;
                 let tipo_elem = match tipo_it {
                     Tipo::Lista(t) => *t,
+                    Tipo::Mapa(_) => Tipo::Texto,
+                    Tipo::Bytes => Tipo::Entero,
                     otro => {
                         return Err(format!(
-                            "Línea {}: 'para ... en' espera una lista o rango, recibió '{}'",
+                            "Línea {}: 'para ... en' espera una lista, mapa o rango, recibió '{}'",
                             linea, otro
                         ));
                     }
@@ -425,6 +579,36 @@ impl Verificador {
                 }
                 Ok(())
             }
+            Sentencia::Intentar {
+                cuerpo,
+                variable_error,
+                capturar,
+                ..
+            } => {
+                self.verificar_bloque(cuerpo)?;
+                let mut ambito_err = HashMap::new();
+                ambito_err.insert(variable_error.clone(), Tipo::Texto);
+                self.ambitos.push(ambito_err);
+                let mut res = Ok(());
+                for instr in capturar {
+                    if let Err(e) = self.verificar_sentencia(instr) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                self.ambitos.pop();
+                res
+            }
+            Sentencia::Lanzar { mensaje, linea } => {
+                let tm = self.verificar_expr(mensaje)?;
+                if tm != Tipo::Texto {
+                    return Err(format!(
+                        "Línea {}: 'lanzar' requiere un mensaje de tipo 'texto', recibió '{}'",
+                        linea, tm
+                    ));
+                }
+                Ok(())
+            }
             Sentencia::Continuar { linea } => {
                 if self.profundidad_bucle == 0 {
                     return Err(format!(
@@ -446,8 +630,8 @@ impl Verificador {
         expr: &Expr,
         esperado: Option<&Tipo>,
     ) -> Result<Tipo, String> {
-        if let Expr::Lista(elems, linea) = expr {
-            if elems.is_empty() {
+        match expr {
+            Expr::Lista(elems, linea) if elems.is_empty() => {
                 if let Some(Tipo::Lista(interno)) = esperado {
                     return Ok(Tipo::Lista(interno.clone()));
                 }
@@ -456,8 +640,17 @@ impl Verificador {
                     linea
                 ));
             }
+            Expr::Mapa(pares, linea) if pares.is_empty() => {
+                if let Some(Tipo::Mapa(interno)) = esperado {
+                    return Ok(Tipo::Mapa(interno.clone()));
+                }
+                return Err(format!(
+                    "Línea {}: un mapa vacío '{{}}' necesita tipo explícito (ej. sea m: mapa<entero> = {{}})",
+                    linea
+                ));
+            }
+            _ => self.verificar_expr(expr),
         }
-        self.verificar_expr(expr)
     }
 
     fn verificar_expr(&self, expr: &Expr) -> Result<Tipo, String> {
@@ -496,6 +689,101 @@ impl Verificador {
                 }
                 Ok(Tipo::Lista(Box::new(primero)))
             }
+            Expr::Mapa(pares, linea) => {
+                if pares.is_empty() {
+                    return Err(format!(
+                        "Línea {}: un mapa vacío '{{}}' necesita tipo explícito",
+                        linea
+                    ));
+                }
+                let tk0 = self.verificar_expr(&pares[0].0)?;
+                if tk0 != Tipo::Texto {
+                    return Err(format!(
+                        "Línea {}: las claves de un mapa deben ser 'texto', no '{}'",
+                        pares[0].0.linea(),
+                        tk0
+                    ));
+                }
+                let tv0 = self.verificar_expr(&pares[0].1)?;
+                if tv0 == Tipo::Vacio {
+                    return Err(format!(
+                        "Línea {}: un mapa no puede almacenar valores 'vacio'",
+                        linea
+                    ));
+                }
+                for (k, v) in &pares[1..] {
+                    let tk = self.verificar_expr(k)?;
+                    if tk != Tipo::Texto {
+                        return Err(format!(
+                            "Línea {}: las claves de un mapa deben ser 'texto', no '{}'",
+                            k.linea(),
+                            tk
+                        ));
+                    }
+                    let tv = self.verificar_expr_con_esperado(v, Some(&tv0))?;
+                    if tv != tv0 {
+                        return Err(format!(
+                            "Línea {}: todos los valores del mapa deben ser '{}', se encontró '{}'",
+                            v.linea(),
+                            tv0,
+                            tv
+                        ));
+                    }
+                }
+                Ok(Tipo::Mapa(Box::new(tv0)))
+            }
+            Expr::CrearEstructura {
+                nombre,
+                campos,
+                linea,
+            } => {
+                let def = self.estructuras.get(nombre).ok_or_else(|| {
+                    format!("Línea {}: estructura '{}' no definida", linea, nombre)
+                })?;
+                let mut dados = HashSet::new();
+                for (c_nom, c_expr) in campos {
+                    if !dados.insert(c_nom.clone()) {
+                        return Err(format!(
+                            "Línea {}: el campo '{}' se especificó dos veces en '{}'",
+                            c_expr.linea(),
+                            c_nom,
+                            nombre
+                        ));
+                    }
+                    let esperado = def
+                        .iter()
+                        .find(|(n, _)| n == c_nom)
+                        .map(|(_, t)| t)
+                        .ok_or_else(|| {
+                            format!(
+                                "Línea {}: la estructura '{}' no tiene el campo '{}'",
+                                c_expr.linea(),
+                                nombre,
+                                c_nom
+                            )
+                        })?;
+                    let actual = self.verificar_expr_con_esperado(c_expr, Some(esperado))?;
+                    if &actual != esperado {
+                        return Err(format!(
+                            "Línea {}: el campo '{}' de '{}' espera '{}', recibió '{}'",
+                            c_expr.linea(),
+                            c_nom,
+                            nombre,
+                            esperado,
+                            actual
+                        ));
+                    }
+                }
+                for (c_nom, _) in def {
+                    if !dados.contains(c_nom) {
+                        return Err(format!(
+                            "Línea {}: falta el campo '{}' al crear '{}'",
+                            linea, c_nom, nombre
+                        ));
+                    }
+                }
+                Ok(Tipo::Estructura(nombre.clone()))
+            }
             Expr::Indice {
                 objetivo,
                 indice,
@@ -503,18 +791,54 @@ impl Verificador {
             } => {
                 let to = self.verificar_expr(objetivo)?;
                 let ti = self.verificar_expr(indice)?;
-                if ti != Tipo::Entero {
-                    return Err(format!(
-                        "Línea {}: el índice debe ser 'entero', no '{}'",
-                        indice.linea(),
-                        ti
-                    ));
-                }
                 match to {
-                    Tipo::Lista(interno) => Ok(*interno),
+                    Tipo::Lista(interno) => {
+                        if ti != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el índice de lista debe ser 'entero', no '{}'",
+                                indice.linea(),
+                                ti
+                            ));
+                        }
+                        Ok(*interno)
+                    }
+                    Tipo::Mapa(interno) => {
+                        if ti != Tipo::Texto {
+                            return Err(format!(
+                                "Línea {}: la clave de mapa debe ser 'texto', no '{}'",
+                                indice.linea(),
+                                ti
+                            ));
+                        }
+                        Ok(*interno)
+                    }
+                                        Tipo::Bytes => {
+                        if ti != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el índice de bytes debe ser 'entero', no '{}'",
+                                indice.linea(),
+                                ti
+                            ));
+                        }
+                        Ok(Tipo::Entero)
+                    }
                     otro => Err(format!(
                         "Línea {}: no se puede indexar un valor de tipo '{}'",
                         linea, otro
+                    )),
+                }
+            }
+            Expr::Campo {
+                objetivo,
+                campo,
+                linea,
+            } => {
+                let to = self.verificar_expr(objetivo)?;
+                match to {
+                    Tipo::Estructura(nom) => self.buscar_campo(&nom, campo, *linea),
+                    otro => Err(format!(
+                        "Línea {}: '{}' no es una estructura, no tiene el campo '{}'",
+                        linea, otro, campo
                     )),
                 }
             }
@@ -523,6 +847,7 @@ impl Verificador {
                 match (op, &t) {
                     (OpUnario::Negar, Tipo::Entero) => Ok(Tipo::Entero),
                     (OpUnario::Negar, Tipo::Decimal) => Ok(Tipo::Decimal),
+                    (OpUnario::BitNo, Tipo::Entero) => Ok(Tipo::Entero),
                     (OpUnario::No, Tipo::Booleano) => Ok(Tipo::Booleano),
                     _ => Err(format!(
                         "Línea {}: operador unario inválido para tipo '{}'",
@@ -542,6 +867,7 @@ impl Verificador {
                     OpBinario::Suma => match (&ti, &td) {
                         (Tipo::Entero, Tipo::Entero) => Ok(Tipo::Entero),
                         (a, b) if es_num(a) && es_num(b) => Ok(Tipo::Decimal),
+                        (Tipo::Bytes, Tipo::Bytes) => Ok(Tipo::Bytes),
                         (Tipo::Texto, b) if es_imprimible(b) => Ok(Tipo::Texto),
                         (a, Tipo::Texto) if es_imprimible(a) => Ok(Tipo::Texto),
                         _ => Err(format!(
@@ -585,7 +911,9 @@ impl Verificador {
                         }
                     }
                     OpBinario::Igual | OpBinario::Diferente => {
-                        if (ti == td && ti != Tipo::Vacio && !matches!(ti, Tipo::Lista(_)))
+                        if (ti == td
+                            && ti != Tipo::Vacio
+                            && !matches!(ti, Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_)))
                             || (es_num(&ti) && es_num(&td))
                         {
                             Ok(Tipo::Booleano)
@@ -606,6 +934,20 @@ impl Verificador {
                             ))
                         }
                     }
+                                        OpBinario::BitY
+                    | OpBinario::BitO
+                    | OpBinario::BitXor
+                    | OpBinario::DespIzq
+                    | OpBinario::DespDer => {
+                        if ti == Tipo::Entero && td == Tipo::Entero {
+                            Ok(Tipo::Entero)
+                        } else {
+                            Err(format!(
+                                "Línea {}: los operadores de bits requieren 'entero', recibió '{}' y '{}'",
+                                linea, ti, td
+                            ))
+                        }
+                    }
                 }
             }
             Expr::Llamada {
@@ -619,13 +961,54 @@ impl Verificador {
                             return Err(format!("Línea {}: 'longitud' espera 1 argumento", linea));
                         }
                         let t = self.verificar_expr(&argumentos[0])?;
-                        if matches!(t, Tipo::Texto | Tipo::Lista(_)) {
+                        if matches!(
+                            t,
+                            Tipo::Texto | Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Bytes
+                        ) {
                             return Ok(Tipo::Entero);
                         }
                         return Err(format!(
-                            "Línea {}: 'longitud' espera texto o lista, recibió '{}'",
+                            "Línea {}: 'longitud' espera texto, bytes, lista o mapa, recibió '{}'",
                             linea, t
                         ));
+                    }
+                    "contiene" | "eliminar" => {
+                        if argumentos.len() != 2 {
+                            return Err(format!(
+                                "Línea {}: '{}' espera 2 argumentos (mapa, clave)",
+                                linea, nombre
+                            ));
+                        }
+                        let tm = self.verificar_expr(&argumentos[0])?;
+                        if !matches!(tm, Tipo::Mapa(_)) {
+                            return Err(format!(
+                                "Línea {}: el primer argumento de '{}' debe ser un mapa, no '{}'",
+                                linea, nombre, tm
+                            ));
+                        }
+                        let tk = self.verificar_expr(&argumentos[1])?;
+                        if tk != Tipo::Texto {
+                            return Err(format!(
+                                "Línea {}: la clave en '{}' debe ser 'texto', no '{}'",
+                                argumentos[1].linea(),
+                                nombre,
+                                tk
+                            ));
+                        }
+                        return Ok(Tipo::Booleano);
+                    }
+                    "claves" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'claves' espera 1 argumento (mapa)", linea));
+                        }
+                        let tm = self.verificar_expr(&argumentos[0])?;
+                        if !matches!(tm, Tipo::Mapa(_)) {
+                            return Err(format!(
+                                "Línea {}: 'claves' espera un mapa, recibió '{}'",
+                                linea, tm
+                            ));
+                        }
+                        return Ok(Tipo::Lista(Box::new(Tipo::Texto)));
                     }
                     "agregar" => {
                         if argumentos.len() != 2 {
@@ -703,7 +1086,11 @@ impl Verificador {
                         let t = self.verificar_expr(&argumentos[0])?;
                         if matches!(
                             t,
-                            Tipo::Entero | Tipo::Decimal | Tipo::Booleano | Tipo::Texto
+                            Tipo::Entero
+                                | Tipo::Decimal
+                                | Tipo::Booleano
+                                | Tipo::Texto
+                                | Tipo::Bytes
                         ) {
                             return Ok(Tipo::Texto);
                         }
@@ -711,6 +1098,24 @@ impl Verificador {
                             "Línea {}: no se puede convertir '{}' a 'texto'",
                             linea, t
                         ));
+                    }
+                    "a_bytes" => {
+                        if argumentos.len() != 1 {
+                            return Err(format!("Línea {}: 'a_bytes' espera 1 argumento", linea));
+                        }
+                        let t = self.verificar_expr(&argumentos[0])?;
+                        match t {
+                            Tipo::Texto | Tipo::Bytes => return Ok(Tipo::Bytes),
+                            Tipo::Lista(inner) if *inner == Tipo::Entero => {
+                                return Ok(Tipo::Bytes)
+                            }
+                            otro => {
+                                return Err(format!(
+                                    "Línea {}: no se puede convertir '{}' a 'bytes' (espera texto, bytes o lista<entero>)",
+                                    linea, otro
+                                ));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -723,7 +1128,8 @@ impl Verificador {
                         ));
                     }
                     "leer_archivo" | "escribir_archivo" | "agregar_archivo" | "existe_archivo"
-                    | "borrar_archivo" | "crear_carpeta" | "listar_carpeta"
+                    | "borrar_archivo" | "crear_carpeta" | "listar_carpeta" | "leer_bytes"
+                    | "escribir_bytes"
                         if !self.capacidades.archivos =>
                     {
                         return Err(format!(

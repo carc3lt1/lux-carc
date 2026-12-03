@@ -1,4 +1,5 @@
 mod ast;
+mod cargador;
 mod codegen;
 mod ejecutor;
 mod parser;
@@ -16,8 +17,16 @@ fn main() {
     }
 }
 
+#[cfg(test)]
 fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
-    let programa = parser::parsear(codigo)?;
+    let programa = cargador::cargar_desde_codigo(codigo, None)?;
+    let caps = verificador::verificar(&programa)?;
+    let wasm_bytes = codegen::compilar(&programa, &caps)?;
+    Ok((wasm_bytes, caps))
+}
+
+fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
+    let programa = cargador::cargar_desde_archivo(ruta)?;
     let caps = verificador::verificar(&programa)?;
     let wasm_bytes = codegen::compilar(&programa, &caps)?;
     Ok((wasm_bytes, caps))
@@ -79,7 +88,7 @@ fn ejecutar_cli() -> Result<(), String> {
 
 fn mostrar_ayuda() {
     println!(
-        "Lux v1.2 - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
+        "Lux v1.3 - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
            lux ejecutar <archivo.lux|.wasm> [args...] Ejecuta directo con el motor WASM integrado\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
@@ -97,9 +106,7 @@ fn ejecutar_archivo(entrada: &str, prog_args: Vec<String>) -> Result<(), String>
         let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
         ejecutor::ejecutar_wasm(&bytes, &caps, prog_args)
     } else {
-        let codigo = fs::read_to_string(entrada)
-            .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
-        let (wasm_bytes, caps) = compilar_fuente(&codigo)?;
+        let (wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
         ejecutor::ejecutar_wasm(&wasm_bytes, &caps, prog_args)
     }
 }
@@ -122,14 +129,11 @@ fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
 }
 
 fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), String> {
-    let codigo = fs::read_to_string(entrada)
-        .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
-
-    println!("1. Parseando {}...", entrada);
+    println!("1. Cargando módulos y parseando {}...", entrada);
     println!("2. Verificando tipos y permisos (pide)...");
     println!("3. Compilando a WebAssembly nativo...");
 
-    let (wasm_bytes, caps) = compilar_fuente(&codigo)?;
+    let (wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
 
     fs::write(salida, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", salida, e))?;
@@ -642,5 +646,174 @@ mod tests {
     fn rechaza_sistema_sin_pide() {
         let res = compilar_fuente(r#"sea salida = ejecutar_shell("ls")"#);
         assert!(res.unwrap_err().contains("pide sistema"));
+    }
+        #[test]
+    fn ejecuta_estructuras_y_mapas() {
+        let codigo = r#"
+            pide consola
+
+            estructura Usuario {
+                nombre: texto,
+                puntos: entero,
+                activo: booleano
+            }
+
+            sea usuarios: mapa<Usuario> = {}
+            usuarios["ana"] = Usuario { nombre: "Ana", puntos: 10, activo: verdadero }
+            usuarios["luis"] = Usuario { nombre: "Luis", puntos: 25, activo: falso }
+            usuarios["ana"].puntos = usuarios["ana"].puntos + 5
+
+            muestra "len=" + longitud(usuarios)
+            muestra "ana=" + usuarios["ana"].puntos
+            muestra "tiene_luis=" + contiene(usuarios, "luis")
+            eliminar(usuarios, "luis")
+            muestra "tiene_luis_post=" + contiene(usuarios, "luis")
+
+            para k en usuarios {
+                muestra "k=" + k + ":" + usuarios[k].nombre
+            }
+
+            sea precios = { "cafe": 2.5, "pan": 1.25 }
+            sea lista_claves = claves(precios)
+            muestra "claves=" + longitud(lista_claves) + ":" + precios["cafe"]
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar estructuras y mapas");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar estructuras y mapas");
+        assert!(salida.contains("len=2\n"));
+        assert!(salida.contains("ana=15\n"));
+        assert!(salida.contains("tiene_luis=verdadero\n"));
+        assert!(salida.contains("tiene_luis_post=falso\n"));
+        assert!(salida.contains("k=ana:Ana\n"));
+        assert!(salida.contains("claves=2:2.5\n"));
+    }
+
+    #[test]
+    fn ejecuta_importar_multiarchivo() {
+        let mod_path = "lux_test_mod_math.lux";
+        let main_path = "lux_test_main_mod.lux";
+        fs::write(
+            mod_path,
+            r#"
+            estructura Punto { px: entero, py: entero }
+            funcion distancia2(p: Punto) -> entero {
+                retorna p.px * p.px + p.py * p.py
+            }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            main_path,
+            r#"
+            pide consola
+            importar "lux_test_mod_math.lux"
+            sea p = Punto { px: 3, py: 4 }
+            muestra "d2=" + distancia2(p)
+            "#,
+        )
+        .unwrap();
+
+        let res = compilar_desde_archivo(main_path).and_then(|(bytes, caps)| {
+            ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+        });
+
+        let _ = fs::remove_file(mod_path);
+        let _ = fs::remove_file(main_path);
+
+        let salida = res.expect("debería importar y ejecutar");
+        assert_eq!(salida, "d2=25\n");
+    }
+
+    #[test]
+    fn rechaza_mapa_vacio_sin_tipo() {
+        let res = compilar_fuente("sea m = {}");
+        assert!(res.unwrap_err().contains("tipo explícito"));
+    }
+
+    #[test]
+    fn rechaza_campo_inexistente_en_estructura() {
+        let res = compilar_fuente(
+            r#"
+            estructura Persona { nombre: texto }
+            sea p = Persona { nombre: "Eva" }
+            sea x = p.edad
+            "#,
+        );
+        assert!(res.unwrap_err().contains("no tiene el campo 'edad'"));
+    }
+    #[test]
+    fn ejecuta_bytes_y_operadores_de_bits() {
+        let codigo = r#"
+            pide consola
+            pide archivos
+
+            sea mascara = (0x0F << 4) | 0x0A
+            muestra "hex=" + mascara
+            muestra "xor=" + (mascara ^ 0xFF)
+            muestra "and=" + (mascara & 0x0F)
+            muestra "shr=" + (mascara >> 4)
+            muestra "not=" + (~0)
+
+            sea buf = crear_bytes(3)
+            buf[0] = 0x4C
+            buf[1] = 0x75
+            buf[2] = 0x78
+            sea unido = buf + a_bytes("!")
+            muestra "texto=" + a_texto(unido) + " len=" + longitud(unido)
+
+            sea ruta = "lux_test_bin.dat"
+            escribir_bytes(ruta, unido)
+            sea leido = leer_bytes(ruta)
+            borrar_archivo(ruta)
+            sea suma = 0
+            para b en leido {
+                suma = suma + b
+            }
+            muestra "suma_bytes=" + suma
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar bytes y bits");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar bytes y bits");
+        assert!(salida.contains("hex=250\n"));
+        assert!(salida.contains("xor=5\n"));
+        assert!(salida.contains("and=10\n"));
+        assert!(salida.contains("shr=15\n"));
+        assert!(salida.contains("not=-1\n"));
+        assert!(salida.contains("texto=Lux! len=4\n"));
+        assert!(salida.contains("suma_bytes=346\n"));
+    }
+
+    #[test]
+    fn ejecuta_intentar_capturar_y_lanzar() {
+        let codigo = r#"
+            pide consola
+
+            funcion dividir_seguro(a: entero, b: entero) -> entero {
+                si b == 0 {
+                    lanzar "division por cero"
+                }
+                retorna a / b
+            }
+
+            intentar {
+                sea ok = dividir_seguro(10, 2)
+                muestra "ok=" + ok
+                sea mal = dividir_seguro(10, 0)
+                muestra "nunca=" + mal
+            } capturar err {
+                muestra "capturado=" + err
+            }
+            muestra "despues=vivo"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar intentar/capturar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar intentar/capturar");
+        assert_eq!(salida, "ok=5\ncapturado=division por cero\ndespues=vivo\n");
+    }
+
+    #[test]
+    fn rechaza_lanzar_no_texto() {
+        let res = compilar_fuente("lanzar 123");
+        assert!(res.unwrap_err().contains("'lanzar' requiere"));
     }
 }

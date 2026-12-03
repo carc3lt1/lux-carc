@@ -283,6 +283,30 @@ fn ejecutar_interno(
                 },
             )
             .map_err(|e| format!("Error enlazando listar_carpeta: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "leer_bytes",
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let datos = fs::read(&ruta).unwrap_or_default();
+                    escribir_bytes_wasm(&mut caller, &datos)
+                },
+            )
+            .map_err(|e| format!("Error enlazando leer_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "escribir_bytes",
+                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32, datos_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    if fs::write(&ruta, datos).is_ok() { 1 } else { 0 }
+                },
+            )
+            .map_err(|e| format!("Error enlazando escribir_bytes: {}", e))?;
     }
 
     // ---- LUX HOST: sistema ----
@@ -419,7 +443,26 @@ fn leer_texto_wasm(caller: &Caller<'_, EstadoHost>, ptr: i32) -> String {
 }
 
 fn escribir_texto_wasm(caller: &mut Caller<'_, EstadoHost>, s: &str) -> i32 {
-    let bytes = s.as_bytes();
+    escribir_bytes_wasm(caller, s.as_bytes())
+}
+
+fn leer_bytes_wasm(caller: &Caller<'_, EstadoHost>, ptr: i32) -> Vec<u8> {
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return Vec::new();
+    };
+    let data = mem.data(caller);
+    let p = ptr as usize;
+    if p + 4 > data.len() {
+        return Vec::new();
+    }
+    let len = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+    if p + 4 + len > data.len() {
+        return Vec::new();
+    }
+    data[p + 4..p + 4 + len].to_vec()
+}
+
+fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoHost>, bytes: &[u8]) -> i32 {
     let total = 4 + bytes.len() as i32;
     let Ok(alloc) = caller
         .get_export("__lux_alloc")

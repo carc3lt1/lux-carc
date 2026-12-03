@@ -2,15 +2,19 @@ programa = { SOI ~ sentencia* ~ EOI }
 
 sentencia = {
     pedir_capacidad
+  | sentencia_importar
+  | declaracion_estructura
   | declaracion_funcion
   | declaracion_sea
-  | asignacion_indice
+  | asignacion_acceso
   | asignacion
   | llamada_muestra
   | condicional
   | bucle_mientras
   | bucle_para
   | sentencia_retorna
+  | bloque_intentar
+  | sentencia_lanzar
   | sentencia_romper
   | sentencia_continuar
   | sentencia_expr
@@ -19,6 +23,11 @@ sentencia = {
 bloque = { "{" ~ sentencia* ~ "}" }
 
 pedir_capacidad = { kw_pide ~ identificador ~ texto? }
+sentencia_importar = { kw_importar ~ texto }
+
+declaracion_estructura = { kw_estructura ~ identificador ~ "{" ~ lista_campos_def ~ "}" }
+lista_campos_def = { campo_def ~ (","? ~ campo_def)* ~ ","? }
+campo_def = { identificador ~ ":" ~ tipo }
 
 declaracion_funcion = {
     kw_funcion ~ identificador ~ "(" ~ lista_parametros? ~ ")" ~ ("->" ~ tipo)? ~ bloque
@@ -28,14 +37,16 @@ parametro = { identificador ~ (":" ~ tipo)? }
 
 tipo = {
     kw_lista ~ "<" ~ tipo ~ ">"
+  | kw_mapa ~ "<" ~ tipo ~ ">"
   | tipo_primitivo
+  | identificador
 }
 tipo_primitivo = @{
-    ("entero" | "decimal" | "booleano" | "texto" | "vacio") ~ !(ASCII_ALPHANUMERIC | "_")
+    ("entero" | "decimal" | "booleano" | "texto" | "bytes" | "vacio") ~ !(ASCII_ALPHANUMERIC | "_")
 }
 
 declaracion_sea = { kw_sea ~ identificador ~ (":" ~ tipo)? ~ "=" ~ expresion }
-asignacion_indice = { identificador ~ ("[" ~ expresion ~ "]")+ ~ "=" ~ expresion }
+asignacion_acceso = { identificador ~ acceso+ ~ "=" ~ expresion }
 asignacion = { identificador ~ "=" ~ expresion }
 llamada_muestra = { kw_muestra ~ expresion }
 
@@ -45,6 +56,8 @@ rama_sino = { kw_sino ~ bloque }
 
 bucle_mientras = { kw_mientras ~ expresion ~ bloque }
 bucle_para = { kw_para ~ identificador ~ kw_en ~ expresion ~ (".." ~ expresion)? ~ bloque }
+bloque_intentar = { kw_intentar ~ bloque ~ kw_capturar ~ identificador ~ bloque }
+sentencia_lanzar = { kw_lanzar ~ expresion }
 sentencia_retorna = { kw_retorna ~ expresion? }
 sentencia_romper = { kw_romper }
 sentencia_continuar = { kw_continuar }
@@ -53,18 +66,29 @@ sentencia_expr = { llamada_funcion }
 // Precedencia real de menor a mayor
 expresion = { expr_o }
 expr_o = { expr_y ~ (op_o ~ expr_y)* }
-expr_y = { expr_igualdad ~ (op_y ~ expr_igualdad)* }
+expr_y = { expr_bit_o ~ (op_y ~ expr_bit_o)* }
+expr_bit_o = { expr_bit_xor ~ (op_bit_o ~ expr_bit_xor)* }
+expr_bit_xor = { expr_bit_y ~ (op_bit_xor ~ expr_bit_y)* }
+expr_bit_y = { expr_igualdad ~ (op_bit_y ~ expr_igualdad)* }
 expr_igualdad = { expr_comp ~ (op_igualdad ~ expr_comp)* }
-expr_comp = { expr_suma ~ (op_comp ~ expr_suma)* }
+expr_comp = { expr_shift ~ (op_comp ~ expr_shift)* }
+expr_shift = { expr_suma ~ (op_shift ~ expr_suma)* }
 expr_suma = { expr_mult ~ (op_suma ~ expr_mult)* }
 expr_mult = { expr_unaria ~ (op_mult ~ expr_unaria)* }
 expr_unaria = { op_unario ~ expr_unaria | postfijo }
-postfijo = { primario ~ ("[" ~ expresion ~ "]")* }
+postfijo = { primario ~ acceso* }
+acceso = {
+    "[" ~ expresion ~ "]"
+  | "." ~ identificador
+}
 
 primario = {
     "(" ~ expresion ~ ")"
   | lista_literal
+  | mapa_literal
+  | estructura_literal
   | llamada_funcion
+  | numero_hex
   | decimal
   | numero
   | booleano
@@ -73,19 +97,31 @@ primario = {
 }
 
 lista_literal = { "[" ~ lista_argumentos? ~ "]" }
+mapa_literal = { "{" ~ lista_pares? ~ "}" }
+lista_pares = { par_mapa ~ ("," ~ par_mapa)* ~ ","? }
+par_mapa = { expresion ~ ":" ~ expresion }
+
+estructura_literal = { identificador ~ "{" ~ lista_campos_val ~ "}" }
+lista_campos_val = { campo_val ~ ("," ~ campo_val)* ~ ","? }
+campo_val = { identificador ~ ":" ~ expresion }
 
 llamada_funcion = { identificador ~ "(" ~ lista_argumentos? ~ ")" }
 lista_argumentos = { expresion ~ ("," ~ expresion)* }
 
 op_o = @{ "o" ~ !(ASCII_ALPHANUMERIC | "_") | "||" }
 op_y = @{ "y" ~ !(ASCII_ALPHANUMERIC | "_") | "&&" }
+op_bit_o = @{ "|" ~ !"|" }
+op_bit_xor = @{ "^" }
+op_bit_y = @{ "&" ~ !"&" }
 op_igualdad = { "==" | "!=" }
-op_comp = { "<=" | ">=" | "<" | ">" }
+op_comp = @{ "<=" | ">=" | "<" ~ !"<" | ">" ~ !">" }
+op_shift = @{ "<<" | ">>" }
 op_suma = { "+" | "-" }
 op_mult = { "*" | "/" | "%" }
-op_unario = @{ "-" | "!" | "no" ~ !(ASCII_ALPHANUMERIC | "_") }
+op_unario = @{ "-" | "~" | "!" | "no" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 booleano = @{ ("verdadero" | "falso") ~ !(ASCII_ALPHANUMERIC | "_") }
+numero_hex = @{ ("0x" | "0X") ~ ASCII_HEX_DIGIT+ }
 decimal = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
 numero = @{ ASCII_DIGIT+ }
 texto = @{ "\"" ~ ("\\" ~ ANY | !"\"" ~ ANY)* ~ "\"" }
@@ -103,13 +139,20 @@ kw_romper    = @{ "romper"    ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_continuar = @{ "continuar" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_para      = @{ "para"      ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_en        = @{ "en"        ~ !(ASCII_ALPHANUMERIC | "_") }
-kw_lista     = @{ "lista"     ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_lista      = @{ "lista"      ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_mapa       = @{ "mapa"       ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_estructura = @{ "estructura" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_importar   = @{ "importar"   ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_intentar   = @{ "intentar"   ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_capturar   = @{ "capturar"   ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_lanzar     = @{ "lanzar"     ~ !(ASCII_ALPHANUMERIC | "_") }
 
 palabra_clave = @{
-    ("pide" | "sea" | "muestra" | "si" | "sino" | "mientras"
+    ("pide" | "importar" | "estructura" | "sea" | "muestra" | "si" | "sino" | "mientras"
    | "para" | "en" | "funcion" | "retorna" | "romper" | "continuar"
+   | "intentar" | "capturar" | "lanzar"
    | "verdadero" | "falso" | "y" | "o" | "no"
-   | "entero" | "decimal" | "booleano" | "texto" | "vacio" | "lista") ~ !(ASCII_ALPHANUMERIC | "_")
+   | "entero" | "decimal" | "booleano" | "texto" | "bytes" | "vacio" | "lista" | "mapa") ~ !(ASCII_ALPHANUMERIC | "_")
 }
 
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }

@@ -1,4 +1,4 @@
-use crate::ast::{Expr, OpBinario, OpUnario, Parametro, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, Sentencia, Tipo};
 use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
@@ -35,15 +35,31 @@ fn parsear_tipo(pair: Pair<Rule>) -> Tipo {
             let interno = parsear_tipo(inner.next().unwrap());
             Tipo::Lista(Box::new(interno))
         }
+        Rule::kw_mapa => {
+            let interno = parsear_tipo(inner.next().unwrap());
+            Tipo::Mapa(Box::new(interno))
+        }
         Rule::tipo_primitivo => match primero.as_str() {
             "entero" => Tipo::Entero,
             "decimal" => Tipo::Decimal,
             "booleano" => Tipo::Booleano,
             "texto" => Tipo::Texto,
+            "bytes" => Tipo::Bytes,
             "vacio" => Tipo::Vacio,
             _ => Tipo::Entero,
         },
+        Rule::identificador => Tipo::Estructura(primero.as_str().to_string()),
         _ => Tipo::Entero,
+    }
+}
+
+fn parsear_acceso(pair: Pair<Rule>) -> Result<Acceso, String> {
+    let linea = linea_de(&pair);
+    let interno = pair.into_inner().next().unwrap();
+    match interno.as_rule() {
+        Rule::expresion => Ok(Acceso::Indice(parsear_expr(interno)?, linea)),
+        Rule::identificador => Ok(Acceso::Campo(interno.as_str().to_string(), linea)),
+        otra => Err(format!("Línea {}: acceso inesperado {:?}", linea, otra)),
     }
 }
 
@@ -78,6 +94,47 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
+                Rule::sentencia_importar => {
+            let mut ruta = String::new();
+            for p in comando.into_inner() {
+                if p.as_rule() == Rule::texto {
+                    ruta = desescapar(p.as_str());
+                }
+            }
+            Ok(Sentencia::Importar { ruta, linea })
+        }
+        Rule::declaracion_estructura => {
+            let mut nombre = String::new();
+            let mut campos = Vec::new();
+            for p in comando.into_inner() {
+                match p.as_rule() {
+                    Rule::identificador => nombre = p.as_str().to_string(),
+                    Rule::lista_campos_def => {
+                        for campo_pair in p.into_inner() {
+                            let mut c_nombre = String::new();
+                            let mut c_tipo = Tipo::Entero;
+                            for cp in campo_pair.into_inner() {
+                                match cp.as_rule() {
+                                    Rule::identificador => c_nombre = cp.as_str().to_string(),
+                                    Rule::tipo => c_tipo = parsear_tipo(cp),
+                                    _ => {}
+                                }
+                            }
+                            campos.push(Parametro {
+                                nombre: c_nombre,
+                                tipo: c_tipo,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Sentencia::Estructura {
+                nombre,
+                campos,
+                linea,
+            })
+        }
         Rule::declaracion_sea => {
             let mut nombre = String::new();
             let mut tipo = None;
@@ -99,21 +156,22 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
-                Rule::asignacion_indice => {
+                Rule::asignacion_acceso => {
             let mut nombre = String::new();
-            let mut exprs = Vec::new();
+            let mut accesos = Vec::new();
+            let mut valor = None;
             for p in comando.into_inner() {
                 match p.as_rule() {
                     Rule::identificador => nombre = p.as_str().to_string(),
-                    Rule::expresion => exprs.push(parsear_expr(p)?),
+                    Rule::acceso => accesos.push(parsear_acceso(p)?),
+                    Rule::expresion => valor = Some(parsear_expr(p)?),
                     _ => {}
                 }
             }
-            let valor = exprs.pop().unwrap();
-            Ok(Sentencia::AsignacionIndice {
+            Ok(Sentencia::AsignacionAcceso {
                 nombre,
-                indices: exprs,
-                valor,
+                accesos,
+                valor: valor.unwrap(),
                 linea,
             })
         }
@@ -284,6 +342,37 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
             }
             Ok(Sentencia::Retorna { valor, linea })
         }
+                Rule::bloque_intentar => {
+            let mut bloques = Vec::new();
+            let mut variable_error = String::new();
+            for p in comando.into_inner() {
+                match p.as_rule() {
+                    Rule::bloque => bloques.push(parsear_bloque(p)?),
+                    Rule::identificador => variable_error = p.as_str().to_string(),
+                    _ => {}
+                }
+            }
+            let capturar = bloques.pop().unwrap();
+            let cuerpo = bloques.pop().unwrap();
+            Ok(Sentencia::Intentar {
+                cuerpo,
+                variable_error,
+                capturar,
+                linea,
+            })
+        }
+        Rule::sentencia_lanzar => {
+            let mut mensaje = None;
+            for p in comando.into_inner() {
+                if p.as_rule() == Rule::expresion {
+                    mensaje = Some(parsear_expr(p)?);
+                }
+            }
+            Ok(Sentencia::Lanzar {
+                mensaje: mensaje.unwrap(),
+                linea,
+            })
+        }
         Rule::sentencia_romper => Ok(Sentencia::Romper { linea }),
         Rule::sentencia_continuar => Ok(Sentencia::Continuar { linea }),
         Rule::sentencia_expr => {
@@ -301,8 +390,12 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
         Rule::expresion | Rule::primario => parsear_expr(pair.into_inner().next().unwrap()),
         Rule::expr_o
         | Rule::expr_y
+        | Rule::expr_bit_o
+        | Rule::expr_bit_xor
+        | Rule::expr_bit_y
         | Rule::expr_igualdad
         | Rule::expr_comp
+        | Rule::expr_shift
         | Rule::expr_suma
         | Rule::expr_mult => parsear_binaria(pair),
         Rule::expr_unaria => {
@@ -312,6 +405,7 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
                 let linea_op = linea_de(&primero);
                 let op = match primero.as_str() {
                     "-" => OpUnario::Negar,
+                    "~" => OpUnario::BitNo,
                     "!" | "no" => OpUnario::No,
                     otro => return Err(format!("Línea {}: operador unario '{}'", linea_op, otro)),
                 };
@@ -328,14 +422,23 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
                 Rule::postfijo => {
             let mut inner = pair.into_inner();
             let mut expr = parsear_expr(inner.next().unwrap())?;
-            for idx_pair in inner {
-                let linea_idx = linea_de(&idx_pair);
-                let indice = parsear_expr(idx_pair)?;
-                expr = Expr::Indice {
-                    objetivo: Box::new(expr),
-                    indice: Box::new(indice),
-                    linea: linea_idx,
-                };
+            for acc_pair in inner {
+                match parsear_acceso(acc_pair)? {
+                    Acceso::Indice(indice, l) => {
+                        expr = Expr::Indice {
+                            objetivo: Box::new(expr),
+                            indice: Box::new(indice),
+                            linea: l,
+                        };
+                    }
+                    Acceso::Campo(campo, l) => {
+                        expr = Expr::Campo {
+                            objetivo: Box::new(expr),
+                            campo,
+                            linea: l,
+                        };
+                    }
+                }
             }
             Ok(expr)
         }
@@ -349,6 +452,49 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
                 }
             }
             Ok(Expr::Lista(elementos, linea))
+        }
+        Rule::mapa_literal => {
+            let mut pares = Vec::new();
+            for p in pair.into_inner() {
+                if p.as_rule() == Rule::lista_pares {
+                    for par in p.into_inner() {
+                        let mut pi = par.into_inner();
+                        let clave = parsear_expr(pi.next().unwrap())?;
+                        let val = parsear_expr(pi.next().unwrap())?;
+                        pares.push((clave, val));
+                    }
+                }
+            }
+            Ok(Expr::Mapa(pares, linea))
+        }
+        Rule::estructura_literal => {
+            let mut nombre = String::new();
+            let mut campos = Vec::new();
+            for p in pair.into_inner() {
+                match p.as_rule() {
+                    Rule::identificador => nombre = p.as_str().to_string(),
+                    Rule::lista_campos_val => {
+                        for campo_pair in p.into_inner() {
+                            let mut ci = campo_pair.into_inner();
+                            let c_nombre = ci.next().unwrap().as_str().to_string();
+                            let c_val = parsear_expr(ci.next().unwrap())?;
+                            campos.push((c_nombre, c_val));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Expr::CrearEstructura {
+                nombre,
+                campos,
+                linea,
+            })
+        }
+                Rule::numero_hex => {
+            let sin_prefijo = &pair.as_str()[2..];
+            let n = u64::from_str_radix(sin_prefijo, 16)
+                .map_err(|_| format!("Línea {}: hexadecimal fuera de rango", linea))?;
+            Ok(Expr::Entero(n as i64, linea))
         }
         Rule::decimal => {
             let n = pair
@@ -411,6 +557,11 @@ fn parsear_binaria(pair: Pair<Rule>) -> Result<Expr, String> {
             ">=" => OpBinario::MayorIgual,
             "y" | "&&" => OpBinario::Y,
             "o" | "||" => OpBinario::O,
+            "&" => OpBinario::BitY,
+            "|" => OpBinario::BitO,
+            "^" => OpBinario::BitXor,
+            "<<" => OpBinario::DespIzq,
+            ">>" => OpBinario::DespDer,
             otro => return Err(format!("Línea {}: operador desconocido '{}'", linea, otro)),
         };
         let der = parsear_expr(inner.next().unwrap())?;
