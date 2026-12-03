@@ -2,6 +2,15 @@
 pub struct Capacidades {
     pub consola: bool,
     pub teclado: bool,
+    pub archivos: bool,
+    pub sistema: bool,
+    pub tiempo: bool,
+}
+
+impl Capacidades {
+    pub fn usa_host_lux(&self) -> bool {
+        self.archivos || self.sistema || self.tiempo
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

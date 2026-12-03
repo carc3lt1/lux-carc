@@ -16,14 +16,35 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         profundidad_bucle: 0,
     };
 
-    // Función nativa de entrada
-    v.funciones.insert(
-        "leer".to_string(),
-        FirmaFuncion {
-            parametros: vec![],
-            retorno: Tipo::Texto,
-        },
-    );
+    // Funciones nativas por capacidad
+    let nativas: Vec<(&str, Vec<Tipo>, Tipo)> = vec![
+        ("leer", vec![], Tipo::Texto),
+        // archivos
+        ("leer_archivo", vec![Tipo::Texto], Tipo::Texto),
+        ("escribir_archivo", vec![Tipo::Texto, Tipo::Texto], Tipo::Booleano),
+        ("agregar_archivo", vec![Tipo::Texto, Tipo::Texto], Tipo::Booleano),
+        ("existe_archivo", vec![Tipo::Texto], Tipo::Booleano),
+        ("borrar_archivo", vec![Tipo::Texto], Tipo::Booleano),
+        ("crear_carpeta", vec![Tipo::Texto], Tipo::Booleano),
+        ("listar_carpeta", vec![Tipo::Texto], Tipo::Lista(Box::new(Tipo::Texto))),
+        // sistema
+        ("ejecutar_comando", vec![Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))], Tipo::Texto),
+        ("ejecutar_shell", vec![Tipo::Texto], Tipo::Texto),
+        ("var_entorno", vec![Tipo::Texto], Tipo::Texto),
+        ("argumentos", vec![], Tipo::Lista(Box::new(Tipo::Texto))),
+        // tiempo
+        ("ahora_ms", vec![], Tipo::Entero),
+        ("dormir", vec![Tipo::Entero], Tipo::Vacio),
+    ];
+    for (nombre, parametros, retorno) in nativas {
+        v.funciones.insert(
+            nombre.to_string(),
+            FirmaFuncion {
+                parametros,
+                retorno,
+            },
+        );
+    }
 
     // Pasada 1: recolectar permisos (pide) y firmas de funciones
     for s in &programa.sentencias {
@@ -33,9 +54,12 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             } => match capacidad.as_str() {
                 "consola" => v.capacidades.consola = true,
                 "teclado" => v.capacidades.teclado = true,
+                "archivos" => v.capacidades.archivos = true,
+                "sistema" => v.capacidades.sistema = true,
+                "tiempo" => v.capacidades.tiempo = true,
                 otra => {
                     return Err(format!(
-                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado)",
+                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, tiempo)",
                         linea, otra
                     ));
                 }
@@ -691,11 +715,37 @@ impl Verificador {
                     _ => {}
                 }
 
-                if nombre == "leer" && !self.capacidades.teclado {
-                    return Err(format!(
-                        "Línea {}: 'leer()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
-                        linea
-                    ));
+                match nombre.as_str() {
+                    "leer" if !self.capacidades.teclado => {
+                        return Err(format!(
+                            "Línea {}: 'leer()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
+                            linea
+                        ));
+                    }
+                    "leer_archivo" | "escribir_archivo" | "agregar_archivo" | "existe_archivo"
+                    | "borrar_archivo" | "crear_carpeta" | "listar_carpeta"
+                        if !self.capacidades.archivos =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de archivos (agrega 'pide archivos' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "ejecutar_comando" | "ejecutar_shell" | "var_entorno" | "argumentos"
+                        if !self.capacidades.sistema =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de sistema (agrega 'pide sistema' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "ahora_ms" | "dormir" if !self.capacidades.tiempo => {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de tiempo (agrega 'pide tiempo' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    _ => {}
                 }
                 let firma = self
                     .funciones

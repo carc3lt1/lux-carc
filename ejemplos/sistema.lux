@@ -1,0 +1,23 @@
+pide consola
+pide archivos
+pide sistema
+pide tiempo
+
+sea inicio = ahora_ms()
+muestra "=== Lux v1.2 Independiente ==="
+
+sea args = argumentos()
+muestra "Argumentos recibidos: " + longitud(args)
+para a en args {
+    muestra "  - " + a
+}
+
+sea ruta = "reporte_lux.txt"
+escribir_archivo(ruta, "Generado por Lux v1.2\n")
+agregar_archivo(ruta, "Kernel: " + ejecutar_comando("uname", ["-s"]))
+muestra leer_archivo(ruta)
+borrar_archivo(ruta)
+
+dormir(10)
+sea fin = ahora_ms()
+muestra "Tiempo total (ms): " + (fin - inicio)

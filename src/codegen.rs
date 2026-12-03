@@ -110,6 +110,32 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         None
     };
 
+    let mut host_imports: Vec<(&'static str, &'static str, u32, u32, Tipo)> = Vec::new();
+    let mut add_host = |nombre: &'static str, ty: u32, ret: Tipo| {
+        let idx = siguiente_fn;
+        siguiente_fn += 1;
+        host_imports.push(("lux", nombre, ty, idx, ret));
+    };
+    if caps.archivos {
+        add_host("leer_archivo", 2, Tipo::Texto);
+        add_host("escribir_archivo", 6, Tipo::Booleano);
+        add_host("agregar_archivo", 6, Tipo::Booleano);
+        add_host("existe_archivo", 2, Tipo::Booleano);
+        add_host("borrar_archivo", 2, Tipo::Booleano);
+        add_host("crear_carpeta", 2, Tipo::Booleano);
+        add_host("listar_carpeta", 2, Tipo::Lista(Box::new(Tipo::Texto)));
+    }
+    if caps.sistema {
+        add_host("ejecutar_comando", 6, Tipo::Texto);
+        add_host("ejecutar_shell", 2, Tipo::Texto);
+        add_host("var_entorno", 2, Tipo::Texto);
+        add_host("argumentos", 9, Tipo::Lista(Box::new(Tipo::Texto)));
+    }
+    if caps.tiempo {
+        add_host("ahora_ms", 16, Tipo::Entero);
+        add_host("dormir", 7, Tipo::Vacio);
+    }
+
     let alloc = siguiente_fn;
     siguiente_fn += 1;
     let i64_to_str = siguiente_fn;
@@ -205,6 +231,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             },
         );
     }
+        for &(_, nombre, _, idx, ref ret) in &host_imports {
+        gen.funciones.insert(
+            nombre.to_string(),
+            InfoFuncion {
+                fn_idx: idx,
+                retorno: ret.clone(),
+            },
+        );
+    }
 
     // 2. Sección de tipos (0..15 fijos del runtime, 16.. funciones de usuario)
     let mut types = TypeSection::new();
@@ -233,6 +268,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         .ty()
         .function([ValType::I32, ValType::I64, ValType::I64], []); // 14: list_set
     types.ty().function([ValType::F64], []); // 15: print_f64
+    types.ty().function([], [ValType::I64]); // 16: ahora_ms
+        
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -323,7 +360,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let mut module = Module::new();
     module.section(&types);
 
-    if caps.consola || caps.teclado {
+    if caps.consola || caps.teclado || caps.usa_host_lux() {
         let mut imports = ImportSection::new();
         if caps.consola {
             imports.import(
@@ -338,6 +375,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
                 "fd_read",
                 EntityType::Function(0),
             );
+        }
+        for &(modulo, nombre, ty, _, _) in &host_imports {
+            imports.import(modulo, nombre, EntityType::Function(ty));
         }
         module.section(&imports);
     }
@@ -368,7 +408,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(16 + i as u32);
+        funcs.function(17 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);
@@ -386,6 +426,11 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
     exports.export("_start", ExportKind::Func, fn_start_idx);
+    if caps.usa_host_lux() {
+        exports.export("__lux_alloc", ExportKind::Func, rt.alloc);
+        exports.export("__lux_list_new", ExportKind::Func, rt.list_new);
+        exports.export("__lux_list_push", ExportKind::Func, rt.list_push);
+    }
     for (nombre, idx, _, _, _) in &defs_usuario {
         exports.export(nombre, ExportKind::Func, *idx);
     }
@@ -429,6 +474,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     }
     if caps.teclado {
         lista_permisos.push("teclado");
+    }
+    if caps.archivos {
+        lista_permisos.push("archivos");
+    }
+    if caps.sistema {
+        lista_permisos.push("sistema");
+    }
+    if caps.tiempo {
+        lista_permisos.push("tiempo");
     }
     let metadata = if lista_permisos.is_empty() {
         "ninguno (caja cerrada pura)".to_string()

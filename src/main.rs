@@ -1,5 +1,6 @@
 mod ast;
 mod codegen;
+mod ejecutor;
 mod parser;
 mod runtime;
 mod verificador;
@@ -29,6 +30,18 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("ayuda" | "--help" | "-h") => {
             mostrar_ayuda();
             Ok(())
+        }
+        Some("ejecutar" | "correr") => {
+            let entrada = args
+                .get(2)
+                .cloned()
+                .ok_or("Indica un archivo .lux o .wasm (ej: lux ejecutar programa.lux)")?;
+            let prog_args = if args.len() > 3 {
+                args[3..].to_vec()
+            } else {
+                Vec::new()
+            };
+            ejecutar_archivo(&entrada, prog_args)
         }
         Some("inspeccionar") => {
             let ruta = args
@@ -66,13 +79,46 @@ fn ejecutar_cli() -> Result<(), String> {
 
 fn mostrar_ayuda() {
     println!(
-        "Lux v1.1 - Compilador seguro a WebAssembly (WASI + Web)\n\n\
+        "Lux v1.2 - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
+           lux ejecutar <archivo.lux|.wasm> [args...] Ejecuta directo con el motor WASM integrado\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\
            lux ayuda                                  Muestra esta ayuda"
     );
+}
+
+fn ejecutar_archivo(entrada: &str, prog_args: Vec<String>) -> Result<(), String> {
+    if entrada.ends_with(".wasm") {
+        let bytes =
+            fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
+        let rep = inspeccionar_wasm(&bytes)?;
+        let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        ejecutor::ejecutar_wasm(&bytes, &caps, prog_args)
+    } else {
+        let codigo = fs::read_to_string(entrada)
+            .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
+        let (wasm_bytes, caps) = compilar_fuente(&codigo)?;
+        ejecutor::ejecutar_wasm(&wasm_bytes, &caps, prog_args)
+    }
+}
+
+fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
+    let mut c = ast::Capacidades::default();
+    if let Some(p) = permisos {
+        for item in p.split(',') {
+            match item.trim() {
+                "consola" => c.consola = true,
+                "teclado" => c.teclado = true,
+                "archivos" => c.archivos = true,
+                "sistema" => c.sistema = true,
+                "tiempo" => c.tiempo = true,
+                _ => {}
+            }
+        }
+    }
+    c
 }
 
 fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), String> {
@@ -95,6 +141,15 @@ fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), S
     if caps.teclado {
         permisos.push("teclado");
     }
+    if caps.archivos {
+        permisos.push("archivos");
+    }
+    if caps.sistema {
+        permisos.push("sistema");
+    }
+    if caps.tiempo {
+        permisos.push("tiempo");
+    }
     let resumen = if permisos.is_empty() {
         "ninguno (caja cerrada pura, 0 imports)".to_string()
     } else {
@@ -109,6 +164,12 @@ fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), S
     );
 
     if modo_web {
+        if caps.usa_host_lux() {
+            return Err(
+                "El modo 'web' solo soporta consola y teclado; usa 'lux ejecutar' para archivos, sistema o tiempo."
+                    .to_string(),
+            );
+        }
         generar_html(&wasm_bytes, &resumen)?;
         println!("¡Listo! Generado index.html (funciona en cualquier navegador sin servidor).");
     }
@@ -514,5 +575,72 @@ mod tests {
     fn rechaza_lista_vacia_sin_tipo() {
         let res = compilar_fuente("sea x = []");
         assert!(res.unwrap_err().contains("tipo explícito"));
+    }
+        #[test]
+    fn ejecuta_codigo_completo_con_motor_integrado() {
+        let codigo = r#"
+            pide consola
+            pide teclado
+            sea nombre = leer()
+            sea nums = [10, 20, 30]
+            agregar(nums, 40)
+            sea suma = 0
+            para n en nums {
+                suma = suma + n
+            }
+            muestra "Hola " + nombre + ": " + suma
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "Lux\n")
+            .expect("debería ejecutar en wasmi");
+        assert_eq!(salida, "Hola Lux: 100\n");
+    }
+
+    #[test]
+    fn ejecuta_archivos_sistema_y_tiempo() {
+        let codigo = r#"
+            pide consola
+            pide archivos
+            pide sistema
+            pide tiempo
+
+            sea t0 = ahora_ms()
+            dormir(5)
+            sea t1 = ahora_ms()
+            muestra t1 >= t0
+
+            sea ruta = "lux_test_v12.txt"
+            escribir_archivo(ruta, "linea1\n")
+            agregar_archivo(ruta, "linea2")
+            muestra existe_archivo(ruta)
+            muestra leer_archivo(ruta)
+            borrar_archivo(ruta)
+            muestra existe_archivo(ruta)
+
+            sea args = argumentos()
+            muestra "arg0=" + args[0]
+            muestra ejecutar_shell("echo ok_shell")
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        let salida =
+            ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec!["hola".to_string()], "")
+                .expect("debería ejecutar host lux");
+        assert!(salida.contains("verdadero\n"));
+        assert!(salida.contains("linea1\nlinea2\n"));
+        assert!(salida.contains("falso\n"));
+        assert!(salida.contains("arg0=hola\n"));
+        assert!(salida.contains("ok_shell"));
+    }
+
+    #[test]
+    fn rechaza_archivos_sin_pide() {
+        let res = compilar_fuente(r#"sea c = leer_archivo("a.txt")"#);
+        assert!(res.unwrap_err().contains("pide archivos"));
+    }
+
+    #[test]
+    fn rechaza_sistema_sin_pide() {
+        let res = compilar_fuente(r#"sea salida = ejecutar_shell("ls")"#);
+        assert!(res.unwrap_err().contains("pide sistema"));
     }
 }
