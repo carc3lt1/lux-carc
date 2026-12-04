@@ -819,4 +819,92 @@ mod tests {
         let res = compilar_fuente("lanzar 123");
         assert!(res.unwrap_err().contains("'lanzar' requiere"));
     }
+
+    #[test]
+    fn ejecuta_comparacion_bytes_igual_y_diferente() {
+        let codigo = r#"
+            pide consola
+            sea a = a_bytes("Lux")
+            sea b = crear_bytes(3)
+            b[0] = 0x4C
+            b[1] = 0x75
+            b[2] = 0x78
+            sea c = a_bytes("Luy")
+            muestra "iguales=" + (a == b)
+            muestra "distintos_eq=" + (a == c)
+            muestra "distintos_ne=" + (a != c)
+            muestra "iguales_ne=" + (a != b)
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar comparación de bytes");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar comparación de bytes");
+        assert_eq!(
+            salida,
+            "iguales=verdadero\ndistintos_eq=falso\ndistintos_ne=verdadero\niguales_ne=falso\n"
+        );
+    }
+
+    #[test]
+    fn ejecuta_intentar_anidado_y_recursivo() {
+        let codigo = r#"
+            pide consola
+
+            funcion bajar(n: entero) -> entero {
+                si n == 0 {
+                    lanzar "fondo alcanzado"
+                }
+                retorna bajar(n - 1) + 1
+            }
+
+            intentar {
+                intentar {
+                    sea r = bajar(5)
+                    muestra "nunca=" + r
+                } capturar interno {
+                    muestra "interno=" + interno
+                    lanzar "relanzado:" + interno
+                }
+                muestra "no_debe_salir"
+            } capturar externo {
+                muestra "externo=" + externo
+            }
+            muestra "fin=ok"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar intentar anidado");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar intentar anidado");
+        assert_eq!(
+            salida,
+            "interno=fondo alcanzado\nexterno=relanzado:fondo alcanzado\nfin=ok\n"
+        );
+    }
+
+    #[test]
+    fn ejecuta_utf8_y_crecimiento_de_memoria() {
+        let codigo = r#"
+            pide consola
+            sea saludo = "Hola ñandú 🚀"
+            sea m: mapa<texto> = {}
+            m["clave_ñ"] = saludo
+            muestra "utf8=" + (m["clave_ñ"] == "Hola ñandú 🚀")
+            muestra "valor=" + m["clave_ñ"]
+
+            sea ultimo = crear_bytes(1)
+            sea i = 0
+            mientras i < 120 {
+                ultimo = crear_bytes(10000)
+                ultimo[0] = 65
+                ultimo[9999] = 90
+                i = i + 1
+            }
+            muestra "heap_ok=" + ultimo[0] + "," + ultimo[9999] + "," + longitud(ultimo)
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar utf8 y heap");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar utf8 y heap");
+        assert_eq!(
+            salida,
+            "utf8=verdadero\nvalor=Hola ñandú 🚀\nheap_ok=65,90,10000\n"
+        );
+    }
 }

@@ -1,0 +1,9 @@
+estructura Sesion {
+    usuario: texto,
+    mensajes: entero,
+    premium: booleano
+}
+
+funcion describir(s: Sesion) -> texto {
+    retorna s.usuario + " (msgs=" + s.mensajes + ", premium=" + s.premium + ")"
+}
