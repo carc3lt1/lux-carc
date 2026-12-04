@@ -1,8 +1,8 @@
 use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
 use crate::runtime::{
     self, escribir_texto_estatico, mem, mem_off, ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG,
-    ADDR_FALSO, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE, ADDR_VERDADERO,
-    STATIC_START,
+    ADDR_FALSO, ADDR_HEAP_BASE, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE,
+    ADDR_VERDADERO, STATIC_START,
 };
 use crate::runtime_json;
 use crate::runtime_texto;
@@ -62,6 +62,9 @@ struct IndicesRuntime {
     json_ruta: u32,
     mapa_a_json: u32,
     lista_a_json: u32,
+    mem_mark: u32,
+    mem_used: u32,
+    mem_restore: u32,
     print_bytes: Option<u32>,
     print_str: Option<u32>,
     print_i64: Option<u32>,
@@ -262,6 +265,12 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     siguiente_fn += 1;
     let lista_a_json = siguiente_fn;
     siguiente_fn += 1;
+    let mem_mark = siguiente_fn;
+    siguiente_fn += 1;
+    let mem_used = siguiente_fn;
+    siguiente_fn += 1;
+    let mem_restore = siguiente_fn;
+    siguiente_fn += 1;
 
     let (print_bytes, print_str, print_i64, print_f64, print_bool) = if caps.consola {
         let pb = siguiente_fn;
@@ -334,6 +343,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         json_ruta,
         mapa_a_json,
         lista_a_json,
+        mem_mark,
+        mem_used,
+        mem_restore,
         print_bytes,
         print_str,
         print_i64,
@@ -404,6 +416,27 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         InfoFuncion {
             fn_idx: rt.lista_a_json,
             retorno: Tipo::Texto,
+        },
+    );
+    gen.funciones.insert(
+        "memoria_marca".to_string(),
+        InfoFuncion {
+            fn_idx: rt.mem_mark,
+            retorno: Tipo::Entero,
+        },
+    );
+    gen.funciones.insert(
+        "memoria_usada".to_string(),
+        InfoFuncion {
+            fn_idx: rt.mem_used,
+            retorno: Tipo::Entero,
+        },
+    );
+    gen.funciones.insert(
+        "memoria_restaurar".to_string(),
+        InfoFuncion {
+            fn_idx: rt.mem_restore,
+            retorno: Tipo::Vacio,
         },
     );
 
@@ -621,6 +654,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     funcs.function(6); // json_ruta
     funcs.function(2); // mapa_a_json
     funcs.function(2); // lista_a_json
+    funcs.function(16); // mem_mark
+    funcs.function(16); // mem_used
+    funcs.function(7); // mem_restore
     if caps.consola {
         funcs.function(3); // print_bytes
         funcs.function(4); // print_str
@@ -753,6 +789,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         rt.str_join,
         rt.json_escape_str,
     ));
+    code.function(&runtime::runtime_mem_mark());
+    code.function(&runtime::runtime_mem_used());
+    code.function(&runtime::runtime_mem_restore(rt.alloc));
     if let (Some(fd_w), Some(pb), Some(ps)) = (rt.fd_write, rt.print_bytes, rt.print_str) {
         code.function(&runtime::runtime_print_bytes(fd_w));
         code.function(&runtime::runtime_print_str(pb));
@@ -1957,6 +1996,9 @@ impl Generador {
 
         f.instruction(&Instruction::I32Const(ADDR_ERR_MSG));
         f.instruction(&Instruction::I32Const(ADDR_EMPTY_STR));
+        f.instruction(&Instruction::I32Store(mem(2)));
+        f.instruction(&Instruction::I32Const(ADDR_HEAP_BASE));
+        f.instruction(&Instruction::I32Const(heap_inicio as i32));
         f.instruction(&Instruction::I32Store(mem(2)));
         f.instruction(&Instruction::I32Const(ADDR_HEAP_PTR));
         f.instruction(&Instruction::I32Const(heap_inicio as i32));

@@ -1178,4 +1178,73 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn ejecuta_arena_memoria_reutilizable_sin_fugas() {
+        // Sigue siendo 100% caja cerrada (0 imports) sin 'pide'
+        let puro = r#"
+            sea m = memoria_marca()
+            sea b = crear_bytes(4096)
+            memoria_restaurar(m)
+        "#;
+        let (bytes_puro, _) = compilar_fuente(puro).expect("debería compilar arena pura");
+        let rep = inspeccionar_wasm(&bytes_puro).expect("debería inspeccionar");
+        assert!(rep.imports.is_empty());
+
+        let codigo = r#"
+            pide consola
+
+            // Estado persistente creado antes de la marca
+            sea estado = { "srv": "lux-ws" }
+            sea usada_antes = memoria_usada()
+            sea marca = memoria_marca()
+
+            // Simular 1000 peticiones asignando ~20 MB acumulados (20 KB por turno)
+            sea i = 0
+            mientras i < 1000 {
+                sea buf = crear_bytes(20000)
+                buf[0] = 65
+                buf[19999] = 90
+                sea tmp = json_a_mapa("{\"n\": \"" + i + "\", \"ok\": true}")
+                si i == 999 {
+                    muestra "pico_ok=" + (memoria_usada() > usada_antes + 20000)
+                    muestra "ultimo_n=" + tmp["n"]
+                }
+                memoria_restaurar(marca)
+                i = i + 1
+            }
+
+            sea usada_despues = memoria_usada()
+            muestra "sin_fugas=" + (usada_despues == usada_antes)
+            muestra "estado_vivo=" + estado["srv"]
+
+            intentar {
+                memoria_restaurar(-1)
+                muestra "NO_DEBE_PASAR"
+            } capturar err {
+                muestra "err_neg=" + err
+            }
+
+            intentar {
+                memoria_restaurar(999999999)
+                muestra "NO_DEBE_PASAR"
+            } capturar err {
+                muestra "err_alto=" + err
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar arena de memoria");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar arena de memoria");
+        assert_eq!(
+            salida,
+            concat!(
+                "pico_ok=verdadero\n",
+                "ultimo_n=999\n",
+                "sin_fugas=verdadero\n",
+                "estado_vivo=lux-ws\n",
+                "err_neg=marca de memoria invalida\n",
+                "err_alto=marca de memoria invalida\n",
+            )
+        );
+    }
 }

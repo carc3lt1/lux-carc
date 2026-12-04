@@ -108,6 +108,10 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Lista(Box::new(Tipo::Texto))],
             Tipo::Texto,
         ),
+        // memoria determinística (WASM puro, sin permisos)
+        ("memoria_marca", vec![], Tipo::Entero),
+        ("memoria_usada", vec![], Tipo::Entero),
+        ("memoria_restaurar", vec![Tipo::Entero], Tipo::Vacio),
         // sistema
         (
             "ejecutar_comando",

@@ -14,6 +14,7 @@ pub const ADDR_INF: i32 = 60;
 pub const ADDR_NEG_INF: i32 = 68;
 pub const ADDR_ERR_FLAG: i32 = 80;
 pub const ADDR_ERR_MSG: i32 = 84;
+pub const ADDR_HEAP_BASE: i32 = 88;
 pub const STATIC_START: u32 = 96;
 
 pub fn mem(align: u32) -> MemArg {
@@ -1625,6 +1626,86 @@ pub fn runtime_bytes_set() -> Function {
     f.instruction(&Instruction::LocalGet(2));
     f.instruction(&Instruction::I32WrapI64);
     f.instruction(&Instruction::I32Store8(mem(0)));
+    f.instruction(&Instruction::End);
+    f
+}
+
+// ======================== ARENA DE MEMORIA DETERMINÍSTICA ========================
+
+/// memoria_marca() -> i64 (puntero actual del heap)
+pub fn runtime_mem_mark() -> Function {
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::I32Const(ADDR_HEAP_PTR));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::End);
+    f
+}
+
+/// memoria_usada() -> i64 (bytes dinámicos ocupados desde el inicio del heap)
+pub fn runtime_mem_used() -> Function {
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::I32Const(ADDR_HEAP_PTR));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I32Const(ADDR_HEAP_BASE));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::End);
+    f
+}
+
+/// memoria_restaurar(marca: i64) -> () (rebobina ADDR_HEAP_PTR validando límites)
+pub fn runtime_mem_restore(fn_alloc: u32) -> Function {
+    // params: 0=marca(i64); locals: 1=base(i64), 2=cur(i64), 3=err_ptr(i32)
+    let mut f = Function::new([(2, ValType::I64), (1, ValType::I32)]);
+
+    f.instruction(&Instruction::I32Const(ADDR_HEAP_BASE));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::LocalSet(1));
+
+    f.instruction(&Instruction::I32Const(ADDR_HEAP_PTR));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::LocalSet(2));
+
+    // Validar base <= marca <= cur
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I64LtS);
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I64GtS);
+    f.instruction(&Instruction::I32Or);
+    f.instruction(&Instruction::If(BlockType::Empty));
+
+    let msg = b"marca de memoria invalida";
+    f.instruction(&Instruction::I32Const(4 + msg.len() as i32));
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalTee(3));
+    f.instruction(&Instruction::I32Const(msg.len() as i32));
+    f.instruction(&Instruction::I32Store(mem(2)));
+    for (i, &b) in msg.iter().enumerate() {
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(4 + i as i32));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Const(b as i32));
+        f.instruction(&Instruction::I32Store8(mem(0)));
+    }
+    f.instruction(&Instruction::I32Const(ADDR_ERR_MSG));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Store(mem(2)));
+    f.instruction(&Instruction::I32Const(ADDR_ERR_FLAG));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Store(mem(2)));
+    f.instruction(&Instruction::Return);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::I32Const(ADDR_HEAP_PTR));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32WrapI64);
+    f.instruction(&Instruction::I32Store(mem(2)));
     f.instruction(&Instruction::End);
     f
 }
