@@ -1,4 +1,4 @@
-<svg xmlns="http://w3.org" viewBox="0 0 400 440" width="400" height="440">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 440" width="400" height="440">
   <defs>
     <!-- Degradados metálicos dorado y cian -->
     <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -69,4 +69,5 @@
         font-family="'Segoe UI', Roboto, Helvetica, Arial, sans-serif" 
         font-size="84" font-weight="800" letter-spacing="6" 
         text-anchor="middle" fill="#FFFFFF">LUX</text>
+</svg>
 </svg>
