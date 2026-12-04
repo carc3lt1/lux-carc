@@ -16,6 +16,8 @@ Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un pr
 
 ---
 
+📖 **Referencia del lenguaje:** consulta el [Diccionario completo de sintaxis y funciones nativas (`SINTAXIS.md`)](https://github.com/carc3lt1/lux-lang/blob/main/SINTAXIS.md).
+
 ## Instalación rápida
 
 ### Desde crates.io (recomendado)
