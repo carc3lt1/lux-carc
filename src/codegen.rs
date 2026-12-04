@@ -564,27 +564,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     module.section(&code);
 
     // Sección auditable "lux.permisos" incrustada en el binario WASM
-    let mut lista_permisos = Vec::new();
-    if caps.consola {
-        lista_permisos.push("consola");
-    }
-    if caps.teclado {
-        lista_permisos.push("teclado");
-    }
-    if caps.archivos {
-        lista_permisos.push("archivos");
-    }
-    if caps.sistema {
-        lista_permisos.push("sistema");
-    }
-    if caps.tiempo {
-        lista_permisos.push("tiempo");
-    }
-    let metadata = if lista_permisos.is_empty() {
-        "ninguno (caja cerrada pura)".to_string()
-    } else {
-        lista_permisos.join(",")
-    };
+    let metadata = caps.serializar_permisos();
     module.section(&CustomSection {
         name: Cow::Borrowed("lux.permisos"),
         data: Cow::Borrowed(metadata.as_bytes()),

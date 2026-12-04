@@ -74,18 +74,68 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
     for s in &programa.sentencias {
         match s {
             Sentencia::Pide {
-                capacidad, linea, ..
+                capacidad,
+                recurso,
+                linea,
             } => match capacidad.as_str() {
-                "consola" => v.capacidades.consola = true,
-                "teclado" => v.capacidades.teclado = true,
-                "archivos" => v.capacidades.archivos = true,
-                "sistema" => v.capacidades.sistema = true,
-                "tiempo" => v.capacidades.tiempo = true,
+                "consola" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide consola' no acepta un recurso específico",
+                            linea
+                        ));
+                    }
+                    v.capacidades.consola = true;
+                }
+                "teclado" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide teclado' no acepta un recurso específico",
+                            linea
+                        ));
+                    }
+                    v.capacidades.teclado = true;
+                }
+                "archivos" => {
+                    if let Some(r) = recurso {
+                        if r.trim().is_empty() || r.contains(',') || r.contains(')') {
+                            return Err(format!(
+                                "Línea {}: ruta inválida en 'pide archivos \"{}\"'",
+                                linea, r
+                            ));
+                        }
+                        v.capacidades.agregar_archivos(Some(r));
+                    } else {
+                        v.capacidades.agregar_archivos(None);
+                    }
+                }
+                "sistema" => {
+                    if let Some(cmd) = recurso {
+                        if cmd.trim().is_empty() || cmd.contains(',') || cmd.contains(')') {
+                            return Err(format!(
+                                "Línea {}: comando inválido en 'pide sistema \"{}\"'",
+                                linea, cmd
+                            ));
+                        }
+                        v.capacidades.agregar_sistema(Some(cmd));
+                    } else {
+                        v.capacidades.agregar_sistema(None);
+                    }
+                }
+                "tiempo" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide tiempo' no acepta un recurso específico",
+                            linea
+                        ));
+                    }
+                    v.capacidades.tiempo = true;
+                }
                 otra => {
                     return Err(format!(
-                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, tiempo)",
-                        linea, otra
-                    ));
+            "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, tiempo)",
+            linea, otra
+        ));
                 }
             },
             Sentencia::Estructura {
@@ -1176,6 +1226,15 @@ impl Verificador {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de sistema (agrega 'pide sistema' al inicio)",
                             linea, nombre
+                        ));
+                    }
+                    "ejecutar_shell"
+                        if self.capacidades.sistema
+                            && !self.capacidades.comandos_sistema.is_empty() =>
+                    {
+                        return Err(format!(
+                            "Línea {}: 'ejecutar_shell()' no está permitido con 'pide sistema' restringido a comandos específicos",
+                            linea
                         ));
                     }
                     "ahora_ms" | "dormir" if !self.capacidades.tiempo => {

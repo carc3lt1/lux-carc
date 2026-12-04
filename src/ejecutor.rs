@@ -1,15 +1,18 @@
 use crate::ast::Capacidades;
+use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use wasmi::{Caller, Engine, Linker, Module, Store};
+use wasmi::{Caller, Engine, Instance, Linker, Module, Store};
 
 struct EstadoHost {
     args: Vec<String>,
+    rutas_archivos: Vec<String>,
+    comandos_sistema: Vec<String>,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
 }
@@ -21,6 +24,8 @@ pub fn ejecutar_wasm(
 ) -> Result<(), String> {
     let estado = EstadoHost {
         args,
+        rutas_archivos: caps.rutas_archivos.clone(),
+        comandos_sistema: caps.comandos_sistema.clone(),
         salida_capturada: None,
         entrada_simulada: None,
     };
@@ -37,6 +42,8 @@ pub fn ejecutar_wasm_capturado(
 ) -> Result<String, String> {
     let estado = EstadoHost {
         args,
+        rutas_archivos: caps.rutas_archivos.clone(),
+        comandos_sistema: caps.comandos_sistema.clone(),
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
     };
@@ -191,8 +198,24 @@ fn ejecutar_interno(
                 "leer_archivo",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let contenido = fs::read_to_string(&ruta).unwrap_or_default();
-                    escribir_texto_wasm(&mut caller, &contenido)
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    match fs::read_to_string(&ruta_segura) {
+                        Ok(contenido) => escribir_texto_wasm(&mut caller, &contenido),
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al leer archivo '{}': {}", ruta, e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando leer_archivo: {}", e))?;
@@ -201,10 +224,18 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "escribir_archivo",
-                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
-                    if fs::write(&ruta, cont).is_ok() {
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    if fs::write(&ruta_segura, cont).is_ok() {
                         1
                     } else {
                         0
@@ -217,13 +248,21 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "agregar_archivo",
-                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     let ok = OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(&ruta)
+                        .open(&ruta_segura)
                         .and_then(|mut f| f.write_all(cont.as_bytes()))
                         .is_ok();
                     if ok {
@@ -239,9 +278,17 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "existe_archivo",
-                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    if Path::new(&ruta).exists() {
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    if ruta_segura.exists() {
                         1
                     } else {
                         0
@@ -254,13 +301,20 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "borrar_archivo",
-                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let p = Path::new(&ruta);
-                    let ok = if p.is_dir() {
-                        fs::remove_dir_all(p).is_ok()
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    let ok = if ruta_segura.is_dir() {
+                        fs::remove_dir_all(&ruta_segura).is_ok()
                     } else {
-                        fs::remove_file(p).is_ok()
+                        fs::remove_file(&ruta_segura).is_ok()
                     };
                     if ok {
                         1
@@ -275,9 +329,17 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "crear_carpeta",
-                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    if fs::create_dir_all(&ruta).is_ok() {
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    if fs::create_dir_all(&ruta_segura).is_ok() {
                         1
                     } else {
                         0
@@ -292,14 +354,31 @@ fn ejecutar_interno(
                 "listar_carpeta",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let mut nombres = Vec::new();
-                    if let Ok(entradas) = fs::read_dir(&ruta) {
-                        for e in entradas.flatten() {
-                            nombres.push(e.file_name().to_string_lossy().to_string());
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match fs::read_dir(&ruta_segura) {
+                        Ok(entradas) => {
+                            let mut nombres = Vec::new();
+                            for e in entradas.flatten() {
+                                nombres.push(e.file_name().to_string_lossy().to_string());
+                            }
+                            nombres.sort();
+                            escribir_lista_textos_wasm(&mut caller, &nombres)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al listar carpeta '{}': {}", ruta, e),
+                            );
+                            0
                         }
                     }
-                    nombres.sort();
-                    escribir_lista_textos_wasm(&mut caller, &nombres)
                 },
             )
             .map_err(|e| format!("Error enlazando listar_carpeta: {}", e))?;
@@ -310,8 +389,24 @@ fn ejecutar_interno(
                 "leer_bytes",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let datos = fs::read(&ruta).unwrap_or_default();
-                    escribir_bytes_wasm(&mut caller, &datos)
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    match fs::read(&ruta_segura) {
+                        Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al leer bytes de '{}': {}", ruta, e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando leer_bytes: {}", e))?;
@@ -320,10 +415,18 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "escribir_bytes",
-                |caller: Caller<'_, EstadoHost>, ruta_ptr: i32, datos_ptr: i32| -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32, datos_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let datos = leer_bytes_wasm(&caller, datos_ptr);
-                    if fs::write(&ruta, datos).is_ok() {
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    if fs::write(&ruta_segura, datos).is_ok() {
                         1
                     } else {
                         0
@@ -341,18 +444,35 @@ fn ejecutar_interno(
                 "ejecutar_comando",
                 |mut caller: Caller<'_, EstadoHost>, prog_ptr: i32, args_ptr: i32| -> i32 {
                     let prog = leer_texto_wasm(&caller, prog_ptr);
+                    let permitidos = caller.data().comandos_sistema.clone();
+                    if !permitidos.is_empty() && !permitidos.iter().any(|c| c == &prog) {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!(
+                                "permiso denegado: comando '{}' no autorizado por 'pide sistema'",
+                                prog
+                            ),
+                        );
+                        return ADDR_EMPTY_STR;
+                    }
                     let args = leer_lista_textos_wasm(&caller, args_ptr);
-                    let salida = match Command::new(&prog).args(&args).output() {
+                    match Command::new(&prog).args(&args).output() {
                         Ok(out) => {
-                            if !out.stdout.is_empty() {
+                            let salida = if !out.stdout.is_empty() {
                                 String::from_utf8_lossy(&out.stdout).to_string()
                             } else {
                                 String::from_utf8_lossy(&out.stderr).to_string()
-                            }
+                            };
+                            escribir_texto_wasm(&mut caller, &salida)
                         }
-                        Err(_) => String::new(),
-                    };
-                    escribir_texto_wasm(&mut caller, &salida)
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al ejecutar comando '{}': {}", prog, e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando ejecutar_comando: {}", e))?;
@@ -362,23 +482,36 @@ fn ejecutar_interno(
                 "lux",
                 "ejecutar_shell",
                 |mut caller: Caller<'_, EstadoHost>, cmd_ptr: i32| -> i32 {
+                    if !caller.data().comandos_sistema.is_empty() {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'ejecutar_shell' no está permitido con 'pide sistema' restringido",
+                        );
+                        return ADDR_EMPTY_STR;
+                    }
                     let cmd = leer_texto_wasm(&caller, cmd_ptr);
                     let res = if cfg!(target_os = "windows") {
                         Command::new("cmd").args(["/C", &cmd]).output()
                     } else {
                         Command::new("sh").args(["-c", &cmd]).output()
                     };
-                    let salida = match res {
+                    match res {
                         Ok(out) => {
-                            if !out.stdout.is_empty() {
+                            let salida = if !out.stdout.is_empty() {
                                 String::from_utf8_lossy(&out.stdout).to_string()
                             } else {
                                 String::from_utf8_lossy(&out.stderr).to_string()
-                            }
+                            };
+                            escribir_texto_wasm(&mut caller, &salida)
                         }
-                        Err(_) => String::new(),
-                    };
-                    escribir_texto_wasm(&mut caller, &salida)
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al ejecutar shell: {}", e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando ejecutar_shell: {}", e))?;
@@ -445,11 +578,109 @@ fn ejecutar_interno(
         .get_typed_func::<(), ()>(&store, "_start")
         .map_err(|e| format!("El módulo WASM no exporta '_start': {}", e))?;
 
-    start
-        .call(&mut store, ())
-        .map_err(|e| format!("Error en tiempo de ejecución: {}", e))?;
+    if let Err(e) = start.call(&mut store, ()) {
+        if let Some(msg) = leer_error_no_capturado(&store, &instance) {
+            return Err(format!("Error no capturado: {}", msg));
+        }
+        return Err(format!("Error en tiempo de ejecución: {}", e));
+    }
 
     Ok(store.data().salida_capturada.clone().unwrap_or_default())
+}
+
+// ======================== SANDBOX DE RUTAS Y ERRORES ========================
+
+fn resolver_ruta_segura(p: &Path) -> Result<PathBuf, String> {
+    let cwd = env::current_dir()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("no se pudo resolver el directorio actual: {}", e))?;
+    let mut cur = if p.is_absolute() { PathBuf::new() } else { cwd };
+
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pre) => cur.push(pre.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        cur = fs::canonicalize(&cur).map_err(|_| {
+                            format!(
+                                "permiso denegado: enlace simbólico roto o inaccesible '{}'",
+                                p.display()
+                            )
+                        })?;
+                    } else if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn validar_ruta_archivo(ruta: &str, permitidas: &[String]) -> Result<PathBuf, String> {
+    if ruta.trim().is_empty() {
+        return Err("ruta de archivo vacía".to_string());
+    }
+    if permitidas.is_empty() {
+        return Ok(PathBuf::from(ruta));
+    }
+    let objetivo = resolver_ruta_segura(Path::new(ruta))?;
+    for base in permitidas {
+        let base_resuelta = resolver_ruta_segura(Path::new(base))?;
+        if objetivo.starts_with(&base_resuelta) {
+            return Ok(objetivo);
+        }
+    }
+    Err(format!(
+        "permiso denegado: '{}' está fuera de los directorios autorizados ({})",
+        ruta,
+        permitidas.join(", ")
+    ))
+}
+
+fn lanzar_error_host(caller: &mut Caller<'_, EstadoHost>, msg: &str) {
+    let msg_ptr = escribir_texto_wasm(caller, msg);
+    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+        let _ = mem.write(
+            &mut *caller,
+            ADDR_ERR_MSG as usize,
+            &(msg_ptr as u32).to_le_bytes(),
+        );
+        let _ = mem.write(&mut *caller, ADDR_ERR_FLAG as usize, &1u32.to_le_bytes());
+    }
+}
+
+fn leer_error_no_capturado(store: &Store<EstadoHost>, instance: &Instance) -> Option<String> {
+    let mem = instance.get_memory(store, "memory")?;
+    let data = mem.data(store);
+    let f = ADDR_ERR_FLAG as usize;
+    let m = ADDR_ERR_MSG as usize;
+    if m + 4 > data.len() {
+        return None;
+    }
+    let flag = u32::from_le_bytes([data[f], data[f + 1], data[f + 2], data[f + 3]]);
+    if flag == 0 {
+        return None;
+    }
+    let ptr = u32::from_le_bytes([data[m], data[m + 1], data[m + 2], data[m + 3]]) as usize;
+    if ptr + 4 > data.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes([data[ptr], data[ptr + 1], data[ptr + 2], data[ptr + 3]]) as usize;
+    if ptr + 4 + len > data.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&data[ptr + 4..ptr + 4 + len]).to_string())
 }
 
 // ======================== PUENTE DE MEMORIA LUX <-> RUST ========================
@@ -498,10 +729,10 @@ fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoHost>, bytes: &[u8]) -> i32
         .ok_or(())
         .and_then(|f| f.typed::<i32, i32>(&*caller).map_err(|_| ()))
     else {
-        return 20;
+        return ADDR_EMPTY_STR;
     };
     let Ok(ptr) = alloc.call(&mut *caller, total) else {
-        return 20;
+        return ADDR_EMPTY_STR;
     };
     if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
         let _ = mem.write(

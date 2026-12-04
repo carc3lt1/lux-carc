@@ -3,13 +3,114 @@ pub struct Capacidades {
     pub consola: bool,
     pub teclado: bool,
     pub archivos: bool,
+    pub archivos_libre: bool,
+    pub rutas_archivos: Vec<String>,
     pub sistema: bool,
+    pub sistema_libre: bool,
+    pub comandos_sistema: Vec<String>,
     pub tiempo: bool,
 }
 
 impl Capacidades {
     pub fn usa_host_lux(&self) -> bool {
         self.archivos || self.sistema || self.tiempo
+    }
+
+    pub fn agregar_archivos(&mut self, recurso: Option<&str>) {
+        self.archivos = true;
+        match recurso {
+            None => {
+                self.archivos_libre = true;
+                self.rutas_archivos.clear();
+            }
+            Some(ruta) => {
+                if !self.archivos_libre && !self.rutas_archivos.iter().any(|r| r == ruta) {
+                    self.rutas_archivos.push(ruta.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn agregar_sistema(&mut self, recurso: Option<&str>) {
+        self.sistema = true;
+        match recurso {
+            None => {
+                self.sistema_libre = true;
+                self.comandos_sistema.clear();
+            }
+            Some(cmd) => {
+                if !self.sistema_libre && !self.comandos_sistema.iter().any(|c| c == cmd) {
+                    self.comandos_sistema.push(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn serializar_permisos(&self) -> String {
+        let mut lista = Vec::new();
+        if self.consola {
+            lista.push("consola".to_string());
+        }
+        if self.teclado {
+            lista.push("teclado".to_string());
+        }
+        if self.archivos {
+            if self.rutas_archivos.is_empty() {
+                lista.push("archivos".to_string());
+            } else {
+                for r in &self.rutas_archivos {
+                    lista.push(format!("archivos({})", r));
+                }
+            }
+        }
+        if self.sistema {
+            if self.comandos_sistema.is_empty() {
+                lista.push("sistema".to_string());
+            } else {
+                for c in &self.comandos_sistema {
+                    lista.push(format!("sistema({})", c));
+                }
+            }
+        }
+        if self.tiempo {
+            lista.push("tiempo".to_string());
+        }
+        if lista.is_empty() {
+            "ninguno (caja cerrada pura)".to_string()
+        } else {
+            lista.join(",")
+        }
+    }
+
+    pub fn desde_permisos(permisos: Option<&str>) -> Self {
+        let mut c = Self::default();
+        if let Some(p) = permisos {
+            for item in p.split(',') {
+                let it = item.trim();
+                if it == "consola" {
+                    c.consola = true;
+                } else if it == "teclado" {
+                    c.teclado = true;
+                } else if it == "archivos" {
+                    c.agregar_archivos(None);
+                } else if let Some(ruta) = it
+                    .strip_prefix("archivos(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_archivos(Some(ruta));
+                } else if it == "sistema" {
+                    c.agregar_sistema(None);
+                } else if let Some(cmd) = it
+                    .strip_prefix("sistema(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_sistema(Some(cmd));
+                } else if it == "tiempo" {
+                    c.tiempo = true;
+                }
+            }
+        }
+        c
     }
 }
 
@@ -63,7 +164,6 @@ pub struct Parametro {
 pub enum Sentencia {
     Pide {
         capacidad: String,
-        #[allow(dead_code)]
         recurso: Option<String>,
         linea: usize,
     },

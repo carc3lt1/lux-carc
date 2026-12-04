@@ -112,20 +112,7 @@ fn ejecutar_archivo(entrada: &str, prog_args: Vec<String>) -> Result<(), String>
 }
 
 fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
-    let mut c = ast::Capacidades::default();
-    if let Some(p) = permisos {
-        for item in p.split(',') {
-            match item.trim() {
-                "consola" => c.consola = true,
-                "teclado" => c.teclado = true,
-                "archivos" => c.archivos = true,
-                "sistema" => c.sistema = true,
-                "tiempo" => c.tiempo = true,
-                _ => {}
-            }
-        }
-    }
-    c
+    ast::Capacidades::desde_permisos(permisos)
 }
 
 fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), String> {
@@ -906,5 +893,115 @@ mod tests {
             salida,
             "utf8=verdadero\nvalor=Hola ñandú 🚀\nheap_ok=65,90,10000\n"
         );
+    }
+
+    #[test]
+    fn ejecuta_errores_host_capturables_y_no_capturados() {
+        let codigo = r#"
+            pide consola
+            pide archivos
+
+            intentar {
+                sea x = leer_archivo("archivo_que_no_existe_lux_v14.txt")
+                muestra "nunca=" + x
+            } capturar err {
+                muestra "cap_txt=" + err
+            }
+
+            intentar {
+                sea b = leer_bytes("binario_inexistente_lux_v14.bin")
+                muestra "nunca=" + longitud(b)
+            } capturar err {
+                muestra "cap_bin=" + err
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería capturar errores de disco");
+        assert!(salida.contains("cap_txt=error al leer archivo"));
+        assert!(salida.contains("cap_bin=error al leer bytes"));
+
+        // Error no capturado debe reportar el mensaje real y no "unreachable"
+        let codigo_fatal = r#"
+            lanzar "fallo critico real"
+        "#;
+        let (bytes2, caps2) = compilar_fuente(codigo_fatal).expect("debería compilar");
+        let err = ejecutor::ejecutar_wasm_capturado(&bytes2, &caps2, vec![], "").unwrap_err();
+        assert!(err.contains("Error no capturado: fallo critico real"));
+    }
+
+    #[test]
+    fn ejecuta_sandbox_archivos_granular_anti_traversal() {
+        let codigo = r#"
+            pide consola
+            pide archivos "lux_sandbox_test/"
+
+            crear_carpeta("lux_sandbox_test")
+            escribir_archivo("lux_sandbox_test/hola.txt", "seguro")
+            muestra "dentro=" + leer_archivo("lux_sandbox_test/hola.txt")
+
+            intentar {
+                sea _ = leer_archivo("lux_sandbox_test/../Cargo.toml")
+                muestra "ESCAPE_MAL"
+            } capturar err {
+                muestra "bloqueo_rel=" + err
+            }
+
+            intentar {
+                sea _ = existe_archivo("/etc/hosts")
+                muestra "ESCAPE_ABS_MAL"
+            } capturar err {
+                muestra "bloqueo_abs=" + err
+            }
+
+            borrar_archivo("lux_sandbox_test")
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar sandbox archivos");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar");
+        assert_eq!(
+            rep.permisos_lux.as_deref(),
+            Some("consola,archivos(lux_sandbox_test/)")
+        );
+        let caps_reconstruidas = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        assert_eq!(caps_reconstruidas, caps);
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps_reconstruidas, vec![], "")
+            .expect("debería ejecutar sandbox granular");
+        assert!(salida.contains("dentro=seguro\n"));
+        assert!(salida.contains("bloqueo_rel=permiso denegado:"));
+        assert!(salida.contains("bloqueo_abs=permiso denegado:"));
+        assert!(!salida.contains("ESCAPE"));
+    }
+
+    #[test]
+    fn ejecuta_sandbox_sistema_granular() {
+        let codigo = r#"
+            pide consola
+            pide sistema "echo"
+
+            muestra "ok=" + ejecutar_comando("echo", ["lux_v14"])
+            intentar {
+                sea _ = ejecutar_comando("ls", [])
+                muestra "NO_DEBE_EJECUTAR"
+            } capturar err {
+                muestra "bloqueo_cmd=" + err
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar sandbox sistema");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar sandbox sistema");
+        assert!(salida.contains("ok=lux_v14"));
+        assert!(salida.contains("bloqueo_cmd=permiso denegado: comando 'ls'"));
+        assert!(!salida.contains("NO_DEBE_EJECUTAR"));
+
+        let rechazo_shell = compilar_fuente(
+            r#"
+            pide sistema "echo"
+            sea _ = ejecutar_shell("echo hola")
+        "#,
+        );
+        assert!(rechazo_shell
+            .unwrap_err()
+            .contains("'ejecutar_shell()' no está permitido"));
     }
 }
