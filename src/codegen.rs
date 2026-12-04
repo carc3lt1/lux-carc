@@ -4,6 +4,7 @@ use crate::runtime::{
     ADDR_FALSO, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE, ADDR_VERDADERO,
     STATIC_START,
 };
+use crate::runtime_texto;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use wasm_encoder::{
@@ -41,6 +42,16 @@ struct IndicesRuntime {
     bytes_from_list: u32,
     bytes_get: u32,
     bytes_set: u32,
+    str_contains: u32,
+    str_starts_with: u32,
+    str_ends_with: u32,
+    str_trim: u32,
+    str_to_upper: u32,
+    str_to_lower: u32,
+    str_slice: u32,
+    str_replace: u32,
+    str_split: u32,
+    str_join: u32,
     print_bytes: Option<u32>,
     print_str: Option<u32>,
     print_i64: Option<u32>,
@@ -203,6 +214,26 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     siguiente_fn += 1;
     let bytes_set = siguiente_fn;
     siguiente_fn += 1;
+    let str_contains = siguiente_fn;
+    siguiente_fn += 1;
+    let str_starts_with = siguiente_fn;
+    siguiente_fn += 1;
+    let str_ends_with = siguiente_fn;
+    siguiente_fn += 1;
+    let str_trim = siguiente_fn;
+    siguiente_fn += 1;
+    let str_to_upper = siguiente_fn;
+    siguiente_fn += 1;
+    let str_to_lower = siguiente_fn;
+    siguiente_fn += 1;
+    let str_slice = siguiente_fn;
+    siguiente_fn += 1;
+    let str_replace = siguiente_fn;
+    siguiente_fn += 1;
+    let str_split = siguiente_fn;
+    siguiente_fn += 1;
+    let str_join = siguiente_fn;
+    siguiente_fn += 1;
 
     let (print_bytes, print_str, print_i64, print_f64, print_bool) = if caps.consola {
         let pb = siguiente_fn;
@@ -256,6 +287,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         bytes_from_list,
         bytes_get,
         bytes_set,
+        str_contains,
+        str_starts_with,
+        str_ends_with,
+        str_trim,
+        str_to_upper,
+        str_to_lower,
+        str_slice,
+        str_replace,
+        str_split,
+        str_join,
         print_bytes,
         print_str,
         print_i64,
@@ -340,6 +381,12 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I32, ValType::I32], [ValType::I64]); // 18: map_get
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64, ValType::I64], [ValType::I32]); // 19: str_slice
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]); // 20: str_replace
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -482,6 +529,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     funcs.function(2); // bytes_from_list
     funcs.function(13); // bytes_get
     funcs.function(14); // bytes_set
+    funcs.function(6); // str_contains
+    funcs.function(6); // str_starts_with
+    funcs.function(6); // str_ends_with
+    funcs.function(2); // str_trim
+    funcs.function(2); // str_to_upper
+    funcs.function(2); // str_to_lower
+    funcs.function(19); // str_slice
+    funcs.function(20); // str_replace
+    funcs.function(6); // str_split
+    funcs.function(6); // str_join
     if caps.consola {
         funcs.function(3); // print_bytes
         funcs.function(4); // print_str
@@ -493,7 +550,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(19 + i as u32);
+        funcs.function(21 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);
@@ -547,6 +604,20 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     code.function(&runtime::runtime_bytes_from_list(rt.alloc));
     code.function(&runtime::runtime_bytes_get());
     code.function(&runtime::runtime_bytes_set());
+    code.function(&runtime_texto::runtime_str_contains());
+    code.function(&runtime_texto::runtime_str_starts_with());
+    code.function(&runtime_texto::runtime_str_ends_with());
+    code.function(&runtime_texto::runtime_str_trim(rt.alloc));
+    code.function(&runtime_texto::runtime_str_to_upper(rt.alloc));
+    code.function(&runtime_texto::runtime_str_to_lower(rt.alloc));
+    code.function(&runtime_texto::runtime_str_slice(rt.alloc));
+    code.function(&runtime_texto::runtime_str_replace(rt.alloc));
+    code.function(&runtime_texto::runtime_str_split(
+        rt.alloc,
+        rt.list_new,
+        rt.list_push,
+    ));
+    code.function(&runtime_texto::runtime_str_join(rt.alloc, rt.list_get));
     if let (Some(fd_w), Some(pb), Some(ps)) = (rt.fd_write, rt.print_bytes, rt.print_str) {
         code.function(&runtime::runtime_print_bytes(fd_w));
         code.function(&runtime::runtime_print_str(pb));
@@ -694,10 +765,13 @@ impl Generador {
             } => match nombre.as_str() {
                 "longitud" | "a_entero" => Tipo::Entero,
                 "a_decimal" => Tipo::Decimal,
-                "a_texto" => Tipo::Texto,
+                "a_texto" | "recortar" | "a_mayusculas" | "a_minusculas" | "subcadena"
+                | "reemplazar" | "unir" => Tipo::Texto,
                 "a_bytes" | "crear_bytes" => Tipo::Bytes,
-                "contiene" | "eliminar" => Tipo::Booleano,
-                "claves" => Tipo::Lista(Box::new(Tipo::Texto)),
+                "contiene" | "eliminar" | "contiene_texto" | "empieza_con" | "termina_con" => {
+                    Tipo::Booleano
+                }
+                "claves" | "dividir" => Tipo::Lista(Box::new(Tipo::Texto)),
                 "agregar" => Tipo::Vacio,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
@@ -1644,6 +1718,55 @@ impl Generador {
                         }
                         _ => {}
                     }
+                }
+                "contiene_texto" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_contains));
+                }
+                "empieza_con" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_starts_with));
+                }
+                "termina_con" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_ends_with));
+                }
+                "recortar" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_trim));
+                }
+                "a_mayusculas" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_to_upper));
+                }
+                "a_minusculas" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_to_lower));
+                }
+                "subcadena" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    self.emitir_expr(&argumentos[2], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_slice));
+                }
+                "reemplazar" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    self.emitir_expr(&argumentos[2], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_replace));
+                }
+                "dividir" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_split));
+                }
+                "unir" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_join));
                 }
                 _ => {
                     let info = self.funciones.get(nombre).unwrap().clone();

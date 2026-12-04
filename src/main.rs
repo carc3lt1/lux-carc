@@ -4,6 +4,7 @@ mod codegen;
 mod ejecutor;
 mod parser;
 mod runtime;
+mod runtime_texto;
 mod verificador;
 
 use std::env;
@@ -125,27 +126,7 @@ fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), S
     fs::write(salida, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", salida, e))?;
 
-    let mut permisos = Vec::new();
-    if caps.consola {
-        permisos.push("consola");
-    }
-    if caps.teclado {
-        permisos.push("teclado");
-    }
-    if caps.archivos {
-        permisos.push("archivos");
-    }
-    if caps.sistema {
-        permisos.push("sistema");
-    }
-    if caps.tiempo {
-        permisos.push("tiempo");
-    }
-    let resumen = if permisos.is_empty() {
-        "ninguno (caja cerrada pura, 0 imports)".to_string()
-    } else {
-        permisos.join(", ")
-    };
+    let resumen = caps.serializar_permisos();
 
     println!(
         "¡Listo! Generado {} ({} bytes) | Permisos: {}",
@@ -1003,5 +984,62 @@ mod tests {
         assert!(rechazo_shell
             .unwrap_err()
             .contains("'ejecutar_shell()' no está permitido"));
+    }
+
+    #[test]
+    fn ejecuta_bateria_de_texto_wasm_puro() {
+        // Sin 'pide', sigue siendo 100% caja cerrada (0 imports)
+        let puro = r#"
+            sea partes = dividir(recortar("  uno,dos,tres  "), ",")
+            sea res = unir(partes, "-")
+            sea ok = contiene_texto(res, "dos") y empieza_con(res, "uno") y termina_con(res, "tres")
+        "#;
+        let (bytes_puro, _) = compilar_fuente(puro).expect("debería compilar texto puro");
+        let rep = inspeccionar_wasm(&bytes_puro).expect("debería inspeccionar");
+        assert!(rep.imports.is_empty());
+
+        let codigo = r#"
+            pide consola
+            sea bruto = "  \tHola ñandú, acción! \n "
+            sea limpio = recortar(bruto)
+            muestra "recortar=" + limpio
+            muestra "mayus=" + a_mayusculas("ñandú árbol pingüino")
+            muestra "minus=" + a_minusculas("ÑANDÚ ÁRBOL PINGÜINO")
+            muestra "contiene=" + contiene_texto("WebAssembly en Lux", "Assembly")
+            muestra "no_contiene=" + contiene_texto("Lux", "Python")
+            muestra "empieza=" + empieza_con("ws://localhost:8080", "ws://")
+            muestra "termina=" + termina_con("archivo.lux", ".lux")
+            muestra "sub=" + subcadena("0123456789", 2, 6)
+            muestra "sub_clamp=" + subcadena("abc", -5, 99)
+            muestra "reemp=" + reemplazar("uno, dos, uno", "uno", "1")
+            muestra "reemp_vacio=" + reemplazar("a-b-c", "-", "")
+
+            sea colores = dividir("rojo::verde::azul", "::")
+            muestra "div_len=" + longitud(colores) + " p1=" + colores[1]
+            muestra "unir=" + unir(colores, " | ")
+            muestra "unir_vacio=[" + unir([], ",") + "]"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar batería de texto");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar batería de texto");
+        assert_eq!(
+            salida,
+            concat!(
+                "recortar=Hola ñandú, acción!\n",
+                "mayus=ÑANDÚ ÁRBOL PINGÜINO\n",
+                "minus=ñandú árbol pingüino\n",
+                "contiene=verdadero\n",
+                "no_contiene=falso\n",
+                "empieza=verdadero\n",
+                "termina=verdadero\n",
+                "sub=2345\n",
+                "sub_clamp=abc\n",
+                "reemp=1, dos, 1\n",
+                "reemp_vacio=abc\n",
+                "div_len=3 p1=verde\n",
+                "unir=rojo | verde | azul\n",
+                "unir_vacio=[]\n",
+            )
+        );
     }
 }

@@ -47,6 +47,45 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             Tipo::Booleano,
         ),
         ("crear_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        // texto (WASM puro, sin permisos)
+        (
+            "contiene_texto",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "empieza_con",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "termina_con",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        ("recortar", vec![Tipo::Texto], Tipo::Texto),
+        ("a_mayusculas", vec![Tipo::Texto], Tipo::Texto),
+        ("a_minusculas", vec![Tipo::Texto], Tipo::Texto),
+        (
+            "subcadena",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Entero],
+            Tipo::Texto,
+        ),
+        (
+            "reemplazar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto],
+            Tipo::Texto,
+        ),
+        (
+            "dividir",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Lista(Box::new(Tipo::Texto)),
+        ),
+        (
+            "unir",
+            vec![Tipo::Lista(Box::new(Tipo::Texto)), Tipo::Texto],
+            Tipo::Texto,
+        ),
         // sistema
         (
             "ejecutar_comando",
