@@ -1,4 +1,5 @@
 use crate::ast::Capacidades;
+use crate::red::GestorRed;
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -13,6 +14,8 @@ struct EstadoHost {
     args: Vec<String>,
     rutas_archivos: Vec<String>,
     comandos_sistema: Vec<String>,
+    destinos_red: Vec<String>,
+    red: GestorRed,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
 }
@@ -26,6 +29,8 @@ pub fn ejecutar_wasm(
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
+        destinos_red: caps.destinos_red.clone(),
+        red: GestorRed::default(),
         salida_capturada: None,
         entrada_simulada: None,
     };
@@ -44,6 +49,8 @@ pub fn ejecutar_wasm_capturado(
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
+        destinos_red: caps.destinos_red.clone(),
+        red: GestorRed::default(),
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
     };
@@ -566,6 +573,145 @@ fn ejecutar_interno(
                 },
             )
             .map_err(|e| format!("Error enlazando dormir: {}", e))?;
+    }
+
+    // ---- LUX HOST: red (WebSockets RFC 6455) ----
+    if caps.red {
+        linker
+            .func_wrap(
+                "lux",
+                "ws_conectar",
+                |mut caller: Caller<'_, EstadoHost>, url_ptr: i32| -> i64 {
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.conectar(&url, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_conectar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_escuchar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.escuchar(&dir, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_escuchar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_puerto",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data().red.puerto(srv_id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_puerto: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_aceptar",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data_mut().red.aceptar(srv_id) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_aceptar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_enviar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, msg_ptr: i32| {
+                    let msg = leer_texto_wasm(&caller, msg_ptr);
+                    if let Err(e) = caller.data_mut().red.enviar_texto(id, &msg) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_enviar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_recibir",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
+                    match caller.data_mut().red.recibir_texto(id) {
+                        Ok(msg) => escribir_texto_wasm(&mut caller, &msg),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_recibir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_enviar_bytes",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, datos_ptr: i32| {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    if let Err(e) = caller.data_mut().red.enviar_bytes(id, &datos) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_enviar_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_recibir_bytes",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
+                    match caller.data_mut().red.recibir_bytes(id) {
+                        Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_recibir_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| {
+                    caller.data_mut().red.cerrar(id);
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_cerrar: {}", e))?;
     }
 
     let instance = linker

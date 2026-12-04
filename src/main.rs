@@ -3,6 +3,7 @@ mod cargador;
 mod codegen;
 mod ejecutor;
 mod parser;
+mod red;
 mod runtime;
 mod runtime_json;
 mod runtime_mapa;
@@ -1257,5 +1258,119 @@ mod tests {
                 "err_alto=marca de memoria invalida\n",
             )
         );
+    }
+
+    #[test]
+    fn rechaza_red_sin_pide() {
+        let res = compilar_fuente(r#"sea id = ws_conectar("ws://127.0.0.1:8080")"#);
+        assert!(res.unwrap_err().contains("pide red"));
+    }
+
+    #[test]
+    fn ejecuta_websocket_cliente_servidor_json_bytes_y_sandbox() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("puerto libre");
+        let puerto = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let codigo_srv = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{puerto}"
+
+            sea srv = ws_escuchar("127.0.0.1:{puerto}")
+            muestra "puerto_ok=" + (ws_puerto(srv) == {puerto})
+            sea cli = ws_aceptar(srv)
+
+            sea marca = memoria_marca()
+            sea req = ws_recibir(cli)
+            sea datos = json_a_mapa(req)
+            sea resp: mapa<texto> = {{}}
+            resp["saludo"] = "hola " + a_mayusculas(datos["nombre"])
+            resp["autor"] = "CARC3LT"
+            ws_enviar(cli, mapa_a_json(resp))
+            memoria_restaurar(marca)
+
+            sea bin = ws_recibir_bytes(cli)
+            ws_enviar_bytes(cli, bin + a_bytes("!"))
+
+            ws_cerrar(cli)
+            ws_cerrar(srv)
+            muestra "srv_ok"
+            "#
+        );
+
+        let codigo_cli = format!(
+            r#"
+            pide consola
+            pide tiempo
+            pide red "127.0.0.1:{puerto}"
+
+            // Probar bloqueo de sandbox contra host no autorizado
+            intentar {{
+                sea _ = ws_conectar("ws://example.com:80/chat")
+                muestra "ESCAPE_RED_MAL"
+            }} capturar err {{
+                muestra "bloqueo_red=" + err
+            }}
+
+            // Conectar al servidor Lux (con reintento corto por arranque del hilo)
+            sea ws = -1
+            sea intentos = 0
+            mientras ws < 0 y intentos < 40 {{
+                intentar {{
+                    ws = ws_conectar("ws://127.0.0.1:{puerto}/ws")
+                }} capturar _e {{
+                    dormir(15)
+                    intentos = intentos + 1
+                }}
+            }}
+
+            sea payload: mapa<texto> = {{}}
+            payload["nombre"] = "lux"
+            ws_enviar(ws, mapa_a_json(payload))
+
+            sea resp = ws_recibir(ws)
+            muestra "saludo=" + json_ruta(resp, "saludo")
+            muestra "autor=" + json_ruta(resp, "autor")
+
+            ws_enviar_bytes(ws, a_bytes("PING"))
+            sea eco_bin = ws_recibir_bytes(ws)
+            muestra "bin=" + a_texto(eco_bin) + " len=" + longitud(eco_bin)
+            ws_cerrar(ws)
+            "#
+        );
+
+        let (bytes_srv, caps_srv) =
+            compilar_fuente(&codigo_srv).expect("debería compilar servidor WS");
+        let rep_srv = inspeccionar_wasm(&bytes_srv).expect("debería inspeccionar servidor WS");
+        assert_eq!(
+            rep_srv.permisos_lux.as_deref(),
+            Some(format!("consola,red(127.0.0.1:{puerto})").as_str())
+        );
+        assert_eq!(
+            permisos_a_capacidades(rep_srv.permisos_lux.as_deref()),
+            caps_srv
+        );
+
+        let (bytes_cli, caps_cli) =
+            compilar_fuente(&codigo_cli).expect("debería compilar cliente WS");
+
+        let hilo_srv = std::thread::spawn(move || {
+            ejecutor::ejecutar_wasm_capturado(&bytes_srv, &caps_srv, vec![], "")
+        });
+
+        let salida_cli = ejecutor::ejecutar_wasm_capturado(&bytes_cli, &caps_cli, vec![], "")
+            .expect("cliente WS debería ejecutar");
+        let salida_srv = hilo_srv
+            .join()
+            .expect("hilo servidor")
+            .expect("servidor WS debería ejecutar");
+
+        assert_eq!(salida_srv, "puerto_ok=verdadero\nsrv_ok\n");
+        assert!(salida_cli.contains("bloqueo_red=permiso denegado:"));
+        assert!(salida_cli.contains("saludo=hola LUX\n"));
+        assert!(salida_cli.contains("autor=CARC3LT\n"));
+        assert!(salida_cli.contains("bin=PING! len=5\n"));
+        assert!(!salida_cli.contains("ESCAPE_RED_MAL"));
     }
 }

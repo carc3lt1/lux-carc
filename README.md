@@ -181,7 +181,7 @@ intentar {
 | `src/runtime.rs` | Funciones WASM embebidas (heap con `memory.grow`, textos, listas, mapas, `bytes`) |
 | `src/codegen.rs` | Generación de WebAssembly binario con `wasm-encoder` y sección `lux.permisos` |
 | `src/ejecutor.rs` | Motor WASM integrado (`wasmi`) y puentes de host bajo capacidades |
-| `src/main.rs` | CLI, auditor de binarios WASM, generador web y 25 pruebas automáticas |
+| `src/main.rs` | CLI, auditor de binarios WASM, generador web y 35 pruebas automáticas |
 
 ---
 
@@ -191,7 +191,7 @@ intentar {
 cargo test
 ```
 
-La suite ejecuta **25 pruebas automáticas** que cubren compilación pura sin imports, auditoría de permisos, control de flujo, decimales, listas anidadas, estructuras, mapas, módulos multiarchivo, `bytes`, operadores de bits, `intentar/capturar/lanzar` y ejecución real sobre `wasmi`.
+La suite ejecuta **35 pruebas automáticas** que cubren compilación pura sin imports, auditoría de permisos, control de flujo, decimales, listas anidadas, estructuras, mapas, módulos multiarchivo, `bytes`, operadores de bits, `intentar/capturar/lanzar` y ejecución real sobre `wasmi`.
 
 ## Licencia
 

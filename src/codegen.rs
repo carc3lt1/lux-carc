@@ -176,6 +176,17 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ahora_ms", 16, Tipo::Entero);
         add_host("dormir", 7, Tipo::Vacio);
     }
+    if caps.red {
+        add_host("ws_conectar", 8, Tipo::Entero);
+        add_host("ws_escuchar", 8, Tipo::Entero);
+        add_host("ws_puerto", 21, Tipo::Entero);
+        add_host("ws_aceptar", 21, Tipo::Entero);
+        add_host("ws_enviar", 22, Tipo::Vacio);
+        add_host("ws_recibir", 5, Tipo::Texto);
+        add_host("ws_enviar_bytes", 22, Tipo::Vacio);
+        add_host("ws_recibir_bytes", 5, Tipo::Bytes);
+        add_host("ws_cerrar", 7, Tipo::Vacio);
+    }
 
     let alloc = siguiente_fn;
     siguiente_fn += 1;
@@ -493,6 +504,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]); // 20: str_replace
+    types.ty().function([ValType::I64], [ValType::I64]); // 21: ws_puerto / ws_aceptar
+    types.ty().function([ValType::I64, ValType::I32], []); // 22: ws_enviar / ws_enviar_bytes
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -668,7 +681,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(21 + i as u32);
+        funcs.function(23 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);

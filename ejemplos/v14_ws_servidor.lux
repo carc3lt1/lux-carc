@@ -1,0 +1,28 @@
+pide consola
+pide red "127.0.0.1:8080"
+
+sea srv = ws_escuchar("127.0.0.1:8080")
+muestra "Servidor Lux v1.4 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+
+mientras verdadero {
+    sea cli = ws_aceptar(srv)
+    muestra "Cliente conectado (id=" + cli + ")"
+
+    sea activo = verdadero
+    mientras activo {
+        sea marca = memoria_marca()
+        intentar {
+            sea msg = recortar(ws_recibir(cli))
+            sea resp: mapa<texto> = {}
+            resp["eco"] = a_mayusculas(msg)
+            resp["servidor"] = "Lux v1.4"
+            resp["firma"] = "CARC3LT"
+            ws_enviar(cli, mapa_a_json(resp))
+        } capturar err {
+            muestra "Cliente desconectado: " + err
+            activo = falso
+        }
+        memoria_restaurar(marca)
+    }
+    ws_cerrar(cli)
+}

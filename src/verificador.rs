@@ -112,6 +112,20 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("memoria_marca", vec![], Tipo::Entero),
         ("memoria_usada", vec![], Tipo::Entero),
         ("memoria_restaurar", vec![Tipo::Entero], Tipo::Vacio),
+        // red / WebSockets
+        ("ws_conectar", vec![Tipo::Texto], Tipo::Entero),
+        ("ws_escuchar", vec![Tipo::Texto], Tipo::Entero),
+        ("ws_puerto", vec![Tipo::Entero], Tipo::Entero),
+        ("ws_aceptar", vec![Tipo::Entero], Tipo::Entero),
+        ("ws_enviar", vec![Tipo::Entero, Tipo::Texto], Tipo::Vacio),
+        ("ws_recibir", vec![Tipo::Entero], Tipo::Texto),
+        (
+            "ws_enviar_bytes",
+            vec![Tipo::Entero, Tipo::Bytes],
+            Tipo::Vacio,
+        ),
+        ("ws_recibir_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        ("ws_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         // sistema
         (
             "ejecutar_comando",
@@ -196,11 +210,24 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                     }
                     v.capacidades.tiempo = true;
                 }
+                "red" => {
+                    if let Some(dest) = recurso {
+                        if dest.trim().is_empty() || dest.contains(',') || dest.contains(')') {
+                            return Err(format!(
+                                "Línea {}: destino inválido en 'pide red \"{}\"'",
+                                linea, dest
+                            ));
+                        }
+                        v.capacidades.agregar_red(Some(dest));
+                    } else {
+                        v.capacidades.agregar_red(None);
+                    }
+                }
                 otra => {
                     return Err(format!(
-            "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, tiempo)",
-            linea, otra
-        ));
+                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, tiempo, red)",
+                        linea, otra
+                    ));
                 }
             },
             Sentencia::Estructura {
@@ -1305,6 +1332,15 @@ impl Verificador {
                     "ahora_ms" | "dormir" if !self.capacidades.tiempo => {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de tiempo (agrega 'pide tiempo' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "ws_conectar" | "ws_escuchar" | "ws_puerto" | "ws_aceptar" | "ws_enviar"
+                    | "ws_recibir" | "ws_enviar_bytes" | "ws_recibir_bytes" | "ws_cerrar"
+                        if !self.capacidades.red =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de red (agrega 'pide red' al inicio)",
                             linea, nombre
                         ));
                     }

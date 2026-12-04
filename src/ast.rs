@@ -9,11 +9,14 @@ pub struct Capacidades {
     pub sistema_libre: bool,
     pub comandos_sistema: Vec<String>,
     pub tiempo: bool,
+    pub red: bool,
+    pub red_libre: bool,
+    pub destinos_red: Vec<String>,
 }
 
 impl Capacidades {
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.tiempo
+        self.archivos || self.sistema || self.tiempo || self.red
     }
 
     pub fn agregar_archivos(&mut self, recurso: Option<&str>) {
@@ -41,6 +44,21 @@ impl Capacidades {
             Some(cmd) => {
                 if !self.sistema_libre && !self.comandos_sistema.iter().any(|c| c == cmd) {
                     self.comandos_sistema.push(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn agregar_red(&mut self, recurso: Option<&str>) {
+        self.red = true;
+        match recurso {
+            None => {
+                self.red_libre = true;
+                self.destinos_red.clear();
+            }
+            Some(dest) => {
+                if !self.red_libre && !self.destinos_red.iter().any(|d| d == dest) {
+                    self.destinos_red.push(dest.to_string());
                 }
             }
         }
@@ -75,6 +93,15 @@ impl Capacidades {
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
+        if self.red {
+            if self.destinos_red.is_empty() {
+                lista.push("red".to_string());
+            } else {
+                for d in &self.destinos_red {
+                    lista.push(format!("red({})", d));
+                }
+            }
+        }
         if lista.is_empty() {
             "ninguno (caja cerrada pura)".to_string()
         } else {
@@ -107,6 +134,11 @@ impl Capacidades {
                     c.agregar_sistema(Some(cmd));
                 } else if it == "tiempo" {
                     c.tiempo = true;
+                } else if it == "red" {
+                    c.agregar_red(None);
+                } else if let Some(dest) = it.strip_prefix("red(").and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_red(Some(dest));
                 }
             }
         }
