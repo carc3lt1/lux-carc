@@ -363,3 +363,45 @@ muestra mapa_a_json(resumen)
 
 memoria_restaurar(marca)
 ```
+---
+
+## Ejemplo integrador
+
+Programa completo que combina capacidades (`pide`), `estructura`, `funcion`, `mapa`, JSON en WASM puro, manejo de errores (`intentar`/`capturar`/`lanzar`), red WebSocket y liberación determinística de arena:
+
+```lux
+pide consola
+pide red "127.0.0.1:8080"
+
+estructura Mensaje {
+    autor: texto,
+    cuerpo: texto,
+}
+
+funcion construir_payload(m: Mensaje) -> texto {
+    si longitud(m.cuerpo) == 0 {
+        lanzar "el mensaje no puede estar vacío"
+    }
+    sea datos: mapa<texto> = {}
+    datos["autor"] = m.autor
+    datos["texto"] = a_mayusculas(recortar(m.cuerpo))
+    retorna mapa_a_json(datos)
+}
+
+sea marca = memoria_marca()
+
+intentar {
+    sea msg = Mensaje { autor: "CARC3LT", cuerpo: "  hola lux  " }
+    sea payload = construir_payload(msg)
+
+    sea conn = ws_conectar("ws://127.0.0.1:8080")
+    ws_enviar(conn, payload)
+
+    sea respuesta = ws_recibir(conn)
+    muestra "Respuesta: " + json_ruta(respuesta, "eco")
+    ws_cerrar(conn)
+} capturar err {
+    muestra "Error controlado: " + err
+}
+
+memoria_restaurar(marca)
