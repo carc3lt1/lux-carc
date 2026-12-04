@@ -4,6 +4,7 @@ use crate::runtime::{
     ADDR_FALSO, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE, ADDR_VERDADERO,
     STATIC_START,
 };
+use crate::runtime_json;
 use crate::runtime_texto;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -52,6 +53,15 @@ struct IndicesRuntime {
     str_replace: u32,
     str_split: u32,
     str_join: u32,
+    json_skip_ws: u32,
+    json_parse_str: u32,
+    json_parse_val: u32,
+    json_escape_str: u32,
+    json_a_mapa: u32,
+    json_a_lista: u32,
+    json_ruta: u32,
+    mapa_a_json: u32,
+    lista_a_json: u32,
     print_bytes: Option<u32>,
     print_str: Option<u32>,
     print_i64: Option<u32>,
@@ -234,6 +244,24 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     siguiente_fn += 1;
     let str_join = siguiente_fn;
     siguiente_fn += 1;
+    let json_skip_ws = siguiente_fn;
+    siguiente_fn += 1;
+    let json_parse_str = siguiente_fn;
+    siguiente_fn += 1;
+    let json_parse_val = siguiente_fn;
+    siguiente_fn += 1;
+    let json_escape_str = siguiente_fn;
+    siguiente_fn += 1;
+    let json_a_mapa = siguiente_fn;
+    siguiente_fn += 1;
+    let json_a_lista = siguiente_fn;
+    siguiente_fn += 1;
+    let json_ruta = siguiente_fn;
+    siguiente_fn += 1;
+    let mapa_a_json = siguiente_fn;
+    siguiente_fn += 1;
+    let lista_a_json = siguiente_fn;
+    siguiente_fn += 1;
 
     let (print_bytes, print_str, print_i64, print_f64, print_bool) = if caps.consola {
         let pb = siguiente_fn;
@@ -297,6 +325,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         str_replace,
         str_split,
         str_join,
+        json_skip_ws,
+        json_parse_str,
+        json_parse_val,
+        json_escape_str,
+        json_a_mapa,
+        json_a_lista,
+        json_ruta,
+        mapa_a_json,
+        lista_a_json,
         print_bytes,
         print_str,
         print_i64,
@@ -333,6 +370,42 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             },
         );
     }
+
+    gen.funciones.insert(
+        "json_a_mapa".to_string(),
+        InfoFuncion {
+            fn_idx: rt.json_a_mapa,
+            retorno: Tipo::Mapa(Box::new(Tipo::Texto)),
+        },
+    );
+    gen.funciones.insert(
+        "json_a_lista".to_string(),
+        InfoFuncion {
+            fn_idx: rt.json_a_lista,
+            retorno: Tipo::Lista(Box::new(Tipo::Texto)),
+        },
+    );
+    gen.funciones.insert(
+        "json_ruta".to_string(),
+        InfoFuncion {
+            fn_idx: rt.json_ruta,
+            retorno: Tipo::Texto,
+        },
+    );
+    gen.funciones.insert(
+        "mapa_a_json".to_string(),
+        InfoFuncion {
+            fn_idx: rt.mapa_a_json,
+            retorno: Tipo::Texto,
+        },
+    );
+    gen.funciones.insert(
+        "lista_a_json".to_string(),
+        InfoFuncion {
+            fn_idx: rt.lista_a_json,
+            retorno: Tipo::Texto,
+        },
+    );
 
     // Registrar definiciones de estructuras
     for s in &programa.sentencias {
@@ -539,6 +612,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     funcs.function(20); // str_replace
     funcs.function(6); // str_split
     funcs.function(6); // str_join
+    funcs.function(6); // json_skip_ws
+    funcs.function(18); // json_parse_str
+    funcs.function(18); // json_parse_val
+    funcs.function(2); // json_escape_str
+    funcs.function(2); // json_a_mapa
+    funcs.function(2); // json_a_lista
+    funcs.function(6); // json_ruta
+    funcs.function(2); // mapa_a_json
+    funcs.function(2); // lista_a_json
     if caps.consola {
         funcs.function(3); // print_bytes
         funcs.function(4); // print_str
@@ -618,6 +700,59 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         rt.list_push,
     ));
     code.function(&runtime_texto::runtime_str_join(rt.alloc, rt.list_get));
+    code.function(&runtime_json::runtime_json_skip_ws());
+    code.function(&runtime_json::runtime_json_parse_str(rt.alloc));
+    code.function(&runtime_json::runtime_json_parse_val(
+        rt.alloc,
+        rt.json_skip_ws,
+        rt.json_parse_str,
+    ));
+    code.function(&runtime_json::runtime_json_escape_str(rt.alloc));
+    code.function(&runtime_json::runtime_json_to_map(
+        rt.alloc,
+        rt.map_new,
+        rt.map_set,
+        rt.json_skip_ws,
+        rt.json_parse_str,
+        rt.json_parse_val,
+    ));
+    code.function(&runtime_json::runtime_json_to_list(
+        rt.alloc,
+        rt.list_new,
+        rt.list_push,
+        rt.json_skip_ws,
+        rt.json_parse_val,
+    ));
+    code.function(&runtime_json::runtime_json_path(
+        rt.alloc,
+        rt.json_skip_ws,
+        rt.json_a_mapa,
+        rt.json_a_lista,
+        rt.map_has,
+        rt.map_get,
+        rt.list_get,
+        rt.str_to_i64,
+    ));
+    code.function(&runtime_json::runtime_map_to_json(
+        rt.alloc,
+        rt.map_keys,
+        rt.map_get,
+        rt.list_new,
+        rt.list_push,
+        rt.list_get,
+        rt.str_concat,
+        rt.str_join,
+        rt.json_escape_str,
+    ));
+    code.function(&runtime_json::runtime_list_to_json(
+        rt.alloc,
+        rt.list_new,
+        rt.list_push,
+        rt.list_get,
+        rt.str_concat,
+        rt.str_join,
+        rt.json_escape_str,
+    ));
     if let (Some(fd_w), Some(pb), Some(ps)) = (rt.fd_write, rt.print_bytes, rt.print_str) {
         code.function(&runtime::runtime_print_bytes(fd_w));
         code.function(&runtime::runtime_print_str(pb));

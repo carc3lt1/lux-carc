@@ -4,6 +4,7 @@ mod codegen;
 mod ejecutor;
 mod parser;
 mod runtime;
+mod runtime_json;
 mod runtime_texto;
 mod verificador;
 
@@ -1041,5 +1042,81 @@ mod tests {
                 "unir_vacio=[]\n",
             )
         );
+    }
+
+    #[test]
+    fn ejecuta_json_puro_y_errores_capturables() {
+        // JSON sin 'pide' mantiene 0 imports (100% caja cerrada)
+        let puro = r#"
+            sea m = json_a_mapa("{\"ok\": true}")
+            sea s = mapa_a_json(m)
+        "#;
+        let (bytes_puro, _) = compilar_fuente(puro).expect("debería compilar JSON puro");
+        let rep = inspeccionar_wasm(&bytes_puro).expect("debería inspeccionar");
+        assert!(rep.imports.is_empty());
+
+        let codigo = r#"
+            pide consola
+
+            sea payload = "{\"usuario\":{\"nombre\":\"Ana\",\"roles\":[\"admin\",\"dev\"]},\"activo\":true,\"edad\":27,\"nota\":\"linea1\\n\\\"ok\\\"\"}"
+            sea raiz = json_a_mapa(payload)
+            muestra "edad=" + (a_entero(raiz["edad"]) + 3)
+            muestra "activo=" + raiz["activo"]
+            muestra "nota=" + raiz["nota"]
+
+            muestra "nombre=" + json_ruta(payload, "usuario.nombre")
+            muestra "rol0=" + json_ruta(payload, "usuario.roles.0")
+            muestra "rol1=" + json_ruta(payload, "usuario.roles.1")
+
+            sea items = json_a_lista("[10, \"dos\", {\"x\": 99}]")
+            muestra "items_len=" + longitud(items)
+            muestra "item0=" + items[0]
+            muestra "item1=" + items[1]
+            muestra "item2_x=" + json_ruta(items[2], "x")
+
+            sea salida: mapa<texto> = {}
+            salida["msg"] = "hola \"lux\"\nok"
+            sea serial = mapa_a_json(salida)
+            sea releido = json_a_mapa(serial)
+            muestra "ida_vuelta=" + releido["msg"]
+
+            muestra "lista_json=" + lista_a_json(["a", "b\"c"])
+            muestra "vacio_map=" + mapa_a_json({})
+            muestra "vacio_lst=" + lista_a_json([])
+
+            intentar {
+                sea _ = json_a_mapa("{mal: 1}")
+                muestra "NO_DEBE_PASAR"
+            } capturar err {
+                muestra "err_json=" + err
+            }
+
+            intentar {
+                sea _ = json_ruta(payload, "usuario.inexistente")
+                muestra "NO_DEBE_PASAR"
+            } capturar err {
+                muestra "err_ruta=" + err
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar JSON completo");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar JSON completo");
+        assert!(salida.contains("edad=30\n"));
+        assert!(salida.contains("activo=true\n"));
+        assert!(salida.contains("nota=linea1\n\"ok\"\n"));
+        assert!(salida.contains("nombre=Ana\n"));
+        assert!(salida.contains("rol0=admin\n"));
+        assert!(salida.contains("rol1=dev\n"));
+        assert!(salida.contains("items_len=3\n"));
+        assert!(salida.contains("item0=10\n"));
+        assert!(salida.contains("item1=dos\n"));
+        assert!(salida.contains("item2_x=99\n"));
+        assert!(salida.contains("ida_vuelta=hola \"lux\"\nok\n"));
+        assert!(salida.contains("lista_json=[\"a\",\"b\\\"c\"]\n"));
+        assert!(salida.contains("vacio_map={}\n"));
+        assert!(salida.contains("vacio_lst=[]\n"));
+        assert!(salida.contains("err_json=JSON invalido:"));
+        assert!(salida.contains("err_ruta=JSON: clave no encontrada"));
+        assert!(!salida.contains("NO_DEBE_PASAR"));
     }
 }

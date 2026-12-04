@@ -86,6 +86,28 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Lista(Box::new(Tipo::Texto)), Tipo::Texto],
             Tipo::Texto,
         ),
+        // JSON (WASM puro, sin permisos)
+        (
+            "json_a_mapa",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "json_a_lista",
+            vec![Tipo::Texto],
+            Tipo::Lista(Box::new(Tipo::Texto)),
+        ),
+        ("json_ruta", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        (
+            "mapa_a_json",
+            vec![Tipo::Mapa(Box::new(Tipo::Texto))],
+            Tipo::Texto,
+        ),
+        (
+            "lista_a_json",
+            vec![Tipo::Lista(Box::new(Tipo::Texto))],
+            Tipo::Texto,
+        ),
         // sistema
         (
             "ejecutar_comando",
