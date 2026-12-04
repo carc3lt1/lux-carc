@@ -1,8 +1,30 @@
 # Lux v1.4.0
 
+[![CI](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/lux-compiler.svg)](https://crates.io/crates/lux-compiler)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Lux** es un lenguaje de programación con sintaxis en español que compila directamente a **WebAssembly (WASM)** nativo con seguridad basada en capacidades explícitas (`pide`).
 
 Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un programa no declara `pide`, se compila como una **caja cerrada pura con 0 imports del sistema operativo** y sus permisos quedan incrustados en la sección personalizada `lux.permisos` (junto con la firma `lux.firma` del compilador).
+
+---
+
+## Instalación rápida
+
+### Desde crates.io (recomendado)
+
+```bash
+cargo install lux-compiler
+```
+
+### Desde el código fuente
+
+```bash
+git clone https://github.com/carc3lt1/lux-lang.git
+cd lux-lang
+cargo build --release
+```
 
 ---
 
@@ -81,17 +103,7 @@ Exports (4):
 
 ---
 
-## Instalación y uso
-
-Requiere Rust (`cargo`):
-
-```bash
-git clone https://github.com/carc3lt1/lux-lang.git
-cd lux-lang
-cargo build --release
-```
-
-### Comandos del CLI
+## Comandos del CLI
 
 | Comando | Descripción |
 | :--- | :--- |
