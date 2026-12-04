@@ -814,6 +814,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         name: Cow::Borrowed("lux.permisos"),
         data: Cow::Borrowed(metadata.as_bytes()),
     });
+    module.section(&CustomSection {
+        name: Cow::Borrowed("lux.firma"),
+        data: Cow::Borrowed("CARC3LT".as_bytes()),
+    });
 
     Ok(module.finish())
 }

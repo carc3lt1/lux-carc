@@ -91,7 +91,7 @@ fn ejecutar_cli() -> Result<(), String> {
 
 fn mostrar_ayuda() {
     println!(
-        "Lux v1.3 - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
+        "Lux v1.4 [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
            lux ejecutar <archivo.lux|.wasm> [args...] Ejecuta directo con el motor WASM integrado\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
@@ -157,6 +157,7 @@ fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), S
 struct WasmReporte {
     tamano: usize,
     permisos_lux: Option<String>,
+    firma_lux: Option<String>,
     imports: Vec<String>,
     exports: Vec<String>,
 }
@@ -168,6 +169,7 @@ fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
 
     let mut pos = 8usize;
     let mut permisos_lux = None;
+    let mut firma_lux = None;
     let mut imports = Vec::new();
     let mut exports = Vec::new();
 
@@ -190,6 +192,9 @@ fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
                 if nombre == "lux.permisos" {
                     let datos = &bytes[sec_pos..sec_fin];
                     permisos_lux = Some(String::from_utf8_lossy(datos).to_string());
+                } else if nombre == "lux.firma" {
+                    let datos = &bytes[sec_pos..sec_fin];
+                    firma_lux = Some(String::from_utf8_lossy(datos).to_string());
                 }
             }
             2 => {
@@ -242,6 +247,7 @@ fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
     Ok(WasmReporte {
         tamano: bytes.len(),
         permisos_lux,
+        firma_lux,
         imports,
         exports,
     })
@@ -250,6 +256,9 @@ fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
 fn imprimir_reporte(ruta: &str, r: &WasmReporte) {
     println!("=== Auditoría de seguridad WASM: {} ===", ruta);
     println!("Tamaño: {} bytes", r.tamano);
+    if let Some(firma) = &r.firma_lux {
+        println!("Firma del compilador: {}", firma);
+    }
     println!(
         "Metadatos lux.permisos: {}",
         r.permisos_lux
@@ -324,6 +333,7 @@ fn generar_html(wasm_bytes: &[u8], permisos: &str) -> Result<(), String> {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="author" content="CARC3LT">
 <title>Lux WASM</title>
 <style>
   body {{ background: #0d1117; color: #e6edf3; font-family: monospace; padding: 1.5rem; margin: 0; }}
@@ -332,7 +342,7 @@ fn generar_html(wasm_bytes: &[u8], permisos: &str) -> Result<(), String> {
 </style>
 </head>
 <body>
-<h3>Lux WebAssembly Runtime</h3>
+<h3>Lux WebAssembly Runtime · CARC3LT</h3>
 <div class="badge">Permisos: {permisos}</div>
 <pre id="out"></pre>
 <script>
@@ -423,6 +433,7 @@ mod tests {
             rep.permisos_lux.as_deref(),
             Some("ninguno (caja cerrada pura)")
         );
+        assert_eq!(rep.firma_lux.as_deref(), Some("CARC3LT"));
         assert!(rep.exports.iter().any(|e| e == "sumar (funcion)"));
     }
 
