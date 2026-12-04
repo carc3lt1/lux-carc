@@ -1,8 +1,14 @@
-# Lux v1.4.0
+<p align="center">
+  <img src="https://raw.githubusercontent.com/carc3lt1/lux-lang/main/assets/logo.svg" alt="Lux Logo" width="220" />
+</p>
 
-[![CI](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/lux-compiler.svg)](https://crates.io/crates/lux-compiler)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+<h1 align="center">Lux v1.4.1</h1>
+
+<p align="center">
+  <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
 
 **Lux** es un lenguaje de programación con sintaxis en español que compila directamente a **WebAssembly (WASM)** nativo con seguridad basada en capacidades explícitas (`pide`).
 
@@ -28,14 +34,14 @@ cargo build --release
 
 ---
 
-## Características principales (v1.4.0)
+## Características principales (v1.4.1)
 
 * **Seguridad por capacidades (`pide`) y sandbox granular:**
   * `pide consola`, `pide teclado`, `pide tiempo`
   * `pide archivos "./datos"` — restringe acceso a rutas autorizadas con protección anti *path-traversal* y validación de *symlinks*.
   * `pide sistema "git"` — lista blanca por comando (bloquea `ejecutar_shell` cuando el permiso está restringido).
   * `pide red "127.0.0.1:8080"` — restringe conexiones y puertos de escucha por `host:puerto`.
-* **WebSockets RFC 6455 en Rust puro (`pide red`):** cliente y servidor integrados sobre `std::net` sin crates de red externas ni OpenSSL (`ws_escuchar`, `ws_puerto`, `ws_aceptar`, `ws_conectar`, `ws_enviar`, `ws_recibir`, `ws_enviar_bytes`, `ws_recibir_bytes`, `ws_cerrar`).
+* **WebSockets RFC 6455 en Rust puro (`pide red`):** cliente y servidor integrados sobre `std::net` sin crates de red externas ni OpenSSL (`ws_escuchar`, `ws_puerto`, `ws_aceptar`, `ws_conectar`, `ws_enviar`, `ws_recibir`, `ws_enviar_bytes`, `ws_recibir_bytes`, `ws_cerrar`), con *timeouts* integrados en *handshake* (5 s) y lectura/escritura (30 s / 15 s) contra conexiones silenciosas.
 * **Runtime WebAssembly puro (0 imports del SO):**
   * **JSON nativo:** `json_a_mapa`, `json_a_lista`, `json_ruta` (navegación por rutas como `"usuario.roles.0"`), `mapa_a_json`, `lista_a_json`.
   * **Batería de texto UTF-8:** `contiene_texto`, `empieza_con`, `termina_con`, `recortar`, `a_mayusculas`, `a_minusculas`, `subcadena`, `reemplazar`, `dividir`, `unir`.
@@ -48,36 +54,42 @@ cargo build --release
 
 ## Ejemplo real: Servidor WebSocket con JSON y Arena de memoria
 
-Probado en producción comunicando un cliente Lux en **Android (Termux / ARM64)** con un servidor Lux en **Debian (Vultr VPS / x86_64)**:
+Probado en producción comunicando un cliente Lux en **Android (Termux / ARM64)** con un servidor Lux en **Debian (VPS / x86_64)**:
 
 ```lux
 pide consola
 pide red "127.0.0.1:8080"
 
 sea srv = ws_escuchar("127.0.0.1:8080")
-muestra "Servidor Lux v1.4 escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+muestra "Servidor Lux v1.4 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
 
 mientras verdadero {
-    sea cli = ws_aceptar(srv)
-    muestra "Cliente conectado (id=" + cli + ")"
+    sea marca_srv = memoria_marca()
+    intentar {
+        sea cli = ws_aceptar(srv)
+        muestra "Cliente conectado (id=" + cli + ")"
 
-    sea activo = verdadero
-    mientras activo {
-        sea marca = memoria_marca()
-        intentar {
-            sea msg = recortar(ws_recibir(cli))
-            sea resp: mapa<texto> = {}
-            resp["eco"] = a_mayusculas(msg)
-            resp["servidor"] = "Lux v1.4"
-            resp["firma"] = "CARC3LT"
-            ws_enviar(cli, mapa_a_json(resp))
-        } capturar err {
-            muestra "Cliente desconectado: " + err
-            activo = falso
+        sea activo = verdadero
+        mientras activo {
+            sea marca = memoria_marca()
+            intentar {
+                sea msg = recortar(ws_recibir(cli))
+                sea resp: mapa<texto> = {}
+                resp["eco"] = a_mayusculas(msg)
+                resp["servidor"] = "Lux v1.4"
+                resp["firma"] = "CARC3LT"
+                ws_enviar(cli, mapa_a_json(resp))
+            } capturar err {
+                muestra "Cliente desconectado: " + err
+                activo = falso
+            }
+            memoria_restaurar(marca)
         }
-        memoria_restaurar(marca)
+        ws_cerrar(cli)
+    } capturar err_srv {
+        muestra "Conexión rechazada o expirada: " + err_srv
     }
-    ws_cerrar(cli)
+    memoria_restaurar(marca_srv)
 }
 ```
 
