@@ -1,198 +1,123 @@
-[![CI](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml)
+# Lux v1.4.0
 
-# Lux v1.3
+**Lux** es un lenguaje de programación con sintaxis en español que compila directamente a **WebAssembly (WASM)** nativo con seguridad basada en capacidades explícitas (`pide`).
 
-Lenguaje de programación en español compilado directamente a **WebAssembly (WASM)** nativo, con seguridad basada en capacidades explícitas (`pide`) y motor de ejecución integrado.
-
-Un programa en Lux sin declaraciones `pide` compila a un módulo WASM **100% caja cerrada con 0 imports del sistema operativo**. Cada permiso declarado inyecta únicamente los imports estrictamente necesarios y queda auditado dentro de la sección personalizada `lux.permisos` del binario.
+Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un programa no declara `pide`, se compila como una **caja cerrada pura con 0 imports del sistema operativo** y sus permisos quedan incrustados en la sección personalizada `lux.permisos` (junto con la firma `lux.firma` del compilador).
 
 ---
 
-## Novedades en v1.3
+## Características principales (v1.4.0)
 
-* **Módulos multiarchivo (`importar`):** divide proyectos en múltiples archivos `.lux` con resolución relativa y protección contra importaciones duplicadas.
-* **Estructuras (`estructura`):** tipos compuestos con campos tipados, acceso por punto (`p.nombre`) y mutación encadenada (`sesiones["id"].mensajes = 5`).
-* **Mapas dinámicos (`mapa<T>`):** diccionarios clave `texto` -> valor `T` con literales `{ "clave": valor }`, redimensionamiento automático e iteración con `para`.
-* **Buffers binarios (`bytes`):** manipulación byte a byte (`0..255`), concatenación (`+`), lectura/escritura binaria en disco y conversión bidireccional con `texto` y `lista<entero>`.
-* **Operadores de bits y literales hexadecimales:** soporte nativo sobre `entero` para `&`, `|`, `^`, `<<`, `>>`, `~` y constantes `0x...`.
-* **Manejo de errores (`intentar / capturar / lanzar`):** propagación de errores entre funciones 100% compatible con `wasmi`, `wasmtime` y navegadores sin depender de propuestas experimentales de WASM.
+* **Seguridad por capacidades (`pide`) y sandbox granular:**
+  * `pide consola`, `pide teclado`, `pide tiempo`
+  * `pide archivos "./datos"` — restringe acceso a rutas autorizadas con protección anti *path-traversal* y validación de *symlinks*.
+  * `pide sistema "git"` — lista blanca por comando (bloquea `ejecutar_shell` cuando el permiso está restringido).
+  * `pide red "127.0.0.1:8080"` — restringe conexiones y puertos de escucha por `host:puerto`.
+* **WebSockets RFC 6455 en Rust puro (`pide red`):** cliente y servidor integrados sobre `std::net` sin crates de red externas ni OpenSSL (`ws_escuchar`, `ws_puerto`, `ws_aceptar`, `ws_conectar`, `ws_enviar`, `ws_recibir`, `ws_enviar_bytes`, `ws_recibir_bytes`, `ws_cerrar`).
+* **Runtime WebAssembly puro (0 imports del SO):**
+  * **JSON nativo:** `json_a_mapa`, `json_a_lista`, `json_ruta` (navegación por rutas como `"usuario.roles.0"`), `mapa_a_json`, `lista_a_json`.
+  * **Batería de texto UTF-8:** `contiene_texto`, `empieza_con`, `termina_con`, `recortar`, `a_mayusculas`, `a_minusculas`, `subcadena`, `reemplazar`, `dividir`, `unir`.
+  * **Mapas $O(1)$:** `mapa<T>` implementado como tabla hash **FNV-1a** con sondeo lineal, *tombstones* y *rehash* automático.
+  * **Arena de memoria determinística:** `memoria_marca()`, `memoria_usada()` y `memoria_restaurar(marca)` para reciclar memoria temporal en servidores y bucles largos con 0 fugas de RAM y sin GC.
+* **Sistema de tipos y control completo:** `entero`, `decimal`, `booleano`, `texto`, `bytes`, `lista<T>`, `mapa<T>`, `estructura`, `importar` multiarchivo, operadores de bits y manejo de excepciones (`intentar / capturar / lanzar`) conectado tanto al runtime WASM como a errores del host.
+* **Ejecución en cualquier lugar:** motor integrado sobre `wasmi`, generación de binarios `.wasm` estándar y exportación a HTML autocontenido (`lux web`).
 
 ---
 
-## Instalación y compilación
+## Ejemplo real: Servidor WebSocket con JSON y Arena de memoria
 
-Requiere Rust (`cargo`). Funciona en Linux, macOS, Windows y Android (Termux).
+Probado en producción comunicando un cliente Lux en **Android (Termux / ARM64)** con un servidor Lux en **Debian (Vultr VPS / x86_64)**:
+
+```lux
+pide consola
+pide red "127.0.0.1:8080"
+
+sea srv = ws_escuchar("127.0.0.1:8080")
+muestra "Servidor Lux v1.4 escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+
+mientras verdadero {
+    sea cli = ws_aceptar(srv)
+    muestra "Cliente conectado (id=" + cli + ")"
+
+    sea activo = verdadero
+    mientras activo {
+        sea marca = memoria_marca()
+        intentar {
+            sea msg = recortar(ws_recibir(cli))
+            sea resp: mapa<texto> = {}
+            resp["eco"] = a_mayusculas(msg)
+            resp["servidor"] = "Lux v1.4"
+            resp["firma"] = "CARC3LT"
+            ws_enviar(cli, mapa_a_json(resp))
+        } capturar err {
+            muestra "Cliente desconectado: " + err
+            activo = falso
+        }
+        memoria_restaurar(marca)
+    }
+    ws_cerrar(cli)
+}
+```
+
+### Auditoría de binarios WASM
+
+```bash
+lux compilar ejemplos/puro.lux puro.wasm
+lux inspeccionar puro.wasm
+```
+
+```text
+=== Auditoría de seguridad WASM: puro.wasm ===
+Tamaño: 19907 bytes
+Firma del compilador: CARC3LT
+Metadatos lux.permisos: ninguno (caja cerrada pura)
+Imports reales del SO: NINGUNO (100% caja cerrada)
+Exports (4):
+  - memory (memoria)
+  - _start (funcion)
+  - fibonacci (funcion)
+  - factorial (funcion)
+```
+
+---
+
+## Instalación y uso
+
+Requiere Rust (`cargo`):
 
 ```bash
 git clone https://github.com/carc3lt1/lux-lang.git
 cd lux-lang
-cargo test
 cargo build --release
 ```
 
-Opcional: instala el binario en tu `PATH` (en Termux usa `$PREFIX/bin/lux`):
-
-```bash
-cp ./target/release/lux "$PREFIX/bin/lux"
-```
-
----
-
-## Uso del CLI
+### Comandos del CLI
 
 | Comando | Descripción |
 | :--- | :--- |
-| `lux ejecutar <archivo.lux\|.wasm> [args...]` | Compila (si es `.lux`) y ejecuta directamente con el motor WASM integrado (alias: `correr`) |
-| `lux compilar <archivo.lux> [salida.wasm]` | Compila a un binario WebAssembly nativo |
-| `lux web <archivo.lux>` | Compila y genera un `index.html` autocontenido (soporta `consola` y `teclado`) |
-| `lux inspeccionar <archivo.wasm>` | Audita tamaño, metadatos `lux.permisos`, imports reales del SO y exports |
+| `lux ejecutar <archivo.lux\|.wasm> [args...]` | Compila (si es `.lux`) y ejecuta directo con el motor WASM integrado |
+| `lux compilar <archivo.lux> [salida.wasm]` | Compila a WebAssembly nativo |
+| `lux web <archivo.lux>` | Compila y genera un `index.html` autocontenido para navegador |
+| `lux inspeccionar <archivo.wasm>` | Audita firma, permisos `lux.permisos`, imports reales y exports |
 | `lux ayuda` | Muestra la ayuda del compilador |
 
----
+### Ejecutar la batería de pruebas
 
-## Sistema de permisos (`pide`)
-
-Todas las capacidades externas deben declararse explícitamente al inicio del programa. Si el código intenta usar una función sin su permiso, el compilador rechaza el programa antes de generar WASM.
-
-| Capacidad | Habilita |
-| :--- | :--- |
-| `pide consola` | `muestra` (`wasi_snapshot_preview1.fd_write`) |
-| `pide teclado` | `leer()` (`wasi_snapshot_preview1.fd_read`) |
-| `pide archivos` | `leer_archivo`, `escribir_archivo`, `agregar_archivo`, `existe_archivo`, `borrar_archivo`, `crear_carpeta`, `listar_carpeta`, `leer_bytes`, `escribir_bytes` |
-| `pide sistema` | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
-| `pide tiempo` | `ahora_ms`, `dormir` |
-
----
-
-## Guía rápida de Lux v1.3
-
-### 1. Módulos (`importar`) y estructuras (`estructura`)
-
-`ejemplos/modelos.lux`:
-
-```lux
-estructura Sesion {
-    usuario: texto,
-    mensajes: entero,
-    premium: booleano
-}
-
-funcion describir(s: Sesion) -> texto {
-    retorna s.usuario + " (msgs=" + s.mensajes + ", premium=" + s.premium + ")"
-}
-```
-
-### 2. Mapas dinámicos (`mapa<T>`)
-
-```lux
-pide consola
-importar "modelos.lux"
-
-// Los mapas vacíos requieren tipo explícito
-sea sesiones: mapa<Sesion> = {}
-sesiones["s1"] = Sesion { usuario: "Ana", mensajes: 3, premium: verdadero }
-sesiones["s2"] = Sesion { usuario: "Luis", mensajes: 1, premium: falso }
-sesiones["s2"].mensajes = sesiones["s2"].mensajes + 4
-
-muestra "Total: " + longitud(sesiones)
-muestra "Existe s1: " + contiene(sesiones, "s1")
-
-para id en sesiones {
-    muestra id + " -> " + describir(sesiones[id])
-}
-
-eliminar(sesiones, "s2")
-sea lista_ids = claves(sesiones)
-```
-
-### 3. Buffers binarios (`bytes`) y operadores de bits
-
-```lux
-pide consola
-pide archivos
-
-// Operadores de bits y literales hexadecimales
-sea mascara = (0x0F << 4) | 0x0A   // 250
-sea invertido = mascara ^ 0xFF     // 5
-sea bajo = mascara & 0x0F          // 10
-sea alto = mascara >> 4            // 15
-sea complemento = ~0               // -1
-
-// Creación, indexación, concatenación y E/S binaria
-sea cabecera = crear_bytes(3)
-cabecera[0] = 0x4C  // 'L'
-cabecera[1] = 0x75  // 'u'
-cabecera[2] = 0x78  // 'x'
-
-sea paquete = cabecera + a_bytes("!")
-escribir_bytes("paquete.bin", paquete)
-
-sea disco = leer_bytes("paquete.bin")
-muestra a_texto(disco) + " (" + longitud(disco) + " bytes)"
-
-sea suma = 0
-para b en disco {
-    suma = suma + b
-}
-borrar_archivo("paquete.bin")
-```
-
-### 4. Manejo de errores (`intentar / capturar / lanzar`)
-
-```lux
-pide consola
-
-funcion dividir_seguro(a: entero, b: entero) -> entero {
-    si b == 0 {
-        lanzar "división por cero"
-    }
-    retorna a / b
-}
-
-intentar {
-    muestra dividir_seguro(10, 2)
-    muestra dividir_seguro(10, 0)
-} capturar err {
-    muestra "Error capturado: " + err
-}
-```
-
----
-
-## Tipos y funciones integradas
-
-* **Tipos primitivos:** `entero` (`i64`), `decimal` (`f64`), `booleano`, `texto`, `bytes`, `vacio`.
-* **Tipos compuestos:** `lista<T>`, `mapa<T>`, `estructura`.
-* **Utilidades globales (sin permisos):** `longitud`, `agregar`, `sacar`, `contiene`, `eliminar`, `claves`, `crear_bytes`, `a_entero`, `a_decimal`, `a_texto`, `a_bytes`.
-
-> Nota: `y` y `o` son operadores lógicos reservados en Lux, por lo que no pueden usarse como nombres de variables ni campos de estructuras.
-
----
-
-## Arquitectura del compilador
-
-| Módulo | Responsabilidad |
-| :--- | :--- |
-| `src/lux.pest` | Gramática PEG del lenguaje |
-| `src/ast.rs` | Definición del AST, tipos, operadores y capacidades |
-| `src/parser.rs` | Conversión de texto fuente a AST |
-| `src/cargador.rs` | Resolución y fusión de módulos multiarchivo (`importar`) |
-| `src/verificador.rs` | Chequeo estático de tipos, estructuras, ámbitos y permisos `pide` |
-| `src/runtime.rs` | Funciones WASM embebidas (heap con `memory.grow`, textos, listas, mapas, `bytes`) |
-| `src/codegen.rs` | Generación de WebAssembly binario con `wasm-encoder` y sección `lux.permisos` |
-| `src/ejecutor.rs` | Motor WASM integrado (`wasmi`) y puentes de host bajo capacidades |
-| `src/main.rs` | CLI, auditor de binarios WASM, generador web y 35 pruebas automáticas |
-
----
-
-## Pruebas
+El compilador incluye **35 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria y comunicación WebSocket cliente-servidor:
 
 ```bash
 cargo test
 ```
 
-La suite ejecuta **35 pruebas automáticas** que cubren compilación pura sin imports, auditoría de permisos, control de flujo, decimales, listas anidadas, estructuras, mapas, módulos multiarchivo, `bytes`, operadores de bits, `intentar/capturar/lanzar` y ejecución real sobre `wasmi`.
+---
+
+## Arquitectura
+
+* **Parser:** gramática formal en `pest` (`src/lux.pest` y `src/parser.rs`).
+* **Verificador estático:** chequeo de tipos, ámbitos y capacidades (`src/verificador.rs`).
+* **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder` (`src/codegen.rs`, `src/runtime*.rs`).
+* **Motor de ejecución y red:** host seguro sobre `wasmi` y capa WebSocket RFC 6455 en Rust puro (`src/ejecutor.rs`, `src/red.rs`).
 
 ## Licencia
 
-Ver [LICENSE](LICENSE).
+MIT — creado por **CARC3LT**.
