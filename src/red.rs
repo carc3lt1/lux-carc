@@ -35,6 +35,8 @@ impl GestorRed {
         let mut stream = TcpStream::connect((host.as_str(), port))
             .map_err(|e| format!("error al conectar WebSocket '{}': {}", url, e))?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
 
         let key = generar_clave_ws();
         let req = format!(
@@ -112,6 +114,8 @@ impl GestorRed {
                 .map_err(|e| format!("error aceptando conexión WebSocket: {}", e))?
         };
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
 
         let cabeceras = leer_cabeceras_http(&mut stream)?;
         let key = buscar_cabecera(&cabeceras, "sec-websocket-key")
@@ -131,6 +135,9 @@ impl GestorRed {
         stream
             .flush()
             .map_err(|e| format!("error respondiendo handshake WebSocket: {}", e))?;
+
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
 
         let id = self.nuevo_id();
         self.conexiones.insert(
