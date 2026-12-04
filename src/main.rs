@@ -5,6 +5,7 @@ mod ejecutor;
 mod parser;
 mod runtime;
 mod runtime_json;
+mod runtime_mapa;
 mod runtime_texto;
 mod verificador;
 
@@ -1118,5 +1119,63 @@ mod tests {
         assert!(salida.contains("err_json=JSON invalido:"));
         assert!(salida.contains("err_ruta=JSON: clave no encontrada"));
         assert!(!salida.contains("NO_DEBE_PASAR"));
+    }
+
+    #[test]
+    fn ejecuta_mapa_hash_estres_y_tombstones() {
+        let codigo = r#"
+            pide consola
+            sea m: mapa<entero> = {}
+
+            // Insertar 1500 claves (múltiples rehashes)
+            para i en 0..1500 {
+                m["k_" + i] = i * 3
+            }
+            muestra "len1=" + longitud(m)
+
+            // Sobrescribir 200 claves existentes (no debe duplicar ni cambiar len)
+            para i en 0..200 {
+                m["k_" + i] = i * 10
+            }
+            muestra "len2=" + longitud(m) + " k10=" + m["k_10"]
+
+            // Borrar 1000 claves (tombstones)
+            sea borrados = 0
+            para i en 200..1200 {
+                si eliminar(m, "k_" + i) {
+                    borrados = borrados + 1
+                }
+            }
+            muestra "borrados=" + borrados + " len3=" + longitud(m)
+            muestra "borra_inexistente=" + eliminar(m, "k_500")
+            muestra "tiene_500=" + contiene(m, "k_500")
+            muestra "tiene_1499=" + contiene(m, "k_1499")
+
+            // Reinsertar sobre tombstones y claves nuevas
+            para i en 200..600 {
+                m["k_" + i] = i
+            }
+            para i en 1500..1900 {
+                m["n_" + i] = 1
+            }
+            muestra "len4=" + longitud(m) + " claves_len=" + longitud(claves(m))
+            muestra "k300=" + m["k_300"] + " k1499=" + m["k_1499"] + " n1800=" + m["n_1800"]
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar mapa hash estrés");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar mapa hash estrés");
+        assert_eq!(
+            salida,
+            concat!(
+                "len1=1500\n",
+                "len2=1500 k10=100\n",
+                "borrados=1000 len3=500\n",
+                "borra_inexistente=falso\n",
+                "tiene_500=falso\n",
+                "tiene_1499=verdadero\n",
+                "len4=1300 claves_len=1300\n",
+                "k300=300 k1499=4497 n1800=1\n",
+            )
+        );
     }
 }
