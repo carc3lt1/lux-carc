@@ -141,7 +141,7 @@ fn ejecutar_interno(
     store.limiter(|estado| &mut estado.limites);
     if limites.max_combustible > 0 {
         store
-            .add_fuel(limites.max_combustible)
+            .set_fuel(limites.max_combustible)
             .map_err(|e| format!("Error configurando combustible WASM: {}", e))?;
     }
     let mut linker = <Linker<EstadoHost>>::new(&engine);
@@ -806,10 +806,8 @@ fn ejecutar_interno(
     }
 
     let instance = linker
-        .instantiate(&mut store, &module)
-        .map_err(|e| format!("Error al instanciar WASM (¿permiso faltante?): {}", e))?
-        .start(&mut store)
-        .map_err(|e| format!("Error al iniciar módulo WASM: {}", e))?;
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| format!("Error al instanciar/iniciar WASM (¿permiso faltante?): {}", e))?;
 
     let start = instance
         .get_typed_func::<(), ()>(&store, "_start")

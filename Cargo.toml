@@ -1,6 +1,6 @@
 [package]
 name = "lux-compiler"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2021"
 description = "Lenguaje de programación en español compilado a WebAssembly nativo con sandbox por capacidades"
 license = "MIT"
@@ -18,4 +18,4 @@ path = "src/main.rs"
 wasm-encoder = "0.229"
 pest = "2.7"
 pest_derive = "2.7"
-wasmi = "0.31.2"
+wasmi = "2.0.5"
