@@ -45,16 +45,57 @@ fn ejecutar_cli() -> Result<(), String> {
             Ok(())
         }
         Some("ejecutar" | "correr") => {
+            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--max-memoria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor en MB para --max-memoria")?;
+                        let mb: usize = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                        i += 2;
+                    }
+                    "--max-pasos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor numérico para --max-pasos")?;
+                        let pasos: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                        limites.max_combustible = pasos;
+                        i += 2;
+                    }
+                    _ => break,
+                }
+            }
             let entrada = args
-                .get(2)
+                .get(i)
                 .cloned()
                 .ok_or("Indica un archivo .lux o .wasm (ej: lux ejecutar programa.lux)")?;
-            let prog_args = if args.len() > 3 {
-                args[3..].to_vec()
+            let prog_args = if args.len() > i + 1 {
+                args[i + 1..].to_vec()
             } else {
                 Vec::new()
             };
-            ejecutar_archivo(&entrada, prog_args)
+            ejecutar_archivo(&entrada, prog_args, limites)
+        }
+        Some("auditar") => {
+            let mut en_json = false;
+            let mut entrada: Option<String> = None;
+            for arg in args.iter().skip(2) {
+                if arg == "--json" {
+                    en_json = true;
+                } else if entrada.is_none() {
+                    entrada = Some(arg.clone());
+                }
+            }
+            let ruta = entrada
+                .ok_or("Indica un archivo .lux para auditar (ej: lux auditar programa.lux --json)")?;
+            auditar_archivo(&ruta, en_json)
         }
         Some("inspeccionar") => {
             let ruta = args
@@ -92,9 +133,11 @@ fn ejecutar_cli() -> Result<(), String> {
 
 fn mostrar_ayuda() {
     println!(
-        "Lux v1.4 [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
+        "Lux v1.5 [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
-           lux ejecutar <archivo.lux|.wasm> [args...] Ejecuta directo con el motor WASM integrado\n\
+           lux ejecutar [--max-memoria MB] [--max-pasos N] <archivo.lux|.wasm> [args...]\n\
+                                                      Ejecuta en sandbox WASM con límites de RAM y CPU\n\
+           lux auditar <archivo.lux> [--json]         Audita permisos y riesgo sin ejecutar el código\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\
@@ -102,17 +145,177 @@ fn mostrar_ayuda() {
     );
 }
 
-fn ejecutar_archivo(entrada: &str, prog_args: Vec<String>) -> Result<(), String> {
+fn ejecutar_archivo(
+    entrada: &str,
+    prog_args: Vec<String>,
+    limites: ejecutor::LimitesEjecucion,
+) -> Result<(), String> {
     if entrada.ends_with(".wasm") {
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
         let rep = inspeccionar_wasm(&bytes)?;
         let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
-        ejecutor::ejecutar_wasm(&bytes, &caps, prog_args)
+        ejecutor::ejecutar_wasm_con_limites(&bytes, &caps, prog_args, limites)
     } else {
         let (wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
-        ejecutor::ejecutar_wasm(&wasm_bytes, &caps, prog_args)
+        ejecutor::ejecutar_wasm_con_limites(&wasm_bytes, &caps, prog_args, limites)
     }
+}
+
+fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
+    let mut advertencias = Vec::new();
+    if caps.sistema_libre {
+        advertencias.push("'pide sistema' sin lista blanca permite ejecutar comandos y shell arbitrarios".to_string());
+    }
+    if caps.entorno_libre {
+        advertencias.push("'pide entorno' sin lista blanca permite leer cualquier variable de entorno (incluye secretos)".to_string());
+    }
+    if caps.archivos_libre {
+        advertencias.push("'pide archivos' sin ruta restringida permite acceder a cualquier archivo del usuario".to_string());
+    }
+    if caps.red_libre {
+        advertencias.push("'pide red' sin destino restringido permite conexiones a cualquier host".to_string());
+    }
+    let riesgo = if !advertencias.is_empty() {
+        "ALTO"
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red {
+        "MEDIO"
+    } else {
+        "BAJO"
+    };
+    (riesgo, advertencias)
+}
+
+fn escapar_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn lista_json(items: &[String]) -> String {
+    let partes: Vec<String> = items
+        .iter()
+        .map(|s| format!("\"{}\"", escapar_json(s)))
+        .collect();
+    format!("[{}]", partes.join(", "))
+}
+
+fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usize) -> String {
+    let (riesgo, advertencias) = clasificar_riesgo(caps);
+    format!(
+        concat!(
+            "{{\n",
+            "  \"archivo\": \"{}\",\n",
+            "  \"riesgo\": \"{}\",\n",
+            "  \"wasm_bytes\": {},\n",
+            "  \"capacidades\": {{\n",
+            "    \"consola\": {},\n",
+            "    \"teclado\": {},\n",
+            "    \"tiempo\": {},\n",
+            "    \"archivos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
+            "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
+            "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
+            "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}}\n",
+            "  }},\n",
+            "  \"advertencias\": {}\n",
+            "}}"
+        ),
+        escapar_json(ruta),
+        riesgo,
+        bytes_wasm,
+        caps.consola,
+        caps.teclado,
+        caps.tiempo,
+        caps.archivos,
+        caps.archivos_libre,
+        lista_json(&caps.rutas_archivos),
+        caps.sistema,
+        caps.sistema_libre,
+        lista_json(&caps.comandos_sistema),
+        caps.entorno,
+        caps.entorno_libre,
+        lista_json(&caps.vars_entorno),
+        caps.red,
+        caps.red_libre,
+        lista_json(&caps.destinos_red),
+        lista_json(&advertencias),
+    )
+}
+
+fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
+    let (wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
+    if en_json {
+        println!("{}", formatear_auditoria_json(entrada, &caps, wasm_bytes.len()));
+        return Ok(());
+    }
+    let (riesgo, advertencias) = clasificar_riesgo(&caps);
+    println!("=== Auditoría de seguridad Lux ===");
+    println!("Archivo : {}", entrada);
+    println!("Riesgo  : {}", riesgo);
+    println!("WASM    : {} bytes", wasm_bytes.len());
+    println!("Permisos:");
+    println!("  consola : {}", if caps.consola { "sí" } else { "no" });
+    println!("  teclado : {}", if caps.teclado { "sí" } else { "no" });
+    println!("  tiempo  : {}", if caps.tiempo { "sí" } else { "no" });
+    println!(
+        "  archivos: {}",
+        if !caps.archivos {
+            "no".to_string()
+        } else if caps.archivos_libre {
+            "LIBRE (sin restricción)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.rutas_archivos)
+        }
+    );
+    println!(
+        "  sistema : {}",
+        if !caps.sistema {
+            "no".to_string()
+        } else if caps.sistema_libre {
+            "LIBRE (incluye shell)".to_string()
+        } else {
+            format!("solo comandos {:?}", caps.comandos_sistema)
+        }
+    );
+    println!(
+        "  entorno : {}",
+        if !caps.entorno {
+            "no".to_string()
+        } else if caps.entorno_libre {
+            "LIBRE (cualquier variable)".to_string()
+        } else {
+            format!("solo variables {:?}", caps.vars_entorno)
+        }
+    );
+    println!(
+        "  red     : {}",
+        if !caps.red {
+            "no".to_string()
+        } else if caps.red_libre {
+            "LIBRE (cualquier destino)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.destinos_red)
+        }
+    );
+    if advertencias.is_empty() {
+        println!("Advertencias: ninguna");
+    } else {
+        println!("Advertencias:");
+        for adv in &advertencias {
+            println!("  - {}", adv);
+        }
+    }
+    Ok(())
 }
 
 fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
@@ -1372,5 +1575,113 @@ mod tests {
         assert!(salida_cli.contains("autor=CARC3LT\n"));
         assert!(salida_cli.contains("bin=PING! len=5\n"));
         assert!(!salida_cli.contains("ESCAPE_RED_MAL"));
+    }
+
+    #[test]
+    fn sandbox_detiene_bucle_infinito_por_combustible() {
+        let codigo = r#"
+            mientras verdadero {
+                sea x = 1 + 1
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        let limites = ejecutor::LimitesEjecucion {
+            max_memoria_bytes: 16 * 1024 * 1024,
+            max_combustible: 50_000,
+        };
+        let err = ejecutor::ejecutar_wasm_capturado_con_limites(&bytes, &caps, vec![], "", limites)
+            .expect_err("el bucle infinito debería detenerse por combustible");
+        assert!(
+            err.contains("combustible"),
+            "se esperaba error de combustible, se obtuvo: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn sandbox_detiene_bomba_de_memoria() {
+        let codigo = r#"
+            sea s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            mientras verdadero {
+                s = s + s
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar");
+        let limites = ejecutor::LimitesEjecucion {
+            max_memoria_bytes: 8 * 1024 * 1024,
+            max_combustible: 50_000_000,
+        };
+        let res = ejecutor::ejecutar_wasm_capturado_con_limites(&bytes, &caps, vec![], "", limites);
+        assert!(res.is_err(), "la bomba de memoria debería ser detenida por el sandbox");
+    }
+
+    #[test]
+    fn auditar_clasifica_niveles_de_riesgo() {
+        let (_, caps_bajo) = compilar_fuente(r#"pide consola
+muestra "hola""#).expect("bajo");
+        assert_eq!(clasificar_riesgo(&caps_bajo).0, "BAJO");
+
+        let (_, caps_medio) = compilar_fuente(r#"pide archivos "./entrada"
+pide sistema "ffmpeg""#).expect("medio");
+        assert_eq!(clasificar_riesgo(&caps_medio).0, "MEDIO");
+
+        let (_, caps_alto) = compilar_fuente(r#"pide sistema"#).expect("alto");
+        let (riesgo, advs) = clasificar_riesgo(&caps_alto);
+        assert_eq!(riesgo, "ALTO");
+        assert!(!advs.is_empty());
+    }
+
+    #[test]
+    fn sandbox_entorno_lista_blanca_y_bloqueo() {
+        env::set_var("LUX_TEST_OK", "hola_seguro");
+        env::set_var("LUX_TEST_SECRETO", "no_leer");
+
+        // Sin 'pide entorno' debe fallar en compilación
+        let sin_permiso = r#"
+            pide sistema "ffmpeg"
+            sea v = var_entorno("LUX_TEST_OK")
+        "#;
+        assert!(
+            compilar_fuente(sin_permiso).is_err(),
+            "var_entorno no debería compilar sin 'pide entorno'"
+        );
+
+        // Con variable autorizada debe leerla
+        let permitido = r#"
+            pide consola
+            pide entorno "LUX_TEST_OK"
+            muestra var_entorno("LUX_TEST_OK")
+        "#;
+        let (bytes, caps) = compilar_fuente(permitido).expect("debería compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería leer la variable autorizada");
+        assert_eq!(salida.trim(), "hola_seguro");
+
+        // Con variable fuera de lista blanca debe bloquear en tiempo de ejecución
+        let bloqueado = r#"
+            pide consola
+            pide entorno "LUX_TEST_OK"
+            muestra var_entorno("LUX_TEST_SECRETO")
+        "#;
+        let (bytes2, caps2) = compilar_fuente(bloqueado).expect("debería compilar");
+        let err = ejecutor::ejecutar_wasm_capturado(&bytes2, &caps2, vec![], "")
+            .expect_err("debería denegar variable no autorizada");
+        assert!(
+            err.contains("permiso denegado"),
+            "se esperaba permiso denegado, se obtuvo: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn parser_rechaza_anidacion_excesiva() {
+        let anidada = format!("sea x = {}1{}", "(".repeat(180), ")".repeat(180));
+        let err = compilar_fuente(&anidada)
+            .expect_err("la anidación excesiva debería ser rechazada por el parser");
+        assert!(
+            err.contains("profundidad máxima"),
+            "se esperaba error de profundidad máxima, se obtuvo: {}",
+            err
+        );
     }
 }

@@ -2,12 +2,131 @@ use crate::ast::{Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, Sentenc
 use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
+use std::cell::Cell;
+
+const MAX_TAMANO_FUENTE: usize = 4 * 1024 * 1024;
+const MAX_ANIDACION_SINTACTICA: usize = 64;
+const MAX_PROFUNDIDAD_AST: usize = 256;
+
+fn validar_limites_fuente(codigo: &str) -> Result<(), String> {
+    if codigo.len() > MAX_TAMANO_FUENTE {
+        return Err(format!(
+            "El código fuente excede el tamaño máximo permitido ({} bytes)",
+            MAX_TAMANO_FUENTE
+        ));
+    }
+
+    let bytes = codigo.as_bytes();
+    let mut i = 0;
+    let mut linea = 1usize;
+    let mut profundidad = 0usize;
+    let mut en_texto = false;
+    let mut escapado = false;
+    let mut en_comentario_linea = false;
+    let mut en_comentario_bloque = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            linea += 1;
+            en_comentario_linea = false;
+            escapado = false;
+            i += 1;
+            continue;
+        }
+        if en_comentario_linea {
+            i += 1;
+            continue;
+        }
+        if en_comentario_bloque {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                en_comentario_bloque = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if en_texto {
+            if escapado {
+                escapado = false;
+            } else if b == b'\\' {
+                escapado = true;
+            } else if b == b'"' {
+                en_texto = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' => en_texto = true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                en_comentario_linea = true;
+                i += 2;
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                en_comentario_bloque = true;
+                i += 2;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                profundidad += 1;
+                if profundidad > MAX_ANIDACION_SINTACTICA {
+                    return Err(format!(
+                        "Línea {}: profundidad máxima de anidación excedida (límite: {})",
+                        linea, MAX_ANIDACION_SINTACTICA
+                    ));
+                }
+            }
+            b')' | b']' | b'}' => {
+                profundidad = profundidad.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Ok(())
+}
+
+thread_local! {
+    static PROFUNDIDAD_AST: Cell<usize> = const { Cell::new(0) };
+}
+
+struct GuardiaProfundidad;
+
+impl GuardiaProfundidad {
+    fn entrar(linea: usize) -> Result<Self, String> {
+        PROFUNDIDAD_AST.with(|p| {
+            let actual = p.get();
+            if actual >= MAX_PROFUNDIDAD_AST {
+                Err(format!(
+                    "Línea {}: profundidad máxima de anidación excedida (límite: {})",
+                    linea, MAX_PROFUNDIDAD_AST
+                ))
+            } else {
+                p.set(actual + 1);
+                Ok(GuardiaProfundidad)
+            }
+        })
+    }
+}
+
+impl Drop for GuardiaProfundidad {
+    fn drop(&mut self) {
+        PROFUNDIDAD_AST.with(|p| p.set(p.get().saturating_sub(1)));
+    }
+}
 
 #[derive(Parser)]
 #[grammar = "lux.pest"]
 struct LuxParser;
 
 pub fn parsear(codigo: &str) -> Result<Programa, String> {
+    validar_limites_fuente(codigo)?;
+    PROFUNDIDAD_AST.with(|p| p.set(0));
     let mut pairs = LuxParser::parse(Rule::programa, codigo)
         .map_err(|e| format!("Error de sintaxis:\n{}", e))?;
 
@@ -64,6 +183,7 @@ fn parsear_acceso(pair: Pair<Rule>) -> Result<Acceso, String> {
 }
 
 fn parsear_bloque(pair: Pair<Rule>) -> Result<Vec<Sentencia>, String> {
+    let _guardia = GuardiaProfundidad::entrar(linea_de(&pair))?;
     let mut sentencias = Vec::new();
     for p in pair.into_inner() {
         if p.as_rule() == Rule::sentencia {
@@ -74,6 +194,7 @@ fn parsear_bloque(pair: Pair<Rule>) -> Result<Vec<Sentencia>, String> {
 }
 
 fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
+    let _guardia = GuardiaProfundidad::entrar(linea_de(&pair))?;
     let comando = pair.into_inner().next().unwrap();
     let linea = linea_de(&comando);
 
@@ -385,6 +506,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
 }
 
 fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
+    let _guardia = GuardiaProfundidad::entrar(linea_de(&pair))?;
     let linea = linea_de(&pair);
     match pair.as_rule() {
         Rule::expresion | Rule::primario => parsear_expr(pair.into_inner().next().unwrap()),
@@ -538,6 +660,7 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
 }
 
 fn parsear_binaria(pair: Pair<Rule>) -> Result<Expr, String> {
+    let _guardia = GuardiaProfundidad::entrar(linea_de(&pair))?;
     let mut inner = pair.into_inner();
     let mut izq = parsear_expr(inner.next().unwrap())?;
 

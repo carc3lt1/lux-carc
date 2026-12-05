@@ -8,33 +8,87 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use wasmi::{Caller, Engine, Instance, Linker, Module, Store};
+use wasmi::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+
+#[derive(Debug, Clone, Copy)]
+pub struct LimitesEjecucion {
+    pub max_memoria_bytes: usize,
+    pub max_combustible: u64,
+}
+
+impl Default for LimitesEjecucion {
+    fn default() -> Self {
+        Self {
+            max_memoria_bytes: 64 * 1024 * 1024, // 64 MiB
+            max_combustible: 500_000_000,         // 500M instrucciones WASM
+        }
+    }
+}
+
+impl LimitesEjecucion {
+    pub fn desde_entorno() -> Self {
+        let mut lim = Self::default();
+        if let Ok(v) = env::var("LUX_MAX_MEMORIA_MB") {
+            if let Ok(mb) = v.trim().parse::<usize>() {
+                lim.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+            }
+        }
+        if let Ok(v) = env::var("LUX_MAX_PASOS") {
+            if let Ok(pasos) = v.trim().parse::<u64>() {
+                lim.max_combustible = pasos;
+            }
+        }
+        lim
+    }
+}
+
+fn construir_limites_store(max_memoria_bytes: usize) -> StoreLimits {
+    let mut builder = StoreLimitsBuilder::new();
+    if max_memoria_bytes > 0 {
+        builder = builder.memory_size(max_memoria_bytes);
+    }
+    builder.tables(16).instances(16).build()
+}
 
 struct EstadoHost {
     args: Vec<String>,
     rutas_archivos: Vec<String>,
     comandos_sistema: Vec<String>,
+    vars_entorno: Vec<String>,
     destinos_red: Vec<String>,
     red: GestorRed,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
+    limites: StoreLimits,
 }
 
+#[allow(dead_code)]
 pub fn ejecutar_wasm(
     wasm_bytes: &[u8],
     caps: &Capacidades,
     args: Vec<String>,
 ) -> Result<(), String> {
+    ejecutar_wasm_con_limites(wasm_bytes, caps, args, LimitesEjecucion::desde_entorno())
+}
+
+pub fn ejecutar_wasm_con_limites(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    limites: LimitesEjecucion,
+) -> Result<(), String> {
     let estado = EstadoHost {
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
+        vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         salida_capturada: None,
         entrada_simulada: None,
+        limites: construir_limites_store(limites.max_memoria_bytes),
     };
-    let _ = ejecutar_interno(wasm_bytes, caps, estado)?;
+    let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(())
 }
 
@@ -45,16 +99,29 @@ pub fn ejecutar_wasm_capturado(
     args: Vec<String>,
     entrada: &str,
 ) -> Result<String, String> {
+    ejecutar_wasm_capturado_con_limites(wasm_bytes, caps, args, entrada, LimitesEjecucion::default())
+}
+
+#[cfg(test)]
+pub fn ejecutar_wasm_capturado_con_limites(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    entrada: &str,
+    limites: LimitesEjecucion,
+) -> Result<String, String> {
     let estado = EstadoHost {
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
+        vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
+        limites: construir_limites_store(limites.max_memoria_bytes),
     };
-    let out = ejecutar_interno(wasm_bytes, caps, estado)?;
+    let out = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
 }
 
@@ -62,11 +129,22 @@ fn ejecutar_interno(
     wasm_bytes: &[u8],
     caps: &Capacidades,
     estado: EstadoHost,
+    limites: LimitesEjecucion,
 ) -> Result<Vec<u8>, String> {
-    let engine = Engine::default();
+    let mut config = Config::default();
+    if limites.max_combustible > 0 {
+        config.consume_fuel(true);
+    }
+    let engine = Engine::new(&config);
     let module = Module::new(&engine, wasm_bytes)
         .map_err(|e| format!("Error al cargar módulo WASM: {}", e))?;
     let mut store = Store::new(&engine, estado);
+    store.limiter(|estado| &mut estado.limites);
+    if limites.max_combustible > 0 {
+        store
+            .add_fuel(limites.max_combustible)
+            .map_err(|e| format!("Error configurando combustible WASM: {}", e))?;
+    }
     let mut linker = <Linker<EstadoHost>>::new(&engine);
 
     // ---- WASI: consola (fd_write) ----
@@ -526,18 +604,6 @@ fn ejecutar_interno(
         linker
             .func_wrap(
                 "lux",
-                "var_entorno",
-                |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32| -> i32 {
-                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
-                    let val = env::var(&nombre).unwrap_or_default();
-                    escribir_texto_wasm(&mut caller, &val)
-                },
-            )
-            .map_err(|e| format!("Error enlazando var_entorno: {}", e))?;
-
-        linker
-            .func_wrap(
-                "lux",
                 "argumentos",
                 |mut caller: Caller<'_, EstadoHost>| -> i32 {
                     let args = caller.data().args.clone();
@@ -545,6 +611,32 @@ fn ejecutar_interno(
                 },
             )
             .map_err(|e| format!("Error enlazando argumentos: {}", e))?;
+    }
+
+    // ---- LUX HOST: entorno ----
+    if caps.entorno {
+        linker
+            .func_wrap(
+                "lux",
+                "var_entorno",
+                |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32| -> i32 {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    let permitidas = caller.data().vars_entorno.clone();
+                    if !permitidas.is_empty() && !permitidas.iter().any(|v| v == &nombre) {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!(
+                                "permiso denegado: variable de entorno '{}' no autorizada por 'pide entorno'",
+                                nombre
+                            ),
+                        );
+                        return ADDR_EMPTY_STR;
+                    }
+                    let val = env::var(&nombre).unwrap_or_default();
+                    escribir_texto_wasm(&mut caller, &val)
+                },
+            )
+            .map_err(|e| format!("Error enlazando var_entorno: {}", e))?;
     }
 
     // ---- LUX HOST: tiempo ----
@@ -728,7 +820,14 @@ fn ejecutar_interno(
         if let Some(msg) = leer_error_no_capturado(&store, &instance) {
             return Err(format!("Error no capturado: {}", msg));
         }
-        return Err(format!("Error en tiempo de ejecución: {}", e));
+        let detalle = e.to_string();
+        if limites.max_combustible > 0 && detalle.to_lowercase().contains("fuel") {
+            return Err(format!(
+                "Límite de ejecución excedido: se agotó el combustible ({} pasos WASM)",
+                limites.max_combustible
+            ));
+        }
+        return Err(format!("Error en tiempo de ejecución: {}", detalle));
     }
 
     Ok(store.data().salida_capturada.clone().unwrap_or_default())

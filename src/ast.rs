@@ -8,6 +8,9 @@ pub struct Capacidades {
     pub sistema: bool,
     pub sistema_libre: bool,
     pub comandos_sistema: Vec<String>,
+    pub entorno: bool,
+    pub entorno_libre: bool,
+    pub vars_entorno: Vec<String>,
     pub tiempo: bool,
     pub red: bool,
     pub red_libre: bool,
@@ -16,7 +19,7 @@ pub struct Capacidades {
 
 impl Capacidades {
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.tiempo || self.red
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.red
     }
 
     pub fn agregar_archivos(&mut self, recurso: Option<&str>) {
@@ -44,6 +47,21 @@ impl Capacidades {
             Some(cmd) => {
                 if !self.sistema_libre && !self.comandos_sistema.iter().any(|c| c == cmd) {
                     self.comandos_sistema.push(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn agregar_entorno(&mut self, recurso: Option<&str>) {
+        self.entorno = true;
+        match recurso {
+            None => {
+                self.entorno_libre = true;
+                self.vars_entorno.clear();
+            }
+            Some(var) => {
+                if !self.entorno_libre && !self.vars_entorno.iter().any(|v| v == var) {
+                    self.vars_entorno.push(var.to_string());
                 }
             }
         }
@@ -90,6 +108,15 @@ impl Capacidades {
                 }
             }
         }
+        if self.entorno {
+            if self.vars_entorno.is_empty() {
+                lista.push("entorno".to_string());
+            } else {
+                for v in &self.vars_entorno {
+                    lista.push(format!("entorno({})", v));
+                }
+            }
+        }
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
@@ -132,6 +159,13 @@ impl Capacidades {
                     .and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_sistema(Some(cmd));
+                } else if it == "entorno" {
+                    c.agregar_entorno(None);
+                } else if let Some(var) = it
+                    .strip_prefix("entorno(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_entorno(Some(var));
                 } else if it == "tiempo" {
                     c.tiempo = true;
                 } else if it == "red" {

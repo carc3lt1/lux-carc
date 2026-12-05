@@ -201,6 +201,23 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         v.capacidades.agregar_sistema(None);
                     }
                 }
+                "entorno" => {
+                    if let Some(var) = recurso {
+                        if var.trim().is_empty()
+                            || var.contains(',')
+                            || var.contains(')')
+                            || var.contains('=')
+                        {
+                            return Err(format!(
+                                "Línea {}: variable inválida en 'pide entorno \"{}\"'",
+                                linea, var
+                            ));
+                        }
+                        v.capacidades.agregar_entorno(Some(var));
+                    } else {
+                        v.capacidades.agregar_entorno(None);
+                    }
+                }
                 "tiempo" => {
                     if recurso.is_some() {
                         return Err(format!(
@@ -225,7 +242,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 }
                 otra => {
                     return Err(format!(
-                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, tiempo, red)",
+                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, red)",
                         linea, otra
                     ));
                 }
@@ -1312,7 +1329,13 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "ejecutar_comando" | "ejecutar_shell" | "var_entorno" | "argumentos"
+                    "var_entorno" if !self.capacidades.entorno => {
+                        return Err(format!(
+                            "Línea {}: 'var_entorno()' requiere permiso de entorno (agrega 'pide entorno' o 'pide entorno \"NOMBRE\"' al inicio)",
+                            linea
+                        ));
+                    }
+                    "ejecutar_comando" | "ejecutar_shell" | "argumentos"
                         if !self.capacidades.sistema =>
                     {
                         return Err(format!(

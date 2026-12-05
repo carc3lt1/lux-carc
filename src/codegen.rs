@@ -169,8 +169,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     if caps.sistema {
         add_host("ejecutar_comando", 6, Tipo::Texto);
         add_host("ejecutar_shell", 2, Tipo::Texto);
-        add_host("var_entorno", 2, Tipo::Texto);
         add_host("argumentos", 9, Tipo::Lista(Box::new(Tipo::Texto)));
+    }
+    if caps.entorno {
+        add_host("var_entorno", 2, Tipo::Texto);
     }
     if caps.tiempo {
         add_host("ahora_ms", 16, Tipo::Entero);
