@@ -1,12 +1,12 @@
-name: Release Linux x86_64
+name: Release Multiplataforma
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag del release (ej. v1.5.0)"
+        description: "Tag del release (ej. v1.6.0)"
         required: true
-        default: "v1.5.0"
+        default: "v1.6.0"
   push:
     tags:
       - "v*"
@@ -15,27 +15,90 @@ permissions:
   contents: write
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
+  build:
+    name: Compilar ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: lux-linux-x86_64
+            ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: lux-linux-aarch64
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: lux-windows-x86_64.exe
+            ext: ".exe"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: lux-macos-aarch64
+            ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: lux-macos-x86_64
+            ext: ""
+
     steps:
       - name: Checkout código
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Instalar musl-tools y target estático
+      - name: Instalar musl-tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
 
-      - name: Compilar Lux release estático
-        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Agregar target Rust
+        shell: bash
+        run: rustup target add ${{ matrix.target }}
 
-      - name: Subir binario al Release
+      - name: Compilar binario release
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Empaquetar artefacto
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/lux${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+
+      - name: Subir artefacto temporal
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    name: Publicar GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar binarios compilados
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Crear release si no existe y subir binarios
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          cp target/x86_64-unknown-linux-musl/release/lux lux-linux-x86_64
-          gh release upload "$TAG" lux-linux-x86_64 --clobber
+          cd dist
+          sha256sum lux-* > SHA256SUMS.txt
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Lux $TAG" --generate-notes
+          fi
+
+          gh release upload "$TAG" lux-* SHA256SUMS.txt --clobber
