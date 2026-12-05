@@ -1,0 +1,41 @@
+name: Release Linux x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag del release (ej. v1.5.0)"
+        required: true
+        default: "v1.5.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Instalar musl-tools y target estático
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Compilar Lux release estático
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Subir binario al Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/lux lux-linux-x86_64
+          gh release upload "$TAG" lux-linux-x86_64 --clobber
