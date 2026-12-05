@@ -92,13 +92,14 @@ jobs:
       - name: Crear release si no existe y subir binarios
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cd dist
           sha256sum lux-* > SHA256SUMS.txt
 
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "Lux $TAG" --generate-notes
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GH_REPO" --title "Lux $TAG" --generate-notes
           fi
 
-          gh release upload "$TAG" lux-* SHA256SUMS.txt --clobber
+          gh release upload "$TAG" --repo "$GH_REPO" lux-* SHA256SUMS.txt --clobber
