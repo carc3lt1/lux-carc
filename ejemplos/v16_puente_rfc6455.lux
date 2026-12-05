@@ -1,0 +1,29 @@
+pide consola
+pide red "0.0.0.0:8081"
+pide red "127.0.0.1:22"
+
+// Puente WebSocket RFC 6455 -> TCP [CARC3LT]
+// Compatible con clientes WebSocket estándar y proxies reversos (Nginx / Cloudflare).
+
+sea ESCUCHA = "0.0.0.0:8081"
+sea DESTINO = "127.0.0.1:22"
+
+sea srv = ws_escuchar(ESCUCHA)
+muestra "Puente RFC 6455 Lux v1.6 escuchando en ws://" + ESCUCHA + " -> " + DESTINO
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea ws = ws_aceptar(srv)
+        intentar {
+            sea dst = tcp_conectar(DESTINO)
+            ws_puente_tcp(ws, dst)
+        } capturar err_dst {
+            muestra "Destino no disponible: " + err_dst
+            intentar { ws_cerrar(ws) } capturar _e {}
+        }
+    } capturar err_srv {
+        muestra "Handshake WebSocket rechazado: " + err_srv
+    }
+    memoria_restaurar(marca)
+}

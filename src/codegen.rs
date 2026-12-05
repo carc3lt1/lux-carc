@@ -188,6 +188,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ws_enviar_bytes", 22, Tipo::Vacio);
         add_host("ws_recibir_bytes", 5, Tipo::Bytes);
         add_host("ws_cerrar", 7, Tipo::Vacio);
+        add_host("tcp_escuchar", 8, Tipo::Entero);
+        add_host("tcp_puerto", 21, Tipo::Entero);
+        add_host("tcp_aceptar", 21, Tipo::Entero);
+        add_host("tcp_conectar", 8, Tipo::Entero);
+        add_host("tcp_leer", 23, Tipo::Bytes);
+        add_host("tcp_escribir", 24, Tipo::Entero);
+        add_host("tcp_timeout", 25, Tipo::Vacio);
+        add_host("tcp_cerrar", 7, Tipo::Vacio);
+        add_host("tcp_puente", 25, Tipo::Vacio);
+        add_host("ws_puente_tcp", 25, Tipo::Vacio);
     }
 
     let alloc = siguiente_fn;
@@ -508,6 +518,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]); // 20: str_replace
     types.ty().function([ValType::I64], [ValType::I64]); // 21: ws_puerto / ws_aceptar
     types.ty().function([ValType::I64, ValType::I32], []); // 22: ws_enviar / ws_enviar_bytes
+    types.ty().function([ValType::I64, ValType::I64], [ValType::I32]); // 23: tcp_leer
+    types.ty().function([ValType::I64, ValType::I32], [ValType::I64]); // 24: tcp_escribir
+    types.ty().function([ValType::I64, ValType::I64], []); // 25: tcp_timeout / tcp_puente / ws_puente_tcp
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -683,7 +696,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(23 + i as u32);
+        funcs.function(26 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);

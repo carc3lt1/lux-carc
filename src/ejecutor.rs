@@ -60,6 +60,7 @@ struct EstadoHost {
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
     limites: StoreLimits,
+    max_combustible: u64,
 }
 
 #[allow(dead_code)]
@@ -87,6 +88,7 @@ pub fn ejecutar_wasm_con_limites(
         salida_capturada: None,
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
+        max_combustible: limites.max_combustible,
     };
     let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(())
@@ -119,6 +121,7 @@ pub fn ejecutar_wasm_capturado_con_limites(
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
+        max_combustible: limites.max_combustible,
     };
     let out = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -726,7 +729,13 @@ fn ejecutar_interno(
                 "ws_aceptar",
                 |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
                     match caller.data_mut().red.aceptar(srv_id) {
-                        Ok(id) => id,
+                        Ok(id) => {
+                            let fuel = caller.data().max_combustible;
+                            if fuel > 0 {
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                            }
+                            id
+                        }
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             -1
@@ -803,6 +812,159 @@ fn ejecutar_interno(
                 },
             )
             .map_err(|e| format!("Error enlazando ws_cerrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_escuchar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.tcp_escuchar(&dir, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_escuchar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_puerto",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data().red.tcp_puerto(srv_id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_puerto: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_aceptar",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data_mut().red.tcp_aceptar(srv_id) {
+                        Ok(id) => {
+                            let fuel = caller.data().max_combustible;
+                            if fuel > 0 {
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                            }
+                            id
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_aceptar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_conectar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.tcp_conectar(&dir, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_conectar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_leer",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, max: i64| -> i32 {
+                    match caller.data_mut().red.tcp_leer(id, max) {
+                        Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_leer: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_escribir",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, datos_ptr: i32| -> i64 {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    match caller.data_mut().red.tcp_escribir(id, &datos) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_escribir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_timeout",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, seg: i64| {
+                    if let Err(e) = caller.data_mut().red.tcp_timeout(id, seg) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_timeout: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| {
+                    caller.data_mut().red.tcp_cerrar(id);
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_cerrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tcp_puente",
+                |mut caller: Caller<'_, EstadoHost>, id_a: i64, id_b: i64| {
+                    if let Err(e) = caller.data_mut().red.tcp_puente(id_a, id_b) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tcp_puente: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ws_puente_tcp",
+                |mut caller: Caller<'_, EstadoHost>, id_ws: i64, id_tcp: i64| {
+                    if let Err(e) = caller.data_mut().red.ws_puente_tcp(id_ws, id_tcp) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando ws_puente_tcp: {}", e))?;
     }
 
     let instance = linker

@@ -1930,4 +1930,290 @@ pide sistema "ffmpeg""#).expect("medio");
             fail.error
         );
     }
+
+    #[test]
+    fn rechaza_tcp_sin_pide() {
+        let res = compilar_fuente(r#"sea s = tcp_escuchar("127.0.0.1:8080")"#);
+        assert!(res.unwrap_err().contains("pide red"));
+        let res2 = compilar_fuente(r#"sea c = tcp_conectar("127.0.0.1:22")"#);
+        assert!(res2.unwrap_err().contains("pide red"));
+    }
+
+    #[test]
+    fn ejecuta_tunel_tcp_http101_concurrente_y_sandbox() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        // Servidor destino simulado (imita banner SSH + eco)
+        let backend = TcpListener::bind("127.0.0.1:0").expect("puerto backend");
+        let puerto_dst = backend.local_addr().unwrap().port();
+        let h_backend = std::thread::spawn(move || {
+            let mut hilos = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = backend.accept().expect("accept backend");
+                hilos.push(std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    s.write_all(b"SSH-2.0-LuxMock\r\n").unwrap();
+                    let mut buf = [0u8; 256];
+                    let n = s.read(&mut buf).unwrap();
+                    let mut resp = b"ECO:".to_vec();
+                    resp.extend_from_slice(&buf[..n]);
+                    s.write_all(&resp).unwrap();
+                }));
+            }
+            for h in hilos {
+                h.join().unwrap();
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("puerto proxy");
+        let puerto_proxy = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let codigo_proxy = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{puerto_proxy}"
+            pide red "127.0.0.1:{puerto_dst}"
+
+            intentar {{
+                sea _ = tcp_conectar("example.com:80")
+                muestra "ESCAPE_MAL"
+            }} capturar err {{
+                muestra "bloqueo=" + err
+            }}
+
+            sea resp101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+            sea srv = tcp_escuchar("127.0.0.1:{puerto_proxy}")
+            muestra "puerto_ok=" + (tcp_puerto(srv) == {puerto_proxy})
+
+            sea atendidos = 0
+            mientras atendidos < 2 {{
+                sea marca = memoria_marca()
+                sea cli = tcp_aceptar(srv)
+                tcp_timeout(cli, 5)
+                sea cab = tcp_leer(cli, 4096)
+                si contiene_texto(a_texto(cab), "Upgrade: websocket") {{
+                    sea _ = tcp_escribir(cli, a_bytes(resp101))
+                    sea dst = tcp_conectar("127.0.0.1:{puerto_dst}")
+                    tcp_timeout(cli, 0)
+                    tcp_timeout(dst, 0)
+                    tcp_puente(cli, dst)
+                }} sino {{
+                    tcp_cerrar(cli)
+                }}
+                memoria_restaurar(marca)
+                atendidos = atendidos + 1
+            }}
+
+            tcp_cerrar(srv)
+            muestra "proxy_ok"
+            "#
+        );
+
+        let (bytes_proxy, caps_proxy) =
+            compilar_fuente(&codigo_proxy).expect("debería compilar proxy HTTP-101");
+        let (riesgo, advs) = clasificar_riesgo(&caps_proxy);
+        assert_eq!(riesgo, "MEDIO");
+        assert!(advs.is_empty(), "no debería haber advertencias: {:?}", advs);
+
+        let h_proxy = std::thread::spawn(move || {
+            ejecutor::ejecutar_wasm_capturado(&bytes_proxy, &caps_proxy, vec![], "")
+                .expect("proxy HTTP-101 debería terminar sin error")
+        });
+
+        let conectar = || -> TcpStream {
+            for _ in 0..40 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", puerto_proxy)) {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    return s;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!("no se pudo conectar al proxy Lux");
+        };
+
+        let leer_hasta = |s: &mut TcpStream, marca: &str| -> String {
+            let mut acum = Vec::new();
+            let mut buf = [0u8; 512];
+            while !String::from_utf8_lossy(&acum).contains(marca) {
+                let n = s.read(&mut buf).expect("lectura del túnel");
+                assert!(n > 0, "conexión cerrada antes de recibir '{}'", marca);
+                acum.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8_lossy(&acum).into_owned()
+        };
+
+        // Abrir DOS clientes simultáneamente para probar concurrencia real de tcp_puente
+        let mut c1 = conectar();
+        let mut c2 = conectar();
+        let req = b"GET / HTTP/1.1\r\nHost: lux\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        c1.write_all(req).unwrap();
+        c2.write_all(req).unwrap();
+
+        let h1 = leer_hasta(&mut c1, "SSH-2.0-LuxMock\r\n");
+        let h2 = leer_hasta(&mut c2, "SSH-2.0-LuxMock\r\n");
+        assert!(h1.contains("HTTP/1.1 101 Switching Protocols"));
+        assert!(h2.contains("HTTP/1.1 101 Switching Protocols"));
+
+        // Enviar primero por c2 y luego por c1 con ambos túneles vivos a la vez
+        c2.write_all(b"cliente-dos").unwrap();
+        c1.write_all(b"cliente-uno").unwrap();
+
+        let r2 = leer_hasta(&mut c2, "ECO:cliente-dos");
+        let r1 = leer_hasta(&mut c1, "ECO:cliente-uno");
+        assert!(r2.contains("ECO:cliente-dos"));
+        assert!(r1.contains("ECO:cliente-uno"));
+
+        drop(c1);
+        drop(c2);
+        h_backend.join().unwrap();
+        let out_proxy = h_proxy.join().unwrap();
+        assert!(out_proxy.contains("bloqueo=permiso denegado"), "out: {}", out_proxy);
+        assert!(out_proxy.contains("puerto_ok=verdadero"), "out: {}", out_proxy);
+        assert!(out_proxy.contains("proxy_ok"), "out: {}", out_proxy);
+    }
+
+    #[test]
+    fn ejecuta_puente_ws_a_tcp_rfc6455() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let backend = TcpListener::bind("127.0.0.1:0").expect("puerto backend");
+        let puerto_dst = backend.local_addr().unwrap().port();
+        let h_backend = std::thread::spawn(move || {
+            let (mut s, _) = backend.accept().expect("accept backend");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 256];
+            let n = s.read(&mut buf).unwrap();
+            let mut resp = b"TCP_OK:".to_vec();
+            resp.extend_from_slice(&buf[..n]);
+            s.write_all(&resp).unwrap();
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("puerto ws");
+        let puerto_ws = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let codigo_srv = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{puerto_ws}"
+            pide red "127.0.0.1:{puerto_dst}"
+
+            sea srv = ws_escuchar("127.0.0.1:{puerto_ws}")
+            sea ws = ws_aceptar(srv)
+            sea dst = tcp_conectar("127.0.0.1:{puerto_dst}")
+            ws_puente_tcp(ws, dst)
+            ws_cerrar(srv)
+            muestra "puente_ws_ok"
+            "#
+        );
+
+        let codigo_cli = format!(
+            r#"
+            pide consola
+            pide tiempo
+            pide red "127.0.0.1:{puerto_ws}"
+
+            sea ws = -1
+            sea intentos = 0
+            mientras ws < 0 y intentos < 40 {{
+                intentar {{
+                    ws = ws_conectar("ws://127.0.0.1:{puerto_ws}/tunel")
+                }} capturar _e {{
+                    dormir(15)
+                    intentos = intentos + 1
+                }}
+            }}
+
+            ws_enviar_bytes(ws, a_bytes("CARC3LT-LUX"))
+            sea resp = ws_recibir_bytes(ws)
+            muestra "resp=" + a_texto(resp)
+            ws_cerrar(ws)
+            "#
+        );
+
+        let (bytes_srv, caps_srv) = compilar_fuente(&codigo_srv).expect("compilar srv ws_puente_tcp");
+        let (bytes_cli, caps_cli) = compilar_fuente(&codigo_cli).expect("compilar cli ws");
+
+        let h_srv = std::thread::spawn(move || {
+            ejecutor::ejecutar_wasm_capturado(&bytes_srv, &caps_srv, vec![], "")
+                .expect("servidor ws_puente_tcp")
+        });
+
+        let out_cli = ejecutor::ejecutar_wasm_capturado(&bytes_cli, &caps_cli, vec![], "")
+            .expect("cliente ws");
+        let out_srv = h_srv.join().unwrap();
+        h_backend.join().unwrap();
+
+        assert_eq!(out_srv, "puente_ws_ok\n");
+        assert_eq!(out_cli, "resp=TCP_OK:CARC3LT-LUX\n");
+    }
+
+    #[test]
+    fn tcp_aceptar_recarga_combustible_en_modo_servidor() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("puerto libre");
+        let puerto = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{puerto}"
+
+            sea srv = tcp_escuchar("127.0.0.1:{puerto}")
+            sea atendidos = 0
+            mientras atendidos < 5 {{
+                sea cli = tcp_aceptar(srv)
+                sea i = 0
+                mientras i < 2000 {{
+                    i = i + 1
+                }}
+                sea _ = tcp_escribir(cli, a_bytes("OK"))
+                tcp_cerrar(cli)
+                atendidos = atendidos + 1
+            }}
+            tcp_cerrar(srv)
+            muestra "atendidos=" + atendidos
+            "#
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar servidor fuel");
+        let limites = ejecutor::LimitesEjecucion {
+            max_combustible: 70_000,
+            ..ejecutor::LimitesEjecucion::default()
+        };
+
+        let h_srv = std::thread::spawn(move || {
+            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes, &caps, vec![], "", limites)
+                .expect("tcp_aceptar debería recargar combustible en cada cliente")
+        });
+
+        for _ in 0..5 {
+            let mut s = None;
+            for _ in 0..40 {
+                if let Ok(conn) = TcpStream::connect(("127.0.0.1", puerto)) {
+                    s = Some(conn);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let mut conn = s.expect("conectar al servidor");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 8];
+            let n = conn.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"OK");
+        }
+
+        let out = h_srv.join().unwrap();
+        assert_eq!(out, "atendidos=5\n");
+    }
 }
+

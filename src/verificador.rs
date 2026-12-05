@@ -126,6 +126,16 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ),
         ("ws_recibir_bytes", vec![Tipo::Entero], Tipo::Bytes),
         ("ws_cerrar", vec![Tipo::Entero], Tipo::Vacio),
+        ("tcp_escuchar", vec![Tipo::Texto], Tipo::Entero),
+        ("tcp_puerto", vec![Tipo::Entero], Tipo::Entero),
+        ("tcp_aceptar", vec![Tipo::Entero], Tipo::Entero),
+        ("tcp_conectar", vec![Tipo::Texto], Tipo::Entero),
+        ("tcp_leer", vec![Tipo::Entero, Tipo::Entero], Tipo::Bytes),
+        ("tcp_escribir", vec![Tipo::Entero, Tipo::Bytes], Tipo::Entero),
+        ("tcp_timeout", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        ("tcp_cerrar", vec![Tipo::Entero], Tipo::Vacio),
+        ("tcp_puente", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        ("ws_puente_tcp", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
         // sistema
         (
             "ejecutar_comando",
@@ -1360,6 +1370,9 @@ impl Verificador {
                     }
                     "ws_conectar" | "ws_escuchar" | "ws_puerto" | "ws_aceptar" | "ws_enviar"
                     | "ws_recibir" | "ws_enviar_bytes" | "ws_recibir_bytes" | "ws_cerrar"
+                    | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
+                    | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
+                    | "tcp_puente" | "ws_puente_tcp"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

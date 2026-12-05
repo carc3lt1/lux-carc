@@ -707,6 +707,7 @@ fn desescapar(raw: &str) -> String {
         if c == '\\' {
             match chars.next() {
                 Some('n') => res.push('\n'),
+                Some('r') => res.push('\r'),
                 Some('t') => res.push('\t'),
                 Some('"') => res.push('"'),
                 Some('\\') => res.push('\\'),

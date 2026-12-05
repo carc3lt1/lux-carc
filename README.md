@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/carc3lt1/lux-lang/main/assets/logo.svg" alt="Lux Logo" width="220" />
 </p>
 
-<h1 align="center">Lux v1.5.0</h1>
+<h1 align="center">Lux</h1>
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -36,7 +36,7 @@ cargo build --release
 
 ---
 
-## Características principales (v1.5.0)
+## Características principales
 
 * **Seguridad por capacidades (`pide`) y sandbox granular:**
   * `pide consola`, `pide teclado`, `pide tiempo`
@@ -44,6 +44,7 @@ cargo build --release
   * `pide sistema "git"` — lista blanca por comando (bloquea `ejecutar_shell` cuando el permiso está restringido).
   * `pide red "127.0.0.1:8080"` — restringe conexiones y puertos de escucha por `host:puerto`.
 * **WebSockets RFC 6455 en Rust puro (`pide red`):** cliente y servidor integrados sobre `std::net` sin crates de red externas ni OpenSSL (`ws_escuchar`, `ws_puerto`, `ws_aceptar`, `ws_conectar`, `ws_enviar`, `ws_recibir`, `ws_enviar_bytes`, `ws_recibir_bytes`, `ws_cerrar`), con *timeouts* integrados en *handshake* (5 s) y lectura/escritura (30 s / 15 s) contra conexiones silenciosas.
+* **Sockets TCP crudos y puentes concurrentes 24/7 (`pide red`):** primitivas de bajo nivel (`tcp_escuchar`, `tcp_puerto`, `tcp_aceptar`, `tcp_conectar`, `tcp_leer`, `tcp_escribir`, `tcp_timeout`, `tcp_cerrar`) y reenvío bidireccional en el host Rust (`tcp_puente`, `ws_puente_tcp`) para túneles HTTP-101 y proxies WebSocket RFC 6455 sin copias por WASM (hasta 512 puentes simultáneos y recarga automática de combustible en `tcp_aceptar` / `ws_aceptar`).
 * **Runtime WebAssembly puro (0 imports del SO):**
   * **JSON nativo:** `json_a_mapa`, `json_a_lista`, `json_ruta` (navegación por rutas como `"usuario.roles.0"`), `mapa_a_json`, `lista_a_json`.
   * **Batería de texto UTF-8:** `contiene_texto`, `empieza_con`, `termina_con`, `recortar`, `a_mayusculas`, `a_minusculas`, `subcadena`, `reemplazar`, `dividir`, `unir`.
@@ -63,7 +64,7 @@ pide consola
 pide red "127.0.0.1:8080"
 
 sea srv = ws_escuchar("127.0.0.1:8080")
-muestra "Servidor Lux v1.5 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+muestra "Servidor Lux v1.6 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
 
 mientras verdadero {
     sea marca_srv = memoria_marca()
