@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/carc3lt1/lux-lang/main/assets/logo.svg" alt="Lux Logo" width="220" />
 </p>
 
-<h1 align="center">Lux v1.4.1</h1>
+<h1 align="center">Lux v1.5.0</h1>
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -36,7 +36,7 @@ cargo build --release
 
 ---
 
-## Características principales (v1.4.1)
+## Características principales (v1.5.0)
 
 * **Seguridad por capacidades (`pide`) y sandbox granular:**
   * `pide consola`, `pide teclado`, `pide tiempo`
@@ -63,7 +63,7 @@ pide consola
 pide red "127.0.0.1:8080"
 
 sea srv = ws_escuchar("127.0.0.1:8080")
-muestra "Servidor Lux v1.4 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+muestra "Servidor Lux v1.5 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
 
 mientras verdadero {
     sea marca_srv = memoria_marca()
@@ -78,7 +78,7 @@ mientras verdadero {
                 sea msg = recortar(ws_recibir(cli))
                 sea resp: mapa<texto> = {}
                 resp["eco"] = a_mayusculas(msg)
-                resp["servidor"] = "Lux v1.4"
+                resp["servidor"] = "Lux v1.5"
                 resp["firma"] = "CARC3LT"
                 ws_enviar(cli, mapa_a_json(resp))
             } capturar err {
