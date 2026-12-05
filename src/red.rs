@@ -1,14 +1,26 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER: usize = 16 * 1024;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+const MAX_LECTURA_TCP: usize = 1024 * 1024;
+const MAX_PUENTES_ACTIVOS: usize = 512;
 
 static NONCE_CTR: AtomicU64 = AtomicU64::new(1);
+
+struct GuardiaPuente(Arc<AtomicUsize>);
+
+impl Drop for GuardiaPuente {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct ConexionWs {
     stream: TcpStream,
@@ -20,6 +32,9 @@ pub struct GestorRed {
     siguiente_id: i64,
     servidores: HashMap<i64, TcpListener>,
     conexiones: HashMap<i64, ConexionWs>,
+    servidores_tcp: HashMap<i64, TcpListener>,
+    conexiones_tcp: HashMap<i64, TcpStream>,
+    puentes_activos: Arc<AtomicUsize>,
 }
 
 impl GestorRed {
@@ -183,10 +198,314 @@ impl GestorRed {
     pub fn cerrar(&mut self, id: i64) {
         if let Some(mut conn) = self.conexiones.remove(&id) {
             let _ = enviar_frame(&mut conn.stream, 0x8, &[], conn.es_cliente);
-            let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+            let _ = conn.stream.shutdown(Shutdown::Both);
             return;
         }
         let _ = self.servidores.remove(&id);
+    }
+
+    // ======================== TCP Y PUENTES ========================
+
+    fn reservar_puente(&self) -> Result<GuardiaPuente, String> {
+        let prev = self.puentes_activos.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_PUENTES_ACTIVOS {
+            self.puentes_activos.fetch_sub(1, Ordering::SeqCst);
+            return Err(format!(
+                "límite de puentes concurrentes alcanzado ({})",
+                MAX_PUENTES_ACTIVOS
+            ));
+        }
+        Ok(GuardiaPuente(Arc::clone(&self.puentes_activos)))
+    }
+
+    pub fn tcp_escuchar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
+        let (host, port) = parsear_host_puerto(direccion)?;
+        validar_destino_red(&host, port, permitidos)?;
+
+        let listener = TcpListener::bind(direccion)
+            .map_err(|e| format!("error al escuchar TCP en '{}': {}", direccion, e))?;
+        let id = self.nuevo_id();
+        self.servidores_tcp.insert(id, listener);
+        Ok(id)
+    }
+
+    pub fn tcp_puerto(&self, srv_id: i64) -> Result<i64, String> {
+        let listener = self
+            .servidores_tcp
+            .get(&srv_id)
+            .ok_or_else(|| format!("servidor TCP {} no existe", srv_id))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("error consultando puerto TCP local: {}", e))?;
+        Ok(addr.port() as i64)
+    }
+
+    pub fn tcp_aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
+        let (stream, _) = {
+            let listener = self
+                .servidores_tcp
+                .get(&srv_id)
+                .ok_or_else(|| format!("servidor TCP {} no existe", srv_id))?;
+            listener
+                .accept()
+                .map_err(|e| format!("error aceptando conexión TCP: {}", e))?
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+        let id = self.nuevo_id();
+        self.conexiones_tcp.insert(id, stream);
+        Ok(id)
+    }
+
+    pub fn tcp_conectar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
+        let (host, port) = parsear_host_puerto(direccion)?;
+        validar_destino_red(&host, port, permitidos)?;
+
+        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("error resolviendo '{}': {}", direccion, e))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("no se resolvió ninguna dirección para '{}'", direccion));
+        }
+
+        let mut ultimo_err = None;
+        let mut stream_opt = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => ultimo_err = Some(e),
+            }
+        }
+        let stream = stream_opt.ok_or_else(|| {
+            format!(
+                "error al conectar TCP '{}': {}",
+                direccion,
+                ultimo_err.map(|e| e.to_string()).unwrap_or_default()
+            )
+        })?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+        let id = self.nuevo_id();
+        self.conexiones_tcp.insert(id, stream);
+        Ok(id)
+    }
+
+    pub fn tcp_leer(&mut self, id: i64, max: i64) -> Result<Vec<u8>, String> {
+        if max <= 0 {
+            return Ok(Vec::new());
+        }
+        let limite = (max as usize).min(MAX_LECTURA_TCP);
+        let stream = self
+            .conexiones_tcp
+            .get_mut(&id)
+            .ok_or_else(|| format!("socket TCP {} no existe", id))?;
+        let mut buf = vec![0u8; limite];
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| format!("error leyendo de socket TCP {}: {}", id, e))?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    pub fn tcp_escribir(&mut self, id: i64, datos: &[u8]) -> Result<i64, String> {
+        let stream = self
+            .conexiones_tcp
+            .get_mut(&id)
+            .ok_or_else(|| format!("socket TCP {} no existe", id))?;
+        stream
+            .write_all(datos)
+            .map_err(|e| format!("error escribiendo en socket TCP {}: {}", id, e))?;
+        Ok(datos.len() as i64)
+    }
+
+    pub fn tcp_timeout(&mut self, id: i64, seg: i64) -> Result<(), String> {
+        if seg < 0 {
+            return Err("el timeout en segundos no puede ser negativo".to_string());
+        }
+        let dur = if seg == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(seg as u64))
+        };
+        if let Some(stream) = self.conexiones_tcp.get_mut(&id) {
+            stream
+                .set_read_timeout(dur)
+                .map_err(|e| format!("error configurando read timeout TCP: {}", e))?;
+            stream
+                .set_write_timeout(dur)
+                .map_err(|e| format!("error configurando write timeout TCP: {}", e))?;
+            return Ok(());
+        }
+        if let Some(conn) = self.conexiones.get_mut(&id) {
+            conn.stream
+                .set_read_timeout(dur)
+                .map_err(|e| format!("error configurando read timeout WS: {}", e))?;
+            conn.stream
+                .set_write_timeout(dur)
+                .map_err(|e| format!("error configurando write timeout WS: {}", e))?;
+            return Ok(());
+        }
+        Err(format!("socket {} no existe", id))
+    }
+
+    pub fn tcp_cerrar(&mut self, id: i64) {
+        if let Some(stream) = self.conexiones_tcp.remove(&id) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let _ = self.servidores_tcp.remove(&id);
+    }
+
+    pub fn tcp_puente(&mut self, id_a: i64, id_b: i64) -> Result<(), String> {
+        if id_a == id_b {
+            return Err("tcp_puente requiere dos sockets distintos".to_string());
+        }
+        if !self.conexiones_tcp.contains_key(&id_a) {
+            return Err(format!("socket TCP {} no existe", id_a));
+        }
+        if !self.conexiones_tcp.contains_key(&id_b) {
+            return Err(format!("socket TCP {} no existe", id_b));
+        }
+        let guardia = self.reservar_puente()?;
+
+        let a = self.conexiones_tcp.remove(&id_a).unwrap();
+        let b = self.conexiones_tcp.remove(&id_b).unwrap();
+
+        let _ = a.set_nodelay(true);
+        let _ = b.set_nodelay(true);
+        let _ = a.set_read_timeout(None);
+        let _ = b.set_read_timeout(None);
+        let _ = a.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = b.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let mut a_in = a;
+        let mut a_out = a_in
+            .try_clone()
+            .map_err(|e| format!("error clonando socket TCP {}: {}", id_a, e))?;
+        let mut b_in = b;
+        let mut b_out = b_in
+            .try_clone()
+            .map_err(|e| format!("error clonando socket TCP {}: {}", id_b, e))?;
+
+        thread::spawn(move || {
+            let _guardia = guardia;
+            let t_ba = thread::spawn(move || {
+                let mut buf = [0u8; 16384];
+                loop {
+                    match b_in.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if a_out.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = a_out.shutdown(Shutdown::Write);
+            });
+
+            let mut buf = [0u8; 16384];
+            loop {
+                match a_in.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if b_out.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = b_out.shutdown(Shutdown::Write);
+            let _ = t_ba.join();
+        });
+
+        Ok(())
+    }
+
+    pub fn ws_puente_tcp(&mut self, id_ws: i64, id_tcp: i64) -> Result<(), String> {
+        if !self.conexiones.contains_key(&id_ws) {
+            return Err(format!("conexión WebSocket {} no existe", id_ws));
+        }
+        if !self.conexiones_tcp.contains_key(&id_tcp) {
+            return Err(format!("socket TCP {} no existe", id_tcp));
+        }
+        let guardia = self.reservar_puente()?;
+
+        let ws = self.conexiones.remove(&id_ws).unwrap();
+        let tcp = self.conexiones_tcp.remove(&id_tcp).unwrap();
+        let es_cliente = ws.es_cliente;
+
+        let _ = ws.stream.set_nodelay(true);
+        let _ = tcp.set_nodelay(true);
+        let _ = ws.stream.set_read_timeout(None);
+        let _ = tcp.set_read_timeout(None);
+        let _ = ws.stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let mut ws_in = ws.stream;
+        let ws_out = Arc::new(Mutex::new(
+            ws_in
+                .try_clone()
+                .map_err(|e| format!("error clonando socket WebSocket {}: {}", id_ws, e))?,
+        ));
+        let mut tcp_in = tcp;
+        let mut tcp_out = tcp_in
+            .try_clone()
+            .map_err(|e| format!("error clonando socket TCP {}: {}", id_tcp, e))?;
+
+        let ws_out_tcp = Arc::clone(&ws_out);
+        thread::spawn(move || {
+            let _guardia = guardia;
+            let t_tcp_ws = thread::spawn(move || {
+                let mut buf = [0u8; 16384];
+                loop {
+                    match tcp_in.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let Ok(mut w) = ws_out_tcp.lock() else {
+                                break;
+                            };
+                            if enviar_frame(&mut w, 0x2, &buf[..n], es_cliente).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut w) = ws_out_tcp.lock() {
+                    let _ = enviar_frame(&mut w, 0x8, &[], es_cliente);
+                    let _ = w.shutdown(Shutdown::Both);
+                }
+            });
+
+            loop {
+                match leer_frame(&mut ws_in) {
+                    Ok((_, 0x8, _)) | Err(_) => break,
+                    Ok((_, 0x9, payload)) => {
+                        if let Ok(mut w) = ws_out.lock() {
+                            let _ = enviar_frame(&mut w, 0xA, &payload, es_cliente);
+                        }
+                    }
+                    Ok((_, 0xA, _)) => {}
+                    Ok((_, _, payload)) => {
+                        if !payload.is_empty() && tcp_out.write_all(&payload).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tcp_out.shutdown(Shutdown::Both);
+            let _ = t_tcp_ws.join();
+        });
+
+        Ok(())
     }
 }
 

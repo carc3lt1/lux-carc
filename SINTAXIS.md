@@ -215,8 +215,8 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide archivos "./datos"` | **Sandbox granular** | Restringe operaciones de disco a esa ruta (con protección anti *path-traversal*) |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
-| `pide red` | Red abierta | Todas las funciones `ws_*` |
-| `pide red "127.0.0.1:8080"` | **Sandbox granular** | Restringe `ws_conectar` y `ws_escuchar` al `host:puerto` indicado |
+| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tcp_puente` y `ws_puente_tcp` |
+| `pide red "127.0.0.1:8080"` | **Sandbox granular** | Restringe `ws_conectar`, `ws_escuchar`, `tcp_conectar` y `tcp_escuchar` a los `host:puerto` declarados (admite múltiples líneas `pide red`) |
 
 ---
 
@@ -325,6 +325,16 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `ws_enviar_bytes(id: entero, datos: bytes)` | Envía una trama binaria WebSocket |
 | `ws_recibir_bytes(id: entero) -> bytes` | Recibe una trama binaria WebSocket |
 | `ws_cerrar(id: entero)` | Envía trama de cierre y cierra el socket o servidor |
+| `tcp_escuchar(direccion: texto) -> entero` | Abre un listener TCP crudo en `"host:puerto"` y devuelve su ID |
+| `tcp_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor TCP (útil con puerto `0`) |
+| `tcp_aceptar(srv_id: entero) -> entero` | Acepta una conexión TCP entrante y recarga el combustible WASM para servidores 24/7 |
+| `tcp_conectar(direccion: texto) -> entero` | Conecta por TCP a `"host:puerto"` (timeout de conexión 5 s) y devuelve su ID |
+| `tcp_leer(id: entero, max: entero) -> bytes` | Lee hasta `max` bytes crudos (tope 1 MB por lectura) |
+| `tcp_escribir(id: entero, datos: bytes) -> entero` | Escribe `datos` en el socket TCP y devuelve la cantidad de bytes enviados |
+| `tcp_timeout(id: entero, seg: entero)` | Configura timeout de lectura/escritura en segundos sobre un socket TCP o WS (`0` = sin límite) |
+| `tcp_cerrar(id: entero)` | Cierra un socket o servidor TCP |
+| `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets al host Rust para reenvío bidireccional concurrente sin copias por WASM (máx. 512 puentes) |
+| `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket RFC 6455 con un socket TCP en el host Rust respondiendo pings automáticamente |
 
 ---
 

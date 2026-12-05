@@ -1,0 +1,54 @@
+pide consola
+pide red "0.0.0.0:8080"
+pide red "127.0.0.1:22"
+
+// Túnel Lux WebSocket (HTTP 101 -> SSH/Dropbear) [CARC3LT]
+// Sandbox WASM: sin acceso a archivos, entorno ni comandos del sistema.
+
+sea ESCUCHA = "0.0.0.0:8080"
+sea DESTINO = "127.0.0.1:22"
+sea RESPUESTA_101 = "HTTP/1.1 101 Switching Protocols\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "X-Powered-By: Lux-WASM\r\n\r\n"
+
+sea srv = tcp_escuchar(ESCUCHA)
+muestra "Túnel Lux v1.6 escuchando en " + ESCUCHA + " -> " + DESTINO
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea cli = tcp_aceptar(srv)
+
+        intentar {
+            // Timeout corto solo para el handshake inicial (protección Slowloris)
+            tcp_timeout(cli, 5)
+            sea cabecera_bytes = tcp_leer(cli, 4096)
+
+            si longitud(cabecera_bytes) > 0 {
+                sea cabecera = a_texto(cabecera_bytes)
+                sea _ = tcp_escribir(cli, a_bytes(RESPUESTA_101))
+
+                sea dst = tcp_conectar(DESTINO)
+
+                // Si el cliente pegó datos iniciales justo después del \r\n\r\n, reenviarlos
+                sea partes = dividir(cabecera, "\r\n\r\n")
+                si longitud(partes) > 1 y longitud(partes[1]) > 0 {
+                    sea _ = tcp_escribir(dst, a_bytes(partes[1]))
+                }
+
+                tcp_timeout(cli, 0)
+                tcp_timeout(dst, 0)
+                tcp_puente(cli, dst)
+            } sino {
+                tcp_cerrar(cli)
+            }
+        } capturar err_cli {
+            muestra "Cliente rechazado: " + err_cli
+            intentar { tcp_cerrar(cli) } capturar _e {}
+        }
+    } capturar err_srv {
+        muestra "Error aceptando conexión: " + err_srv
+    }
+    memoria_restaurar(marca)
+}
