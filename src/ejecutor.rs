@@ -102,7 +102,6 @@ pub fn ejecutar_wasm_capturado(
     ejecutar_wasm_capturado_con_limites(wasm_bytes, caps, args, entrada, LimitesEjecucion::default())
 }
 
-#[cfg(test)]
 pub fn ejecutar_wasm_capturado_con_limites(
     wasm_bytes: &[u8],
     caps: &Capacidades,

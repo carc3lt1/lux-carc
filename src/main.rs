@@ -97,6 +97,51 @@ fn ejecutar_cli() -> Result<(), String> {
                 .ok_or("Indica un archivo .lux para auditar (ej: lux auditar programa.lux --json)")?;
             auditar_archivo(&ruta, en_json)
         }
+        Some("probar") => {
+            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
+            let mut en_json = false;
+            let mut ruta: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        en_json = true;
+                        i += 1;
+                    }
+                    "--max-memoria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor en MB para --max-memoria")?;
+                        let mb: usize = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                        i += 2;
+                    }
+                    "--max-pasos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor numérico para --max-pasos")?;
+                        let pasos: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                        limites.max_combustible = pasos;
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux probar': '{}'", arg));
+                    }
+                    arg => {
+                        if ruta.is_none() {
+                            ruta = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let objetivo = ruta.unwrap_or_else(|| ".".to_string());
+            probar_ruta(&objetivo, en_json, limites)
+        }
         Some("inspeccionar") => {
             let ruta = args
                 .get(2)
@@ -138,6 +183,7 @@ fn mostrar_ayuda() {
            lux ejecutar [--max-memoria MB] [--max-pasos N] <archivo.lux|.wasm> [args...]\n\
                                                       Ejecuta en sandbox WASM con límites de RAM y CPU\n\
            lux auditar <archivo.lux> [--json]         Audita permisos y riesgo sin ejecutar el código\n\
+           lux probar [ruta] [--json]                 Ejecuta pruebas (test_*.lux / prueba_*.lux) en sandbox\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\
@@ -250,6 +296,161 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         lista_json(&caps.destinos_red),
         lista_json(&advertencias),
     )
+}
+
+struct ResultadoPrueba {
+    archivo: String,
+    ok: bool,
+    duracion_ms: u128,
+    riesgo: String,
+    error: Option<String>,
+}
+
+fn es_archivo_prueba(nombre: &str) -> bool {
+    nombre.ends_with(".lux")
+        && (nombre.starts_with("test_")
+            || nombre.starts_with("prueba_")
+            || nombre.ends_with("_test.lux")
+            || nombre.ends_with("_prueba.lux"))
+}
+
+fn descubrir_pruebas_dir(
+    dir: &std::path::Path,
+    acc: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
+    let entradas = fs::read_dir(dir)
+        .map_err(|e| format!("No se pudo leer el directorio '{}': {}", dir.display(), e))?;
+    for entrada in entradas {
+        let entrada = entrada.map_err(|e| format!("Error leyendo directorio: {}", e))?;
+        let ruta = entrada.path();
+        let nombre = entrada.file_name().to_string_lossy().to_string();
+        if ruta.is_dir() {
+            if matches!(nombre.as_str(), ".git" | "target" | "node_modules") {
+                continue;
+            }
+            descubrir_pruebas_dir(&ruta, acc)?;
+        } else if ruta.is_file() && es_archivo_prueba(&nombre) {
+            acc.push(ruta);
+        }
+    }
+    Ok(())
+}
+
+fn descubrir_pruebas(objetivo: &str) -> Result<Vec<std::path::PathBuf>, String> {
+    let p = std::path::Path::new(objetivo);
+    if !p.exists() {
+        return Err(format!("La ruta '{}' no existe", objetivo));
+    }
+    let mut archivos = Vec::new();
+    if p.is_file() {
+        archivos.push(p.to_path_buf());
+    } else {
+        descubrir_pruebas_dir(p, &mut archivos)?;
+    }
+    archivos.sort();
+    Ok(archivos)
+}
+
+fn ejecutar_suite_pruebas(
+    objetivo: &str,
+    limites: ejecutor::LimitesEjecucion,
+) -> Result<Vec<ResultadoPrueba>, String> {
+    let archivos = descubrir_pruebas(objetivo)?;
+    if archivos.is_empty() {
+        return Err(format!(
+            "No se encontraron pruebas en '{}' (usa nombres como test_*.lux o prueba_*.lux)",
+            objetivo
+        ));
+    }
+    let mut resultados = Vec::with_capacity(archivos.len());
+    for ruta in archivos {
+        let ruta_str = ruta.to_string_lossy().to_string();
+        let inicio = std::time::Instant::now();
+        let (ok, riesgo, error) = match compilar_desde_archivo(&ruta_str) {
+            Ok((wasm_bytes, caps)) => {
+                let (nivel, _) = clasificar_riesgo(&caps);
+                match ejecutor::ejecutar_wasm_capturado_con_limites(
+                    &wasm_bytes,
+                    &caps,
+                    Vec::new(),
+                    "",
+                    limites,
+                ) {
+                    Ok(_) => (true, nivel.to_string(), None),
+                    Err(e) => (false, nivel.to_string(), Some(e)),
+                }
+            }
+            Err(e) => (false, "N/A".to_string(), Some(e)),
+        };
+        resultados.push(ResultadoPrueba {
+            archivo: ruta_str,
+            ok,
+            duracion_ms: inicio.elapsed().as_millis(),
+            riesgo,
+            error,
+        });
+    }
+    Ok(resultados)
+}
+
+fn probar_ruta(
+    objetivo: &str,
+    en_json: bool,
+    limites: ejecutor::LimitesEjecucion,
+) -> Result<(), String> {
+    let resultados = ejecutar_suite_pruebas(objetivo, limites)?;
+    let total = resultados.len();
+    let pasaron = resultados.iter().filter(|r| r.ok).count();
+    let fallaron = total - pasaron;
+
+    if en_json {
+        let items: Vec<String> = resultados
+            .iter()
+            .map(|r| {
+                let err_json = match &r.error {
+                    Some(e) => format!("\"{}\"", escapar_json(e)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "    {{\"archivo\": \"{}\", \"ok\": {}, \"duracion_ms\": {}, \"riesgo\": \"{}\", \"error\": {}}}",
+                    escapar_json(&r.archivo),
+                    r.ok,
+                    r.duracion_ms,
+                    escapar_json(&r.riesgo),
+                    err_json
+                )
+            })
+            .collect();
+        println!(
+            "{{\n  \"total\": {},\n  \"pasaron\": {},\n  \"fallaron\": {},\n  \"pruebas\": [\n{}\n  ]\n}}",
+            total,
+            pasaron,
+            fallaron,
+            items.join(",\n")
+        );
+    } else {
+        println!("=== Lux Probar ({} archivo(s)) ===", total);
+        for r in &resultados {
+            if r.ok {
+                println!("  [OK]    {} ({} ms | riesgo: {})", r.archivo, r.duracion_ms, r.riesgo);
+            } else {
+                println!("  [FALLO] {} ({} ms | riesgo: {})", r.archivo, r.duracion_ms, r.riesgo);
+                if let Some(e) = &r.error {
+                    println!("          -> {}", e);
+                }
+            }
+        }
+        println!(
+            "Resultado: {} pasaron, {} fallaron de {} total",
+            pasaron, fallaron, total
+        );
+    }
+
+    if fallaron > 0 {
+        Err(format!("{} prueba(s) fallaron", fallaron))
+    } else {
+        Ok(())
+    }
 }
 
 fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
@@ -1682,6 +1883,51 @@ pide sistema "ffmpeg""#).expect("medio");
             err.contains("profundidad máxima"),
             "se esperaba error de profundidad máxima, se obtuvo: {}",
             err
+        );
+    }
+
+    #[test]
+    fn probar_descubre_y_ejecuta_suite_en_sandbox() {
+        let dir = env::temp_dir().join(format!("lux_probar_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("crear dir temporal");
+
+        fs::write(
+            dir.join("test_ok.lux"),
+            "sea r = 2 + 2\nsi r != 4 {\n    lanzar \"suma incorrecta\"\n}\n",
+        )
+        .expect("escribir test_ok");
+
+        fs::write(
+            dir.join("test_fallo.lux"),
+            "lanzar \"fallo esperado\"\n",
+        )
+        .expect("escribir test_fallo");
+
+        fs::write(
+            dir.join("auxiliar.lux"),
+            "sea ignorado = 1\n",
+        )
+        .expect("escribir auxiliar");
+
+        let res = ejecutar_suite_pruebas(
+            dir.to_str().unwrap(),
+            ejecutor::LimitesEjecucion::default(),
+        )
+        .expect("debería ejecutar la suite");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(res.len(), 2, "solo debe descubrir test_*.lux");
+        let ok_count = res.iter().filter(|r| r.ok).count();
+        let fail = res.iter().find(|r| !r.ok).expect("debería haber un fallo");
+        assert_eq!(ok_count, 1);
+        assert!(
+            fail.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("fallo esperado"),
+            "error inesperado: {:?}",
+            fail.error
         );
     }
 }
