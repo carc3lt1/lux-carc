@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v2.0.0
+# Diccionario de Sintaxis — Lux v2.5.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -22,7 +22,7 @@ Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.p
 | **Lógica y booleanos** | `verdadero`, `falso`, `y`, `o`, `no` |
 | **Tipos integrados** | `entero`, `decimal`, `booleano`, `texto`, `bytes`, `vacio`, `lista`, `mapa` |
 
-> **Nota:** Los nombres `_start` y `memory` también están reservados por WebAssembly y no pueden usarse para definir funciones.
+> **Nota:** Los nombres `_start` y `memory` también están reservados por WebAssembly y no pueden usarse para definir funciones. Tampoco pueden redefinirse funciones nativas como `longitud`, `agregar`, `sacar`, `a_entero`, `a_decimal`, `a_texto`, `a_bytes`, `contiene`, `eliminar`, `claves`, `afirmar` o `afirmar_igual`.
 
 ---
 
@@ -66,7 +66,7 @@ sea nombre = "Lux"
 sea contador = 0
 
 // Declaración con tipo explícito
-sea version: texto = "2.0.0"
+sea version: texto = "2.5.0"
 sea activos: lista<booleano> = []
 
 // Reasignación simple
@@ -208,7 +208,7 @@ importar "modelos.lux"
 
 ## 7. Manejo de errores (`intentar` / `capturar` / `lanzar`)
 
-Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) como errores del runtime (JSON, red, TLS, HTTP, criptografía, SQLite, archivos, sistema o Enjambre).
+Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) o fallos de `afirmar` / `afirmar_igual`, como errores del runtime (JSON, red, TLS, HTTP, criptografía, SQLite, archivos, sistema o Enjambre).
 
 ```lux
 funcion dividir_seguro(a: decimal, b: decimal) -> decimal {
@@ -272,7 +272,7 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `a_entero(x) -> entero` | Convierte `decimal`, `texto` o `booleano` a `entero` |
 | `a_decimal(x) -> decimal` | Convierte `entero` o `texto` a `decimal` |
 | `a_texto(x) -> texto` | Convierte cualquier valor primitivo o `bytes` a `texto` |
-| `a_bytes(x) -> bytes` | Convierte un `texto` a su representación UTF-8 en `bytes` |
+| `a_bytes(x) -> bytes` | Convierte un `texto` o `lista<entero>` a su representación en `bytes` |
 
 ### Batería de texto UTF-8
 
@@ -306,6 +306,17 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `memoria_marca() -> entero` | Guarda la posición actual del puntero de la arena |
 | `memoria_usada() -> entero` | Devuelve la cantidad de bytes ocupados actualmente en la arena |
 | `memoria_restaurar(marca: entero)` | Libera en $O(1)$ toda la memoria asignada después de `marca` |
+
+### Aserciones nativas (`v2.5.0`)
+
+Compilan directo a bytecode WASM puro (0 imports) y lanzan errores compatibles con `intentar / capturar` y con el runner `lux probar`:
+
+| Función | Descripción |
+| :--- | :--- |
+| `afirmar(condicion: booleano)` | Falla lanzando `"Aserción fallida"` si `condicion` es `falso` |
+| `afirmar(condicion: booleano, mensaje: texto)` | Falla lanzando `mensaje` si `condicion` es `falso` |
+| `afirmar_igual(actual, esperado)` | Verifica igualdad exacta entre dos valores del mismo tipo (`entero`, `decimal`, `booleano` o `texto`); si difieren lanza `"afirmar_igual falló: actual='...' != esperado='...'"` |
+| `afirmar_igual(actual, esperado, mensaje: texto)` | Verifica igualdad exacta y lanza `mensaje` si difieren |
 
 ---
 
@@ -451,9 +462,50 @@ El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por 
 
 ---
 
-## 11. Ejemplo integrador v2.0.0
+## 11. Pruebas unitarias aisladas y ecosistema (`v2.1 – v2.5`)
 
-API HTTP en caliente con `coincidir`, interpolación, JWT HS256, SQLite embebido y estado persistente listo para `lux vigilar` o `lux grabar`:
+### Convención de pruebas unitarias (`lux probar`)
+
+Cualquier función cuyo nombre comience con `prueba_` y no reciba parámetros es descubierta automáticamente en archivos `*_prueba.lux`, `*_test.lux`, `prueba_*.lux` o cualquier `.lux` que declare `funcion prueba_*()`. Cada prueba corre en una **instancia WASM completamente aislada**:
+
+```lux
+pide estado
+
+funcion multiplicar(a: entero, b: entero) -> entero {
+    retorna a * b
+}
+
+funcion prueba_multiplicacion() {
+    afirmar(multiplicar(3, 4) == 12, "3 * 4 debe ser 12")
+    afirmar_igual(multiplicar(7, 6), 42)
+}
+
+funcion prueba_estado_limpio() {
+    // Cada prueba inicia con un EstadoHost independiente
+    afirmar(no estado_existe("sesion"), "no debe filtrarse estado entre pruebas")
+    estado_guardar("sesion", "activa")
+    afirmar_igual(estado_leer("sesion"), "activa")
+}
+```
+
+```bash
+lux probar                                # Ejecuta todas las pruebas del directorio actual
+lux probar calc_prueba.lux --filtro mult  # Filtra por nombre de prueba
+lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fallos
+```
+
+### Estilo canónico y herramientas integradas
+
+* **Formateo determinista (`lux formatear`):** sangría de 4 espacios por defecto (`--sangria N`), llave de apertura en la misma línea, preservación de comentarios e interpolaciones `${...}`, validación CI con `--verificar` y salida a consola con `--stdout`.
+* **Plantillas de proyecto (`lux nuevo`):** genera estructura lista en formato canónico (`--plantilla basico`, `api` o `enjambre`).
+* **Servidor de lenguaje (`lux lsp`):** JSON-RPC 2.0 sobre `stdin`/`stdout` con diagnósticos en tiempo real (`publishDiagnostics`), formateo (`formatting`), documentación (`hover`) y autocompletado (`completion`).
+* **Auto-curación e inmunidad (`lux sanar` / `lux vigilar --auto-sanar`):** valida parches con triple candado (tipado + auditoría de capacidades + replay determinista sobre `.luxrec`).
+
+---
+
+## 12. Ejemplo integrador v2.5.0
+
+API HTTP en caliente con `coincidir`, interpolación, JWT HS256, SQLite embebido y estado persistente listo para `lux vigilar --auto-sanar`, `lux grabar` o `lux probar`:
 
 ```lux
 pide consola
@@ -466,7 +518,7 @@ sea db = db_abrir(":memory:")
 db_ejecutar(db, "CREATE TABLE IF NOT EXISTS eventos (id INTEGER PRIMARY KEY AUTOINCREMENT, req_id TEXT, ruta TEXT)", [])
 
 sea srv = http_escuchar("127.0.0.1:8080")
-muestra "Lux v2.0.0 escuchando en http://127.0.0.1:${http_puerto(srv)}"
+muestra "Lux v2.5.0 escuchando en http://127.0.0.1:${http_puerto(srv)}"
 
 si no estado_existe("visitas") {
     estado_guardar("visitas", "0")
