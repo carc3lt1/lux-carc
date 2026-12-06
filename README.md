@@ -42,9 +42,14 @@ cargo build --release
   * `pide consola`, `pide teclado`, `pide tiempo`
   * `pide archivos "./datos"` — restringe acceso a rutas autorizadas con protección anti *path-traversal* y validación de *symlinks*.
   * `pide sistema "git"` — lista blanca por comando (bloquea `ejecutar_shell` cuando el permiso está restringido).
-  * `pide red "127.0.0.1:8080"` — restringe conexiones y puertos de escucha por `host:puerto`.
-* **WebSockets RFC 6455 en Rust puro (`pide red`):** cliente y servidor integrados sobre `std::net` sin crates de red externas ni OpenSSL (`ws_escuchar`, `ws_puerto`, `ws_aceptar`, `ws_conectar`, `ws_enviar`, `ws_recibir`, `ws_enviar_bytes`, `ws_recibir_bytes`, `ws_cerrar`), con *timeouts* integrados en *handshake* (5 s) y lectura/escritura (30 s / 15 s) contra conexiones silenciosas.
-* **Sockets TCP crudos y puentes concurrentes 24/7 (`pide red`):** primitivas de bajo nivel (`tcp_escuchar`, `tcp_puerto`, `tcp_aceptar`, `tcp_conectar`, `tcp_leer`, `tcp_escribir`, `tcp_timeout`, `tcp_cerrar`) y reenvío bidireccional en el host Rust (`tcp_puente`, `ws_puente_tcp`) para túneles HTTP-101 y proxies WebSocket RFC 6455 sin copias por WASM (hasta 512 puentes simultáneos y recarga automática de combustible en `tcp_aceptar` / `ws_aceptar`).
+  * `pide red "api.github.com:443"` — restringe conexiones salientes, redirecciones HTTP y puertos de escucha por `host:puerto`.
+* **TLS 1.2/1.3 nativo sin OpenSSL (`rustls` + `ring` + `webpki-roots`):**
+  * **Cliente y servidor TLS (`tls_conectar`, `tls_escuchar`, `tls_aceptar`):** terminación TLS nativa con certificados raíz embebidos en el binario estático y doble candado de capacidades (`pide red` para el puerto y `pide archivos` para los archivos PEM). Compatible directamente con `tcp_leer`, `tcp_escribir`, `tcp_timeout`, `tcp_cerrar`, `tcp_puente` y `ws_puente_tcp`.
+  * **WebSockets `ws://` y `wss://` (RFC 6455):** cliente y servidor integrados (`ws_escuchar`, `ws_puerto`, `ws_aceptar`, `ws_conectar`, `ws_enviar`, `ws_recibir`, `ws_enviar_bytes`, `ws_recibir_bytes`, `ws_cerrar`), con soporte nativo para `wss://` y *timeouts* en *handshake* (5 s) y lectura/escritura (30 s / 15 s).
+* **Cliente HTTP/HTTPS nativo (`pide red`):**
+  * `http_obtener(url)` y `http_enviar(metodo, url, cabeceras, cuerpo)` devolviendo un `mapa<texto>` con `"estado"`, `"cuerpo"`, `"cabeceras"` (en formato JSON) y `"url_final"`.
+  * Soporta métodos REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`), cabeceras personalizadas, `Transfer-Encoding: chunked`, hasta 5 redirecciones validadas contra `pide red` (protección anti-SSRF) y limpieza automática de `Authorization` y `Cookie` al cambiar de origen.
+* **Sockets TCP crudos y puentes concurrentes 24/7 (`pide red`):** primitivas de bajo nivel (`tcp_escuchar`, `tcp_puerto`, `tcp_aceptar`, `tcp_conectar`, `tcp_leer`, `tcp_escribir`, `tcp_timeout`, `tcp_cerrar`) y reenvío bidireccional en el host Rust (`tcp_puente`, `ws_puente_tcp`) para túneles HTTP-101, TLS y proxies WebSocket sin copias por WASM (hasta 512 puentes simultáneos y recarga automática de combustible en `tcp_aceptar`, `ws_aceptar` y `tls_aceptar`).
 * **Runtime WebAssembly puro (0 imports del SO):**
   * **JSON nativo:** `json_a_mapa`, `json_a_lista`, `json_ruta` (navegación por rutas como `"usuario.roles.0"`), `mapa_a_json`, `lista_a_json`.
   * **Batería de texto UTF-8:** `contiene_texto`, `empieza_con`, `termina_con`, `recortar`, `a_mayusculas`, `a_minusculas`, `subcadena`, `reemplazar`, `dividir`, `unir`.
@@ -55,16 +60,36 @@ cargo build --release
 
 ---
 
-## Ejemplo real: Servidor WebSocket con JSON y Arena de memoria
+## Ejemplos reales
 
-Probado en producción comunicando un cliente Lux en **Android (Termux / ARM64)** con un servidor Lux en **Debian (VPS / x86_64)**:
+### Cliente HTTPS nativo con sandbox estricto (`ejemplos/v17_cliente_https.lux`)
+
+```lux
+pide consola
+pide red "api.github.com:443"
+
+sea cabeceras: mapa<texto> = {
+    "Accept": "application/vnd.github+json",
+    "User-Agent": "Lux-v1.7"
+}
+
+sea resp = http_enviar("GET", "https://api.github.com/repos/carc3lt1/lux-lang", cabeceras, "")
+muestra "Estado HTTP : " + resp["estado"]
+muestra "Repositorio : " + json_ruta(resp["cuerpo"], "full_name")
+muestra "Descripción : " + json_ruta(resp["cuerpo"], "description")
+muestra "Estrellas   : " + json_ruta(resp["cuerpo"], "stargazers_count")
+```
+
+### Servidor WebSocket con JSON y Arena de memoria
+
+Probado en producción comunicando un cliente Lux en **Android (Termux / ARM64)** con un servidor Lux en **Debian (VPS / x86_64)** (consulta también `ejemplos/v17_tunel_tls.lux` para terminación TLS nativa):
 
 ```lux
 pide consola
 pide red "127.0.0.1:8080"
 
 sea srv = ws_escuchar("127.0.0.1:8080")
-muestra "Servidor Lux v1.6 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+muestra "Servidor Lux v1.7 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
 
 mientras verdadero {
     sea marca_srv = memoria_marca()
@@ -79,7 +104,7 @@ mientras verdadero {
                 sea msg = recortar(ws_recibir(cli))
                 sea resp: mapa<texto> = {}
                 resp["eco"] = a_mayusculas(msg)
-                resp["servidor"] = "Lux v1.5"
+                resp["servidor"] = "Lux v1.7"
                 resp["firma"] = "CARC3LT"
                 ws_enviar(cli, mapa_a_json(resp))
             } capturar err {
@@ -96,9 +121,10 @@ mientras verdadero {
 }
 ```
 
-### Auditoría de binarios WASM
+### Auditoría de fuentes y binarios WASM
 
 ```bash
+lux auditar ejemplos/v17_cliente_https.lux
 lux compilar ejemplos/puro.lux puro.wasm
 lux inspeccionar puro.wasm
 ```
@@ -124,13 +150,14 @@ Exports (4):
 | :--- | :--- |
 | `lux ejecutar <archivo.lux\|.wasm> [args...]` | Compila (si es `.lux`) y ejecuta directo con el motor WASM integrado |
 | `lux compilar <archivo.lux> [salida.wasm]` | Compila a WebAssembly nativo |
+| `lux auditar <archivo.lux>` | Evalúa nivel de riesgo, permisos `pide` y advertencias antes de ejecutar |
 | `lux web <archivo.lux>` | Compila y genera un `index.html` autocontenido para navegador |
 | `lux inspeccionar <archivo.wasm>` | Audita firma, permisos `lux.permisos`, imports reales y exports |
 | `lux ayuda` | Muestra la ayuda del compilador |
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **35 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria y comunicación WebSocket cliente-servidor:
+El compilador incluye **50 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, comunicación WebSocket/WSS, terminación TLS y cliente HTTP/HTTPS con protección anti-SSRF:
 
 ```bash
 cargo test
@@ -143,7 +170,7 @@ cargo test
 * **Parser:** gramática formal en `pest` (`src/lux.pest` y `src/parser.rs`).
 * **Verificador estático:** chequeo de tipos, ámbitos y capacidades (`src/verificador.rs`).
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder` (`src/codegen.rs`, `src/runtime*.rs`).
-* **Motor de ejecución y red:** host seguro sobre `wasmi` y capa WebSocket RFC 6455 en Rust puro (`src/ejecutor.rs`, `src/red.rs`).
+* **Motor de ejecución y red:** host seguro sobre `wasmi` y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://` y HTTP/HTTPS (`src/ejecutor.rs`, `src/red.rs`).
 
 ## Licencia
 

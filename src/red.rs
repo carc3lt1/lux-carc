@@ -1,16 +1,32 @@
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER: usize = 16 * 1024;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_LECTURA_TCP: usize = 1024 * 1024;
 const MAX_PUENTES_ACTIVOS: usize = 512;
+const MAX_HTTP_RESP_HEADER: usize = 64 * 1024;
+const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 5;
+
+pub struct RespuestaHttp {
+    pub estado: u16,
+    pub cuerpo: String,
+    pub cabeceras_json: String,
+    pub url_final: String,
+}
 
 static NONCE_CTR: AtomicU64 = AtomicU64::new(1);
 
@@ -22,9 +38,96 @@ impl Drop for GuardiaPuente {
     }
 }
 
+enum Flujo {
+    Plano(TcpStream),
+    TlsCliente(Box<StreamOwned<ClientConnection, TcpStream>>),
+    TlsServidor(Box<StreamOwned<ServerConnection, TcpStream>>),
+}
+
+impl Flujo {
+    fn sock_ref(&self) -> &TcpStream {
+        match self {
+            Flujo::Plano(s) => s,
+            Flujo::TlsCliente(s) => &s.sock,
+            Flujo::TlsServidor(s) => &s.sock,
+        }
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+        self.sock_ref().set_nodelay(nodelay)
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.sock_ref().set_read_timeout(dur)
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.sock_ref().set_write_timeout(dur)
+    }
+
+    fn set_nonblocking(&self, nb: bool) -> std::io::Result<()> {
+        self.sock_ref().set_nonblocking(nb)
+    }
+
+    fn shutdown(&mut self, how: Shutdown) {
+        match self {
+            Flujo::Plano(s) => {
+                let _ = s.shutdown(how);
+            }
+            Flujo::TlsCliente(s) => {
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    s.conn.send_close_notify();
+                    let _ = s.flush();
+                }
+                let _ = s.sock.shutdown(how);
+            }
+            Flujo::TlsServidor(s) => {
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    s.conn.send_close_notify();
+                    let _ = s.flush();
+                }
+                let _ = s.sock.shutdown(how);
+            }
+        }
+    }
+}
+
+impl Read for Flujo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Flujo::Plano(s) => s.read(buf),
+            Flujo::TlsCliente(s) => s.read(buf),
+            Flujo::TlsServidor(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Flujo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Flujo::Plano(s) => s.write(buf),
+            Flujo::TlsCliente(s) => s.write(buf),
+            Flujo::TlsServidor(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Flujo::Plano(s) => s.flush(),
+            Flujo::TlsCliente(s) => s.flush(),
+            Flujo::TlsServidor(s) => s.flush(),
+        }
+    }
+}
+
 struct ConexionWs {
-    stream: TcpStream,
+    stream: Flujo,
     es_cliente: bool,
+}
+
+struct ServidorTls {
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
 }
 
 #[derive(Default)]
@@ -33,7 +136,8 @@ pub struct GestorRed {
     servidores: HashMap<i64, TcpListener>,
     conexiones: HashMap<i64, ConexionWs>,
     servidores_tcp: HashMap<i64, TcpListener>,
-    conexiones_tcp: HashMap<i64, TcpStream>,
+    servidores_tls: HashMap<i64, ServidorTls>,
+    conexiones_tcp: HashMap<i64, Flujo>,
     puentes_activos: Arc<AtomicUsize>,
 }
 
@@ -44,14 +148,18 @@ impl GestorRed {
     }
 
     pub fn conectar(&mut self, url: &str, permitidos: &[String]) -> Result<i64, String> {
-        let (host, port, path, host_header) = parsear_url_ws(url)?;
+        let (es_tls, host, port, path, host_header) = parsear_url_ws(url)?;
         validar_destino_red(&host, port, permitidos)?;
 
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .map_err(|e| format!("error al conectar WebSocket '{}': {}", url, e))?;
+        let tcp = conectar_tcp_con_timeout(&host, port, url)?;
+        let mut stream = if es_tls {
+            envolver_tls_cliente(&host, tcp)?
+        } else {
+            Flujo::Plano(tcp)
+        };
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         let key = generar_clave_ws();
         let req = format!(
@@ -129,8 +237,8 @@ impl GestorRed {
                 .map_err(|e| format!("error aceptando conexión WebSocket: {}", e))?
         };
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let cabeceras = leer_cabeceras_http(&mut stream)?;
         let key = buscar_cabecera(&cabeceras, "sec-websocket-key")
@@ -151,14 +259,14 @@ impl GestorRed {
             .flush()
             .map_err(|e| format!("error respondiendo handshake WebSocket: {}", e))?;
 
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         let id = self.nuevo_id();
         self.conexiones.insert(
             id,
             ConexionWs {
-                stream,
+                stream: Flujo::Plano(stream),
                 es_cliente: false,
             },
         );
@@ -198,13 +306,11 @@ impl GestorRed {
     pub fn cerrar(&mut self, id: i64) {
         if let Some(mut conn) = self.conexiones.remove(&id) {
             let _ = enviar_frame(&mut conn.stream, 0x8, &[], conn.es_cliente);
-            let _ = conn.stream.shutdown(Shutdown::Both);
+            conn.stream.shutdown(Shutdown::Both);
             return;
         }
         let _ = self.servidores.remove(&id);
     }
-
-    // ======================== TCP Y PUENTES ========================
 
     fn reservar_puente(&self) -> Result<GuardiaPuente, String> {
         let prev = self.puentes_activos.fetch_add(1, Ordering::SeqCst);
@@ -230,14 +336,20 @@ impl GestorRed {
     }
 
     pub fn tcp_puerto(&self, srv_id: i64) -> Result<i64, String> {
-        let listener = self
-            .servidores_tcp
-            .get(&srv_id)
-            .ok_or_else(|| format!("servidor TCP {} no existe", srv_id))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("error consultando puerto TCP local: {}", e))?;
-        Ok(addr.port() as i64)
+        if let Some(listener) = self.servidores_tcp.get(&srv_id) {
+            let addr = listener
+                .local_addr()
+                .map_err(|e| format!("error consultando puerto TCP local: {}", e))?;
+            return Ok(addr.port() as i64);
+        }
+        if let Some(srv) = self.servidores_tls.get(&srv_id) {
+            let addr = srv
+                .listener
+                .local_addr()
+                .map_err(|e| format!("error consultando puerto TLS local: {}", e))?;
+            return Ok(addr.port() as i64);
+        }
+        Err(format!("servidor TCP/TLS {} no existe", srv_id))
     }
 
     pub fn tcp_aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
@@ -255,7 +367,7 @@ impl GestorRed {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         let id = self.nuevo_id();
-        self.conexiones_tcp.insert(id, stream);
+        self.conexiones_tcp.insert(id, Flujo::Plano(stream));
         Ok(id)
     }
 
@@ -263,38 +375,111 @@ impl GestorRed {
         let (host, port) = parsear_host_puerto(direccion)?;
         validar_destino_red(&host, port, permitidos)?;
 
-        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| format!("error resolviendo '{}': {}", direccion, e))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("no se resolvió ninguna dirección para '{}'", direccion));
-        }
-
-        let mut ultimo_err = None;
-        let mut stream_opt = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                Ok(s) => {
-                    stream_opt = Some(s);
-                    break;
-                }
-                Err(e) => ultimo_err = Some(e),
-            }
-        }
-        let stream = stream_opt.ok_or_else(|| {
-            format!(
-                "error al conectar TCP '{}': {}",
-                direccion,
-                ultimo_err.map(|e| e.to_string()).unwrap_or_default()
-            )
-        })?;
+        let stream = conectar_tcp_con_timeout(&host, port, direccion)?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         let id = self.nuevo_id();
-        self.conexiones_tcp.insert(id, stream);
+        self.conexiones_tcp.insert(id, Flujo::Plano(stream));
+        Ok(id)
+    }
+
+    pub fn tls_conectar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
+        let (host, port) = parsear_host_puerto(direccion)?;
+        validar_destino_red(&host, port, permitidos)?;
+
+        let tcp = conectar_tcp_con_timeout(&host, port, direccion)?;
+        let flujo = envolver_tls_cliente(&host, tcp)?;
+        let id = self.nuevo_id();
+        self.conexiones_tcp.insert(id, flujo);
+        Ok(id)
+    }
+
+    pub fn tls_escuchar(
+        &mut self,
+        direccion: &str,
+        cert_path: &Path,
+        clave_path: &Path,
+        permitidos: &[String],
+    ) -> Result<i64, String> {
+        let (host, port) = parsear_host_puerto(direccion)?;
+        validar_destino_red(&host, port, permitidos)?;
+
+        let cert_bytes = std::fs::read(cert_path)
+            .map_err(|e| format!("error leyendo certificado '{}': {}", cert_path.display(), e))?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("error parseando certificado PEM '{}': {}", cert_path.display(), e))?;
+        if certs.is_empty() {
+            return Err(format!(
+                "no se encontraron certificados PEM en '{}'",
+                cert_path.display()
+            ));
+        }
+
+        let clave_bytes = std::fs::read(clave_path)
+            .map_err(|e| format!("error leyendo clave privada '{}': {}", clave_path.display(), e))?;
+        let clave = PrivateKeyDer::from_pem_slice(&clave_bytes).map_err(|e| {
+            format!(
+                "error parseando clave privada PEM '{}': {}",
+                clave_path.display(),
+                e
+            )
+        })?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("error inicializando configuración TLS servidor: {}", e))?
+            .with_no_client_auth()
+            .with_single_cert(certs, clave)
+            .map_err(|e| format!("certificado/clave TLS inválidos: {}", e))?;
+
+        let listener = TcpListener::bind(direccion)
+            .map_err(|e| format!("error al escuchar TLS en '{}': {}", direccion, e))?;
+        let id = self.nuevo_id();
+        self.servidores_tls.insert(
+            id,
+            ServidorTls {
+                listener,
+                config: Arc::new(config),
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn tls_aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
+        let (stream, config) = {
+            let srv = self
+                .servidores_tls
+                .get(&srv_id)
+                .ok_or_else(|| format!("servidor TLS {} no existe", srv_id))?;
+            let (s, _) = srv
+                .listener
+                .accept()
+                .map_err(|e| format!("error aceptando conexión TLS: {}", e))?;
+            (s, Arc::clone(&srv.config))
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let conn = ServerConnection::new(config)
+            .map_err(|e| format!("error creando sesión TLS servidor: {}", e))?;
+        let mut tls = StreamOwned::new(conn, stream);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|e| format!("error en handshake TLS entrante: {}", e))?;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(15)));
+
+        let id = self.nuevo_id();
+        self.conexiones_tcp
+            .insert(id, Flujo::TlsServidor(Box::new(tls)));
         Ok(id)
     }
 
@@ -306,11 +491,11 @@ impl GestorRed {
         let stream = self
             .conexiones_tcp
             .get_mut(&id)
-            .ok_or_else(|| format!("socket TCP {} no existe", id))?;
+            .ok_or_else(|| format!("socket TCP/TLS {} no existe", id))?;
         let mut buf = vec![0u8; limite];
         let n = stream
             .read(&mut buf)
-            .map_err(|e| format!("error leyendo de socket TCP {}: {}", id, e))?;
+            .map_err(|e| format!("error leyendo de socket {}: {}", id, e))?;
         buf.truncate(n);
         Ok(buf)
     }
@@ -319,10 +504,11 @@ impl GestorRed {
         let stream = self
             .conexiones_tcp
             .get_mut(&id)
-            .ok_or_else(|| format!("socket TCP {} no existe", id))?;
+            .ok_or_else(|| format!("socket TCP/TLS {} no existe", id))?;
         stream
             .write_all(datos)
-            .map_err(|e| format!("error escribiendo en socket TCP {}: {}", id, e))?;
+            .map_err(|e| format!("error escribiendo en socket {}: {}", id, e))?;
+        let _ = stream.flush();
         Ok(datos.len() as i64)
     }
 
@@ -338,10 +524,10 @@ impl GestorRed {
         if let Some(stream) = self.conexiones_tcp.get_mut(&id) {
             stream
                 .set_read_timeout(dur)
-                .map_err(|e| format!("error configurando read timeout TCP: {}", e))?;
+                .map_err(|e| format!("error configurando read timeout TCP/TLS: {}", e))?;
             stream
                 .set_write_timeout(dur)
-                .map_err(|e| format!("error configurando write timeout TCP: {}", e))?;
+                .map_err(|e| format!("error configurando write timeout TCP/TLS: {}", e))?;
             return Ok(());
         }
         if let Some(conn) = self.conexiones.get_mut(&id) {
@@ -357,11 +543,14 @@ impl GestorRed {
     }
 
     pub fn tcp_cerrar(&mut self, id: i64) {
-        if let Some(stream) = self.conexiones_tcp.remove(&id) {
-            let _ = stream.shutdown(Shutdown::Both);
+        if let Some(mut stream) = self.conexiones_tcp.remove(&id) {
+            stream.shutdown(Shutdown::Both);
             return;
         }
-        let _ = self.servidores_tcp.remove(&id);
+        if self.servidores_tcp.remove(&id).is_some() {
+            return;
+        }
+        let _ = self.servidores_tls.remove(&id);
     }
 
     pub fn tcp_puente(&mut self, id_a: i64, id_b: i64) -> Result<(), String> {
@@ -369,63 +558,117 @@ impl GestorRed {
             return Err("tcp_puente requiere dos sockets distintos".to_string());
         }
         if !self.conexiones_tcp.contains_key(&id_a) {
-            return Err(format!("socket TCP {} no existe", id_a));
+            return Err(format!("socket TCP/TLS {} no existe", id_a));
         }
         if !self.conexiones_tcp.contains_key(&id_b) {
-            return Err(format!("socket TCP {} no existe", id_b));
+            return Err(format!("socket TCP/TLS {} no existe", id_b));
         }
         let guardia = self.reservar_puente()?;
 
         let a = self.conexiones_tcp.remove(&id_a).unwrap();
         let b = self.conexiones_tcp.remove(&id_b).unwrap();
 
-        let _ = a.set_nodelay(true);
-        let _ = b.set_nodelay(true);
-        let _ = a.set_read_timeout(None);
-        let _ = b.set_read_timeout(None);
-        let _ = a.set_write_timeout(Some(Duration::from_secs(30)));
-        let _ = b.set_write_timeout(Some(Duration::from_secs(30)));
+        match (a, b) {
+            (Flujo::Plano(a_raw), Flujo::Plano(b_raw)) => {
+                let _ = a_raw.set_nodelay(true);
+                let _ = b_raw.set_nodelay(true);
+                let _ = a_raw.set_read_timeout(None);
+                let _ = b_raw.set_read_timeout(None);
+                let _ = a_raw.set_write_timeout(Some(Duration::from_secs(30)));
+                let _ = b_raw.set_write_timeout(Some(Duration::from_secs(30)));
 
-        let mut a_in = a;
-        let mut a_out = a_in
-            .try_clone()
-            .map_err(|e| format!("error clonando socket TCP {}: {}", id_a, e))?;
-        let mut b_in = b;
-        let mut b_out = b_in
-            .try_clone()
-            .map_err(|e| format!("error clonando socket TCP {}: {}", id_b, e))?;
+                let mut a_in = a_raw;
+                let mut a_out = a_in
+                    .try_clone()
+                    .map_err(|e| format!("error clonando socket TCP {}: {}", id_a, e))?;
+                let mut b_in = b_raw;
+                let mut b_out = b_in
+                    .try_clone()
+                    .map_err(|e| format!("error clonando socket TCP {}: {}", id_b, e))?;
 
-        thread::spawn(move || {
-            let _guardia = guardia;
-            let t_ba = thread::spawn(move || {
-                let mut buf = [0u8; 16384];
-                loop {
-                    match b_in.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if a_out.write_all(&buf[..n]).is_err() {
-                                break;
+                thread::spawn(move || {
+                    let _guardia = guardia;
+                    let t_ba = thread::spawn(move || {
+                        let mut buf = [0u8; 16384];
+                        loop {
+                            match b_in.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if a_out.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = a_out.shutdown(Shutdown::Write);
+                    });
+
+                    let mut buf = [0u8; 16384];
+                    loop {
+                        match a_in.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if b_out.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                let _ = a_out.shutdown(Shutdown::Write);
-            });
+                    let _ = b_out.shutdown(Shutdown::Write);
+                    let _ = t_ba.join();
+                });
+            }
+            (mut fa, mut fb) => {
+                let _ = fa.set_nodelay(true);
+                let _ = fb.set_nodelay(true);
+                let _ = fa.set_read_timeout(None);
+                let _ = fb.set_read_timeout(None);
+                let _ = fa.set_nonblocking(true);
+                let _ = fb.set_nonblocking(true);
 
-            let mut buf = [0u8; 16384];
-            loop {
-                match a_in.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if b_out.write_all(&buf[..n]).is_err() {
-                            break;
+                thread::spawn(move || {
+                    let _guardia = guardia;
+                    let mut buf = [0u8; 16384];
+                    let mut inactivo = 0u32;
+                    loop {
+                        let mut actividad = false;
+                        match fa.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                actividad = true;
+                                if escribir_todo_nb(&mut fb, &buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                        match fb.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                actividad = true;
+                                if escribir_todo_nb(&mut fa, &buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                        if actividad {
+                            inactivo = 0;
+                        } else {
+                            inactivo = inactivo.saturating_add(1);
+                            let espera = if inactivo < 20 { 1 } else { 5 };
+                            thread::sleep(Duration::from_millis(espera));
                         }
                     }
-                }
+                    fa.shutdown(Shutdown::Both);
+                    fb.shutdown(Shutdown::Both);
+                });
             }
-            let _ = b_out.shutdown(Shutdown::Write);
-            let _ = t_ba.join();
-        });
+        }
 
         Ok(())
     }
@@ -435,7 +678,7 @@ impl GestorRed {
             return Err(format!("conexión WebSocket {} no existe", id_ws));
         }
         if !self.conexiones_tcp.contains_key(&id_tcp) {
-            return Err(format!("socket TCP {} no existe", id_tcp));
+            return Err(format!("socket TCP/TLS {} no existe", id_tcp));
         }
         let guardia = self.reservar_puente()?;
 
@@ -443,85 +686,833 @@ impl GestorRed {
         let tcp = self.conexiones_tcp.remove(&id_tcp).unwrap();
         let es_cliente = ws.es_cliente;
 
-        let _ = ws.stream.set_nodelay(true);
-        let _ = tcp.set_nodelay(true);
-        let _ = ws.stream.set_read_timeout(None);
-        let _ = tcp.set_read_timeout(None);
-        let _ = ws.stream.set_write_timeout(Some(Duration::from_secs(30)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        match (ws.stream, tcp) {
+            (Flujo::Plano(ws_raw), Flujo::Plano(tcp_raw)) => {
+                let _ = ws_raw.set_nodelay(true);
+                let _ = tcp_raw.set_nodelay(true);
+                let _ = ws_raw.set_read_timeout(None);
+                let _ = tcp_raw.set_read_timeout(None);
+                let _ = ws_raw.set_write_timeout(Some(Duration::from_secs(30)));
+                let _ = tcp_raw.set_write_timeout(Some(Duration::from_secs(30)));
 
-        let mut ws_in = ws.stream;
-        let ws_out = Arc::new(Mutex::new(
-            ws_in
-                .try_clone()
-                .map_err(|e| format!("error clonando socket WebSocket {}: {}", id_ws, e))?,
-        ));
-        let mut tcp_in = tcp;
-        let mut tcp_out = tcp_in
-            .try_clone()
-            .map_err(|e| format!("error clonando socket TCP {}: {}", id_tcp, e))?;
+                let mut ws_in = ws_raw;
+                let ws_out = Arc::new(Mutex::new(
+                    ws_in
+                        .try_clone()
+                        .map_err(|e| format!("error clonando socket WebSocket {}: {}", id_ws, e))?,
+                ));
+                let mut tcp_in = tcp_raw;
+                let mut tcp_out = tcp_in
+                    .try_clone()
+                    .map_err(|e| format!("error clonando socket TCP {}: {}", id_tcp, e))?;
 
-        let ws_out_tcp = Arc::clone(&ws_out);
-        thread::spawn(move || {
-            let _guardia = guardia;
-            let t_tcp_ws = thread::spawn(move || {
-                let mut buf = [0u8; 16384];
-                loop {
-                    match tcp_in.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let Ok(mut w) = ws_out_tcp.lock() else {
-                                break;
-                            };
-                            if enviar_frame(&mut w, 0x2, &buf[..n], es_cliente).is_err() {
-                                break;
+                let ws_out_tcp = Arc::clone(&ws_out);
+                thread::spawn(move || {
+                    let _guardia = guardia;
+                    let t_tcp_ws = thread::spawn(move || {
+                        let mut buf = [0u8; 16384];
+                        loop {
+                            match tcp_in.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let Ok(mut w) = ws_out_tcp.lock() else {
+                                        break;
+                                    };
+                                    if enviar_frame(&mut *w, 0x2, &buf[..n], es_cliente).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(mut w) = ws_out_tcp.lock() {
+                            let _ = enviar_frame(&mut *w, 0x8, &[], es_cliente);
+                            let _ = w.shutdown(Shutdown::Both);
+                        }
+                    });
+
+                    loop {
+                        match leer_frame(&mut ws_in) {
+                            Ok((_, 0x8, _)) | Err(_) => break,
+                            Ok((_, 0x9, payload)) => {
+                                if let Ok(mut w) = ws_out.lock() {
+                                    let _ = enviar_frame(&mut *w, 0xA, &payload, es_cliente);
+                                }
+                            }
+                            Ok((_, 0xA, _)) => {}
+                            Ok((_, _, payload)) => {
+                                if !payload.is_empty() && tcp_out.write_all(&payload).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                if let Ok(mut w) = ws_out_tcp.lock() {
-                    let _ = enviar_frame(&mut w, 0x8, &[], es_cliente);
-                    let _ = w.shutdown(Shutdown::Both);
-                }
-            });
-
-            loop {
-                match leer_frame(&mut ws_in) {
-                    Ok((_, 0x8, _)) | Err(_) => break,
-                    Ok((_, 0x9, payload)) => {
-                        if let Ok(mut w) = ws_out.lock() {
-                            let _ = enviar_frame(&mut w, 0xA, &payload, es_cliente);
-                        }
-                    }
-                    Ok((_, 0xA, _)) => {}
-                    Ok((_, _, payload)) => {
-                        if !payload.is_empty() && tcp_out.write_all(&payload).is_err() {
-                            break;
-                        }
-                    }
-                }
+                    let _ = tcp_out.shutdown(Shutdown::Both);
+                    let _ = t_tcp_ws.join();
+                });
             }
-            let _ = tcp_out.shutdown(Shutdown::Both);
-            let _ = t_tcp_ws.join();
-        });
+            (mut fws, mut ftcp) => {
+                let _ = fws.set_nodelay(true);
+                let _ = ftcp.set_nodelay(true);
+                let _ = fws.set_read_timeout(None);
+                let _ = ftcp.set_read_timeout(None);
+                let _ = fws.set_nonblocking(true);
+                let _ = ftcp.set_nonblocking(true);
+
+                thread::spawn(move || {
+                    let _guardia = guardia;
+                    let mut buf = [0u8; 16384];
+                    let mut inactivo = 0u32;
+                    loop {
+                        let mut actividad = false;
+                        match ftcp.read(&mut buf) {
+                            Ok(0) => {
+                                let _ = enviar_frame_nb(&mut fws, 0x8, &[], es_cliente);
+                                break;
+                            }
+                            Ok(n) => {
+                                actividad = true;
+                                if enviar_frame_nb(&mut fws, 0x2, &buf[..n], es_cliente).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                        match leer_frame_nb(&mut fws) {
+                            Ok(None) => {}
+                            Ok(Some((_, 0x8, _))) | Err(_) => break,
+                            Ok(Some((_, 0x9, payload))) => {
+                                actividad = true;
+                                let _ = enviar_frame_nb(&mut fws, 0xA, &payload, es_cliente);
+                            }
+                            Ok(Some((_, 0xA, _))) => {
+                                actividad = true;
+                            }
+                            Ok(Some((_, _, payload))) => {
+                                actividad = true;
+                                if !payload.is_empty()
+                                    && escribir_todo_nb(&mut ftcp, &payload).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if actividad {
+                            inactivo = 0;
+                        } else {
+                            inactivo = inactivo.saturating_add(1);
+                            let espera = if inactivo < 20 { 1 } else { 5 };
+                            thread::sleep(Duration::from_millis(espera));
+                        }
+                    }
+                    fws.shutdown(Shutdown::Both);
+                    ftcp.shutdown(Shutdown::Both);
+                });
+            }
+        }
 
         Ok(())
     }
+
+    pub fn http_obtener(
+        &mut self,
+        url: &str,
+        permitidos: &[String],
+    ) -> Result<RespuestaHttp, String> {
+        self.http_enviar("GET", url, &[], "", permitidos)
+    }
+
+    pub fn http_enviar(
+        &mut self,
+        metodo: &str,
+        url: &str,
+        cabeceras: &[(String, String)],
+        cuerpo: &str,
+        permitidos: &[String],
+    ) -> Result<RespuestaHttp, String> {
+        let mut metodo_actual = validar_metodo_http(metodo)?;
+        for (k, v) in cabeceras {
+            if k.trim().is_empty()
+                || k.contains('\r')
+                || k.contains('\n')
+                || k.contains(':')
+                || v.contains('\r')
+                || v.contains('\n')
+            {
+                return Err(format!("cabecera HTTP inválida: '{}'", k));
+            }
+        }
+
+        let mut url_actual = url.trim().to_string();
+        let mut cuerpo_actual = cuerpo.to_string();
+        let mut origen_inicial: Option<(bool, String, u16)> = None;
+        let mut cambio_origen = false;
+
+        for saltos in 0..=MAX_HTTP_REDIRECTS {
+            let (es_tls, host, port, path, host_header) = parsear_url_http(&url_actual)?;
+            validar_destino_red(&host, port, permitidos)?;
+
+            if let Some(ref orig) = origen_inicial {
+                if orig.0 != es_tls || !orig.1.eq_ignore_ascii_case(&host) || orig.2 != port {
+                    cambio_origen = true;
+                }
+            } else {
+                origen_inicial = Some((es_tls, host.clone(), port));
+            }
+
+            let tcp = conectar_tcp_con_timeout(&host, port, &url_actual)?;
+            let mut flujo = if es_tls {
+                envolver_tls_cliente(&host, tcp)?
+            } else {
+                Flujo::Plano(tcp)
+            };
+            let _ = flujo.set_nodelay(true);
+            let _ = flujo.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = flujo.set_write_timeout(Some(Duration::from_secs(15)));
+
+            let mut tiene_ua = false;
+            let mut tiene_accept = false;
+            let mut cabeceras_finales: Vec<(String, String)> = Vec::new();
+            for (k, v) in cabeceras {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
+                ) {
+                    continue;
+                }
+                if cambio_origen
+                    && matches!(kl.as_str(), "authorization" | "cookie" | "proxy-authorization")
+                {
+                    continue;
+                }
+                if kl == "user-agent" {
+                    tiene_ua = true;
+                } else if kl == "accept" {
+                    tiene_accept = true;
+                }
+                cabeceras_finales.push((k.trim().to_string(), v.trim().to_string()));
+            }
+
+            let mut req = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\n",
+                metodo_actual, path, host_header
+            );
+            if !tiene_ua {
+                req.push_str("User-Agent: Lux/1.7\r\n");
+            }
+            if !tiene_accept {
+                req.push_str("Accept: */*\r\n");
+            }
+            req.push_str("Accept-Encoding: identity\r\n");
+            req.push_str("Connection: close\r\n");
+            for (k, v) in &cabeceras_finales {
+                req.push_str(&format!("{}: {}\r\n", k, v));
+            }
+            if !cuerpo_actual.is_empty()
+                || matches!(metodo_actual.as_str(), "POST" | "PUT" | "PATCH")
+            {
+                req.push_str(&format!("Content-Length: {}\r\n", cuerpo_actual.len()));
+            }
+            req.push_str("\r\n");
+
+            flujo
+                .write_all(req.as_bytes())
+                .map_err(|e| format!("error enviando petición HTTP a '{}': {}", url_actual, e))?;
+            if !cuerpo_actual.is_empty() {
+                flujo
+                    .write_all(cuerpo_actual.as_bytes())
+                    .map_err(|e| format!("error enviando cuerpo HTTP a '{}': {}", url_actual, e))?;
+            }
+            flujo
+                .flush()
+                .map_err(|e| format!("error enviando petición HTTP a '{}': {}", url_actual, e))?;
+
+            let (estado, mapa_cabs, cuerpo_bytes) =
+                leer_respuesta_http(&mut flujo, &metodo_actual)?;
+            flujo.shutdown(Shutdown::Both);
+
+            if matches!(estado, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = mapa_cabs.get("location") {
+                    if saltos == MAX_HTTP_REDIRECTS {
+                        return Err(format!(
+                            "demasiadas redirecciones HTTP (máximo {})",
+                            MAX_HTTP_REDIRECTS
+                        ));
+                    }
+                    url_actual = resolver_location_http(es_tls, &host, port, &path, loc)?;
+                    if estado == 303 || ((estado == 301 || estado == 302) && metodo_actual == "POST")
+                    {
+                        metodo_actual = "GET".to_string();
+                        cuerpo_actual.clear();
+                    }
+                    continue;
+                }
+            }
+
+            return Ok(RespuestaHttp {
+                estado,
+                cuerpo: String::from_utf8_lossy(&cuerpo_bytes).to_string(),
+                cabeceras_json: cabeceras_a_json(&mapa_cabs),
+                url_final: url_actual,
+            });
+        }
+
+        Err(format!(
+            "demasiadas redirecciones HTTP (máximo {})",
+            MAX_HTTP_REDIRECTS
+        ))
+    }
+}
+
+// ======================== CLIENTE HTTP/HTTPS ========================
+
+fn validar_metodo_http(metodo: &str) -> Result<String, String> {
+    let m = metodo.trim().to_ascii_uppercase();
+    if matches!(
+        m.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
+        Ok(m)
+    } else {
+        Err(format!(
+            "método HTTP no soportado: '{}' (usa GET, POST, PUT, PATCH, DELETE, HEAD u OPTIONS)",
+            metodo
+        ))
+    }
+}
+
+fn parsear_url_http(url: &str) -> Result<(bool, String, u16, String, String), String> {
+    let u = url.trim();
+    let sin_frag = match u.find('#') {
+        Some(idx) => &u[..idx],
+        None => u,
+    };
+    let (es_tls, puerto_defecto, resto) = if let Some(r) = sin_frag.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = sin_frag.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        return Err(format!(
+            "URL HTTP inválida (debe iniciar con 'http://' o 'https://'): '{}'",
+            url
+        ));
+    };
+
+    let corte = resto.find(|c| c == '/' || c == '?');
+    let (autoridad, path) = match corte {
+        Some(idx) if resto.as_bytes()[idx] == b'?' => {
+            (&resto[..idx], format!("/{}", &resto[idx..]))
+        }
+        Some(idx) => (&resto[..idx], resto[idx..].to_string()),
+        None => (resto, "/".to_string()),
+    };
+
+    if autoridad.is_empty() {
+        return Err(format!("URL HTTP sin host: '{}'", url));
+    }
+
+    let (host, port) = if let Some(rest_v6) = autoridad.strip_prefix('[') {
+        let cierre = rest_v6
+            .find(']')
+            .ok_or_else(|| format!("host IPv6 inválido en '{}'", url))?;
+        let h = rest_v6[..cierre].to_string();
+        let cola = &rest_v6[cierre + 1..];
+        let p = if let Some(ps) = cola.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| format!("puerto inválido en '{}'", url))?
+        } else {
+            puerto_defecto
+        };
+        (h, p)
+    } else if let Some((h, ps)) = autoridad.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| format!("puerto inválido en '{}'", url))?;
+        (h.to_string(), p)
+    } else {
+        (autoridad.to_string(), puerto_defecto)
+    };
+
+    if host.is_empty() {
+        return Err(format!("URL HTTP sin host: '{}'", url));
+    }
+
+    let host_fmt = if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.clone()
+    };
+    let host_header = if port == puerto_defecto {
+        host_fmt
+    } else {
+        format!("{}:{}", host_fmt, port)
+    };
+
+    Ok((es_tls, host, port, path, host_header))
+}
+
+fn resolver_location_http(
+    es_tls: bool,
+    host: &str,
+    port: u16,
+    path_actual: &str,
+    location: &str,
+) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("cabecera Location vacía en redirección HTTP".to_string());
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    let esquema = if es_tls { "https" } else { "http" };
+    if loc.starts_with("//") {
+        return Ok(format!("{}:{}", esquema, loc));
+    }
+    let puerto_defecto = if es_tls { 443 } else { 80 };
+    let host_fmt = if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    let autoridad = if port == puerto_defecto {
+        host_fmt
+    } else {
+        format!("{}:{}", host_fmt, port)
+    };
+    if loc.starts_with('/') {
+        Ok(format!("{}://{}{}", esquema, autoridad, loc))
+    } else {
+        let sin_query = path_actual.split('?').next().unwrap_or("/");
+        let base_dir = match sin_query.rfind('/') {
+            Some(idx) => &sin_query[..=idx],
+            None => "/",
+        };
+        Ok(format!("{}://{}{}{}", esquema, autoridad, base_dir, loc))
+    }
+}
+
+fn leer_linea_http<R: BufRead>(lector: &mut R, limite: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut leidos = 0usize;
+    loop {
+        let disponible = lector
+            .fill_buf()
+            .map_err(|e| format!("error leyendo respuesta HTTP: {}", e))?;
+        if disponible.is_empty() {
+            break;
+        }
+        if let Some(pos) = disponible.iter().position(|&b| b == b'\n') {
+            let tomar = pos + 1;
+            leidos += tomar;
+            if leidos > limite {
+                return Err("línea HTTP excede el tamaño máximo permitido".to_string());
+            }
+            buf.extend_from_slice(&disponible[..tomar]);
+            lector.consume(tomar);
+            break;
+        }
+        let n = disponible.len();
+        leidos += n;
+        if leidos > limite {
+            return Err("línea HTTP excede el tamaño máximo permitido".to_string());
+        }
+        buf.extend_from_slice(disponible);
+        lector.consume(n);
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn leer_respuesta_http(
+    flujo: &mut Flujo,
+    metodo: &str,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    let mut lector = BufReader::new(flujo);
+    let mut total_hdr = 0usize;
+
+    let linea_estado = leer_linea_http(&mut lector, MAX_HTTP_RESP_HEADER)?;
+    total_hdr += linea_estado.len();
+    let estado_trim = linea_estado.trim();
+    if estado_trim.is_empty() {
+        return Err("respuesta HTTP vacía del servidor".to_string());
+    }
+    let mut partes_estado = estado_trim.split_whitespace();
+    let proto = partes_estado.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") {
+        return Err(format!("respuesta HTTP inválida: '{}'", estado_trim));
+    }
+    let estado: u16 = partes_estado
+        .next()
+        .ok_or_else(|| format!("código de estado HTTP faltante en '{}'", estado_trim))?
+        .parse()
+        .map_err(|_| format!("código de estado HTTP inválido en '{}'", estado_trim))?;
+
+    let mut cabeceras: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let linea = leer_linea_http(&mut lector, MAX_HTTP_RESP_HEADER)?;
+        total_hdr += linea.len();
+        if total_hdr > MAX_HTTP_RESP_HEADER {
+            return Err("cabeceras de respuesta HTTP demasiado grandes".to_string());
+        }
+        let t = linea.trim_end_matches(&['\r', '\n'][..]);
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let clave = k.trim().to_ascii_lowercase();
+            let valor = v.trim().to_string();
+            cabeceras
+                .entry(clave)
+                .and_modify(|prev| {
+                    prev.push_str(", ");
+                    prev.push_str(&valor);
+                })
+                .or_insert(valor);
+        }
+    }
+
+    if metodo == "HEAD" || estado == 204 || estado == 304 || (100..200).contains(&estado) {
+        return Ok((estado, cabeceras, Vec::new()));
+    }
+
+    let es_chunked = cabeceras
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+
+    let cuerpo = if es_chunked {
+        leer_cuerpo_chunked(&mut lector)?
+    } else if let Some(cl_str) = cabeceras.get("content-length") {
+        let cl: usize = cl_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("Content-Length inválido: '{}'", cl_str))?;
+        if cl > MAX_HTTP_BODY {
+            return Err("respuesta HTTP excede el límite máximo permitido (16 MB)".to_string());
+        }
+        let mut body = vec![0u8; cl];
+        if cl > 0 {
+            lector
+                .read_exact(&mut body)
+                .map_err(|e| format!("error leyendo cuerpo HTTP: {}", e))?;
+        }
+        body
+    } else {
+        leer_hasta_eof_http(&mut lector)?
+    };
+
+    Ok((estado, cabeceras, cuerpo))
+}
+
+fn leer_cuerpo_chunked<R: BufRead>(lector: &mut R) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    loop {
+        let linea = leer_linea_http(lector, 4096)?;
+        let hex_str = linea
+            .trim_end_matches(&['\r', '\n'][..])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if hex_str.is_empty() {
+            return Err("bloque chunked HTTP inesperado o vacío".to_string());
+        }
+        let tam = usize::from_str_radix(hex_str, 16)
+            .map_err(|_| format!("tamaño de chunk HTTP inválido: '{}'", hex_str))?;
+        if tam == 0 {
+            break;
+        }
+        if body.len().saturating_add(tam) > MAX_HTTP_BODY {
+            return Err("respuesta HTTP chunked excede el límite máximo (16 MB)".to_string());
+        }
+        let inicio = body.len();
+        body.resize(inicio + tam, 0);
+        lector
+            .read_exact(&mut body[inicio..])
+            .map_err(|e| format!("error leyendo bloque chunked HTTP: {}", e))?;
+        let _ = leer_linea_http(lector, 256)?;
+    }
+    Ok(body)
+}
+
+fn leer_hasta_eof_http<R: Read>(lector: &mut R) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match lector.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if body.len().saturating_add(n) > MAX_HTTP_BODY {
+                    return Err("respuesta HTTP excede el límite máximo permitido (16 MB)".to_string());
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("error leyendo cuerpo HTTP: {}", e)),
+        }
+    }
+    Ok(body)
+}
+
+fn escapar_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cabeceras_a_json(cabs: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in cabs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&escapar_json(k));
+        out.push(':');
+        out.push_str(&escapar_json(v));
+    }
+    out.push('}');
+    out
+}
+
+// ======================== TLS Y AUXILIARES NO BLOQUEANTES ========================
+
+fn crear_config_tls_cliente() -> Result<Arc<ClientConfig>, String> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("error inicializando configuración TLS cliente: {}", e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("error resolviendo '{}': {}", etiqueta, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no se resolvió ninguna dirección para '{}'", etiqueta));
+    }
+
+    let mut ultimo_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            Ok(s) => return Ok(s),
+            Err(e) => ultimo_err = Some(e),
+        }
+    }
+    Err(format!(
+        "error al conectar '{}': {}",
+        etiqueta,
+        ultimo_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+fn envolver_tls_cliente(host: &str, stream: TcpStream) -> Result<Flujo, String> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| format!("nombre de servidor TLS inválido: '{}'", host))?;
+    let conn = ClientConnection::new(crear_config_tls_cliente()?, server_name)
+        .map_err(|e| format!("error creando sesión TLS cliente: {}", e))?;
+    let mut tls = StreamOwned::new(conn, stream);
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| format!("error en handshake TLS con '{}': {}", host, e))?;
+    }
+    let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(15)));
+    Ok(Flujo::TlsCliente(Box::new(tls)))
+}
+
+fn escribir_todo_nb(flujo: &mut Flujo, mut datos: &[u8]) -> std::io::Result<()> {
+    let inicio = Instant::now();
+    while !datos.is_empty() {
+        match flujo.write(datos) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "socket cerrado")),
+            Ok(n) => datos = &datos[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if inicio.elapsed() >= Duration::from_secs(30) {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "timeout de escritura"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        match flujo.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if inicio.elapsed() >= Duration::from_secs(30) {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "timeout de flush"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn leer_exacto_nb(flujo: &mut Flujo, mut buf: &mut [u8]) -> std::io::Result<()> {
+    let inicio = Instant::now();
+    while !buf.is_empty() {
+        match flujo.read(buf) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "EOF inesperado")),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if inicio.elapsed() >= Duration::from_secs(15) {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "timeout de lectura"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn construir_frame(opcode: u8, payload: &[u8], enmascarar: bool) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x80 | (opcode & 0x0F));
+
+    let mask_bit = if enmascarar { 0x80u8 } else { 0x00u8 };
+    let len = payload.len();
+    if len < 126 {
+        frame.push(mask_bit | (len as u8));
+    } else if len <= 65535 {
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(mask_bit | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+
+    if enmascarar {
+        let mask = generar_mascara();
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+    } else {
+        frame.extend_from_slice(payload);
+    }
+    frame
+}
+
+fn enviar_frame_nb(
+    flujo: &mut Flujo,
+    opcode: u8,
+    payload: &[u8],
+    enmascarar: bool,
+) -> Result<(), String> {
+    let frame = construir_frame(opcode, payload, enmascarar);
+    escribir_todo_nb(flujo, &frame)
+        .map_err(|e| format!("error enviando frame WebSocket TLS: {}", e))
+}
+
+fn leer_frame_nb(flujo: &mut Flujo) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
+    let mut hdr = [0u8; 2];
+    match flujo.read(&mut hdr[0..1]) {
+        Ok(0) => return Err("conexión WebSocket cerrada".to_string()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("error leyendo frame WebSocket TLS: {}", e)),
+    }
+    leer_exacto_nb(flujo, &mut hdr[1..2])
+        .map_err(|e| format!("error leyendo cabecera WebSocket TLS: {}", e))?;
+
+    let fin = (hdr[0] & 0x80) != 0;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_tag = hdr[1] & 0x7F;
+
+    let payload_len = match len_tag {
+        0..=125 => len_tag as usize,
+        126 => {
+            let mut b = [0u8; 2];
+            leer_exacto_nb(flujo, &mut b)
+                .map_err(|e| format!("error leyendo longitud WebSocket TLS: {}", e))?;
+            u16::from_be_bytes(b) as usize
+        }
+        127 => {
+            let mut b = [0u8; 8];
+            leer_exacto_nb(flujo, &mut b)
+                .map_err(|e| format!("error leyendo longitud WebSocket TLS: {}", e))?;
+            u64::from_be_bytes(b) as usize
+        }
+        _ => unreachable!(),
+    };
+
+    if payload_len > MAX_FRAME_LEN {
+        return Err("frame WebSocket excede el límite máximo permitido (16 MB)".to_string());
+    }
+
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        leer_exacto_nb(flujo, &mut m)
+            .map_err(|e| format!("error leyendo máscara WebSocket TLS: {}", e))?;
+        Some(m)
+    } else {
+        None
+    };
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        leer_exacto_nb(flujo, &mut payload)
+            .map_err(|e| format!("error leyendo payload WebSocket TLS: {}", e))?;
+    }
+
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+
+    Ok(Some((fin, opcode, payload)))
 }
 
 // ======================== SANDBOX DE RED ========================
 
-fn parsear_url_ws(url: &str) -> Result<(String, u16, String, String), String> {
+fn parsear_url_ws(url: &str) -> Result<(bool, String, u16, String, String), String> {
     let u = url.trim();
-    if u.starts_with("wss://") {
-        return Err("TLS (wss://) aún no está disponible en esta versión; usa ws://".to_string());
-    }
-    let resto = u.strip_prefix("ws://").ok_or_else(|| {
-        format!(
-            "URL WebSocket inválida (debe iniciar con 'ws://'): '{}'",
+    let (es_tls, puerto_defecto, resto) = if let Some(r) = u.strip_prefix("wss://") {
+        (true, 443u16, r)
+    } else if let Some(r) = u.strip_prefix("ws://") {
+        (false, 80u16, r)
+    } else {
+        return Err(format!(
+            "URL WebSocket inválida (debe iniciar con 'ws://' o 'wss://'): '{}'",
             url
-        )
-    })?;
+        ));
+    };
     let (autoridad, path) = match resto.find('/') {
         Some(idx) => (&resto[..idx], resto[idx..].to_string()),
         None => (resto, "/".to_string()),
@@ -539,7 +1530,7 @@ fn parsear_url_ws(url: &str) -> Result<(String, u16, String, String), String> {
             ps.parse::<u16>()
                 .map_err(|_| format!("puerto inválido en '{}'", url))?
         } else {
-            80
+            puerto_defecto
         };
         (h, p)
     } else if let Some((h, ps)) = autoridad.rsplit_once(':') {
@@ -548,13 +1539,13 @@ fn parsear_url_ws(url: &str) -> Result<(String, u16, String, String), String> {
             .map_err(|_| format!("puerto inválido en '{}'", url))?;
         (h.to_string(), p)
     } else {
-        (autoridad.to_string(), 80)
+        (autoridad.to_string(), puerto_defecto)
     };
 
     if host.is_empty() {
         return Err(format!("URL WebSocket sin host: '{}'", url));
     }
-    Ok((host, port, path, autoridad.to_string()))
+    Ok((es_tls, host, port, path, autoridad.to_string()))
 }
 
 fn parsear_host_puerto(dir: &str) -> Result<(String, u16), String> {
@@ -635,7 +1626,7 @@ fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(
 
 // ======================== PROTOCOLO RFC 6455 ========================
 
-fn leer_cabeceras_http(stream: &mut TcpStream) -> Result<String, String> {
+fn leer_cabeceras_http<S: Read>(stream: &mut S) -> Result<String, String> {
     let mut buf = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     loop {
@@ -667,8 +1658,8 @@ fn buscar_cabecera(cabeceras: &str, nombre_lower: &str) -> Option<String> {
     None
 }
 
-fn enviar_frame(
-    stream: &mut TcpStream,
+fn enviar_frame<S: Write>(
+    stream: &mut S,
     opcode: u8,
     payload: &[u8],
     enmascarar: bool,
@@ -706,7 +1697,7 @@ fn enviar_frame(
         .map_err(|e| format!("error enviando frame WebSocket: {}", e))
 }
 
-fn leer_frame(stream: &mut TcpStream) -> Result<(bool, u8, Vec<u8>), String> {
+fn leer_frame<S: Read>(stream: &mut S) -> Result<(bool, u8, Vec<u8>), String> {
     let mut hdr = [0u8; 2];
     stream
         .read_exact(&mut hdr)
@@ -766,7 +1757,7 @@ fn leer_frame(stream: &mut TcpStream) -> Result<(bool, u8, Vec<u8>), String> {
     Ok((fin, opcode, payload))
 }
 
-fn recibir_mensaje(stream: &mut TcpStream, es_cliente: bool) -> Result<Vec<u8>, String> {
+fn recibir_mensaje<S: Read + Write>(stream: &mut S, es_cliente: bool) -> Result<Vec<u8>, String> {
     let mut acumulado = Vec::new();
     let mut en_curso = false;
 

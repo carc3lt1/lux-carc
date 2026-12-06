@@ -136,6 +136,28 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("tcp_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         ("tcp_puente", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
         ("ws_puente_tcp", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        ("tls_conectar", vec![Tipo::Texto], Tipo::Entero),
+        (
+            "tls_escuchar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto],
+            Tipo::Entero,
+        ),
+        ("tls_aceptar", vec![Tipo::Entero], Tipo::Entero),
+        (
+            "http_obtener",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "http_enviar",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+            ],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         // sistema
         (
             "ejecutar_comando",
@@ -1368,11 +1390,18 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
+                    "tls_escuchar" if !self.capacidades.red || !self.capacidades.archivos => {
+                        return Err(format!(
+                            "Línea {}: 'tls_escuchar()' requiere permisos de red y archivos (agrega 'pide red' y 'pide archivos' al inicio)",
+                            linea
+                        ));
+                    }
                     "ws_conectar" | "ws_escuchar" | "ws_puerto" | "ws_aceptar" | "ws_enviar"
                     | "ws_recibir" | "ws_enviar_bytes" | "ws_recibir_bytes" | "ws_cerrar"
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
-                    | "tcp_puente" | "ws_puente_tcp"
+                    | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
+                    | "http_obtener" | "http_enviar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

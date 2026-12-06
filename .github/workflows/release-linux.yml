@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag del release (ej. v1.6.0)"
+        description: "Tag del release (ej. v1.7.0)"
         required: true
-        default: "v1.6.0"
+        default: "v1.7.0"
   push:
     tags:
       - "v*"
@@ -64,6 +64,8 @@ jobs:
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Empaquetar artefacto
