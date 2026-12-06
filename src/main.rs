@@ -47,6 +47,45 @@ fn ejecutar_cli() -> Result<(), String> {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("vigilar") => {
+            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--max-memoria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor en MB para --max-memoria")?;
+                        let mb: usize = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                        i += 2;
+                    }
+                    "--max-pasos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor numérico para --max-pasos")?;
+                        let pasos: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                        limites.max_combustible = pasos;
+                        i += 2;
+                    }
+                    _ => break,
+                }
+            }
+            let entrada = args
+                .get(i)
+                .cloned()
+                .ok_or("Indica un archivo .lux para vigilar (ej: lux vigilar servidor.lux)")?;
+            let prog_args = if args.len() > i + 1 {
+                args[i + 1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            vigilar_archivo(&entrada, prog_args, limites)
+        }
         Some("grabar") => {
             let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
             let mut salida = "caja_negra.luxrec".to_string();
@@ -352,12 +391,95 @@ fn mostrar_ayuda() {
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\
+           lux vigilar <archivo.lux> [args...]        Hot-Swapping en caliente (preserva sockets y estado)\n\
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
            lux ayuda                                  Muestra esta ayuda",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn vigilar_archivo(
+    entrada: &str,
+    prog_args: Vec<String>,
+    limites: ejecutor::LimitesEjecucion,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    let (mut wasm_actual, mut caps_actual) = compilar_desde_archivo(entrada)?;
+    let bytes_iniciales = fs::read(entrada).unwrap_or_default();
+
+    let mut sesion = ejecutor::SesionHotSwap::nueva(&caps_actual, prog_args, limites, false);
+    let senal = sesion.senal_recarga();
+    let terminar = Arc::new(AtomicBool::new(false));
+    let pendiente: Arc<Mutex<Option<(Vec<u8>, ast::Capacidades)>>> = Arc::new(Mutex::new(None));
+
+    let ruta_watch = entrada.to_string();
+    let senal_watch = Arc::clone(&senal);
+    let terminar_watch = Arc::clone(&terminar);
+    let pendiente_watch = Arc::clone(&pendiente);
+
+    let vigia = thread::spawn(move || {
+        let mut ultimo = bytes_iniciales;
+        while !terminar_watch.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(200));
+            let Ok(actual) = fs::read(&ruta_watch) else {
+                continue;
+            };
+            if actual == ultimo {
+                continue;
+            }
+            ultimo = actual;
+            match compilar_desde_archivo(&ruta_watch) {
+                Ok((nuevo_wasm, nuevas_caps)) => {
+                    if let Ok(mut guard) = pendiente_watch.lock() {
+                        *guard = Some((nuevo_wasm, nuevas_caps));
+                    }
+                    senal_watch.store(true, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "\n[Hot-Swap] Error compilando '{}' (se mantiene la versión activa sin caídas):\n{}",
+                        ruta_watch, e
+                    );
+                }
+            }
+        }
+    });
+
+    let mut version: u64 = 1;
+    eprintln!(
+        "[Hot-Swap] Ejecutando '{}' v{} (guarda cambios para actualizar en caliente)...",
+        entrada, version
+    );
+
+    let resultado = loop {
+        match sesion.ejecutar_ciclo(&wasm_actual, &caps_actual) {
+            Ok(true) => {
+                if let Ok(mut guard) = pendiente.lock() {
+                    if let Some((nuevo_wasm, nuevas_caps)) = guard.take() {
+                        wasm_actual = nuevo_wasm;
+                        caps_actual = nuevas_caps;
+                        version += 1;
+                        eprintln!(
+                            "\n[Hot-Swap] Actualizado en caliente a v{} (sockets, SQLite y estado preservados).",
+                            version
+                        );
+                    }
+                }
+            }
+            Ok(false) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+
+    terminar.store(true, Ordering::SeqCst);
+    let _ = vigia.join();
+    resultado
 }
 
 fn ejecutar_archivo(
@@ -441,6 +563,7 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"teclado\": {},\n",
             "    \"tiempo\": {},\n",
             "    \"cripto\": {},\n",
+            "    \"estado\": {},\n",
             "    \"archivos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
             "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
@@ -457,6 +580,7 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.teclado,
         caps.tiempo,
         caps.cripto,
+        caps.estado,
         caps.archivos,
         caps.archivos_libre,
         lista_json(&caps.rutas_archivos),
@@ -667,6 +791,7 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             format!("restringido a {:?}", caps.rutas_base_datos)
         }
     );
+    println!("  estado    : {}", if caps.estado { "sí" } else { "no" });
     println!(
         "  sistema : {}",
         if !caps.sistema {
@@ -3490,5 +3615,145 @@ pide sistema "ffmpeg""#).expect("medio");
         assert!(replay_antes.error_final.is_none());
         assert!(replay_antes.salida.contains("OK:"));
         assert!(!replay_antes.salida.contains("ANTES_CRASH:"));
+    }
+
+    #[test]
+    fn test_v20_hot_swap_preserva_websocket_jwt_y_sqlite() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let puerto = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let codigo_v1 = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p}"
+            pide cripto
+            pide base_datos ":memory:"
+            pide estado
+
+            sea srv = ws_escuchar("127.0.0.1:{p}")
+            sea db = db_abrir(":memory:")
+            db_ejecutar(db, "CREATE TABLE IF NOT EXISTS sesiones (user TEXT, rol TEXT)", [])
+
+            sea cli = 0
+            si estado_existe("ws_cli") {{
+                cli = a_entero(estado_leer("ws_cli"))
+            }} sino {{
+                cli = ws_aceptar(srv)
+                estado_guardar("ws_cli", "${{cli}}")
+            }}
+
+            mientras no recarga_pendiente() {{
+                sea msg = ws_recibir(cli)
+                si empieza_con(msg, "login:") {{
+                    sea usuario = subcadena(msg, 6, longitud(msg))
+                    sea firma = base64url_codificar(hmac_sha256_bytes("sec-v2", usuario))
+                    sea jwt = "eyJhbGciOiJIUzI1NiJ9.${{usuario}}.${{firma}}"
+                    estado_guardar("jwt_activo", jwt)
+                    estado_guardar("usuario_activo", usuario)
+                    db_ejecutar(db, "INSERT INTO sesiones (user, rol) VALUES (?, ?)", [usuario, "admin"])
+                    ws_enviar(cli, "V1_OK:${{jwt}}")
+                }}
+            }}
+        "#,
+            p = puerto
+        );
+
+        let codigo_v2 = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p}"
+            pide cripto
+            pide base_datos ":memory:"
+            pide estado
+
+            // Mismo puerto, misma BD en memoria y mismo cliente WebSocket ya conectado
+            sea srv = ws_escuchar("127.0.0.1:{p}")
+            sea db = db_abrir(":memory:")
+            sea cli = a_entero(estado_leer("ws_cli"))
+            sea jwt = estado_leer("jwt_activo")
+            sea usuario = estado_leer("usuario_activo")
+
+            sea msg = ws_recibir(cli)
+            sea fila = db_consultar_uno(db, "SELECT user, rol FROM sesiones WHERE user = ?", [usuario])
+            ws_enviar(cli, "V2_OK:${{msg}}:${{fila["user"]}}:${{fila["rol"]}}:${{jwt}}")
+            ws_cerrar(cli)
+            ws_cerrar(srv)
+            db_cerrar(db)
+            muestra "HOTSWAP_V2_OK"
+        "#,
+            p = puerto
+        );
+
+        // Código roto no debe compilar (rollback en caliente)
+        assert!(compilar_fuente("pide consola\nsea x = ").is_err());
+
+        let (wasm_v1, caps_v1) = compilar_fuente(&codigo_v1).expect("compilar v1");
+        let (wasm_v2, caps_v2) = compilar_fuente(&codigo_v2).expect("compilar v2");
+
+        let mut sesion = ejecutor::SesionHotSwap::nueva(
+            &caps_v1,
+            vec![],
+            ejecutor::LimitesEjecucion::default(),
+            true,
+        );
+        let senal = sesion.senal_recarga();
+        let (tx_listo_v2, rx_listo_v2) = mpsc::channel();
+
+        let cliente = thread::spawn(move || {
+            let mut red = red::GestorRed::default();
+            let url = format!("ws://127.0.0.1:{}/ws", puerto);
+            let mut ws_id = None;
+            for _ in 0..40 {
+                if let Ok(id) = red.conectar(&url, &[]) {
+                    ws_id = Some(id);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let id = ws_id.expect("conectar cliente WS");
+
+            // 1. Habla con v1
+            red.enviar_texto(id, "login:lesly").expect("enviar login");
+            let r1 = red.recibir_texto(id).expect("recibir respuesta v1");
+            assert!(r1.starts_with("V1_OK:"), "r1={}", r1);
+            let jwt = r1.strip_prefix("V1_OK:").unwrap().to_string();
+
+            // 2. Disparar Hot-Swap v1 -> v2 mientras el WebSocket sigue abierto
+            thread::sleep(Duration::from_millis(30));
+            senal.store(true, std::sync::atomic::Ordering::SeqCst);
+            rx_listo_v2.recv_timeout(Duration::from_secs(5)).expect("v2 listo");
+
+            // 3. Habla con v2 sobre el MISMO socket WebSocket (sin reconectar)
+            red.enviar_texto(id, "quien_soy").expect("enviar a v2");
+            let r2 = red.recibir_texto(id).expect("recibir respuesta v2");
+            assert_eq!(r2, format!("V2_OK:quien_soy:lesly:admin:{}", jwt));
+            red.cerrar(id);
+        });
+
+        let recargo = sesion
+            .ejecutar_ciclo(&wasm_v1, &caps_v1)
+            .expect("ciclo v1");
+        assert!(recargo, "v1 debía detenerse por señal de hot-swap");
+
+        tx_listo_v2.send(()).unwrap();
+
+        let recargo2 = sesion
+            .ejecutar_ciclo(&wasm_v2, &caps_v2)
+            .expect("ciclo v2");
+        assert!(!recargo2, "v2 debía terminar normalmente");
+
+        cliente.join().unwrap();
+        assert!(
+            sesion.salida_capturada().contains("HOTSWAP_V2_OK\n"),
+            "salida={}",
+            sesion.salida_capturada()
+        );
     }
 }
