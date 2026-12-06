@@ -1137,7 +1137,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/1.8\r\n");
+                req.push_str("User-Agent: Lux/1.9\r\n");
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");
