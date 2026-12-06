@@ -23,6 +23,130 @@ pub struct Capacidades {
 }
 
 impl Capacidades {
+    pub fn es_subconjunto_de(&self, limite: &Capacidades) -> Result<(), Vec<String>> {
+        let mut violaciones = Vec::new();
+
+        let check_bool = |nombre: &str, nuevo: bool, orig: bool, out: &mut Vec<String>| {
+            if nuevo && !orig {
+                out.push(format!("intento de escalar permiso 'pide {}'", nombre));
+            }
+        };
+
+        check_bool("consola", self.consola, limite.consola, &mut violaciones);
+        check_bool("teclado", self.teclado, limite.teclado, &mut violaciones);
+        check_bool("tiempo", self.tiempo, limite.tiempo, &mut violaciones);
+        check_bool("cripto", self.cripto, limite.cripto, &mut violaciones);
+        check_bool("estado", self.estado, limite.estado, &mut violaciones);
+
+        let check_granular = |nombre: &str,
+                              nuevo: bool,
+                              nuevo_libre: bool,
+                              nuevos_rec: &[String],
+                              orig: bool,
+                              orig_libre: bool,
+                              orig_rec: &[String],
+                              case_insensitive: bool,
+                              out: &mut Vec<String>| {
+            if !nuevo {
+                return;
+            }
+            if !orig {
+                out.push(format!("intento de escalar permiso 'pide {}'", nombre));
+                return;
+            }
+            if orig_libre {
+                return;
+            }
+            if nuevo_libre {
+                out.push(format!(
+                    "intento de ampliar 'pide {}' a acceso sin restricciones",
+                    nombre
+                ));
+                return;
+            }
+            for r in nuevos_rec {
+                let norm = |s: &str| {
+                    let t = s.trim();
+                    let t = t.strip_prefix("./").unwrap_or(t);
+                    if case_insensitive {
+                        t.to_ascii_lowercase()
+                    } else {
+                        t.to_string()
+                    }
+                };
+                let rn = norm(r);
+                if !orig_rec.iter().any(|o| norm(o) == rn) {
+                    out.push(format!(
+                        "recurso no autorizado en 'pide {}': '{}'",
+                        nombre, r
+                    ));
+                }
+            }
+        };
+
+        check_granular(
+            "archivos",
+            self.archivos,
+            self.archivos_libre,
+            &self.rutas_archivos,
+            limite.archivos,
+            limite.archivos_libre,
+            &limite.rutas_archivos,
+            false,
+            &mut violaciones,
+        );
+        check_granular(
+            "sistema",
+            self.sistema,
+            self.sistema_libre,
+            &self.comandos_sistema,
+            limite.sistema,
+            limite.sistema_libre,
+            &limite.comandos_sistema,
+            false,
+            &mut violaciones,
+        );
+        check_granular(
+            "entorno",
+            self.entorno,
+            self.entorno_libre,
+            &self.vars_entorno,
+            limite.entorno,
+            limite.entorno_libre,
+            &limite.vars_entorno,
+            false,
+            &mut violaciones,
+        );
+        check_granular(
+            "red",
+            self.red,
+            self.red_libre,
+            &self.destinos_red,
+            limite.red,
+            limite.red_libre,
+            &limite.destinos_red,
+            true,
+            &mut violaciones,
+        );
+        check_granular(
+            "base_datos",
+            self.base_datos,
+            self.base_datos_libre,
+            &self.rutas_base_datos,
+            limite.base_datos,
+            limite.base_datos_libre,
+            &limite.rutas_base_datos,
+            false,
+            &mut violaciones,
+        );
+
+        if violaciones.is_empty() {
+            Ok(())
+        } else {
+            Err(violaciones)
+        }
+    }
+
     pub fn usa_host_lux(&self) -> bool {
         self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado
     }

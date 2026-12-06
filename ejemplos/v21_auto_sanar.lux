@@ -1,0 +1,32 @@
+// Ejemplo Lux v2.1.0 — Auto-Sanación Verificada por Caja Negra (lux sanar)
+// 1) Graba el fallo:
+//    lux grabar --salida fallo.luxrec ejemplos/v21_auto_sanar.lux
+// 2) Auto-sanar con Ollama local o API compatible con OpenAI:
+//    lux sanar fallo.luxrec ejemplos/v21_auto_sanar.lux
+//    lux sanar fallo.luxrec ejemplos/v21_auto_sanar.lux --aplicar
+// 3) Verificar un parche manual (3 candados offline sin IA):
+//    lux sanar fallo.luxrec ejemplos/v21_auto_sanar.lux --verificar parche.lux
+
+pide consola
+pide cripto
+pide base_datos ":memory:"
+
+sea db = db_abrir(":memory:")
+db_ejecutar(db, "CREATE TABLE ordenes (id TEXT, divisor TEXT)", [])
+
+sea orden_id = uuid_v4()
+sea datos: mapa<texto> = {
+    "orden": orden_id,
+    "divisor": "0"
+}
+sea entrada_json = mapa_a_json(datos)
+sea divisor_txt = json_ruta(entrada_json, "divisor")
+db_ejecutar(db, "INSERT INTO ordenes (id, divisor) VALUES (?, ?)", [orden_id, divisor_txt])
+
+sea divisor = a_entero(divisor_txt)
+si divisor == 0 {
+    lanzar "FALLO_PRODUCCION: divisor cero en orden ${orden_id}"
+}
+
+sea cuota = 100 / divisor
+muestra "Orden ${orden_id} procesada (cuota=${cuota})"
