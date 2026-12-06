@@ -178,6 +178,21 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ahora_ms", 16, Tipo::Entero);
         add_host("dormir", 7, Tipo::Vacio);
     }
+    if caps.cripto {
+        add_host("sha256", 2, Tipo::Texto);
+        add_host("sha256_bytes", 2, Tipo::Texto);
+        add_host("hmac_sha256", 6, Tipo::Texto);
+        add_host("hmac_sha256_bytes", 6, Tipo::Bytes);
+        add_host("hex_codificar", 2, Tipo::Texto);
+        add_host("hex_decodificar", 2, Tipo::Bytes);
+        add_host("base64_codificar", 2, Tipo::Texto);
+        add_host("base64_decodificar", 2, Tipo::Bytes);
+        add_host("base64url_codificar", 2, Tipo::Texto);
+        add_host("base64url_decodificar", 2, Tipo::Bytes);
+        add_host("aleatorio_bytes", 5, Tipo::Bytes);
+        add_host("uuid_v4", 9, Tipo::Texto);
+        add_host("comparar_constante", 6, Tipo::Booleano);
+    }
     if caps.red {
         add_host("ws_conectar", 8, Tipo::Entero);
         add_host("ws_escuchar", 8, Tipo::Entero);
@@ -202,8 +217,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("tls_aceptar", 21, Tipo::Entero);
         add_host("http_obtener", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_enviar", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_escuchar", 8, Tipo::Entero);
+        add_host("http_puerto", 21, Tipo::Entero);
+        add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_responder", 28, Tipo::Vacio);
+        add_host("http_cerrar", 7, Tipo::Vacio);
         if caps.archivos {
             add_host("tls_escuchar", 26, Tipo::Entero);
+            add_host("https_escuchar", 26, Tipo::Entero);
         }
     }
 
@@ -535,7 +556,12 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
         [ValType::I32],
     ); // 27: http_enviar
+    types.ty().function(
+        [ValType::I32, ValType::I64, ValType::I32, ValType::I32],
+        [],
+    ); // 28: http_responder
 
+    let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
         if let Sentencia::Funcion {
@@ -710,7 +736,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(28 + i as u32);
+        funcs.function(base_tipos_usuario + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);
@@ -1163,6 +1189,29 @@ impl Generador {
                     ctx,
                 );
             }
+            Sentencia::Coincidir {
+                valor,
+                ramas,
+                defecto,
+                ..
+            } => {
+                let tv = self.inferir_tipo(valor, ctx);
+                let vt = match tv {
+                    Tipo::Entero => ValType::I64,
+                    Tipo::Decimal => ValType::F64,
+                    _ => ValType::I32,
+                };
+                let tmp_local = ctx.alloc_local(vt);
+                self.emitir_expr(valor, ctx);
+                ctx.instrs.push(Instruction::LocalSet(tmp_local));
+                self.emitir_coincidir_ramas(
+                    tmp_local,
+                    &tv,
+                    ramas,
+                    defecto.as_deref(),
+                    ctx,
+                );
+            }
             Sentencia::Mientras {
                 condicion, cuerpo, ..
             } => {
@@ -1450,6 +1499,89 @@ impl Generador {
         ctx.profundidad_bloques -= 1;
         ctx.instrs.push(Instruction::End);
     }
+    fn emitir_igualdad_patron(
+        &mut self,
+        tmp_local: u32,
+        tv: &Tipo,
+        patron: &Expr,
+        ctx: &mut ContextoFn,
+    ) {
+        let tp = self.inferir_tipo(patron, ctx);
+        if *tv == Tipo::Decimal || tp == Tipo::Decimal {
+            ctx.instrs.push(Instruction::LocalGet(tmp_local));
+            if *tv == Tipo::Entero {
+                ctx.instrs.push(Instruction::F64ConvertI64S);
+            }
+            self.emitir_como_decimal(patron, ctx);
+            ctx.instrs.push(Instruction::F64Eq);
+        } else {
+            ctx.instrs.push(Instruction::LocalGet(tmp_local));
+            self.emitir_expr(patron, ctx);
+            match tv {
+                Tipo::Entero => ctx.instrs.push(Instruction::I64Eq),
+                Tipo::Booleano => ctx.instrs.push(Instruction::I32Eq),
+                Tipo::Texto | Tipo::Bytes => {
+                    ctx.instrs.push(Instruction::Call(self.rt.str_eq));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn emitir_coincidir_ramas(
+        &mut self,
+        tmp_local: u32,
+        tv: &Tipo,
+        ramas: &[(Vec<Expr>, Vec<Sentencia>)],
+        defecto: Option<&[Sentencia]>,
+        ctx: &mut ContextoFn,
+    ) {
+        let Some(((patrones, cuerpo), resto)) = ramas.split_first() else {
+            if let Some(def) = defecto {
+                ctx.ambitos.push(HashMap::new());
+                for s in def {
+                    self.emitir_sentencia(s, ctx);
+                }
+                ctx.ambitos.pop();
+            }
+            return;
+        };
+
+        // Evaluar patrones con cortocircuito: p0 || p1 || ...
+        let mut ifs_cortocircuito = 0usize;
+        for (i, pat) in patrones.iter().enumerate() {
+            self.emitir_igualdad_patron(tmp_local, tv, pat, ctx);
+            if i + 1 < patrones.len() {
+                ctx.instrs.push(Instruction::If(BlockType::Result(ValType::I32)));
+                ctx.profundidad_bloques += 1;
+                ctx.instrs.push(Instruction::I32Const(1));
+                ctx.instrs.push(Instruction::Else);
+                ifs_cortocircuito += 1;
+            }
+        }
+        for _ in 0..ifs_cortocircuito {
+            ctx.profundidad_bloques -= 1;
+            ctx.instrs.push(Instruction::End);
+        }
+
+        ctx.instrs.push(Instruction::If(BlockType::Empty));
+        ctx.profundidad_bloques += 1;
+
+        ctx.ambitos.push(HashMap::new());
+        for s in cuerpo {
+            self.emitir_sentencia(s, ctx);
+        }
+        ctx.ambitos.pop();
+
+        if !resto.is_empty() || defecto.is_some() {
+            ctx.instrs.push(Instruction::Else);
+            self.emitir_coincidir_ramas(tmp_local, tv, resto, defecto, ctx);
+        }
+
+        ctx.profundidad_bloques -= 1;
+        ctx.instrs.push(Instruction::End);
+    }
+
     fn emitir_propagar_error(&self, ctx: &mut ContextoFn) {
         if let Some(&d_try) = ctx.pila_intentar.last() {
             let salto = ctx.profundidad_bloques - d_try;

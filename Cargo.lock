@@ -113,10 +113,11 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "lux-compiler"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "pest",
  "pest_derive",
+ "ring",
  "rustls",
  "wasm-encoder 0.229.0",
  "wasmi",

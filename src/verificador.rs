@@ -148,6 +148,29 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Texto],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
+        (
+            "https_escuchar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto],
+            Tipo::Entero,
+        ),
+        ("http_puerto", vec![Tipo::Entero], Tipo::Entero),
+        (
+            "http_aceptar",
+            vec![Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "http_responder",
+            vec![
+                Tipo::Texto,
+                Tipo::Entero,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+            ],
+            Tipo::Vacio,
+        ),
+        ("http_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         (
             "http_enviar",
             vec![
@@ -170,6 +193,28 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         // tiempo
         ("ahora_ms", vec![], Tipo::Entero),
         ("dormir", vec![Tipo::Entero], Tipo::Vacio),
+        // cripto (ring)
+        ("sha256", vec![Tipo::Texto], Tipo::Texto),
+        ("sha256_bytes", vec![Tipo::Bytes], Tipo::Texto),
+        ("hmac_sha256", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        (
+            "hmac_sha256_bytes",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Bytes,
+        ),
+        ("hex_codificar", vec![Tipo::Bytes], Tipo::Texto),
+        ("hex_decodificar", vec![Tipo::Texto], Tipo::Bytes),
+        ("base64_codificar", vec![Tipo::Bytes], Tipo::Texto),
+        ("base64_decodificar", vec![Tipo::Texto], Tipo::Bytes),
+        ("base64url_codificar", vec![Tipo::Bytes], Tipo::Texto),
+        ("base64url_decodificar", vec![Tipo::Texto], Tipo::Bytes),
+        ("aleatorio_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        ("uuid_v4", vec![], Tipo::Texto),
+        (
+            "comparar_constante",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
     ];
     for (nombre, parametros, retorno) in nativas {
         v.funciones.insert(
@@ -250,6 +295,15 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         v.capacidades.agregar_entorno(None);
                     }
                 }
+                "cripto" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide cripto' no acepta un recurso específico",
+                            linea
+                        ));
+                    }
+                    v.capacidades.cripto = true;
+                }
                 "tiempo" => {
                     if recurso.is_some() {
                         return Err(format!(
@@ -274,7 +328,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 }
                 otra => {
                     return Err(format!(
-                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, red)",
+                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, cripto, red)",
                         linea, otra
                     ));
                 }
@@ -666,6 +720,44 @@ impl Verificador {
                 }
                 if let Some(sino) = bloque_sino {
                     self.verificar_bloque(sino)?;
+                }
+                Ok(())
+            }
+            Sentencia::Coincidir {
+                valor,
+                ramas,
+                defecto,
+                linea,
+            } => {
+                let tv = self.verificar_expr(valor)?;
+                if !matches!(
+                    tv,
+                    Tipo::Entero | Tipo::Decimal | Tipo::Booleano | Tipo::Texto | Tipo::Bytes
+                ) {
+                    return Err(format!(
+                        "Línea {}: 'coincidir' no soporta valores de tipo '{}' (usa entero, decimal, booleano, texto o bytes)",
+                        linea, tv
+                    ));
+                }
+                for (patrones, cuerpo) in ramas {
+                    for pat in patrones {
+                        let tp = self.verificar_expr(pat)?;
+                        let compatible = tp == tv
+                            || (matches!(tv, Tipo::Entero | Tipo::Decimal)
+                                && matches!(tp, Tipo::Entero | Tipo::Decimal));
+                        if !compatible {
+                            return Err(format!(
+                                "Línea {}: patrón de tipo '{}' incompatible con 'coincidir' sobre '{}'",
+                                pat.linea(),
+                                tp,
+                                tv
+                            ));
+                        }
+                    }
+                    self.verificar_bloque(cuerpo)?;
+                }
+                if let Some(def) = defecto {
+                    self.verificar_bloque(def)?;
                 }
                 Ok(())
             }
@@ -1384,16 +1476,36 @@ impl Verificador {
                             linea
                         ));
                     }
+                    "sha256"
+                    | "sha256_bytes"
+                    | "hmac_sha256"
+                    | "hmac_sha256_bytes"
+                    | "hex_codificar"
+                    | "hex_decodificar"
+                    | "base64_codificar"
+                    | "base64_decodificar"
+                    | "base64url_codificar"
+                    | "base64url_decodificar"
+                    | "aleatorio_bytes"
+                    | "uuid_v4"
+                    | "comparar_constante"
+                        if !self.capacidades.cripto =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de criptografía (agrega 'pide cripto' al inicio)",
+                            linea, nombre
+                        ));
+                    }
                     "ahora_ms" | "dormir" if !self.capacidades.tiempo => {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de tiempo (agrega 'pide tiempo' al inicio)",
                             linea, nombre
                         ));
                     }
-                    "tls_escuchar" if !self.capacidades.red || !self.capacidades.archivos => {
+                    "tls_escuchar" | "https_escuchar" if !self.capacidades.red || !self.capacidades.archivos => {
                         return Err(format!(
-                            "Línea {}: 'tls_escuchar()' requiere permisos de red y archivos (agrega 'pide red' y 'pide archivos' al inicio)",
-                            linea
+                            "Línea {}: '{}()' requiere permisos de red y archivos (agrega 'pide red' y 'pide archivos' al inicio)",
+                            linea, nombre
                         ));
                     }
                     "ws_conectar" | "ws_escuchar" | "ws_puerto" | "ws_aceptar" | "ws_enviar"
@@ -1401,7 +1513,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar"
+                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

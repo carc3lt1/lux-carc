@@ -1,6 +1,7 @@
 mod ast;
 mod cargador;
 mod codegen;
+mod cripto;
 mod ejecutor;
 mod parser;
 mod red;
@@ -268,6 +269,7 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"consola\": {},\n",
             "    \"teclado\": {},\n",
             "    \"tiempo\": {},\n",
+            "    \"cripto\": {},\n",
             "    \"archivos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
             "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
@@ -282,6 +284,7 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.consola,
         caps.teclado,
         caps.tiempo,
+        caps.cripto,
         caps.archivos,
         caps.archivos_libre,
         lista_json(&caps.rutas_archivos),
@@ -468,6 +471,7 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
     println!("  consola : {}", if caps.consola { "sí" } else { "no" });
     println!("  teclado : {}", if caps.teclado { "sí" } else { "no" });
     println!("  tiempo  : {}", if caps.tiempo { "sí" } else { "no" });
+    println!("  cripto  : {}", if caps.cripto { "sí" } else { "no" });
     println!(
         "  archivos: {}",
         if !caps.archivos {
@@ -2495,5 +2499,349 @@ pide sistema "ffmpeg""#).expect("medio");
         h1.join().unwrap();
         h2.join().unwrap();
         assert_eq!(out, "AUTH_LIMPIO\n");
+    }
+
+    #[test]
+    fn test_v18_cripto_capacidad_y_auditoria() {
+        let sin_cripto = r#"
+            sea _h = sha256("hola")
+        "#;
+        let err = compilar_fuente(sin_cripto).unwrap_err();
+        assert!(err.contains("pide cripto"), "error inesperado: {}", err);
+
+        let con_recurso = r#"
+            pide cripto "sha256"
+            sea _h = sha256("hola")
+        "#;
+        assert!(compilar_fuente(con_recurso).is_err());
+
+        let con_cripto = r#"
+            pide consola
+            pide cripto
+            muestra sha256("abc")
+        "#;
+        let (_, caps) = compilar_fuente(con_cripto).expect("compilar con pide cripto");
+        assert!(caps.cripto);
+        assert_eq!(clasificar_riesgo(&caps).0, "BAJO");
+        assert!(caps.serializar_permisos().contains("cripto"));
+    }
+
+    #[test]
+    fn test_v18_cripto_vectores_y_jwt_hs256() {
+        let codigo = r#"
+            pide consola
+            pide cripto
+
+            muestra "SHA:" + sha256("abc")
+            muestra "SHAB:" + sha256_bytes(a_bytes("abc"))
+            muestra "HMAC:" + hmac_sha256("Jefe", "what do ya want for nothing?")
+            muestra "B64:" + base64_codificar(a_bytes("Lux v1.8"))
+            muestra "B64D:" + a_texto(base64_decodificar("THV4IHYxLjg="))
+            muestra "HEX:" + hex_codificar(a_bytes("OK"))
+            muestra "HEXD:" + a_texto(hex_decodificar("4f4b"))
+
+            sea rnd = aleatorio_bytes(16)
+            sea uid = uuid_v4()
+            muestra "RND_LEN:" + a_texto(longitud(rnd))
+            muestra "UUID_LEN:" + a_texto(longitud(uid))
+
+            // Firma y verificación JWT HS256 completa en Lux
+            sea secreto = "clave-super-secreta"
+            sea hdr_b64 = base64url_codificar(a_bytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+            sea pay_b64 = base64url_codificar(a_bytes("{\"sub\":\"carc3lt\",\"rol\":\"admin\"}"))
+            sea base_jwt = hdr_b64 + "." + pay_b64
+            sea firma_b64 = base64url_codificar(hmac_sha256_bytes(secreto, base_jwt))
+            sea token = base_jwt + "." + firma_b64
+
+            sea partes = dividir(token, ".")
+            sea esperado = base64url_codificar(hmac_sha256_bytes(secreto, partes[0] + "." + partes[1]))
+            sea valido = comparar_constante(partes[2], esperado)
+            sea manipulado = comparar_constante(partes[2], esperado + "x")
+            sea payload_json = a_texto(base64url_decodificar(partes[1]))
+
+            muestra "JWT_OK:" + a_texto(valido) + ":" + a_texto(manipulado)
+            muestra "JWT_SUB:" + json_ruta(payload_json, "sub")
+
+            intentar {
+                sea _malo = base64_decodificar("@@@")
+                muestra "FALLO_ERR"
+            } capturar err {
+                muestra "ERR_B64:" + err
+            }
+        "#;
+
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar cripto jwt");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar cripto jwt");
+
+        assert!(
+            out.contains("SHA:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+"),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains("SHAB:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+"),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains("HMAC:5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+"),
+            "salida: {}",
+            out
+        );
+        assert!(out.contains("B64:THV4IHYxLjg=
+"), "salida: {}", out);
+        assert!(out.contains("B64D:Lux v1.8
+"), "salida: {}", out);
+        assert!(out.contains("HEX:4f4b
+"), "salida: {}", out);
+        assert!(out.contains("HEXD:OK
+"), "salida: {}", out);
+        assert!(out.contains("RND_LEN:16
+"), "salida: {}", out);
+        assert!(out.contains("UUID_LEN:36
+"), "salida: {}", out);
+        assert!(out.contains("JWT_OK:verdadero:falso
+"), "salida: {}", out);
+        assert!(out.contains("JWT_SUB:carc3lt
+"), "salida: {}", out);
+        assert!(out.contains("ERR_B64:base64 inválido"), "salida: {}", out);
+        assert!(!out.contains("FALLO_ERR"), "salida: {}", out);
+    }
+
+    #[test]
+    fn test_v18_https_escuchar_requiere_red_y_archivos() {
+        let sin_archivos = r#"
+            pide red "127.0.0.1:8443"
+            sea _s = https_escuchar("127.0.0.1:8443", "./cert.pem", "./key.pem")
+        "#;
+        let err = compilar_fuente(sin_archivos).unwrap_err();
+        assert!(err.contains("pide archivos"), "error inesperado: {}", err);
+
+        let sin_red = r#"
+            pide archivos "./certs"
+            sea _s = https_escuchar("127.0.0.1:8443", "./certs/cert.pem", "./certs/key.pem")
+        "#;
+        let err2 = compilar_fuente(sin_red).unwrap_err();
+        assert!(err2.contains("pide red"), "error inesperado: {}", err2);
+    }
+
+    #[test]
+    fn test_v18_servidor_http_nativo_con_jwt_y_chunked() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        let puerto = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p}"
+            pide cripto
+
+            sea secreto = "secreto-api-v18"
+            sea srv = http_escuchar("127.0.0.1:{p}")
+            muestra "PUERTO:" + a_texto(http_puerto(srv))
+
+            para i en 0..4 {{
+                sea marca = memoria_marca()
+                sea req = http_aceptar(srv)
+                sea id = req["id"]
+                sea ruta = req["ruta"]
+                sea metodo = req["metodo"]
+
+                si ruta == "/salud" {{
+                    sea hdrs: mapa<texto> = {{"Content-Type": "application/json"}}
+                    http_responder(id, 200, hdrs, "{{\"ok\":true,\"q\":\"" + req["consulta"] + "\"}}")
+                }} sino si ruta == "/login" y metodo == "POST" {{
+                    sea h = base64url_codificar(a_bytes("{{\"alg\":\"HS256\"}}"))
+                    sea p_b64 = base64url_codificar(a_bytes(req["cuerpo"]))
+                    sea firma = base64url_codificar(hmac_sha256_bytes(secreto, h + "." + p_b64))
+                    http_responder(id, 200, {{"Content-Type": "text/plain"}}, h + "." + p_b64 + "." + firma)
+                }} sino si ruta == "/privado" {{
+                    sea cab_map = json_a_mapa(req["cabeceras"])
+                    si contiene(cab_map, "authorization") {{
+                        sea auth = cab_map["authorization"]
+                        si empieza_con(auth, "Bearer ") {{
+                            sea tok = subcadena(auth, 7, longitud(auth))
+                            sea partes = dividir(tok, ".")
+                            si longitud(partes) == 3 {{
+                                sea esp = base64url_codificar(hmac_sha256_bytes(secreto, partes[0] + "." + partes[1]))
+                                si comparar_constante(partes[2], esp) {{
+                                    sea pay = a_texto(base64url_decodificar(partes[1]))
+                                    http_responder(id, 200, {{}}, "BIENVENIDO:" + json_ruta(pay, "user"))
+                                }} sino {{
+                                    http_responder(id, 401, {{}}, "FIRMA_INVALIDA")
+                                }}
+                            }} sino {{
+                                http_responder(id, 401, {{}}, "FORMATO_INVALIDO")
+                            }}
+                        }} sino {{
+                            http_responder(id, 401, {{}}, "SIN_BEARER")
+                        }}
+                    }} sino {{
+                        http_responder(id, 401, {{}}, "SIN_TOKEN")
+                    }}
+                }} sino {{
+                    http_responder(id, 404, {{}}, "NO_ENCONTRADO")
+                }}
+                memoria_restaurar(marca)
+            }}
+            http_cerrar(srv)
+            muestra "SRV_OK"
+        "#,
+            p = puerto
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar servidor http");
+
+        let enviar_raw = move |req_raw: &str| -> String {
+            let mut stream = None;
+            for _ in 0..40 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", puerto)) {
+                    stream = Some(s);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let mut s = stream.expect("conectar al servidor HTTP Lux");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            s.write_all(req_raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        let cliente = thread::spawn(move || {
+            let r1 = enviar_raw("GET /salud?v=18 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "r1={}", r1);
+            assert!(r1.contains(r#"{"ok":true,"q":"v=18"}"#), "r1={}", r1);
+
+            let r2 = enviar_raw(
+                "POST /login HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 12\r\n{\"user\":\"carc3lt\"}\r\n0\r\n\r\n",
+            );
+            assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "r2={}", r2);
+            let token = r2.split("\r\n\r\n").nth(1).unwrap().trim().to_string();
+            assert_eq!(token.split('.').count(), 3, "token={}", token);
+
+            let r3 = enviar_raw(&format!(
+                "GET /privado HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                token
+            ));
+            assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={}", r3);
+            assert!(r3.ends_with("BIENVENIDO:carc3lt"), "r3={}", r3);
+
+            let r4 = enviar_raw("GET /privado HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(r4.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "r4={}", r4);
+            assert!(r4.ends_with("SIN_TOKEN"), "r4={}", r4);
+        });
+
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar servidor http");
+        cliente.join().unwrap();
+
+        assert!(out.contains(&format!("PUERTO:{}\n", puerto)), "out={}", out);
+        assert!(out.contains("SRV_OK\n"), "out={}", out);
+    }
+
+    #[test]
+    fn test_v18_interpolacion_cadenas() {
+        let codigo = r#"
+            pide consola
+            sea nombre = "Lux"
+            sea ver = 18
+            sea pi = 3.14
+            sea activo = verdadero
+            sea req: mapa<texto> = {"ruta": "/api/v1", "metodo": "GET"}
+
+            muestra "Hola ${nombre} v${ver} (${activo})"
+            muestra "Suma=${ver + 2} Pi=${pi}"
+            muestra "Req=${req["metodo"]} ${req["ruta"]}"
+            muestra "Anidada=${"[" + "${nombre}" + "]"}"
+            muestra "Literal=\${no_evaluar}"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar interpolacion");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar interpolacion");
+
+        assert_eq!(
+            out,
+            concat!(
+                "Hola Lux v18 (verdadero)\n",
+                "Suma=20 Pi=3.14\n",
+                "Req=GET /api/v1\n",
+                "Anidada=[Lux]\n",
+                "Literal=${no_evaluar}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_v18_coincidir_patrones_y_evaluacion_unica() {
+        let codigo = r#"
+            pide consola
+            sea llamadas = 0
+            funcion siguiente_ruta() -> texto {
+                llamadas = llamadas + 1
+                retorna "/items"
+            }
+
+            coincidir siguiente_ruta() {
+                "/salud" => muestra "SALUD"
+                "/items", "/productos" => {
+                    muestra "CATALOGO"
+                }
+                _ => muestra "OTRO"
+            }
+            muestra "LLAMADAS:${llamadas}"
+
+            para n en 0..4 {
+                coincidir n {
+                    0 => muestra "CERO"
+                    1, 2 => muestra "UNO_O_DOS:${n}"
+                    _ => muestra "MAYOR:${n}"
+                }
+            }
+
+            sea ok = falso
+            coincidir ok {
+                verdadero => muestra "SI"
+                falso => muestra "NO"
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar coincidir");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar coincidir");
+
+        assert_eq!(
+            out,
+            concat!(
+                "CATALOGO\n",
+                "LLAMADAS:1\n",
+                "CERO\n",
+                "UNO_O_DOS:1\n",
+                "UNO_O_DOS:2\n",
+                "MAYOR:3\n",
+                "NO\n",
+            )
+        );
+
+        // Error de tipo en patrón incompatible
+        let malo = r#"
+            coincidir "hola" {
+                42 => muestra "mal"
+            }
+        "#;
+        let err = compilar_fuente(malo).unwrap_err();
+        assert!(err.contains("incompatible"), "error inesperado: {}", err);
     }
 }

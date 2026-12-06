@@ -669,6 +669,194 @@ fn ejecutar_interno(
             .map_err(|e| format!("Error enlazando dormir: {}", e))?;
     }
 
+    // ---- LUX HOST: cripto (ring) ----
+    if caps.cripto {
+        linker
+            .func_wrap(
+                "lux",
+                "sha256",
+                |mut caller: Caller<'_, EstadoHost>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let hex = crate::cripto::sha256_hex(&datos);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando sha256: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "sha256_bytes",
+                |mut caller: Caller<'_, EstadoHost>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let hex = crate::cripto::sha256_hex(&datos);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando sha256_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hmac_sha256",
+                |mut caller: Caller<'_, EstadoHost>, clave_ptr: i32, msg_ptr: i32| -> i32 {
+                    let clave = leer_bytes_wasm(&caller, clave_ptr);
+                    let msg = leer_bytes_wasm(&caller, msg_ptr);
+                    let hex = crate::cripto::hmac_sha256_hex(&clave, &msg);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando hmac_sha256: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hmac_sha256_bytes",
+                |mut caller: Caller<'_, EstadoHost>, clave_ptr: i32, msg_ptr: i32| -> i32 {
+                    let clave = leer_bytes_wasm(&caller, clave_ptr);
+                    let msg = leer_bytes_wasm(&caller, msg_ptr);
+                    let mac = crate::cripto::hmac_sha256_bytes(&clave, &msg);
+                    escribir_bytes_wasm(&mut caller, &mac)
+                },
+            )
+            .map_err(|e| format!("Error enlazando hmac_sha256_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hex_codificar",
+                |mut caller: Caller<'_, EstadoHost>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let hex = crate::cripto::hex_codificar(&datos);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando hex_codificar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hex_decodificar",
+                |mut caller: Caller<'_, EstadoHost>, txt_ptr: i32| -> i32 {
+                    let txt = leer_texto_wasm(&caller, txt_ptr);
+                    match crate::cripto::hex_decodificar(&txt) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando hex_decodificar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64_codificar",
+                |mut caller: Caller<'_, EstadoHost>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let b64 = crate::cripto::base64_codificar(&datos);
+                    escribir_texto_wasm(&mut caller, &b64)
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64_codificar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64_decodificar",
+                |mut caller: Caller<'_, EstadoHost>, txt_ptr: i32| -> i32 {
+                    let txt = leer_texto_wasm(&caller, txt_ptr);
+                    match crate::cripto::base64_decodificar(&txt) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64_decodificar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64url_codificar",
+                |mut caller: Caller<'_, EstadoHost>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let b64 = crate::cripto::base64url_codificar(&datos);
+                    escribir_texto_wasm(&mut caller, &b64)
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64url_codificar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64url_decodificar",
+                |mut caller: Caller<'_, EstadoHost>, txt_ptr: i32| -> i32 {
+                    let txt = leer_texto_wasm(&caller, txt_ptr);
+                    match crate::cripto::base64url_decodificar(&txt) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64url_decodificar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "aleatorio_bytes",
+                |mut caller: Caller<'_, EstadoHost>, n: i64| -> i32 {
+                    match crate::cripto::aleatorio_bytes(n) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando aleatorio_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "uuid_v4",
+                |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                    match crate::cripto::uuid_v4() {
+                        Ok(u) => escribir_texto_wasm(&mut caller, &u),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando uuid_v4: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "comparar_constante",
+                |caller: Caller<'_, EstadoHost>, a_ptr: i32, b_ptr: i32| -> i32 {
+                    let a = leer_bytes_wasm(&caller, a_ptr);
+                    let b = leer_bytes_wasm(&caller, b_ptr);
+                    if crate::cripto::comparar_constante(&a, &b) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando comparar_constante: {}", e))?;
+    }
+
     // ---- LUX HOST: red (WebSockets RFC 6455) ----
     if caps.red {
         linker
@@ -1076,7 +1264,151 @@ fn ejecutar_interno(
             )
             .map_err(|e| format!("Error enlazando http_enviar: {}", e))?;
 
+        linker
+            .func_wrap(
+                "lux",
+                "http_escuchar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.http_escuchar(&dir, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_escuchar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_puerto",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data().red.http_puerto(srv_id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_puerto: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_aceptar",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    match caller.data_mut().red.http_aceptar(srv_id) {
+                        Ok(req) => {
+                            let fuel = caller.data().max_combustible;
+                            if fuel > 0 {
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                            }
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("id", &req.id),
+                                    ("metodo", &req.metodo),
+                                    ("ruta", &req.ruta),
+                                    ("consulta", &req.consulta),
+                                    ("cabeceras", &req.cabeceras_json),
+                                    ("cuerpo", &req.cuerpo),
+                                    ("ip", &req.ip),
+                                ],
+                            )
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_aceptar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_responder",
+                |mut caller: Caller<'_, EstadoHost>,
+                 id_ptr: i32,
+                 estado: i64,
+                 cab_ptr: i32,
+                 cuerpo_ptr: i32| {
+                    let id = leer_texto_wasm(&caller, id_ptr);
+                    let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
+                    let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
+                    if let Err(e) = caller
+                        .data_mut()
+                        .red
+                        .http_responder(&id, estado, &cabeceras, &cuerpo)
+                    {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_responder: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| {
+                    caller.data_mut().red.http_cerrar(id);
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_cerrar: {}", e))?;
+
         if caps.archivos {
+            linker
+                .func_wrap(
+                    "lux",
+                    "https_escuchar",
+                    |mut caller: Caller<'_, EstadoHost>,
+                     dir_ptr: i32,
+                     cert_ptr: i32,
+                     clave_ptr: i32|
+                     -> i64 {
+                        let dir = leer_texto_wasm(&caller, dir_ptr);
+                        let cert = leer_texto_wasm(&caller, cert_ptr);
+                        let clave = leer_texto_wasm(&caller, clave_ptr);
+                        let permitidos = caller.data().destinos_red.clone();
+                        let rutas = caller.data().rutas_archivos.clone();
+
+                        let cert_path = match validar_ruta_archivo(&cert, &rutas) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        let clave_path = match validar_ruta_archivo(&clave, &rutas) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        match caller.data_mut().red.https_escuchar(
+                            &dir,
+                            &cert_path,
+                            &clave_path,
+                            &permitidos,
+                        ) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                -1
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| format!("Error enlazando https_escuchar: {}", e))?;
             linker
                 .func_wrap(
                     "lux",
