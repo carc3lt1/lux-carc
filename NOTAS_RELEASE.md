@@ -1,0 +1,4 @@
+* **Caja Negra WASM (Time-Travel Debugging):** nuevos comandos `lux grabar` y `lux rebobinar` con formato binario `.luxrec` y snapshots de memoria lineal verificados con SHA-256 para reproducir fallos de producción 100% offline y paso a paso (`--hasta N`).
+* **Hot-Swapping en caliente (`lux vigilar` + `pide estado`):** actualiza servidores en ejecución sin cerrar sockets HTTP/WebSocket ni conexiones SQLite, preservando sesiones/JWT en el host (`estado_guardar`, `estado_leer`, `estado_existe`, `estado_borrar`, `recarga_pendiente`) con rollback automático ante errores de compilación.
+* **State Migration / Enjambre (`lux nodo`, `lux migrar`, `enjambre_migrar`):** empaqueta memoria lineal WASM, estado persistente y binario `.wasm` firmados con HMAC-SHA256 (`ring`) para migrar instancias en vivo entre nodos sin apagar el origen.
+* **CLI:** nuevo flag `lux --version` / `-V` y notas automáticas en releases multiplataforma.
