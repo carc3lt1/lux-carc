@@ -6,6 +6,8 @@ mod codegen;
 mod cripto;
 mod ejecutor;
 mod enjambre;
+mod formateador;
+mod plantillas;
 mod sanar;
 mod parser;
 mod red;
@@ -47,6 +49,90 @@ fn ejecutar_cli() -> Result<(), String> {
     match args.get(1).map(|s| s.as_str()) {
         Some("version" | "--version" | "-V") => {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("formatear") => {
+            let mut verificar = false;
+            let mut stdout = false;
+            let mut sangria: usize = 4;
+            let mut ruta: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--verificar" | "--check" => {
+                        verificar = true;
+                        i += 1;
+                    }
+                    "--stdout" => {
+                        stdout = true;
+                        i += 1;
+                    }
+                    "--sangria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número de espacios tras --sangria")?;
+                        sangria = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --sangria: '{}'", val))?;
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux formatear': '{}'", arg));
+                    }
+                    arg => {
+                        if ruta.is_none() {
+                            ruta = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let objetivo = ruta.ok_or(
+                "Uso: lux formatear [--verificar | --stdout] [--sangria N] <archivo.lux | carpeta>",
+            )?;
+            formatear_ruta(&objetivo, sangria, verificar, stdout)
+        }
+        Some("nuevo") => {
+            let mut nombre: Option<String> = None;
+            let mut plantilla = plantillas::TipoPlantilla::Basico;
+            let mut forzar = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--plantilla" | "-p" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el tipo tras --plantilla (basico, api, enjambre)")?;
+                        plantilla = plantillas::TipoPlantilla::desde_str(val)?;
+                        i += 2;
+                    }
+                    "--forzar" | "-f" => {
+                        forzar = true;
+                        i += 1;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux nuevo': '{}'", arg));
+                    }
+                    arg => {
+                        if nombre.is_none() {
+                            nombre = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let dir = nombre
+                .ok_or("Uso: lux nuevo <nombre> [--plantilla basico|api|enjambre] [--forzar]")?;
+            let creados = plantillas::crear_proyecto(&dir, plantilla, forzar)?;
+            println!("Proyecto Lux '{}' creado:", dir);
+            for p in creados {
+                println!("  + {}", p.display());
+            }
+            println!(
+                "Siguiente paso: cd {} && lux ejecutar {}",
+                dir,
+                plantilla.archivo_principal()
+            );
             Ok(())
         }
         Some("sanar") => {
@@ -664,11 +750,79 @@ fn mostrar_ayuda() {
            lux migrar <app.lux> <ip:p> --clave <sec>  Envía programa/estado firmado a otro nodo\n\
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
            lux sanar <f.luxrec> <app.lux> [--aplicar] Auto-sanación verificada (3 candados + Replay)\n\
+           lux formatear [--verificar] <ruta>        Formateador oficial de código .lux\n\
+           lux nuevo <nombre> [--plantilla tipo]     Crea proyecto (basico, api, enjambre)\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
            lux ayuda                                  Muestra esta ayuda",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn formatear_ruta(
+    objetivo: &str,
+    sangria: usize,
+    verificar: bool,
+    stdout: bool,
+) -> Result<(), String> {
+    let archivos = formateador::recolectar_archivos_lux(std::path::Path::new(objetivo))?;
+    if archivos.is_empty() {
+        return Err(format!("No se encontraron archivos .lux en '{}'", objetivo));
+    }
+    if stdout && archivos.len() != 1 {
+        return Err("--stdout solo puede usarse con un único archivo .lux".to_string());
+    }
+
+    let mut sin_formato = Vec::new();
+    let mut modificados = 0usize;
+
+    for archivo in &archivos {
+        let original = fs::read_to_string(archivo)
+            .map_err(|e| format!("No se pudo leer '{}': {}", archivo.display(), e))?;
+        let formateado = formateador::formatear_codigo(&original, sangria);
+
+        if stdout {
+            print!("{}", formateado);
+            return Ok(());
+        }
+
+        if original == formateado {
+            continue;
+        }
+
+        if verificar {
+            sin_formato.push(archivo.display().to_string());
+        } else {
+            // Candado de seguridad: el resultado debe seguir compilando antes de tocar disco
+            compilar_candidato_en_directorio(archivo, &formateado).map_err(|e| {
+                format!(
+                    "Abortado formateo de '{}' (el resultado no pasó verificación): {}",
+                    archivo.display(),
+                    e
+                )
+            })?;
+            fs::write(archivo, &formateado)
+                .map_err(|e| format!("No se pudo escribir '{}': {}", archivo.display(), e))?;
+            modificados += 1;
+        }
+    }
+
+    if verificar {
+        if !sin_formato.is_empty() {
+            return Err(format!(
+                "Archivos sin formato canónico:\n- {}",
+                sin_formato.join("\n- ")
+            ));
+        }
+        println!("[Formatear] OK ({} archivo(s) verificados).", archivos.len());
+    } else {
+        println!(
+            "[Formatear] {} archivo(s) formateados ({} revisados).",
+            modificados,
+            archivos.len()
+        );
+    }
+    Ok(())
 }
 
 struct ArchivoTempSanar(std::path::PathBuf);
@@ -4630,5 +4784,22 @@ muestra "RECUPERADO:" + estado_leer("sesion")
             .expect("ejecutar ciclo 2");
         assert!(matches!(ciclo2, ejecutor::ResultadoCicloHotSwap::Terminado));
         assert!(sesion.salida_capturada().contains("RECUPERADO:viva-123"));
+    }
+
+    #[test]
+    fn test_v23_formateador_y_plantillas_compilan() {
+        let tipos = [
+            plantillas::TipoPlantilla::Basico,
+            plantillas::TipoPlantilla::Api,
+            plantillas::TipoPlantilla::Enjambre,
+        ];
+        for tipo in tipos {
+            let src = plantillas::codigo_principal(tipo, "demo_lux");
+            compilar_fuente(&src).expect("la plantilla debía compilar limpia");
+            let fmt1 = formateador::formatear_codigo(&src, 4);
+            let fmt2 = formateador::formatear_codigo(&fmt1, 4);
+            assert_eq!(fmt1, fmt2, "el formateador debe ser idempotente");
+            compilar_fuente(&fmt1).expect("la plantilla formateada debía compilar limpia");
+        }
     }
 }
