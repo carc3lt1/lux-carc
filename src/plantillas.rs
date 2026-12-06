@@ -51,42 +51,60 @@ pub fn validar_nombre_proyecto(nombre: &str) -> Result<(), String> {
 pub fn codigo_principal(tipo: TipoPlantilla, nombre: &str) -> String {
     match tipo {
         TipoPlantilla::Basico => format!(
-            "// Proyecto Lux: {nombre}\n\
-// Ejecuta con: lux ejecutar main.lux\n\n\
-pide consola\n\n\
-sea proyecto = \"{nombre}\"\n\
-muestra \"Hola desde ${{proyecto}} en Lux\"\n"
+            concat!(
+                "// Proyecto Lux: {nombre}\n",
+                "// Ejecuta con: lux ejecutar main.lux\n",
+                "\n",
+                "pide consola\n",
+                "\n",
+                "sea proyecto = \"{nombre}\"\n",
+                "muestra \"Hola desde ${{proyecto}} en Lux\"\n"
+            ),
+            nombre = nombre
         ),
         TipoPlantilla::Api => format!(
-            "// Servicio Lux con estado persistente y SQLite embebido: {nombre}\n\
-// Ejecuta con Hot-Swap e inmunidad: lux vigilar --auto-sanar main.lux\n\n\
-pide consola\n\
-pide estado\n\
-pide cripto\n\
-pide base_datos \":memory:\"\n\n\
-sea db = db_abrir(\":memory:\")\n\
-db_ejecutar(db, \"CREATE TABLE IF NOT EXISTS eventos (id TEXT, detalle TEXT)\", [])\n\n\
-si no estado_existe(\"arranques\") {{\n\
-    estado_guardar(\"arranques\", \"1\")\n\
-}} sino {{\n\
-    sea n = a_entero(estado_leer(\"arranques\")) + 1\n\
-    estado_guardar(\"arranques\", a_texto(n))\n\
-}}\n\n\
-sea req_id = uuid_v4()\n\
-db_ejecutar(db, \"INSERT INTO eventos (id, detalle) VALUES (?, ?)\", [req_id, \"inicio\"])\n\
-muestra \"[{nombre}] Servicio listo (arranque #${{estado_leer(\"arranques\")}}, id=${{req_id}})\"\n"
+            concat!(
+                "// Servicio Lux con estado persistente y SQLite embebido: {nombre}\n",
+                "// Ejecuta con Hot-Swap e inmunidad: lux vigilar --auto-sanar main.lux\n",
+                "\n",
+                "pide consola\n",
+                "pide estado\n",
+                "pide cripto\n",
+                "pide base_datos \":memory:\"\n",
+                "\n",
+                "sea db = db_abrir(\":memory:\")\n",
+                "db_ejecutar(db, \"CREATE TABLE IF NOT EXISTS eventos (id TEXT, detalle TEXT)\", [])\n",
+                "\n",
+                "si no estado_existe(\"arranques\") {{\n",
+                "    estado_guardar(\"arranques\", \"1\")\n",
+                "}} sino {{\n",
+                "    sea n = a_entero(estado_leer(\"arranques\")) + 1\n",
+                "    estado_guardar(\"arranques\", a_texto(n))\n",
+                "}}\n",
+                "\n",
+                "sea req_id = uuid_v4()\n",
+                "db_ejecutar(db, \"INSERT INTO eventos (id, detalle) VALUES (?, ?)\", [req_id, \"inicio\"])\n",
+                "muestra \"[{nombre}] Servicio listo (arranque #${{estado_leer(\"arranques\")}}, id=${{req_id}})\"\n"
+            ),
+            nombre = nombre
         ),
         TipoPlantilla::Enjambre => format!(
-            "// Trabajador preparado para Hot-Swap / Enjambre: {nombre}\n\
-// Ejecuta con: lux ejecutar trabajador.lux\n\n\
-pide consola\n\
-pide estado\n\
-pide cripto\n\n\
-si no estado_existe(\"tarea_id\") {{\n\
-    estado_guardar(\"tarea_id\", uuid_v4())\n\
-}}\n\n\
-sea tarea = estado_leer(\"tarea_id\")\n\
-muestra \"[{nombre}] Trabajador activo con tarea=${{tarea}}\"\n"
+            concat!(
+                "// Trabajador preparado para Hot-Swap / Enjambre: {nombre}\n",
+                "// Ejecuta con: lux ejecutar trabajador.lux\n",
+                "\n",
+                "pide consola\n",
+                "pide estado\n",
+                "pide cripto\n",
+                "\n",
+                "si no estado_existe(\"tarea_id\") {{\n",
+                "    estado_guardar(\"tarea_id\", uuid_v4())\n",
+                "}}\n",
+                "\n",
+                "sea tarea = estado_leer(\"tarea_id\")\n",
+                "muestra \"[{nombre}] Trabajador activo con tarea=${{tarea}}\"\n"
+            ),
+            nombre = nombre
         ),
     }
 }

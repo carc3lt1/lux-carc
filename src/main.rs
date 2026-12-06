@@ -4797,6 +4797,7 @@ muestra "RECUPERADO:" + estado_leer("sesion")
             let src = plantillas::codigo_principal(tipo, "demo_lux");
             compilar_fuente(&src).expect("la plantilla debía compilar limpia");
             let fmt1 = formateador::formatear_codigo(&src, 4);
+            assert_eq!(src, fmt1, "la plantilla debe salir ya formateada");
             let fmt2 = formateador::formatear_codigo(&fmt1, 4);
             assert_eq!(fmt1, fmt2, "el formateador debe ser idempotente");
             compilar_fuente(&fmt1).expect("la plantilla formateada debía compilar limpia");

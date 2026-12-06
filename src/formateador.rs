@@ -57,34 +57,63 @@ fn contar_cierres_iniciales(linea: &str) -> usize {
     n
 }
 
+/// Recorre una cadena `"..."` incluyendo interpolaciones `${...}` con comillas anidadas.
+fn avanzar_cadena(chars: &[char], inicio: usize) -> usize {
+    let mut i = inicio + 1;
+    let mut escape = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            i += 2;
+            let mut prof = 1usize;
+            while i < chars.len() && prof > 0 {
+                match chars[i] {
+                    '"' => i = avanzar_cadena(chars, i),
+                    '{' => {
+                        prof += 1;
+                        i += 1;
+                    }
+                    '}' => {
+                        prof -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if c == '"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Cuenta llaves `{` y `}` fuera de cadenas `"..."` y comentarios `//`.
 fn contar_llaves_efectivas(linea: &str) -> (usize, usize) {
     let chars: Vec<char> = linea.chars().collect();
     let mut i = 0;
-    let mut en_cadena = false;
-    let mut escape = false;
     let mut abiertas = 0usize;
     let mut cerradas = 0usize;
 
     while i < chars.len() {
         let c = chars[i];
-        if en_cadena {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                en_cadena = false;
-            }
-            i += 1;
-            continue;
-        }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             break;
         }
         if c == '"' {
-            en_cadena = true;
-            i += 1;
+            i = avanzar_cadena(&chars, i);
             continue;
         }
         if c == '{' {
@@ -99,28 +128,14 @@ fn contar_llaves_efectivas(linea: &str) -> (usize, usize) {
 }
 
 /// Inserta un espacio antes de `{` de apertura de bloque si viene pegado (ej. `si x{` -> `si x {`),
-/// sin tocar cadenas ni comentarios `//`.
+/// sin tocar cadenas, interpolaciones ni comentarios `//`.
 fn normalizar_espacio_llave(linea: &str) -> String {
     let chars: Vec<char> = linea.chars().collect();
     let mut out = String::with_capacity(linea.len() + 2);
     let mut i = 0;
-    let mut en_cadena = false;
-    let mut escape = false;
 
     while i < chars.len() {
         let c = chars[i];
-        if en_cadena {
-            out.push(c);
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                en_cadena = false;
-            }
-            i += 1;
-            continue;
-        }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             for rest in &chars[i..] {
                 out.push(*rest);
@@ -128,9 +143,11 @@ fn normalizar_espacio_llave(linea: &str) -> String {
             break;
         }
         if c == '"' {
-            en_cadena = true;
-            out.push(c);
-            i += 1;
+            let fin = avanzar_cadena(&chars, i);
+            for ch in &chars[i..fin] {
+                out.push(*ch);
+            }
+            i = fin;
             continue;
         }
         if c == '{' {
