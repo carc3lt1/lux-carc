@@ -3005,4 +3005,181 @@ pide sistema "ffmpeg""#).expect("medio");
             )
         );
     }
+
+    #[test]
+    fn test_v19_api_fullstack_http_jwt_sqlite() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        let puerto = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p}"
+            pide cripto
+            pide base_datos ":memory:"
+
+            sea secreto = "clave-e2e-v19"
+            sea db = db_abrir(":memory:")
+            db_ejecutar(db, "CREATE TABLE usuarios (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT UNIQUE, sal TEXT, hash TEXT)", [])
+            db_ejecutar(db, "CREATE TABLE notas (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, texto TEXT)", [])
+
+            funcion firmar_jwt(u: texto) -> texto {{
+                sea h = base64url_codificar(a_bytes("{{\"alg\":\"HS256\"}}"))
+                sea b = base64url_codificar(a_bytes("{{\"sub\":\"${{u}}\"}}"))
+                sea f = base64url_codificar(hmac_sha256_bytes(secreto, "${{h}}.${{b}}"))
+                retorna "${{h}}.${{b}}.${{f}}"
+            }}
+
+            funcion validar_jwt(cab_json: texto) -> texto {{
+                sea cab = json_a_mapa(cab_json)
+                si contiene(cab, "authorization") y empieza_con(cab["authorization"], "Bearer ") {{
+                    sea auth = cab["authorization"]
+                    sea tok = subcadena(auth, 7, longitud(auth))
+                    sea partes = dividir(tok, ".")
+                    si longitud(partes) == 3 {{
+                        sea esp = base64url_codificar(hmac_sha256_bytes(secreto, "${{partes[0]}}.${{partes[1]}}"))
+                        si comparar_constante(partes[2], esp) {{
+                            sea pay = a_texto(base64url_decodificar(partes[1]))
+                            retorna json_ruta(pay, "sub")
+                        }}
+                    }}
+                }}
+                retorna ""
+            }}
+
+            sea srv = http_escuchar("127.0.0.1:{p}")
+
+            para i en 0..6 {{
+                sea marca = memoria_marca()
+                sea req = http_aceptar(srv)
+                sea id = req["id"]
+                sea metodo = req["metodo"]
+                sea ruta = req["ruta"]
+
+                coincidir ruta {{
+                    "/registro" => {{
+                        sea d = json_a_mapa(req["cuerpo"])
+                        sea sal = uuid_v4()
+                        sea hash = sha256("${{sal}}:${{d["pass"]}}")
+                        intentar {{
+                            db_ejecutar(db, "INSERT INTO usuarios (user, sal, hash) VALUES (?, ?, ?)", [d["user"], sal, hash])
+                            http_responder(id, 201, {{"Content-Type": "application/json"}}, "{{\"id\":${{db_ultimo_id(db)}}}}")
+                        }} capturar err {{
+                            http_responder(id, 409, {{}}, "DUPLICADO")
+                        }}
+                    }}
+                    "/login" => {{
+                        sea d = json_a_mapa(req["cuerpo"])
+                        sea fila = db_consultar_uno(db, "SELECT sal, hash FROM usuarios WHERE user = ?", [d["user"]])
+                        si contiene(fila, "hash") y comparar_constante(sha256("${{fila["sal"]}}:${{d["pass"]}}"), fila["hash"]) {{
+                            http_responder(id, 200, {{}}, firmar_jwt(d["user"]))
+                        }} sino {{
+                            http_responder(id, 401, {{}}, "DENEGADO")
+                        }}
+                    }}
+                    "/notas" => {{
+                        sea sub = validar_jwt(req["cabeceras"])
+                        si sub == "" {{
+                            http_responder(id, 401, {{}}, "SIN_AUTH")
+                        }} sino {{
+                            coincidir metodo {{
+                                "POST" => {{
+                                    sea d = json_a_mapa(req["cuerpo"])
+                                    db_ejecutar(db, "INSERT INTO notas (user, texto) VALUES (?, ?)", [sub, d["texto"]])
+                                    http_responder(id, 201, {{}}, "NOTA:${{db_ultimo_id(db)}}")
+                                }}
+                                "GET" => {{
+                                    sea filas = db_consultar(db, "SELECT id, texto FROM notas WHERE user = ? ORDER BY id", [sub])
+                                    http_responder(id, 200, {{"Content-Type": "application/json"}}, filas)
+                                }}
+                                _ => http_responder(id, 405, {{}}, "METODO")
+                            }}
+                        }}
+                    }}
+                    _ => http_responder(id, 404, {{}}, "404")
+                }}
+                memoria_restaurar(marca)
+            }}
+
+            http_cerrar(srv)
+            db_cerrar(db)
+            muestra "FULLSTACK_OK"
+        "#,
+            p = puerto
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar api fullstack v19");
+
+        let enviar = move |metodo: &str, ruta: &str, auth: Option<&str>, cuerpo: &str| -> String {
+            let mut stream = None;
+            for _ in 0..40 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", puerto)) {
+                    stream = Some(s);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let mut s = stream.expect("conectar a API Full-Stack Lux");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = format!(
+                "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n",
+                metodo,
+                ruta,
+                cuerpo.len()
+            );
+            if let Some(tok) = auth {
+                req.push_str(&format!("Authorization: Bearer {}\r\n", tok));
+            }
+            req.push_str("\r\n");
+            req.push_str(cuerpo);
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        let cliente = thread::spawn(move || {
+            // 1. Registro exitoso
+            let r1 = enviar("POST", "/registro", None, r#"{"user":"lesly","pass":"s3cr3t"}"#);
+            assert!(r1.starts_with("HTTP/1.1 201 Created\r\n"), "r1={}", r1);
+            assert!(r1.ends_with(r#"{"id":1}"#), "r1={}", r1);
+
+            // 2. Registro duplicado -> 409
+            let r2 = enviar("POST", "/registro", None, r#"{"user":"lesly","pass":"otra"}"#);
+            assert!(r2.starts_with("HTTP/1.1 409 Conflict\r\n"), "r2={}", r2);
+
+            // 3. Login -> JWT
+            let r3 = enviar("POST", "/login", None, r#"{"user":"lesly","pass":"s3cr3t"}"#);
+            assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={}", r3);
+            let token = r3.split("\r\n\r\n").nth(1).unwrap().trim().to_string();
+            assert_eq!(token.split('.').count(), 3, "token={}", token);
+
+            // 4. POST /notas con JWT -> persiste en SQLite
+            let r4 = enviar("POST", "/notas", Some(&token), r#"{"texto":"Hola desde Lux v1.9"}"#);
+            assert!(r4.starts_with("HTTP/1.1 201 Created\r\n"), "r4={}", r4);
+            assert!(r4.ends_with("NOTA:1"), "r4={}", r4);
+
+            // 5. GET /notas con JWT -> lee de SQLite en JSON
+            let r5 = enviar("GET", "/notas", Some(&token), "");
+            assert!(r5.starts_with("HTTP/1.1 200 OK\r\n"), "r5={}", r5);
+            assert!(r5.ends_with(r#"[{"id":1,"texto":"Hola desde Lux v1.9"}]"#), "r5={}", r5);
+
+            // 6. GET /notas sin JWT -> 401
+            let r6 = enviar("GET", "/notas", None, "");
+            assert!(r6.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "r6={}", r6);
+        });
+
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar api fullstack v19");
+        cliente.join().unwrap();
+
+        assert!(out.contains("FULLSTACK_OK\n"), "out={}", out);
+    }
 }

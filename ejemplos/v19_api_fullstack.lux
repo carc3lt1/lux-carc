@@ -1,0 +1,109 @@
+pide consola
+pide red "127.0.0.1:8080"
+pide cripto
+pide base_datos "./notas_v19.db"
+
+// API Full-Stack Lux v1.9: HTTP nativo + JWT HS256 + SQLite embebido (cero dependencias)
+
+sea secreto = "secreto-fullstack-v19"
+sea db = db_abrir("./notas_v19.db")
+
+db_ejecutar(db, "CREATE TABLE IF NOT EXISTS usuarios (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT UNIQUE NOT NULL, sal TEXT NOT NULL, hash TEXT NOT NULL)", [])
+db_ejecutar(db, "CREATE TABLE IF NOT EXISTS notas (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, texto TEXT NOT NULL)", [])
+
+funcion firmar_jwt(usuario: texto) -> texto {
+    sea h = base64url_codificar(a_bytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+    sea p = base64url_codificar(a_bytes("{\"sub\":\"${usuario}\"}"))
+    sea f = base64url_codificar(hmac_sha256_bytes(secreto, "${h}.${p}"))
+    retorna "${h}.${p}.${f}"
+}
+
+funcion verificar_jwt(cabeceras_json: texto) -> texto {
+    sea cab = json_a_mapa(cabeceras_json)
+    si contiene(cab, "authorization") y empieza_con(cab["authorization"], "Bearer ") {
+        sea auth = cab["authorization"]
+        sea tok = subcadena(auth, 7, longitud(auth))
+        sea partes = dividir(tok, ".")
+        si longitud(partes) == 3 {
+            sea esp = base64url_codificar(hmac_sha256_bytes(secreto, "${partes[0]}.${partes[1]}"))
+            si comparar_constante(partes[2], esp) {
+                sea pay = a_texto(base64url_decodificar(partes[1]))
+                retorna json_ruta(pay, "sub")
+            }
+        }
+    }
+    retorna ""
+}
+
+sea srv = http_escuchar("127.0.0.1:8080")
+muestra "API Full-Stack Lux v1.9 escuchando en http://127.0.0.1:${http_puerto(srv)}"
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea req = http_aceptar(srv)
+        sea id = req["id"]
+        sea metodo = req["metodo"]
+        sea ruta = req["ruta"]
+
+        coincidir ruta {
+            "/registro" => {
+                si metodo != "POST" {
+                    http_responder(id, 405, {}, "Usa POST")
+                } sino {
+                    sea datos = json_a_mapa(req["cuerpo"])
+                    sea usuario = datos["user"]
+                    sea clave = datos["pass"]
+                    sea sal = uuid_v4()
+                    sea hash = sha256("${sal}:${clave}")
+                    intentar {
+                        db_ejecutar(db, "INSERT INTO usuarios (user, sal, hash) VALUES (?, ?, ?)", [usuario, sal, hash])
+                        sea uid = db_ultimo_id(db)
+                        http_responder(id, 201, {"Content-Type": "application/json"}, "{\"id\":${uid},\"user\":\"${usuario}\"}")
+                    } capturar err {
+                        http_responder(id, 409, {"Content-Type": "application/json"}, "{\"error\":\"usuario ya existe\"}")
+                    }
+                }
+            }
+            "/login" => {
+                sea datos = json_a_mapa(req["cuerpo"])
+                sea fila = db_consultar_uno(db, "SELECT sal, hash FROM usuarios WHERE user = ?", [datos["user"]])
+                si contiene(fila, "hash") {
+                    sea cand = sha256("${fila["sal"]}:${datos["pass"]}")
+                    si comparar_constante(cand, fila["hash"]) {
+                        sea jwt = firmar_jwt(datos["user"])
+                        http_responder(id, 200, {"Content-Type": "application/json"}, "{\"token\":\"${jwt}\"}")
+                    } sino {
+                        http_responder(id, 401, {}, "Credenciales inválidas")
+                    }
+                } sino {
+                    http_responder(id, 401, {}, "Credenciales inválidas")
+                }
+            }
+            "/notas" => {
+                sea sub = verificar_jwt(req["cabeceras"])
+                si sub == "" {
+                    http_responder(id, 401, {}, "Token requerido o inválido")
+                } sino {
+                    coincidir metodo {
+                    "POST" => {
+                        sea datos = json_a_mapa(req["cuerpo"])
+                        db_ejecutar(db, "INSERT INTO notas (user, texto) VALUES (?, ?)", [sub, datos["texto"]])
+                        sea nid = db_ultimo_id(db)
+                        http_responder(id, 201, {"Content-Type": "application/json"}, "{\"id\":${nid}}")
+                    }
+                    "GET" => {
+                        sea filas = db_consultar(db, "SELECT id, texto FROM notas WHERE user = ? ORDER BY id", [sub])
+                        http_responder(id, 200, {"Content-Type": "application/json"}, filas)
+                    }
+                    _ => http_responder(id, 405, {}, "Método no permitido")
+                    }
+                }
+            }
+            _ => http_responder(id, 404, {}, "No encontrado: ${ruta}")
+        }
+    } capturar err {
+        muestra "Error en petición: ${err}"
+    }
+    memoria_restaurar(marca)
+}
