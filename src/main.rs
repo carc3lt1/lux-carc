@@ -6,6 +6,7 @@ mod codegen;
 mod cripto;
 mod ejecutor;
 mod enjambre;
+mod sanar;
 mod parser;
 mod red;
 mod runtime;
@@ -47,6 +48,97 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("version" | "--version" | "-V") => {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        Some("sanar") => {
+            let mut cfg = sanar::ConfigSanar::default();
+            let mut archivo_rec: Option<String> = None;
+            let mut archivo_lux: Option<String> = None;
+            let mut verificar_manual: Option<String> = None;
+            let mut aplicar = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--verificar" => {
+                        verificar_manual = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .ok_or("Falta el archivo .lux tras --verificar")?,
+                        );
+                        i += 2;
+                    }
+                    "--aplicar" => {
+                        aplicar = true;
+                        i += 1;
+                    }
+                    "--endpoint" => {
+                        cfg.endpoint = args
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta la URL tras --endpoint")?;
+                        i += 2;
+                    }
+                    "--modelo" => {
+                        cfg.modelo = args
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta el nombre de modelo tras --modelo")?;
+                        i += 2;
+                    }
+                    "--api-key" => {
+                        cfg.api_key = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .ok_or("Falta el valor tras --api-key")?,
+                        );
+                        i += 2;
+                    }
+                    "--intentos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número tras --intentos")?;
+                        cfg.max_intentos = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --intentos: '{}'", val))?;
+                        i += 2;
+                    }
+                    "--max-memoria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor en MB para --max-memoria")?;
+                        let mb: usize = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        cfg.limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                        i += 2;
+                    }
+                    "--max-pasos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor numérico para --max-pasos")?;
+                        let pasos: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                        cfg.limites.max_combustible = pasos;
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux sanar': '{}'", arg));
+                    }
+                    arg => {
+                        if archivo_rec.is_none() {
+                            archivo_rec = Some(arg.to_string());
+                        } else if archivo_lux.is_none() {
+                            archivo_lux = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let rec = archivo_rec
+                .ok_or("Uso: lux sanar <fallo.luxrec> <archivo.lux> [--verificar parche.lux] [--aplicar]")?;
+            let src = archivo_lux
+                .ok_or("Indica el archivo fuente .lux a sanar (ej: lux sanar fallo.luxrec app.lux)")?;
+            sanar_archivo(&rec, &src, verificar_manual.as_deref(), aplicar, cfg)
         }
         Some("nodo") => {
             let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
@@ -505,11 +597,123 @@ fn mostrar_ayuda() {
            lux nodo <ip:puerto> --clave <sec>         Inicia nodo receptor de Enjambre (HMAC-SHA256)\n\
            lux migrar <app.lux> <ip:p> --clave <sec>  Envía programa/estado firmado a otro nodo\n\
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
+           lux sanar <f.luxrec> <app.lux> [--aplicar] Auto-sanación verificada (3 candados + Replay)\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
            lux ayuda                                  Muestra esta ayuda",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+struct ArchivoTempSanar(std::path::PathBuf);
+
+impl Drop for ArchivoTempSanar {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn compilar_candidato_en_directorio(
+    base_lux: &std::path::Path,
+    codigo: &str,
+) -> Result<(Vec<u8>, ast::Capacidades), String> {
+    let dir = base_lux
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let nombre = format!(".lux_sanar_tmp_{}.lux", std::process::id());
+    let ruta_tmp = dir.join(nombre);
+    fs::write(&ruta_tmp, codigo)
+        .map_err(|e| format!("No se pudo escribir candidato temporal: {}", e))?;
+    let _guardia = ArchivoTempSanar(ruta_tmp.clone());
+    compilar_desde_archivo(&ruta_tmp.to_string_lossy())
+}
+
+fn sanar_archivo(
+    ruta_rec: &str,
+    ruta_lux: &str,
+    verificar_manual: Option<&str>,
+    aplicar: bool,
+    cfg: sanar::ConfigSanar,
+) -> Result<(), String> {
+    let grabacion = caja_negra::GrabacionCajaNegra::cargar_archivo(std::path::Path::new(ruta_rec))?;
+    let codigo_original = fs::read_to_string(ruta_lux)
+        .map_err(|e| format!("No se pudo leer '{}': {}", ruta_lux, e))?;
+    let base_path = std::path::Path::new(ruta_lux);
+
+    if let Some(ruta_parche) = verificar_manual {
+        let candidato = fs::read_to_string(ruta_parche)
+            .map_err(|e| format!("No se pudo leer parche '{}': {}", ruta_parche, e))?;
+        let verif = sanar::verificar_parche_contra_grabacion(
+            &candidato,
+            &grabacion,
+            |src| compilar_candidato_en_directorio(base_path, src),
+            cfg.limites,
+        )
+        .map_err(|f| f.describir())?;
+
+        let diff = sanar::generar_diff_lineas(&codigo_original, &candidato);
+        println!("=== Parche VERIFICADO (3/3 candados) ===");
+        println!("Permisos : {}", verif.permisos);
+        println!("WASM     : {} bytes", verif.wasm_bytes.len());
+        println!("Replay   : {} pasos reproducidos sin fallos", verif.pasos_ejecutados);
+        if !verif.salida_replay.trim().is_empty() {
+            println!("Salida   : {}", verif.salida_replay.trim());
+        }
+        println!("--- Diff ---\n{}", diff);
+
+        if aplicar {
+            let bak = sanar::aplicar_parche_con_respaldo(base_path, &candidato)?;
+            println!(
+                "[Sanar] Parche aplicado en '{}' (respaldo en '{}').",
+                ruta_lux,
+                bak.display()
+            );
+        }
+        return Ok(());
+    }
+
+    eprintln!(
+        "[Sanar] Analizando '{}' contra '{}' (modelo: {}, máx. {} intentos)...",
+        ruta_lux, ruta_rec, cfg.modelo, cfg.max_intentos
+    );
+
+    let res = sanar::sanar_con_proveedor(
+        &codigo_original,
+        &grabacion,
+        cfg.max_intentos,
+        cfg.limites,
+        |src| compilar_candidato_en_directorio(base_path, src),
+        |sys, usr| sanar::consultar_llm_http(&cfg, sys, usr),
+    )?;
+
+    println!(
+        "=== Auto-Sanación VERIFICADA en intento {} (3/3 candados) ===",
+        res.intentos_usados
+    );
+    println!("Permisos : {}", res.verificacion.permisos);
+    println!("WASM     : {} bytes", res.verificacion.wasm_bytes.len());
+    println!(
+        "Replay   : {} pasos reproducidos sin fallos",
+        res.verificacion.pasos_ejecutados
+    );
+    if !res.verificacion.salida_replay.trim().is_empty() {
+        println!("Salida   : {}", res.verificacion.salida_replay.trim());
+    }
+    println!("--- Diff propuesto ---\n{}", res.diff);
+
+    if aplicar {
+        let bak = sanar::aplicar_parche_con_respaldo(base_path, &res.codigo_parcheado)?;
+        println!(
+            "[Sanar] Parche aplicado en '{}' (respaldo en '{}').",
+            ruta_lux,
+            bak.display()
+        );
+    } else {
+        println!("[Sanar] Modo solo-lectura: vuelve a ejecutar con --aplicar para guardar el parche.");
+    }
+
+    Ok(())
 }
 
 fn iniciar_nodo_enjambre(
@@ -3998,5 +4202,140 @@ pide sistema "ffmpeg""#).expect("medio");
             "NODO_A_MIGRO:REANUDADO_EN_NODO_B\nNODO_A_SIGUE_VIVO\n"
         );
         assert_eq!(out_b, "NODO_B_REANUDADO:eyJ.lesly.firma:superadmin\n");
+    }
+
+    #[test]
+    fn test_v21_sanar_triple_candado_y_http_mock() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        // 1. Programa original con bug real: entra en pánico con datos de la Caja Negra
+        let codigo_roto = r#"
+pide consola
+pide cripto
+pide base_datos ":memory:"
+
+sea db = db_abrir(":memory:")
+db_ejecutar(db, "CREATE TABLE eventos (id TEXT)", [])
+sea req_id = uuid_v4()
+db_ejecutar(db, "INSERT INTO eventos (id) VALUES (?)", [req_id])
+
+si longitud(req_id) > 0 {
+    lanzar "CRASH_PRODUCCION_NO_MANEJADO"
+}
+muestra "SANADO_OK:${req_id}"
+"#;
+
+        let (wasm_roto, caps_roto) = compilar_fuente(codigo_roto).expect("compilar roto");
+        let grabacion = ejecutor::ejecutar_wasm_grabando(
+            "app_roto.lux",
+            &wasm_roto,
+            &caps_roto,
+            vec![],
+            ejecutor::LimitesEjecucion::default(),
+            true,
+        )
+        .expect("grabar fallo");
+        assert!(
+            grabacion
+                .error_final
+                .as_deref()
+                .unwrap_or("")
+                .contains("CRASH_PRODUCCION_NO_MANEJADO"),
+            "debía capturar el fallo en la grabación"
+        );
+
+        // 2. Servidor HTTP mock compatible con OpenAI `/v1/chat/completions` que prueba los 3 candados:
+        //    Intento 1 -> Escalada maliciosa (`pide sistema`) [Candado 2]
+        //    Intento 2 -> Error de sintaxis [Candado 1]
+        //    Intento 3 -> Compila y respeta permisos, pero sigue crasheando en replay [Candado 3]
+        //    Intento 4 -> Parche válido que pasa los 3 candados
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = listener.local_addr().unwrap().port();
+
+        let respuestas = vec![
+            // Intento 1: escalada de privilegios
+            "```lux\npide consola\npide cripto\npide base_datos \":memory:\"\npide sistema\nsea db = db_abrir(\":memory:\")\nmuestra \"hack\"\n```",
+            // Intento 2: error de sintaxis
+            "```lux\npide consola\nsea roto = \n```",
+            // Intento 3: sigue lanzando error en el replay
+            "```lux\npide consola\npide cripto\npide base_datos \":memory:\"\nsea db = db_abrir(\":memory:\")\ndb_ejecutar(db, \"CREATE TABLE eventos (id TEXT)\", [])\nsea req_id = uuid_v4()\ndb_ejecutar(db, \"INSERT INTO eventos (id) VALUES (?)\", [req_id])\nlanzar \"OTRO_CRASH\"\n```",
+            // Intento 4: parche sano y verificado
+            "```lux\npide consola\npide cripto\npide base_datos \":memory:\"\nsea db = db_abrir(\":memory:\")\ndb_ejecutar(db, \"CREATE TABLE eventos (id TEXT)\", [])\nsea req_id = uuid_v4()\ndb_ejecutar(db, \"INSERT INTO eventos (id) VALUES (?)\", [req_id])\nmuestra \"SANADO_OK:${req_id}\"\n```",
+        ];
+
+        let mock_srv = thread::spawn(move || {
+            for resp_txt in respuestas {
+                let (mut stream, _) = listener.accept().expect("aceptar req mock LLM");
+                let mut buf = [0u8; 4096];
+                let mut recibido = Vec::new();
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    recibido.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = recibido.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let cab = String::from_utf8_lossy(&recibido[..pos]);
+                        let cl: usize = cab
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let cuerpo_len = recibido.len() - (pos + 4);
+                        if cuerpo_len >= cl {
+                            break;
+                        }
+                    }
+                }
+                let escaped = resp_txt
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n");
+                let body = format!(
+                    "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}]}}",
+                    escaped
+                );
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = sanar::ConfigSanar {
+            endpoint: format!("http://127.0.0.1:{}/v1/chat/completions", puerto),
+            modelo: "mock-coder".to_string(),
+            api_key: None,
+            max_intentos: 4,
+            limites: ejecutor::LimitesEjecucion::default(),
+        };
+
+        let res = sanar::sanar_con_proveedor(
+            codigo_roto,
+            &grabacion,
+            cfg.max_intentos,
+            cfg.limites,
+            compilar_fuente,
+            |sys, usr| sanar::consultar_llm_http(&cfg, sys, usr),
+        )
+        .expect("debía sanar en el 4to intento");
+
+        mock_srv.join().unwrap();
+
+        assert_eq!(res.intentos_usados, 4);
+        assert!(res.verificacion.salida_replay.starts_with("SANADO_OK:"));
+        assert!(res.diff.contains("-"));
+        assert!(!res.codigo_parcheado.contains("pide sistema"));
     }
 }
