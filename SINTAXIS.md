@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v1.5.0
+# Diccionario de Sintaxis — Lux v1.7.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -56,7 +56,7 @@ sea nombre = "Lux"
 sea contador = 0
 
 // Declaración con tipo explícito
-sea version: texto = "1.5.0"
+sea version: texto = "1.7.0"
 sea activos: lista<booleano> = []
 
 // Reasignación simple
@@ -182,7 +182,7 @@ importar "modelos.lux"
 
 ## 7. Manejo de errores (`intentar` / `capturar` / `lanzar`)
 
-Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) como errores del runtime (JSON, red, archivos, sistema).
+Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) como errores del runtime (JSON, red, TLS, HTTP, archivos, sistema).
 
 ```lux
 funcion dividir_seguro(a: decimal, b: decimal) -> decimal {
@@ -211,12 +211,14 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide consola` | Consola estándar | Sentencia `muestra` |
 | `pide teclado` | Entrada estándar | `leer()` |
 | `pide tiempo` | Reloj y pausas | `ahora_ms()`, `dormir()` |
-| `pide archivos` | Acceso general a archivos | Todas las funciones de archivos y bytes en disco |
-| `pide archivos "./datos"` | **Sandbox granular** | Restringe operaciones de disco a esa ruta (con protección anti *path-traversal*) |
+| `pide archivos` | Acceso general a archivos | Todas las funciones de archivos, bytes en disco y lectura de PEM en `tls_escuchar` |
+| `pide archivos "./datos"` | **Sandbox granular** | Restringe operaciones de disco y carga de certificados PEM a esa ruta (con protección anti *path-traversal*) |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
-| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tcp_puente` y `ws_puente_tcp` |
-| `pide red "127.0.0.1:8080"` | **Sandbox granular** | Restringe `ws_conectar`, `ws_escuchar`, `tcp_conectar` y `tcp_escuchar` a los `host:puerto` declarados (admite múltiples líneas `pide red`) |
+| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `tcp_puente` y `ws_puente_tcp` |
+| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP y puertos de escucha a los `host:puerto` declarados (admite múltiples líneas `pide red`) |
+
+> **Doble candado en `tls_escuchar`:** requiere simultáneamente `pide red` (para el puerto de escucha) y `pide archivos` (para leer los archivos `cert.pem` y `clave.pem`).
 
 ---
 
@@ -312,29 +314,51 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `var_entorno(nombre: texto) -> texto` | Lee una variable de entorno |
 | `argumentos() -> lista<texto>` | Devuelve los argumentos pasados al programa desde la CLI |
 
-### Red y WebSockets RFC 6455 (`pide red`)
+### WebSockets RFC 6455 (`ws://` y `wss://`, `pide red`)
 
 | Función | Descripción |
 | :--- | :--- |
 | `ws_escuchar(direccion: texto) -> entero` | Abre un servidor TCP/WebSocket en `"host:puerto"` y devuelve su ID |
 | `ws_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor (útil con puerto `0`) |
-| `ws_aceptar(srv_id: entero) -> entero` | Espera un cliente, completa el *handshake* (timeout 5 s) y devuelve el ID de conexión |
-| `ws_conectar(url: texto) -> entero` | Conecta como cliente a `"ws://host:puerto/ruta"` y devuelve el ID de conexión |
+| `ws_aceptar(srv_id: entero) -> entero` | Espera un cliente, completa el *handshake* (timeout 5 s), recarga combustible WASM y devuelve el ID de conexión |
+| `ws_conectar(url: texto) -> entero` | Conecta como cliente a `"ws://..."` (puerto por defecto `80`) o `"wss://..."` (TLS 1.2/1.3 nativo, puerto por defecto `443`) y devuelve el ID de conexión |
 | `ws_enviar(id: entero, msg: texto)` | Envía un mensaje de texto WebSocket (timeout escritura 15 s) |
 | `ws_recibir(id: entero) -> texto` | Recibe un mensaje de texto WebSocket (timeout lectura 30 s) |
 | `ws_enviar_bytes(id: entero, datos: bytes)` | Envía una trama binaria WebSocket |
 | `ws_recibir_bytes(id: entero) -> bytes` | Recibe una trama binaria WebSocket |
 | `ws_cerrar(id: entero)` | Envía trama de cierre y cierra el socket o servidor |
+
+### Sockets TCP, TLS 1.2/1.3 y puentes concurrentes (`pide red`)
+
+| Función | Descripción |
+| :--- | :--- |
 | `tcp_escuchar(direccion: texto) -> entero` | Abre un listener TCP crudo en `"host:puerto"` y devuelve su ID |
-| `tcp_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor TCP (útil con puerto `0`) |
+| `tcp_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor TCP o TLS (útil con puerto `0`) |
 | `tcp_aceptar(srv_id: entero) -> entero` | Acepta una conexión TCP entrante y recarga el combustible WASM para servidores 24/7 |
 | `tcp_conectar(direccion: texto) -> entero` | Conecta por TCP a `"host:puerto"` (timeout de conexión 5 s) y devuelve su ID |
-| `tcp_leer(id: entero, max: entero) -> bytes` | Lee hasta `max` bytes crudos (tope 1 MB por lectura) |
-| `tcp_escribir(id: entero, datos: bytes) -> entero` | Escribe `datos` en el socket TCP y devuelve la cantidad de bytes enviados |
-| `tcp_timeout(id: entero, seg: entero)` | Configura timeout de lectura/escritura en segundos sobre un socket TCP o WS (`0` = sin límite) |
-| `tcp_cerrar(id: entero)` | Cierra un socket o servidor TCP |
-| `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets al host Rust para reenvío bidireccional concurrente sin copias por WASM (máx. 512 puentes) |
-| `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket RFC 6455 con un socket TCP en el host Rust respondiendo pings automáticamente |
+| `tls_conectar(direccion: texto) -> entero` | Abre una conexión cliente TLS 1.2/1.3 (`rustls` + `webpki-roots`) hacia `"host:puerto"` y devuelve un ID compatible con `tcp_*` y puentes |
+| `tls_escuchar(direccion: texto, cert_pem: texto, clave_pem: texto) -> entero` | Abre un servidor con terminación TLS nativa leyendo certificados PEM (**requiere `pide red` y `pide archivos`**) |
+| `tls_aceptar(srv_id: entero) -> entero` | Acepta una conexión TLS entrante, completa el *handshake*, recarga el combustible WASM y devuelve un ID compatible con `tcp_*` y puentes |
+| `tcp_leer(id: entero, max: entero) -> bytes` | Lee hasta `max` bytes crudos de un socket TCP o TLS (tope 1 MB por lectura) |
+| `tcp_escribir(id: entero, datos: bytes) -> entero` | Escribe `datos` en el socket TCP o TLS y devuelve la cantidad de bytes enviados |
+| `tcp_timeout(id: entero, seg: entero)` | Configura timeout de lectura/escritura en segundos sobre un socket TCP, TLS o WS (`0` = sin límite) |
+| `tcp_cerrar(id: entero)` | Cierra un socket o servidor TCP/TLS |
+| `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets (TCP o TLS) al host Rust para reenvío bidireccional concurrente sin copias por WASM (máx. 512 puentes) |
+| `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket (`ws://` o `wss://`) con un socket TCP/TLS en el host Rust respondiendo pings automáticamente |
+
+### Cliente HTTP/HTTPS nativo (`pide red`)
+
+| Función | Descripción |
+| :--- | :--- |
+| `http_obtener(url: texto) -> mapa<texto>` | Realiza una petición `GET` sobre `http://` o `https://` y devuelve el mapa de respuesta |
+| `http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto) -> mapa<texto>` | Envía una petición REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) con cabeceras personalizadas y cuerpo |
+
+**Estructura del `mapa<texto>` devuelto por `http_obtener` y `http_enviar`:**
+
+* `"estado"` — código de estado HTTP en texto (ej. `"200"`, `"201"`, `"404"`).
+* `"cuerpo"` — cuerpo decodificado de la respuesta (soporta `Content-Length` y `Transfer-Encoding: chunked`, límite 16 MB).
+* `"cabeceras"` — objeto JSON con todas las cabeceras de respuesta en minúsculas (listo para `json_a_mapa(resp["cabeceras"])`).
+* `"url_final"` — URL final tras seguir redirecciones (hasta 5 saltos, cada uno validado contra `pide red` para bloquear escapes SSRF y limpiando `Authorization`/`Cookie` al cambiar de origen).
 
 ---
 
@@ -373,45 +397,45 @@ muestra mapa_a_json(resumen)
 
 memoria_restaurar(marca)
 ```
+
 ---
 
 ## Ejemplo integrador
 
-Programa completo que combina capacidades (`pide`), `estructura`, `funcion`, `mapa`, JSON en WASM puro, manejo de errores (`intentar`/`capturar`/`lanzar`), red WebSocket y liberación determinística de arena:
+Programa completo que combina capacidades (`pide`), `estructura`, `funcion`, `mapa`, JSON en WASM puro, manejo de errores (`intentar`/`capturar`/`lanzar`), cliente HTTPS y liberación determinística de arena:
 
 ```lux
 pide consola
-pide red "127.0.0.1:8080"
+pide red "api.github.com:443"
 
-estructura Mensaje {
-    autor: texto,
-    cuerpo: texto,
+estructura Consulta {
+    repo: texto,
+    agente: texto,
 }
 
-funcion construir_payload(m: Mensaje) -> texto {
-    si longitud(m.cuerpo) == 0 {
-        lanzar "el mensaje no puede estar vacío"
+funcion consultar_repo(c: Consulta) -> texto {
+    si longitud(c.repo) == 0 {
+        lanzar "el repositorio no puede estar vacío"
     }
-    sea datos: mapa<texto> = {}
-    datos["autor"] = m.autor
-    datos["texto"] = a_mayusculas(recortar(m.cuerpo))
-    retorna mapa_a_json(datos)
+    sea cabeceras: mapa<texto> = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": c.agente
+    }
+    sea resp = http_enviar("GET", "https://api.github.com/repos/" + c.repo, cabeceras, "")
+    si resp["estado"] != "200" {
+        lanzar "HTTP " + resp["estado"]
+    }
+    retorna json_ruta(resp["cuerpo"], "description")
 }
 
 sea marca = memoria_marca()
 
 intentar {
-    sea msg = Mensaje { autor: "CARC3LT", cuerpo: "  hola lux  " }
-    sea payload = construir_payload(msg)
-
-    sea conn = ws_conectar("ws://127.0.0.1:8080")
-    ws_enviar(conn, payload)
-
-    sea respuesta = ws_recibir(conn)
-    muestra "Respuesta: " + json_ruta(respuesta, "eco")
-    ws_cerrar(conn)
+    sea q = Consulta { repo: "carc3lt1/lux-lang", agente: "Lux-v1.7" }
+    muestra "Descripción: " + consultar_repo(q)
 } capturar err {
     muestra "Error controlado: " + err
 }
 
 memoria_restaurar(marca)
+```
