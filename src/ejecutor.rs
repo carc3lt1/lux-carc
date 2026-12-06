@@ -160,6 +160,7 @@ pub fn ejecutar_wasm_capturado_con_limites(
 
 #[derive(Debug, Clone)]
 pub struct ResultadoRebobinado {
+    #[allow(dead_code)]
     pub salida: String,
     pub pasos_ejecutados: usize,
     pub detenido_en_corte: bool,

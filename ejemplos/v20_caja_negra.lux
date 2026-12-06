@@ -1,0 +1,54 @@
+// Ejemplo Lux v2.0.0 — Caja Negra WASM (Time-Travel Debugging)
+// 1) Graba:    lux grabar --salida fallo.luxrec ejemplos/v20_caja_negra.lux
+// 2) Prueba:   curl http://127.0.0.1:8085/salud && curl http://127.0.0.1:8085/boom
+// 3) Rebobina: lux rebobinar fallo.luxrec --reproducir
+//              lux rebobinar fallo.luxrec --hasta 5
+
+pide consola
+pide red "127.0.0.1:8085"
+pide cripto
+pide tiempo
+pide base_datos ":memory:"
+
+sea db = db_abrir(":memory:")
+db_ejecutar(
+    db,
+    "CREATE TABLE bitacora (id INTEGER PRIMARY KEY AUTOINCREMENT, req_id TEXT, ruta TEXT, ts INTEGER)",
+    []
+)
+
+sea srv = http_escuchar("127.0.0.1:8085")
+sea puerto = http_puerto(srv)
+muestra "Caja Negra activa en http://127.0.0.1:${puerto} (rutas: /salud, /boom)"
+
+para i en 0..2 {
+    sea req = http_aceptar(srv)
+    sea id = req["id"]
+    sea ruta = req["ruta"]
+    sea req_id = uuid_v4()
+    sea ts = ahora_ms()
+
+    coincidir ruta {
+        "/salud" => {
+            db_ejecutar(
+                db,
+                "INSERT INTO bitacora (req_id, ruta, ts) VALUES (?, ?, ?)",
+                [req_id, ruta, "${ts}"]
+            )
+            muestra "OK req=${req_id} ts=${ts}"
+            sea cab: mapa<texto> = {"Content-Type": "application/json"}
+            sea cuerpo: mapa<texto> = {
+                "ok": "verdadero",
+                "req_id": req_id
+            }
+            http_responder(id, 200, cab, mapa_a_json(cuerpo))
+        }
+        "/boom" => {
+            muestra "Fallo inminente en req=${req_id} ts=${ts}"
+            lanzar "FALLO_SIMULADO_PRODUCCION (req=${req_id})"
+        }
+        _ => {
+            http_responder(id, 404, {}, "Ruta no encontrada")
+        }
+    }
+}

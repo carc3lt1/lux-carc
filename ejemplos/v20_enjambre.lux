@@ -1,0 +1,22 @@
+// Ejemplo Lux v2.0.0 — State Migration / Enjambre (HMAC-SHA256)
+// 1) Terminal A (nodo receptor):
+//    lux nodo 127.0.0.1:9443 --clave mi-secreto-cluster
+// 2) Terminal B (nodo origen):
+//    lux ejecutar ejemplos/v20_enjambre.lux
+
+pide consola
+pide estado
+pide red "127.0.0.1:9443"
+
+si estado_existe("jwt_sesion") {
+    sea jwt = estado_leer("jwt_sesion")
+    sea usuario = estado_leer("usuario")
+    muestra "[Nodo Destino] Instancia reanudada -> usuario=${usuario} jwt=${jwt}"
+} sino {
+    estado_guardar("usuario", "admin")
+    estado_guardar("jwt_sesion", "eyJhbGciOiJIUzI1NiJ9.admin.firma-demo")
+    muestra "[Nodo Origen] Migrando estado vivo hacia 127.0.0.1:9443..."
+    sea resp = enjambre_migrar("127.0.0.1:9443", "mi-secreto-cluster")
+    muestra "[Nodo Origen] Respuesta del nodo remoto: ${resp}"
+    muestra "[Nodo Origen] Sigo en ejecución sin haberme apagado."
+}

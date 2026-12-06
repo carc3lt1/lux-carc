@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v1.7.0
+# Diccionario de Sintaxis — Lux v2.0.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -17,7 +17,7 @@ Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.p
 | **Capacidades y módulos** | `pide`, `importar` |
 | **Declaraciones** | `sea`, `funcion`, `estructura` |
 | **Salida** | `muestra` |
-| **Control de flujo** | `si`, `sino`, `mientras`, `para`, `en`, `retorna`, `romper`, `continuar` |
+| **Control de flujo** | `si`, `sino`, `coincidir`, `mientras`, `para`, `en`, `retorna`, `romper`, `continuar` |
 | **Excepciones** | `intentar`, `capturar`, `lanzar` |
 | **Lógica y booleanos** | `verdadero`, `falso`, `y`, `o`, `no` |
 | **Tipos integrados** | `entero`, `decimal`, `booleano`, `texto`, `bytes`, `vacio`, `lista`, `mapa` |
@@ -26,19 +26,29 @@ Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.p
 
 ---
 
-## 2. Tipos de datos y literales
+## 2. Tipos de datos, literales e interpolación
 
 | Tipo | Descripción | Ejemplos de literal |
 | :--- | :--- | :--- |
 | `entero` | Número entero (base 10 o hexadecimal) | `42`, `0`, `0xFF`, `0X1A` |
 | `decimal` | Número de punto flotante | `3.14`, `0.5` |
 | `booleano` | Valor lógico | `verdadero`, `falso` |
-| `texto` | Cadena UTF-8 entre comillas dobles (soporta escapes `\n`, `\"`, `\\`, etc.) | `"Hola Lux"` |
+| `texto` | Cadena UTF-8 entre comillas dobles (escapes `\n`, `\"`, `\\` e interpolación `${expr}`) | `"Hola Lux"`, `"ID: ${id}"` |
 | `bytes` | Búfer binario crudo | `crear_bytes(16)`, `a_bytes("hola")` |
 | `vacio` | Sin valor de retorno (en funciones) | *(implícito si se omite `-> tipo`)* |
 | `lista<T>` | Arreglo dinámico tipado | `[1, 2, 3]`, `["a", "b"]` |
 | `mapa<T>` | Tabla hash $O(1)$ de claves `texto` a valores `T` | `{"clave": "valor"}` |
 | `MiEstructura` | Tipo definido con `estructura` | `Usuario { nombre: "Ana", edad: 25 }` |
+
+### Interpolación de cadenas (`${...}`)
+
+Cualquier cadena `texto` puede interpolar expresiones y convertirlas automáticamente a texto:
+
+```lux
+sea usuario = "admin"
+sea puerto = 8080
+muestra "Servidor activo para ${usuario} en http://127.0.0.1:${puerto}"
+```
 
 > **Colecciones vacías:** Una lista vacía `[]` o mapa vacío `{}` **siempre** requiere anotación de tipo explícita:
 > ```lux
@@ -56,7 +66,7 @@ sea nombre = "Lux"
 sea contador = 0
 
 // Declaración con tipo explícito
-sea version: texto = "1.7.0"
+sea version: texto = "2.0.0"
 sea activos: lista<booleano> = []
 
 // Reasignación simple
@@ -100,6 +110,22 @@ si edad >= 18 {
     muestra "Adolescente"
 } sino {
     muestra "Niño"
+}
+```
+
+### Coincidencia de patrones (`coincidir`)
+
+Evalúa una expresión contra múltiples ramas usando `=>` y un comodín por defecto `_`:
+
+```lux
+coincidir ruta {
+    "/salud" => {
+        http_responder(id, 200, {}, "OK")
+    }
+    "/login" => {
+        http_responder(id, 200, {}, "Autenticado")
+    }
+    _ => http_responder(id, 404, {}, "Ruta no encontrada")
 }
 ```
 
@@ -148,7 +174,7 @@ funcion sumar(a: entero, b: entero) -> entero {
 }
 
 funcion saludar(nombre: texto) {
-    muestra "Hola, " + nombre
+    muestra "Hola, ${nombre}"
     retorna
 }
 ```
@@ -182,7 +208,7 @@ importar "modelos.lux"
 
 ## 7. Manejo de errores (`intentar` / `capturar` / `lanzar`)
 
-Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) como errores del runtime (JSON, red, TLS, HTTP, archivos, sistema).
+Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) como errores del runtime (JSON, red, TLS, HTTP, criptografía, SQLite, archivos, sistema o Enjambre).
 
 ```lux
 funcion dividir_seguro(a: decimal, b: decimal) -> decimal {
@@ -196,7 +222,7 @@ intentar {
     sea r = dividir_seguro(10.0, 0.0)
     muestra r
 } capturar err {
-    muestra "Error capturado: " + err
+    muestra "Error capturado: ${err}"
 }
 ```
 
@@ -211,14 +237,22 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide consola` | Consola estándar | Sentencia `muestra` |
 | `pide teclado` | Entrada estándar | `leer()` |
 | `pide tiempo` | Reloj y pausas | `ahora_ms()`, `dormir()` |
-| `pide archivos` | Acceso general a archivos | Todas las funciones de archivos, bytes en disco y lectura de PEM en `tls_escuchar` |
-| `pide archivos "./datos"` | **Sandbox granular** | Restringe operaciones de disco y carga de certificados PEM a esa ruta (con protección anti *path-traversal*) |
+| `pide cripto` | Criptografía (`ring`) | `sha256*`, `hmac_sha256*`, `hex_*`, `base64*`, `aleatorio_bytes`, `uuid_v4`, `comparar_constante` |
+| `pide estado` | Estado persistente en host | `estado_guardar`, `estado_leer`, `estado_existe`, `estado_borrar`, `recarga_pendiente` (y `enjambre_migrar` junto con `pide red`) |
+| `pide entorno` | Variables de entorno | `var_entorno` sin restricción |
+| `pide entorno "API_KEY"` | **Sandbox granular** | Restringe `var_entorno` a las variables declaradas |
+| `pide archivos` | Acceso general a archivos | Funciones de archivos, bytes en disco y lectura PEM en `tls_escuchar` / `https_escuchar` |
+| `pide archivos "./datos"` | **Sandbox granular** | Restringe operaciones de disco y carga de certificados PEM a esa ruta (protección anti *path-traversal* y validación de *symlinks*) |
+| `pide base_datos` | SQLite sin restricción | Todas las funciones `db_*` sobre cualquier ruta permitida |
+| `pide base_datos "./app.db"` / `":memory:"` | **Sandbox granular** | Restringe `db_abrir` a las bases de datos declaradas |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
-| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `tcp_puente` y `ws_puente_tcp` |
-| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP y puertos de escucha a los `host:puerto` declarados (admite múltiples líneas `pide red`) |
+| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, puentes y migración |
+| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP, puertos de escucha y nodos de `enjambre_migrar` a los `host:puerto` declarados |
 
-> **Doble candado en `tls_escuchar`:** requiere simultáneamente `pide red` (para el puerto de escucha) y `pide archivos` (para leer los archivos `cert.pem` y `clave.pem`).
+> **Doble candado:**
+> * `tls_escuchar` y `https_escuchar` requieren simultáneamente `pide red` y `pide archivos`.
+> * `enjambre_migrar` requiere simultáneamente `pide estado` y `pide red`.
 
 ---
 
@@ -305,14 +339,83 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `ahora_ms() -> entero` | Marca de tiempo actual en milisegundos (Unix epoch) |
 | `dormir(ms: entero)` | Pausa la ejecución durante `ms` milisegundos |
 
-### Sistema Operativo (`pide sistema`)
+### Sistema Operativo y Entorno (`pide sistema` / `pide entorno`)
+
+| Función | Capacidad | Descripción |
+| :--- | :--- | :--- |
+| `ejecutar_comando(programa, args) -> texto` | `pide sistema` | Ejecuta un binario con una `lista<texto>` de argumentos y devuelve su salida |
+| `ejecutar_shell(cmd: texto) -> texto` | `pide sistema` | Ejecuta un comando en el shell (deshabilitado si hay `pide sistema` granular) |
+| `var_entorno(nombre: texto) -> texto` | `pide entorno` o `pide sistema` | Lee una variable de entorno autorizada |
+| `argumentos() -> lista<texto>` | `pide sistema` | Devuelve los argumentos pasados al programa desde la CLI |
+
+### Criptografía nativa (`pide cripto`, basada en `ring`)
 
 | Función | Descripción |
 | :--- | :--- |
-| `ejecutar_comando(programa, args) -> texto` | Ejecuta un binario con una `lista<texto>` de argumentos y devuelve su salida |
-| `ejecutar_shell(cmd: texto) -> texto` | Ejecuta un comando en el shell (deshabilitado si hay `pide sistema` granular) |
-| `var_entorno(nombre: texto) -> texto` | Lee una variable de entorno |
-| `argumentos() -> lista<texto>` | Devuelve los argumentos pasados al programa desde la CLI |
+| `sha256(datos: texto) -> texto` | Calcula el hash SHA-256 en hexadecimal de un `texto` |
+| `sha256_bytes(datos: bytes) -> texto` | Calcula el hash SHA-256 en hexadecimal de un búfer `bytes` |
+| `hmac_sha256(clave: texto, mensaje: texto) -> texto` | Genera la firma HMAC-SHA256 en hexadecimal |
+| `hmac_sha256_bytes(clave: texto, mensaje: texto) -> bytes` | Genera la firma HMAC-SHA256 en crudo (`bytes`, ideal para JWT con Base64URL) |
+| `hex_codificar(datos: bytes) -> texto` | Codifica `bytes` a cadena hexadecimal |
+| `hex_decodificar(hex: texto) -> bytes` | Decodifica una cadena hexadecimal a `bytes` |
+| `base64_codificar(datos: bytes) -> texto` | Codifica `bytes` a Base64 estándar |
+| `base64_decodificar(b64: texto) -> bytes` | Decodifica Base64 estándar a `bytes` |
+| `base64url_codificar(datos: bytes) -> texto` | Codifica `bytes` a Base64URL sin relleno (RFC 4648 / JWT) |
+| `base64url_decodificar(b64: texto) -> bytes` | Decodifica Base64URL a `bytes` |
+| `aleatorio_bytes(n: entero) -> bytes` | Genera `n` bytes criptográficamente seguros (CSPRNG) |
+| `uuid_v4() -> texto` | Genera un UUID v4 aleatorio |
+| `comparar_constante(a: bytes, b: bytes) -> booleano` | Compara dos búferes en tiempo constante (protección contra *timing attacks*) |
+
+### Base de datos SQLite embebida (`pide base_datos`)
+
+Configura automáticamente `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON` y `PRAGMA busy_timeout = 5000`. Todas las consultas aceptan parámetros posicionales (`?`) mediante `lista<texto>` para prevenir SQL Injection.
+
+| Función | Descripción |
+| :--- | :--- |
+| `db_abrir(ruta: texto) -> entero` | Abre una base SQLite (archivo en disco o `":memory:"`) y devuelve su ID |
+| `db_ejecutar(db_id: entero, sql: texto, params: lista<texto>) -> entero` | Ejecuta DDL/DML (`CREATE`, `INSERT`, `UPDATE`, `DELETE`) y devuelve las filas afectadas |
+| `db_consultar(db_id: entero, sql: texto, params: lista<texto>) -> texto` | Ejecuta un `SELECT` y devuelve las filas serializadas como arreglo JSON |
+| `db_consultar_uno(db_id: entero, sql: texto, params: lista<texto>) -> mapa<texto>` | Devuelve la primera fila del `SELECT` como `mapa<texto>` (mapa vacío si no hay resultados) |
+| `db_ultimo_id(db_id: entero) -> entero` | Devuelve el `last_insert_rowid()` de la conexión |
+| `db_iniciar(db_id: entero)` | Inicia una transacción ACID (`BEGIN TRANSACTION`) |
+| `db_confirmar(db_id: entero)` | Confirma la transacción activa (`COMMIT`) |
+| `db_revertir(db_id: entero)` | Revierte la transacción activa (`ROLLBACK`) |
+| `db_cerrar(db_id: entero)` | Cierra la conexión SQLite |
+
+### Estado persistente, Hot-Swapping y Enjambre (`pide estado`)
+
+El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por lo que sobrevive a recargas en caliente (`lux vigilar`) y viaja firmado en migraciones (`enjambre_migrar`).
+
+| Función | Capacidad | Descripción |
+| :--- | :--- | :--- |
+| `estado_guardar(clave: texto, valor: texto)` | `pide estado` | Guarda o actualiza un par clave-valor persistente en el host |
+| `estado_leer(clave: texto) -> texto` | `pide estado` | Recupera el valor asociado a `clave` (devuelve `""` si no existe) |
+| `estado_existe(clave: texto) -> booleano` | `pide estado` | Comprueba si la clave existe en el estado persistente |
+| `estado_borrar(clave: texto) -> booleano` | `pide estado` | Elimina la clave y devuelve `verdadero` si existía |
+| `recarga_pendiente() -> booleano` | `pide estado` | Devuelve `verdadero` cuando `lux vigilar` compiló una nueva versión lista para recargar |
+| `enjambre_migrar(destino: texto, clave: texto) -> texto` | `pide estado` y `pide red` | Captura memoria lineal WASM (con SHA-256), estado persistente y `.wasm`, los firma con HMAC-SHA256 y los envía al nodo `"ip:puerto"` sin apagar el origen |
+
+### Servidor HTTP/HTTPS nativo (`pide red`)
+
+| Función | Descripción |
+| :--- | :--- |
+| `http_escuchar(direccion: texto) -> entero` | Abre un servidor HTTP/1.1 en `"host:puerto"` y devuelve su ID |
+| `https_escuchar(direccion: texto, cert_pem: texto, clave_pem: texto) -> entero` | Abre un servidor HTTPS con TLS 1.2/1.3 nativo (**requiere `pide red` y `pide archivos`**) |
+| `http_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor HTTP/HTTPS |
+| `http_aceptar(srv_id: entero) -> mapa<texto>` | Acepta la siguiente petición, recarga el combustible WASM y devuelve el mapa de solicitud |
+| `http_responder(id: texto, estado: entero, cabeceras: mapa<texto>, cuerpo: texto)` | Envía la respuesta HTTP al cliente correspondiente a `req["id"]` |
+| `http_cerrar(id: entero)` | Cierra el servidor HTTP/HTTPS |
+
+**Claves del `mapa<texto>` devuelto por `http_aceptar`:** `"id"`, `"metodo"`, `"ruta"`, `"consulta"`, `"cabeceras"` (JSON), `"cuerpo"` e `"ip"`.
+
+### Cliente HTTP/HTTPS nativo (`pide red`)
+
+| Función | Descripción |
+| :--- | :--- |
+| `http_obtener(url: texto) -> mapa<texto>` | Realiza una petición `GET` sobre `http://` o `https://` y devuelve el mapa de respuesta |
+| `http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto) -> mapa<texto>` | Envía una petición REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) con cabeceras personalizadas y cuerpo |
+
+**Claves del `mapa<texto>` devuelto por `http_obtener` y `http_enviar`:** `"estado"`, `"cuerpo"` (soporta `chunked`, límite 16 MB), `"cabeceras"` (JSON en minúsculas) y `"url_final"` (hasta 5 redirecciones validadas contra `pide red` y limpiando `Authorization`/`Cookie` entre orígenes).
 
 ### WebSockets RFC 6455 (`ws://` y `wss://`, `pide red`)
 
@@ -321,9 +424,9 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `ws_escuchar(direccion: texto) -> entero` | Abre un servidor TCP/WebSocket en `"host:puerto"` y devuelve su ID |
 | `ws_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor (útil con puerto `0`) |
 | `ws_aceptar(srv_id: entero) -> entero` | Espera un cliente, completa el *handshake* (timeout 5 s), recarga combustible WASM y devuelve el ID de conexión |
-| `ws_conectar(url: texto) -> entero` | Conecta como cliente a `"ws://..."` (puerto por defecto `80`) o `"wss://..."` (TLS 1.2/1.3 nativo, puerto por defecto `443`) y devuelve el ID de conexión |
+| `ws_conectar(url: texto) -> entero` | Conecta como cliente a `"ws://..."` (puerto `80`) o `"wss://..."` (TLS 1.2/1.3 nativo, puerto `443`) y devuelve el ID |
 | `ws_enviar(id: entero, msg: texto)` | Envía un mensaje de texto WebSocket (timeout escritura 15 s) |
-| `ws_recibir(id: entero) -> texto` | Recibe un mensaje de texto WebSocket (timeout lectura 30 s) |
+| `ws_recibir(id: entero) -> texto` | Recibe un mensaje de texto WebSocket (timeout lectura 30 s; compatible con `lux vigilar` sin cerrar el socket) |
 | `ws_enviar_bytes(id: entero, datos: bytes)` | Envía una trama binaria WebSocket |
 | `ws_recibir_bytes(id: entero) -> bytes` | Recibe una trama binaria WebSocket |
 | `ws_cerrar(id: entero)` | Envía trama de cierre y cierra el socket o servidor |
@@ -333,109 +436,66 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | Función | Descripción |
 | :--- | :--- |
 | `tcp_escuchar(direccion: texto) -> entero` | Abre un listener TCP crudo en `"host:puerto"` y devuelve su ID |
-| `tcp_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor TCP o TLS (útil con puerto `0`) |
-| `tcp_aceptar(srv_id: entero) -> entero` | Acepta una conexión TCP entrante y recarga el combustible WASM para servidores 24/7 |
-| `tcp_conectar(direccion: texto) -> entero` | Conecta por TCP a `"host:puerto"` (timeout de conexión 5 s) y devuelve su ID |
-| `tls_conectar(direccion: texto) -> entero` | Abre una conexión cliente TLS 1.2/1.3 (`rustls` + `webpki-roots`) hacia `"host:puerto"` y devuelve un ID compatible con `tcp_*` y puentes |
-| `tls_escuchar(direccion: texto, cert_pem: texto, clave_pem: texto) -> entero` | Abre un servidor con terminación TLS nativa leyendo certificados PEM (**requiere `pide red` y `pide archivos`**) |
-| `tls_aceptar(srv_id: entero) -> entero` | Acepta una conexión TLS entrante, completa el *handshake*, recarga el combustible WASM y devuelve un ID compatible con `tcp_*` y puentes |
+| `tcp_puerto(srv_id: entero) -> entero` | Devuelve el puerto real asignado al servidor TCP o TLS |
+| `tcp_aceptar(srv_id: entero) -> entero` | Acepta una conexión TCP entrante y recarga combustible WASM |
+| `tcp_conectar(direccion: texto) -> entero` | Conecta por TCP a `"host:puerto"` (timeout 5 s) y devuelve su ID |
+| `tls_conectar(direccion: texto) -> entero` | Abre una conexión cliente TLS 1.2/1.3 (`rustls` + `webpki-roots`) compatible con `tcp_*` y puentes |
+| `tls_escuchar(direccion: texto, cert_pem: texto, clave_pem: texto) -> entero` | Abre un servidor TLS nativo leyendo certificados PEM (**requiere `pide red` y `pide archivos`**) |
+| `tls_aceptar(srv_id: entero) -> entero` | Acepta una conexión TLS entrante, recarga combustible WASM y devuelve su ID |
 | `tcp_leer(id: entero, max: entero) -> bytes` | Lee hasta `max` bytes crudos de un socket TCP o TLS (tope 1 MB por lectura) |
-| `tcp_escribir(id: entero, datos: bytes) -> entero` | Escribe `datos` en el socket TCP o TLS y devuelve la cantidad de bytes enviados |
-| `tcp_timeout(id: entero, seg: entero)` | Configura timeout de lectura/escritura en segundos sobre un socket TCP, TLS o WS (`0` = sin límite) |
+| `tcp_escribir(id: entero, datos: bytes) -> entero` | Escribe `datos` en el socket TCP o TLS y devuelve los bytes enviados |
+| `tcp_timeout(id: entero, seg: entero)` | Configura timeout de lectura/escritura en segundos (`0` = sin límite) |
 | `tcp_cerrar(id: entero)` | Cierra un socket o servidor TCP/TLS |
-| `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets (TCP o TLS) al host Rust para reenvío bidireccional concurrente sin copias por WASM (máx. 512 puentes) |
-| `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket (`ws://` o `wss://`) con un socket TCP/TLS en el host Rust respondiendo pings automáticamente |
-
-### Cliente HTTP/HTTPS nativo (`pide red`)
-
-| Función | Descripción |
-| :--- | :--- |
-| `http_obtener(url: texto) -> mapa<texto>` | Realiza una petición `GET` sobre `http://` o `https://` y devuelve el mapa de respuesta |
-| `http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto) -> mapa<texto>` | Envía una petición REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) con cabeceras personalizadas y cuerpo |
-
-**Estructura del `mapa<texto>` devuelto por `http_obtener` y `http_enviar`:**
-
-* `"estado"` — código de estado HTTP en texto (ej. `"200"`, `"201"`, `"404"`).
-* `"cuerpo"` — cuerpo decodificado de la respuesta (soporta `Content-Length` y `Transfer-Encoding: chunked`, límite 16 MB).
-* `"cabeceras"` — objeto JSON con todas las cabeceras de respuesta en minúsculas (listo para `json_a_mapa(resp["cabeceras"])`).
-* `"url_final"` — URL final tras seguir redirecciones (hasta 5 saltos, cada uno validado contra `pide red` para bloquear escapes SSRF y limpiando `Authorization`/`Cookie` al cambiar de origen).
+| `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets al host Rust para reenvío bidireccional concurrente (máx. 512 puentes) |
+| `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket (`ws://` o `wss://`) con un socket TCP/TLS respondiendo pings automáticamente |
 
 ---
 
-## 11. Plantilla rápida todo-en-uno
+## 11. Ejemplo integrador v2.0.0
+
+API HTTP en caliente con `coincidir`, interpolación, JWT HS256, SQLite embebido y estado persistente listo para `lux vigilar` o `lux grabar`:
 
 ```lux
 pide consola
-pide tiempo
+pide red "127.0.0.1:8080"
+pide cripto
+pide base_datos ":memory:"
+pide estado
 
-estructura Tarea {
-    titulo: texto,
-    hecha: booleano
+sea db = db_abrir(":memory:")
+db_ejecutar(db, "CREATE TABLE IF NOT EXISTS eventos (id INTEGER PRIMARY KEY AUTOINCREMENT, req_id TEXT, ruta TEXT)", [])
+
+sea srv = http_escuchar("127.0.0.1:8080")
+muestra "Lux v2.0.0 escuchando en http://127.0.0.1:${http_puerto(srv)}"
+
+si no estado_existe("visitas") {
+    estado_guardar("visitas", "0")
 }
 
-funcion describir(t: Tarea) -> texto {
-    si t.hecha {
-        retorna "[OK] " + t.titulo
+mientras no recarga_pendiente() {
+    sea marca = memoria_marca()
+    intentar {
+        sea req = http_aceptar(srv)
+        sea id = req["id"]
+        sea req_id = uuid_v4()
+        sea n = a_entero(estado_leer("visitas")) + 1
+        estado_guardar("visitas", "${n}")
+        db_ejecutar(db, "INSERT INTO eventos (req_id, ruta) VALUES (?, ?)", [req_id, req["ruta"]])
+
+        coincidir req["ruta"] {
+            "/salud" => {
+                sea resp: mapa<texto> = {
+                    "ok": "verdadero",
+                    "req_id": req_id,
+                    "visitas": "${n}"
+                }
+                http_responder(id, 200, {"Content-Type": "application/json"}, mapa_a_json(resp))
+            }
+            _ => http_responder(id, 404, {}, "No encontrado")
+        }
+    } capturar err {
+        muestra "Error controlado: ${err}"
     }
-    retorna "[..] " + t.titulo
+    memoria_restaurar(marca)
 }
-
-sea marca = memoria_marca()
-sea lista_tareas = [
-    Tarea { titulo: "Compilar a WASM", hecha: verdadero },
-    Tarea { titulo: "Publicar en crates.io", hecha: verdadero }
-]
-
-para tarea en lista_tareas {
-    muestra describir(tarea)
-}
-
-sea resumen: mapa<texto> = {}
-resumen["total"] = a_texto(longitud(lista_tareas))
-resumen["timestamp"] = a_texto(ahora_ms())
-muestra mapa_a_json(resumen)
-
-memoria_restaurar(marca)
-```
-
----
-
-## Ejemplo integrador
-
-Programa completo que combina capacidades (`pide`), `estructura`, `funcion`, `mapa`, JSON en WASM puro, manejo de errores (`intentar`/`capturar`/`lanzar`), cliente HTTPS y liberación determinística de arena:
-
-```lux
-pide consola
-pide red "api.github.com:443"
-
-estructura Consulta {
-    repo: texto,
-    agente: texto,
-}
-
-funcion consultar_repo(c: Consulta) -> texto {
-    si longitud(c.repo) == 0 {
-        lanzar "el repositorio no puede estar vacío"
-    }
-    sea cabeceras: mapa<texto> = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": c.agente
-    }
-    sea resp = http_enviar("GET", "https://api.github.com/repos/" + c.repo, cabeceras, "")
-    si resp["estado"] != "200" {
-        lanzar "HTTP " + resp["estado"]
-    }
-    retorna json_ruta(resp["cuerpo"], "description")
-}
-
-sea marca = memoria_marca()
-
-intentar {
-    sea q = Consulta { repo: "carc3lt1/lux-lang", agente: "Lux-v1.7" }
-    muestra "Descripción: " + consultar_repo(q)
-} capturar err {
-    muestra "Error controlado: " + err
-}
-
-memoria_restaurar(marca)
 ```
