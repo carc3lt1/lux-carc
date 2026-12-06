@@ -723,6 +723,44 @@ impl Verificador {
                 }
                 Ok(())
             }
+            Sentencia::Coincidir {
+                valor,
+                ramas,
+                defecto,
+                linea,
+            } => {
+                let tv = self.verificar_expr(valor)?;
+                if !matches!(
+                    tv,
+                    Tipo::Entero | Tipo::Decimal | Tipo::Booleano | Tipo::Texto | Tipo::Bytes
+                ) {
+                    return Err(format!(
+                        "Línea {}: 'coincidir' no soporta valores de tipo '{}' (usa entero, decimal, booleano, texto o bytes)",
+                        linea, tv
+                    ));
+                }
+                for (patrones, cuerpo) in ramas {
+                    for pat in patrones {
+                        let tp = self.verificar_expr(pat)?;
+                        let compatible = tp == tv
+                            || (matches!(tv, Tipo::Entero | Tipo::Decimal)
+                                && matches!(tp, Tipo::Entero | Tipo::Decimal));
+                        if !compatible {
+                            return Err(format!(
+                                "Línea {}: patrón de tipo '{}' incompatible con 'coincidir' sobre '{}'",
+                                pat.linea(),
+                                tp,
+                                tv
+                            ));
+                        }
+                    }
+                    self.verificar_bloque(cuerpo)?;
+                }
+                if let Some(def) = defecto {
+                    self.verificar_bloque(def)?;
+                }
+                Ok(())
+            }
             Sentencia::Mientras {
                 condicion,
                 cuerpo,

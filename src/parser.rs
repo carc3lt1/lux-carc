@@ -367,6 +367,59 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 linea,
             })
         }
+        Rule::coincidir => {
+            let mut valor: Option<Expr> = None;
+            let mut ramas: Vec<(Vec<Expr>, Vec<Sentencia>)> = Vec::new();
+            let mut defecto: Option<Vec<Sentencia>> = None;
+            for p in comando.into_inner() {
+                match p.as_rule() {
+                    Rule::expresion => valor = Some(parsear_expr(p)?),
+                    Rule::rama_coincidir => {
+                        let rama_linea = linea_de(&p);
+                        let mut r_inner = p.into_inner();
+                        let pat_pair = r_inner.next().unwrap();
+                        let cuerpo_pair = r_inner.next().unwrap();
+                        let cuerpo = match cuerpo_pair.as_rule() {
+                            Rule::bloque => parsear_bloque(cuerpo_pair)?,
+                            Rule::sentencia => vec![parsear_sentencia(cuerpo_pair)?],
+                            _ => unreachable!(),
+                        };
+                        match pat_pair.as_rule() {
+                            Rule::comodin => {
+                                if defecto.is_some() {
+                                    return Err(format!(
+                                        "Línea {}: solo se permite una rama por defecto '_' en 'coincidir'",
+                                        rama_linea
+                                    ));
+                                }
+                                defecto = Some(cuerpo);
+                            }
+                            Rule::lista_patrones => {
+                                if defecto.is_some() {
+                                    return Err(format!(
+                                        "Línea {}: la rama por defecto '_' debe ir al final de 'coincidir'",
+                                        rama_linea
+                                    ));
+                                }
+                                let mut patrones = Vec::new();
+                                for pat in pat_pair.into_inner() {
+                                    patrones.push(parsear_expr(pat)?);
+                                }
+                                ramas.push((patrones, cuerpo));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Sentencia::Coincidir {
+                valor: valor.ok_or_else(|| format!("Línea {}: falta expresión en 'coincidir'", linea))?,
+                ramas,
+                defecto,
+                linea,
+            })
+        }
         Rule::bucle_mientras => {
             let mut condicion = None;
             let mut cuerpo = Vec::new();
@@ -633,7 +686,7 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
             Ok(Expr::Entero(n, linea))
         }
         Rule::booleano => Ok(Expr::Booleano(pair.as_str() == "verdadero", linea)),
-        Rule::texto => Ok(Expr::Texto(desescapar(pair.as_str()), linea)),
+        Rule::texto => parsear_texto_interpolado(pair.as_str(), linea),
         Rule::identificador => Ok(Expr::Variable(pair.as_str().to_string(), linea)),
         Rule::llamada_funcion => {
             let mut nombre = String::new();
@@ -699,6 +752,135 @@ fn parsear_binaria(pair: Pair<Rule>) -> Result<Expr, String> {
     Ok(izq)
 }
 
+fn parsear_texto_interpolado(raw: &str, linea: usize) -> Result<Expr, String> {
+    let contenido = &raw[1..raw.len() - 1];
+    let mut partes: Vec<Expr> = Vec::new();
+    let mut buf = String::new();
+    let mut hubo_interp = false;
+    let bytes = contenido.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                let c = contenido[i..].chars().next().unwrap();
+                match c {
+                    'n' => buf.push('\n'),
+                    'r' => buf.push('\r'),
+                    't' => buf.push('\t'),
+                    '"' => buf.push('"'),
+                    '\\' => buf.push('\\'),
+                    '$' => buf.push('$'),
+                    otro => {
+                        buf.push('\\');
+                        buf.push(otro);
+                    }
+                }
+                i += c.len_utf8();
+            } else {
+                buf.push('\\');
+            }
+            continue;
+        }
+
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if !buf.is_empty() {
+                partes.push(Expr::Texto(std::mem::take(&mut buf), linea));
+            }
+            i += 2;
+            let inicio = i;
+            let mut profundidad: usize = 1;
+            let mut en_cadena = false;
+            let mut escapado = false;
+            let mut fin: Option<usize> = None;
+
+            while i < bytes.len() {
+                let c = contenido[i..].chars().next().unwrap();
+                if en_cadena {
+                    if escapado {
+                        escapado = false;
+                    } else if c == '\\' {
+                        escapado = true;
+                    } else if c == '"' {
+                        en_cadena = false;
+                    }
+                } else if c == '"' {
+                    en_cadena = true;
+                } else if c == '{' {
+                    profundidad += 1;
+                } else if c == '}' {
+                    profundidad -= 1;
+                    if profundidad == 0 {
+                        fin = Some(i);
+                        i += 1;
+                        break;
+                    }
+                }
+                i += c.len_utf8();
+            }
+
+            let fin_idx = fin.ok_or_else(|| {
+                format!("Línea {}: interpolación '${{...}}' sin cerrar", linea)
+            })?;
+            let expr_src = contenido[inicio..fin_idx].trim();
+            if expr_src.is_empty() {
+                return Err(format!(
+                    "Línea {}: expresión vacía dentro de '${{}}'",
+                    linea
+                ));
+            }
+
+            let mut pares = LuxParser::parse(Rule::expr_completa, expr_src).map_err(|e| {
+                format!(
+                    "Línea {}: error de sintaxis dentro de interpolación '${{{}}}': {}",
+                    linea, expr_src, e
+                )
+            })?;
+            let inner_expr = pares
+                .next()
+                .unwrap()
+                .into_inner()
+                .next()
+                .unwrap();
+            let expr = parsear_expr(inner_expr)?;
+            partes.push(Expr::Llamada {
+                nombre: "a_texto".to_string(),
+                argumentos: vec![expr],
+                linea,
+            });
+            hubo_interp = true;
+            continue;
+        }
+
+        let c = contenido[i..].chars().next().unwrap();
+        buf.push(c);
+        i += c.len_utf8();
+    }
+
+    if !hubo_interp {
+        return Ok(Expr::Texto(buf, linea));
+    }
+    if !buf.is_empty() {
+        partes.push(Expr::Texto(buf, linea));
+    }
+    if partes.is_empty() {
+        return Ok(Expr::Texto(String::new(), linea));
+    }
+
+    let mut it = partes.into_iter();
+    let mut acc = it.next().unwrap();
+    for sig in it {
+        acc = Expr::Binaria {
+            izq: Box::new(acc),
+            op: OpBinario::Suma,
+            der: Box::new(sig),
+            linea,
+        };
+    }
+    Ok(acc)
+}
+
 fn desescapar(raw: &str) -> String {
     let contenido = &raw[1..raw.len() - 1];
     let mut res = String::with_capacity(contenido.len());
@@ -711,6 +893,7 @@ fn desescapar(raw: &str) -> String {
                 Some('t') => res.push('\t'),
                 Some('"') => res.push('"'),
                 Some('\\') => res.push('\\'),
+                Some('$') => res.push('$'),
                 Some(otro) => {
                     res.push('\\');
                     res.push(otro);

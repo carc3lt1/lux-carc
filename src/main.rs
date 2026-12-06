@@ -2752,4 +2752,96 @@ pide sistema "ffmpeg""#).expect("medio");
         assert!(out.contains(&format!("PUERTO:{}\n", puerto)), "out={}", out);
         assert!(out.contains("SRV_OK\n"), "out={}", out);
     }
+
+    #[test]
+    fn test_v18_interpolacion_cadenas() {
+        let codigo = r#"
+            pide consola
+            sea nombre = "Lux"
+            sea ver = 18
+            sea pi = 3.14
+            sea activo = verdadero
+            sea req: mapa<texto> = {"ruta": "/api/v1", "metodo": "GET"}
+
+            muestra "Hola ${nombre} v${ver} (${activo})"
+            muestra "Suma=${ver + 2} Pi=${pi}"
+            muestra "Req=${req["metodo"]} ${req["ruta"]}"
+            muestra "Anidada=${"[" + "${nombre}" + "]"}"
+            muestra "Literal=\${no_evaluar}"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar interpolacion");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar interpolacion");
+
+        assert_eq!(
+            out,
+            concat!(
+                "Hola Lux v18 (verdadero)\n",
+                "Suma=20 Pi=3.14\n",
+                "Req=GET /api/v1\n",
+                "Anidada=[Lux]\n",
+                "Literal=${no_evaluar}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_v18_coincidir_patrones_y_evaluacion_unica() {
+        let codigo = r#"
+            pide consola
+            sea llamadas = 0
+            funcion siguiente_ruta() -> texto {
+                llamadas = llamadas + 1
+                retorna "/items"
+            }
+
+            coincidir siguiente_ruta() {
+                "/salud" => muestra "SALUD"
+                "/items", "/productos" => {
+                    muestra "CATALOGO"
+                }
+                _ => muestra "OTRO"
+            }
+            muestra "LLAMADAS:${llamadas}"
+
+            para n en 0..4 {
+                coincidir n {
+                    0 => muestra "CERO"
+                    1, 2 => muestra "UNO_O_DOS:${n}"
+                    _ => muestra "MAYOR:${n}"
+                }
+            }
+
+            sea ok = falso
+            coincidir ok {
+                verdadero => muestra "SI"
+                falso => muestra "NO"
+            }
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar coincidir");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar coincidir");
+
+        assert_eq!(
+            out,
+            concat!(
+                "CATALOGO\n",
+                "LLAMADAS:1\n",
+                "CERO\n",
+                "UNO_O_DOS:1\n",
+                "UNO_O_DOS:2\n",
+                "MAYOR:3\n",
+                "NO\n",
+            )
+        );
+
+        // Error de tipo en patrón incompatible
+        let malo = r#"
+            coincidir "hola" {
+                42 => muestra "mal"
+            }
+        "#;
+        let err = compilar_fuente(malo).unwrap_err();
+        assert!(err.contains("incompatible"), "error inesperado: {}", err);
+    }
 }

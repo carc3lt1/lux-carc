@@ -10,6 +10,7 @@ sentencia = {
   | asignacion
   | llamada_muestra
   | condicional
+  | coincidir
   | bucle_mientras
   | bucle_para
   | sentencia_retorna
@@ -53,6 +54,11 @@ llamada_muestra = { kw_muestra ~ expresion }
 condicional = { kw_si ~ expresion ~ bloque ~ rama_sino_si* ~ rama_sino? }
 rama_sino_si = { kw_sino ~ kw_si ~ expresion ~ bloque }
 rama_sino = { kw_sino ~ bloque }
+
+coincidir = { kw_coincidir ~ expresion ~ "{" ~ rama_coincidir* ~ "}" }
+rama_coincidir = { (comodin | lista_patrones) ~ "=>" ~ (bloque | sentencia) ~ ","? }
+lista_patrones = { expresion ~ ("," ~ expresion)* }
+comodin = @{ "_" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 bucle_mientras = { kw_mientras ~ expresion ~ bloque }
 bucle_para = { kw_para ~ identificador ~ kw_en ~ expresion ~ (".." ~ expresion)? ~ bloque }
@@ -124,7 +130,10 @@ booleano = @{ ("verdadero" | "falso") ~ !(ASCII_ALPHANUMERIC | "_") }
 numero_hex = @{ ("0x" | "0X") ~ ASCII_HEX_DIGIT+ }
 decimal = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
 numero = @{ ASCII_DIGIT+ }
-texto = @{ "\"" ~ ("\\" ~ ANY | !"\"" ~ ANY)* ~ "\"" }
+expr_completa = { SOI ~ expresion ~ EOI }
+texto = @{ "\"" ~ ("\\" ~ ANY | texto_interp | !"\"" ~ ANY)* ~ "\"" }
+texto_interp = @{ "${" ~ (texto | texto_llaves | !"}" ~ ANY)* ~ "}" }
+texto_llaves = @{ "{" ~ (texto | texto_llaves | !"}" ~ ANY)* ~ "}" }
 identificador = @{ !palabra_clave ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
 kw_pide      = @{ "pide"      ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -132,6 +141,7 @@ kw_sea       = @{ "sea"       ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_muestra   = @{ "muestra"   ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_si        = @{ "si"        ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_sino      = @{ "sino"      ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_coincidir = @{ "coincidir" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_mientras  = @{ "mientras"  ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_funcion   = @{ "funcion"   ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_retorna   = @{ "retorna"   ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -148,7 +158,7 @@ kw_capturar   = @{ "capturar"   ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_lanzar     = @{ "lanzar"     ~ !(ASCII_ALPHANUMERIC | "_") }
 
 palabra_clave = @{
-    ("pide" | "importar" | "estructura" | "sea" | "muestra" | "si" | "sino" | "mientras"
+    ("pide" | "importar" | "estructura" | "sea" | "muestra" | "si" | "sino" | "coincidir" | "mientras"
    | "para" | "en" | "funcion" | "retorna" | "romper" | "continuar"
    | "intentar" | "capturar" | "lanzar"
    | "verdadero" | "falso" | "y" | "o" | "no"

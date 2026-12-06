@@ -561,6 +561,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [],
     ); // 28: http_responder
 
+    let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
         if let Sentencia::Funcion {
@@ -735,7 +736,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(28 + i as u32);
+        funcs.function(base_tipos_usuario + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);
@@ -1188,6 +1189,29 @@ impl Generador {
                     ctx,
                 );
             }
+            Sentencia::Coincidir {
+                valor,
+                ramas,
+                defecto,
+                ..
+            } => {
+                let tv = self.inferir_tipo(valor, ctx);
+                let vt = match tv {
+                    Tipo::Entero => ValType::I64,
+                    Tipo::Decimal => ValType::F64,
+                    _ => ValType::I32,
+                };
+                let tmp_local = ctx.alloc_local(vt);
+                self.emitir_expr(valor, ctx);
+                ctx.instrs.push(Instruction::LocalSet(tmp_local));
+                self.emitir_coincidir_ramas(
+                    tmp_local,
+                    &tv,
+                    ramas,
+                    defecto.as_deref(),
+                    ctx,
+                );
+            }
             Sentencia::Mientras {
                 condicion, cuerpo, ..
             } => {
@@ -1475,6 +1499,89 @@ impl Generador {
         ctx.profundidad_bloques -= 1;
         ctx.instrs.push(Instruction::End);
     }
+    fn emitir_igualdad_patron(
+        &mut self,
+        tmp_local: u32,
+        tv: &Tipo,
+        patron: &Expr,
+        ctx: &mut ContextoFn,
+    ) {
+        let tp = self.inferir_tipo(patron, ctx);
+        if *tv == Tipo::Decimal || tp == Tipo::Decimal {
+            ctx.instrs.push(Instruction::LocalGet(tmp_local));
+            if *tv == Tipo::Entero {
+                ctx.instrs.push(Instruction::F64ConvertI64S);
+            }
+            self.emitir_como_decimal(patron, ctx);
+            ctx.instrs.push(Instruction::F64Eq);
+        } else {
+            ctx.instrs.push(Instruction::LocalGet(tmp_local));
+            self.emitir_expr(patron, ctx);
+            match tv {
+                Tipo::Entero => ctx.instrs.push(Instruction::I64Eq),
+                Tipo::Booleano => ctx.instrs.push(Instruction::I32Eq),
+                Tipo::Texto | Tipo::Bytes => {
+                    ctx.instrs.push(Instruction::Call(self.rt.str_eq));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn emitir_coincidir_ramas(
+        &mut self,
+        tmp_local: u32,
+        tv: &Tipo,
+        ramas: &[(Vec<Expr>, Vec<Sentencia>)],
+        defecto: Option<&[Sentencia]>,
+        ctx: &mut ContextoFn,
+    ) {
+        let Some(((patrones, cuerpo), resto)) = ramas.split_first() else {
+            if let Some(def) = defecto {
+                ctx.ambitos.push(HashMap::new());
+                for s in def {
+                    self.emitir_sentencia(s, ctx);
+                }
+                ctx.ambitos.pop();
+            }
+            return;
+        };
+
+        // Evaluar patrones con cortocircuito: p0 || p1 || ...
+        let mut ifs_cortocircuito = 0usize;
+        for (i, pat) in patrones.iter().enumerate() {
+            self.emitir_igualdad_patron(tmp_local, tv, pat, ctx);
+            if i + 1 < patrones.len() {
+                ctx.instrs.push(Instruction::If(BlockType::Result(ValType::I32)));
+                ctx.profundidad_bloques += 1;
+                ctx.instrs.push(Instruction::I32Const(1));
+                ctx.instrs.push(Instruction::Else);
+                ifs_cortocircuito += 1;
+            }
+        }
+        for _ in 0..ifs_cortocircuito {
+            ctx.profundidad_bloques -= 1;
+            ctx.instrs.push(Instruction::End);
+        }
+
+        ctx.instrs.push(Instruction::If(BlockType::Empty));
+        ctx.profundidad_bloques += 1;
+
+        ctx.ambitos.push(HashMap::new());
+        for s in cuerpo {
+            self.emitir_sentencia(s, ctx);
+        }
+        ctx.ambitos.pop();
+
+        if !resto.is_empty() || defecto.is_some() {
+            ctx.instrs.push(Instruction::Else);
+            self.emitir_coincidir_ramas(tmp_local, tv, resto, defecto, ctx);
+        }
+
+        ctx.profundidad_bloques -= 1;
+        ctx.instrs.push(Instruction::End);
+    }
+
     fn emitir_propagar_error(&self, ctx: &mut ContextoFn) {
         if let Some(&d_try) = ctx.pila_intentar.last() {
             let salto = ctx.profundidad_bloques - d_try;

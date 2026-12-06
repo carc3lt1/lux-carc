@@ -276,6 +276,12 @@ pub enum Sentencia {
         bloque_sino: Option<Vec<Sentencia>>,
         linea: usize,
     },
+    Coincidir {
+        valor: Expr,
+        ramas: Vec<(Vec<Expr>, Vec<Sentencia>)>,
+        defecto: Option<Vec<Sentencia>>,
+        linea: usize,
+    },
     Mientras {
         condicion: Expr,
         cuerpo: Vec<Sentencia>,
