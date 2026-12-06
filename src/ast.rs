@@ -16,11 +16,29 @@ pub struct Capacidades {
     pub red: bool,
     pub red_libre: bool,
     pub destinos_red: Vec<String>,
+    pub base_datos: bool,
+    pub base_datos_libre: bool,
+    pub rutas_base_datos: Vec<String>,
 }
 
 impl Capacidades {
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos
+    }
+
+    pub fn agregar_base_datos(&mut self, recurso: Option<&str>) {
+        self.base_datos = true;
+        match recurso {
+            None => {
+                self.base_datos_libre = true;
+                self.rutas_base_datos.clear();
+            }
+            Some(ruta) => {
+                if !self.base_datos_libre && !self.rutas_base_datos.iter().any(|r| r == ruta) {
+                    self.rutas_base_datos.push(ruta.to_string());
+                }
+            }
+        }
     }
 
     pub fn agregar_archivos(&mut self, recurso: Option<&str>) {
@@ -115,6 +133,15 @@ impl Capacidades {
             } else {
                 for v in &self.vars_entorno {
                     lista.push(format!("entorno({})", v));
+                }
+            }
+        }
+        if self.base_datos {
+            if self.rutas_base_datos.is_empty() {
+                lista.push("base_datos".to_string());
+            } else {
+                for r in &self.rutas_base_datos {
+                    lista.push(format!("base_datos({})", r));
                 }
             }
         }

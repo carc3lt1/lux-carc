@@ -148,6 +148,18 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Texto],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        ("db_abrir", vec![Tipo::Texto], Tipo::Entero),
+        (
+            "db_ejecutar",
+            vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            Tipo::Entero,
+        ),
+        (
+            "db_consultar",
+            vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            Tipo::Texto,
+        ),
+        ("db_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
             "https_escuchar",
@@ -251,6 +263,19 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         ));
                     }
                     v.capacidades.teclado = true;
+                }
+                "base_datos" => {
+                    if let Some(r) = recurso {
+                        if r.trim().is_empty() || r.contains(',') || r.contains(')') {
+                            return Err(format!(
+                                "Línea {}: ruta inválida en 'pide base_datos \"{}\"'",
+                                linea, r
+                            ));
+                        }
+                        v.capacidades.agregar_base_datos(Some(r));
+                    } else {
+                        v.capacidades.agregar_base_datos(None);
+                    }
                 }
                 "archivos" => {
                     if let Some(r) = recurso {
@@ -1432,6 +1457,14 @@ impl Verificador {
                                 ));
                             }
                         }
+                    }
+                    "db_abrir" | "db_ejecutar" | "db_consultar" | "db_cerrar"
+                        if !self.capacidades.base_datos =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de base de datos (agrega 'pide base_datos' al inicio)",
+                            linea, nombre
+                        ));
                     }
                     _ => {}
                 }

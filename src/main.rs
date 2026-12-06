@@ -1,4 +1,5 @@
 mod ast;
+mod bd;
 mod cargador;
 mod codegen;
 mod cripto;
@@ -223,9 +224,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.red_libre {
         advertencias.push("'pide red' sin destino restringido permite conexiones a cualquier host".to_string());
     }
+    if caps.base_datos_libre {
+        advertencias.push("'pide base_datos' sin ruta restringida permite acceder a cualquier base de datos SQLite del usuario".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos {
         "MEDIO"
     } else {
         "BAJO"
@@ -273,7 +277,8 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"archivos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
             "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
-            "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}}\n",
+            "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}},\n",
+            "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}}\n",
             "  }},\n",
             "  \"advertencias\": {}\n",
             "}}"
@@ -297,6 +302,9 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.red,
         caps.red_libre,
         lista_json(&caps.destinos_red),
+        caps.base_datos,
+        caps.base_datos_libre,
+        lista_json(&caps.rutas_base_datos),
         lista_json(&advertencias),
     )
 }
@@ -480,6 +488,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             "LIBRE (sin restricción)".to_string()
         } else {
             format!("restringido a {:?}", caps.rutas_archivos)
+        }
+    );
+    println!(
+        "  base_datos: {}",
+        if !caps.base_datos {
+            "no".to_string()
+        } else if caps.base_datos_libre {
+            "LIBRE (sin restricción)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.rutas_base_datos)
         }
     );
     println!(
@@ -2843,5 +2861,89 @@ pide sistema "ffmpeg""#).expect("medio");
         "#;
         let err = compilar_fuente(malo).unwrap_err();
         assert!(err.contains("incompatible"), "error inesperado: {}", err);
+    }
+
+    #[test]
+    fn test_v19_base_datos_capacidad_y_auditoria() {
+        let sin_pide = r#"
+            sea _db = db_abrir(":memory:")
+        "#;
+        let err = compilar_fuente(sin_pide).unwrap_err();
+        assert!(err.contains("pide base_datos"), "error inesperado: {}", err);
+
+        let restringido = r#"
+            pide base_datos ":memory:"
+            sea db = db_abrir(":memory:")
+            db_cerrar(db)
+        "#;
+        let (_, caps) = compilar_fuente(restringido).expect("compilar bd restringida");
+        assert!(caps.base_datos && !caps.base_datos_libre);
+        assert_eq!(clasificar_riesgo(&caps).0, "MEDIO");
+        assert!(caps.serializar_permisos().contains("base_datos(:memory:)"));
+
+        let libre = r#"
+            pide base_datos
+            sea db = db_abrir(":memory:")
+            db_cerrar(db)
+        "#;
+        let (_, caps_libre) = compilar_fuente(libre).expect("compilar bd libre");
+        assert!(caps_libre.base_datos_libre);
+        assert_eq!(clasificar_riesgo(&caps_libre).0, "ALTO");
+    }
+
+    #[test]
+    fn test_v19_sqlite_crud_parametrizado_y_sandbox() {
+        let ruta_db = "./.tmp_test_v19_lux.db";
+        for suf in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", ruta_db, suf));
+        }
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide cripto
+            pide base_datos "{db}"
+
+            sea db = db_abrir("{db}")
+            db_ejecutar(db, "CREATE TABLE IF NOT EXISTS usuarios (id INTEGER PRIMARY KEY, user TEXT UNIQUE, hash TEXT)", [])
+
+            sea malicioso = "admin' OR '1'='1"
+            sea h = sha256("clave-segura")
+            sea ins = db_ejecutar(db, "INSERT INTO usuarios (user, hash) VALUES (?, ?)", [malicioso, h])
+            muestra "INS:${{ins}}"
+
+            sea filas = db_consultar(db, "SELECT user, hash FROM usuarios WHERE user = ?", [malicioso])
+            muestra "FILAS:${{filas}}"
+
+            // Intento de escape fuera de la lista blanca debe capturarse en runtime
+            intentar {{
+                sea _otra = db_abrir("./otra_no_autorizada.db")
+                muestra "FALLO_SANDBOX"
+            }} capturar err {{
+                muestra "BLOQ:${{err}}"
+            }}
+
+            // Consulta de lectura inexistente no devuelve datos
+            sea sin_res = db_consultar(db, "SELECT user FROM usuarios WHERE user = ?", ["admin"])
+            muestra "VACIO:${{sin_res}}"
+
+            db_cerrar(db)
+        "#,
+            db = ruta_db
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar sqlite v19");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar sqlite v19");
+
+        for suf in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", ruta_db, suf));
+        }
+
+        assert!(out.contains("INS:1\n"), "out={}", out);
+        assert!(out.contains(r#""user":"admin' OR '1'='1""#), "out={}", out);
+        assert!(out.contains("BLOQ:permiso denegado"), "out={}", out);
+        assert!(!out.contains("FALLO_SANDBOX"), "out={}", out);
+        assert!(out.contains("VACIO:[]\n"), "out={}", out);
     }
 }
