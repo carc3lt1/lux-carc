@@ -2284,4 +2284,216 @@ pide sistema "ffmpeg""#).expect("medio");
         assert!(out.contains("PEM:permiso denegado"), "salida: {}", out);
         assert!(!out.contains("FALLO_"), "salida: {}", out);
     }
+
+    #[test]
+    fn test_v17_http_capacidades_requeridas() {
+        let sin_red_get = r#"
+            sea _r = http_obtener("https://api.github.com/zen")
+        "#;
+        assert!(
+            compilar_fuente(sin_red_get).is_err(),
+            "http_obtener sin pide red debe fallar"
+        );
+
+        let sin_red_post = r#"
+            sea h: mapa<texto> = {}
+            sea _r = http_enviar("POST", "https://api.github.com/", h, "{}")
+        "#;
+        assert!(
+            compilar_fuente(sin_red_post).is_err(),
+            "http_enviar sin pide red debe fallar"
+        );
+    }
+
+    #[test]
+    fn test_v17_http_get_post_chunked_y_ssrf() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        fn leer_req_mock(s: &mut TcpStream) -> String {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut fin_hdr = None;
+            while fin_hdr.is_none() {
+                let n = s.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    fin_hdr = Some(pos + 4);
+                }
+            }
+            let Some(hdr_end) = fin_hdr else {
+                return String::from_utf8_lossy(&buf).to_string();
+            };
+            let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+            let cl = hdr_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < hdr_end + cl {
+                let n = s.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        }
+
+        let srv = TcpListener::bind("127.0.0.1:0").expect("bind http mock");
+        let puerto = srv.local_addr().unwrap().port();
+        let bloqueado = TcpListener::bind("127.0.0.1:0").expect("bind bloqueado");
+        let puerto_bloqueado = bloqueado.local_addr().unwrap().port();
+
+        let h_srv = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut cli, _) = srv.accept().expect("aceptar http");
+                let req = leer_req_mock(&mut cli);
+                let primera = req.lines().next().unwrap_or("");
+                if primera.starts_with("GET /chunked ") {
+                    let resp = "HTTP/1.1 200 OK\r\n                                Content-Type: text/plain\r\n                                Transfer-Encoding: chunked\r\n                                Connection: close\r\n\r\n                                4\r\nHola\r\n                                5\r\n Lux!\r\n                                0\r\n\r\n";
+                    let _ = cli.write_all(resp.as_bytes());
+                } else if primera.starts_with("POST /api ") {
+                    let tiene_hdr = req.contains("X-Clave: 12345");
+                    let tiene_body = req.ends_with("{\"ok\":true}");
+                    let body = if tiene_hdr && tiene_body {
+                        "{\"recibido\":\"si\"}"
+                    } else {
+                        "{\"recibido\":\"no\"}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = cli.write_all(resp.as_bytes());
+                } else if primera.starts_with("GET /redir-ok ") {
+                    let resp = "HTTP/1.1 302 Found\r\n                                Location: /destino\r\n                                Content-Length: 0\r\n                                Connection: close\r\n\r\n";
+                    let _ = cli.write_all(resp.as_bytes());
+                } else if primera.starts_with("GET /destino ") {
+                    let resp = "HTTP/1.1 200 OK\r\n                                Content-Length: 6\r\n                                Connection: close\r\n\r\nLLEGUE";
+                    let _ = cli.write_all(resp.as_bytes());
+                } else if primera.starts_with("GET /redir-ssrf ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/secreto\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        puerto_bloqueado
+                    );
+                    let _ = cli.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{puerto}"
+
+            sea r1 = http_obtener("http://127.0.0.1:{puerto}/chunked")
+            muestra "CHUNK:" + r1["estado"] + ":" + r1["cuerpo"]
+
+            sea h: mapa<texto> = {{"Content-Type": "application/json", "X-Clave": "12345"}}
+            sea r2 = http_enviar("POST", "http://127.0.0.1:{puerto}/api", h, "{{\"ok\":true}}")
+            muestra "POST:" + r2["estado"] + ":" + json_ruta(r2["cuerpo"], "recibido")
+
+            sea r3 = http_obtener("http://127.0.0.1:{puerto}/redir-ok")
+            muestra "REDIR:" + r3["estado"] + ":" + r3["cuerpo"] + ":" + r3["url_final"]
+
+            intentar {{
+                sea _r4 = http_obtener("http://127.0.0.1:{puerto}/redir-ssrf")
+                muestra "FALLO_SSRF"
+            }} capturar err {{
+                muestra "SSRF:" + err
+            }}
+            "#
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar http offline");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar http offline");
+        h_srv.join().unwrap();
+        drop(bloqueado);
+
+        assert!(out.contains("CHUNK:200:Hola Lux!\n"), "salida: {}", out);
+        assert!(out.contains("POST:201:si\n"), "salida: {}", out);
+        assert!(
+            out.contains(&format!(
+                "REDIR:200:LLEGUE:http://127.0.0.1:{}/destino\n",
+                puerto
+            )),
+            "salida: {}",
+            out
+        );
+        assert!(out.contains("SSRF:permiso denegado"), "salida: {}", out);
+        assert!(!out.contains("FALLO_SSRF"), "salida: {}", out);
+    }
+
+    #[test]
+    fn test_v17_http_redir_limpia_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let srv1 = TcpListener::bind("127.0.0.1:0").expect("bind srv1");
+        let p1 = srv1.local_addr().unwrap().port();
+        let srv2 = TcpListener::bind("127.0.0.1:0").expect("bind srv2");
+        let p2 = srv2.local_addr().unwrap().port();
+
+        let h1 = std::thread::spawn(move || {
+            let (mut cli, _) = srv1.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = cli.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                p2
+            );
+            let _ = cli.write_all(resp.as_bytes());
+        });
+
+        let h2 = std::thread::spawn(move || {
+            let (mut cli, _) = srv2.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = cli.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let body = if req.contains("authorization:") {
+                "FUGO_AUTH"
+            } else {
+                "AUTH_LIMPIO"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = cli.write_all(resp.as_bytes());
+        });
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p1}"
+            pide red "127.0.0.1:{p2}"
+
+            sea h: mapa<texto> = {{"Authorization": "Bearer secreto"}}
+            sea r = http_enviar("GET", "http://127.0.0.1:{p1}/salto", h, "")
+            muestra r["cuerpo"]
+            "#
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar redir auth");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar redir auth");
+        h1.join().unwrap();
+        h2.join().unwrap();
+        assert_eq!(out, "AUTH_LIMPIO\n");
+    }
 }

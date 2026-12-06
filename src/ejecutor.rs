@@ -1006,6 +1006,76 @@ fn ejecutar_interno(
             )
             .map_err(|e| format!("Error enlazando tls_aceptar: {}", e))?;
 
+        linker
+            .func_wrap(
+                "lux",
+                "http_obtener",
+                |mut caller: Caller<'_, EstadoHost>, url_ptr: i32| -> i32 {
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.http_obtener(&url, &permitidos) {
+                        Ok(resp) => {
+                            let estado = resp.estado.to_string();
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("estado", &estado),
+                                    ("cuerpo", &resp.cuerpo),
+                                    ("cabeceras", &resp.cabeceras_json),
+                                    ("url_final", &resp.url_final),
+                                ],
+                            )
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_obtener: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_enviar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 metodo_ptr: i32,
+                 url_ptr: i32,
+                 cab_ptr: i32,
+                 cuerpo_ptr: i32|
+                 -> i32 {
+                    let metodo = leer_texto_wasm(&caller, metodo_ptr);
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
+                    let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller
+                        .data_mut()
+                        .red
+                        .http_enviar(&metodo, &url, &cabeceras, &cuerpo, &permitidos)
+                    {
+                        Ok(resp) => {
+                            let estado = resp.estado.to_string();
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("estado", &estado),
+                                    ("cuerpo", &resp.cuerpo),
+                                    ("cabeceras", &resp.cabeceras_json),
+                                    ("url_final", &resp.url_final),
+                                ],
+                            )
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_enviar: {}", e))?;
+
         if caps.archivos {
             linker
                 .func_wrap(
@@ -1296,6 +1366,94 @@ fn escribir_lista_textos_wasm(caller: &mut Caller<'_, EstadoHost>, items: &[Stri
     for item in items {
         let s_ptr = escribir_texto_wasm(caller, item);
         let _ = list_push.call(&mut *caller, (hdr, (s_ptr as u32) as i64));
+    }
+    hdr
+}
+
+fn leer_mapa_textos_wasm(caller: &Caller<'_, EstadoHost>, hdr_ptr: i32) -> Vec<(String, String)> {
+    let mut pares = Vec::new();
+    if hdr_ptr <= 0 {
+        return pares;
+    }
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return pares;
+    };
+    let data = mem.data(caller);
+    let p = hdr_ptr as usize;
+    if p + 20 > data.len() {
+        return pares;
+    }
+    let cap = u32::from_le_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]) as usize;
+    let keys_ptr =
+        u32::from_le_bytes([data[p + 8], data[p + 9], data[p + 10], data[p + 11]]) as usize;
+    let vals_ptr =
+        u32::from_le_bytes([data[p + 12], data[p + 13], data[p + 14], data[p + 15]]) as usize;
+
+    if cap == 0 || cap > 65_536 {
+        return pares;
+    }
+    if keys_ptr.saturating_add(cap * 4) > data.len()
+        || vals_ptr.saturating_add(cap * 8) > data.len()
+    {
+        return pares;
+    }
+
+    let mut ptrs = Vec::new();
+    for i in 0..cap {
+        let kp = keys_ptr + i * 4;
+        let k_ptr = i32::from_le_bytes([data[kp], data[kp + 1], data[kp + 2], data[kp + 3]]);
+        if k_ptr != 0 && k_ptr != 1 {
+            let vp = vals_ptr + i * 8;
+            let v_raw = i64::from_le_bytes([
+                data[vp],
+                data[vp + 1],
+                data[vp + 2],
+                data[vp + 3],
+                data[vp + 4],
+                data[vp + 5],
+                data[vp + 6],
+                data[vp + 7],
+            ]);
+            ptrs.push((k_ptr, (v_raw as u32) as i32));
+        }
+    }
+
+    for (k_ptr, v_ptr) in ptrs {
+        let k = leer_texto_wasm(caller, k_ptr);
+        let v = leer_texto_wasm(caller, v_ptr);
+        pares.push((k, v));
+    }
+    pares
+}
+
+fn escribir_mapa_textos_wasm(
+    caller: &mut Caller<'_, EstadoHost>,
+    pares: &[(&str, &str)],
+) -> i32 {
+    let init_cap = std::cmp::max(8, (pares.len() * 2) as i32);
+    let Ok(map_new) = caller
+        .get_export("__lux_map_new")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<i32, i32>(&*caller).map_err(|_| ()))
+    else {
+        return 0;
+    };
+    let Ok(map_set) = caller
+        .get_export("__lux_map_set")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<(i32, i32, i64), ()>(&*caller).map_err(|_| ()))
+    else {
+        return 0;
+    };
+    let Ok(hdr) = map_new.call(&mut *caller, init_cap) else {
+        return 0;
+    };
+    for (k, v) in pares {
+        let k_ptr = escribir_texto_wasm(caller, k);
+        let v_ptr = escribir_texto_wasm(caller, v);
+        let _ = map_set.call(&mut *caller, (hdr, k_ptr, (v_ptr as u32) as i64));
     }
     hdr
 }

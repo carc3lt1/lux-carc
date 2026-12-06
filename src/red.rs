@@ -3,8 +3,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
-use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,6 +17,16 @@ const MAX_HTTP_HEADER: usize = 16 * 1024;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_LECTURA_TCP: usize = 1024 * 1024;
 const MAX_PUENTES_ACTIVOS: usize = 512;
+const MAX_HTTP_RESP_HEADER: usize = 64 * 1024;
+const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 5;
+
+pub struct RespuestaHttp {
+    pub estado: u16,
+    pub cuerpo: String,
+    pub cabeceras_json: String,
+    pub url_final: String,
+}
 
 static NONCE_CTR: AtomicU64 = AtomicU64::new(1);
 
@@ -804,6 +814,479 @@ impl GestorRed {
 
         Ok(())
     }
+
+    pub fn http_obtener(
+        &mut self,
+        url: &str,
+        permitidos: &[String],
+    ) -> Result<RespuestaHttp, String> {
+        self.http_enviar("GET", url, &[], "", permitidos)
+    }
+
+    pub fn http_enviar(
+        &mut self,
+        metodo: &str,
+        url: &str,
+        cabeceras: &[(String, String)],
+        cuerpo: &str,
+        permitidos: &[String],
+    ) -> Result<RespuestaHttp, String> {
+        let mut metodo_actual = validar_metodo_http(metodo)?;
+        for (k, v) in cabeceras {
+            if k.trim().is_empty()
+                || k.contains('\r')
+                || k.contains('\n')
+                || k.contains(':')
+                || v.contains('\r')
+                || v.contains('\n')
+            {
+                return Err(format!("cabecera HTTP inválida: '{}'", k));
+            }
+        }
+
+        let mut url_actual = url.trim().to_string();
+        let mut cuerpo_actual = cuerpo.to_string();
+        let mut origen_inicial: Option<(bool, String, u16)> = None;
+        let mut cambio_origen = false;
+
+        for saltos in 0..=MAX_HTTP_REDIRECTS {
+            let (es_tls, host, port, path, host_header) = parsear_url_http(&url_actual)?;
+            validar_destino_red(&host, port, permitidos)?;
+
+            if let Some(ref orig) = origen_inicial {
+                if orig.0 != es_tls || !orig.1.eq_ignore_ascii_case(&host) || orig.2 != port {
+                    cambio_origen = true;
+                }
+            } else {
+                origen_inicial = Some((es_tls, host.clone(), port));
+            }
+
+            let tcp = conectar_tcp_con_timeout(&host, port, &url_actual)?;
+            let mut flujo = if es_tls {
+                envolver_tls_cliente(&host, tcp)?
+            } else {
+                Flujo::Plano(tcp)
+            };
+            let _ = flujo.set_nodelay(true);
+            let _ = flujo.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = flujo.set_write_timeout(Some(Duration::from_secs(15)));
+
+            let mut tiene_ua = false;
+            let mut tiene_accept = false;
+            let mut cabeceras_finales: Vec<(String, String)> = Vec::new();
+            for (k, v) in cabeceras {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
+                ) {
+                    continue;
+                }
+                if cambio_origen
+                    && matches!(kl.as_str(), "authorization" | "cookie" | "proxy-authorization")
+                {
+                    continue;
+                }
+                if kl == "user-agent" {
+                    tiene_ua = true;
+                } else if kl == "accept" {
+                    tiene_accept = true;
+                }
+                cabeceras_finales.push((k.trim().to_string(), v.trim().to_string()));
+            }
+
+            let mut req = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\n",
+                metodo_actual, path, host_header
+            );
+            if !tiene_ua {
+                req.push_str("User-Agent: Lux/1.7\r\n");
+            }
+            if !tiene_accept {
+                req.push_str("Accept: */*\r\n");
+            }
+            req.push_str("Accept-Encoding: identity\r\n");
+            req.push_str("Connection: close\r\n");
+            for (k, v) in &cabeceras_finales {
+                req.push_str(&format!("{}: {}\r\n", k, v));
+            }
+            if !cuerpo_actual.is_empty()
+                || matches!(metodo_actual.as_str(), "POST" | "PUT" | "PATCH")
+            {
+                req.push_str(&format!("Content-Length: {}\r\n", cuerpo_actual.len()));
+            }
+            req.push_str("\r\n");
+
+            flujo
+                .write_all(req.as_bytes())
+                .map_err(|e| format!("error enviando petición HTTP a '{}': {}", url_actual, e))?;
+            if !cuerpo_actual.is_empty() {
+                flujo
+                    .write_all(cuerpo_actual.as_bytes())
+                    .map_err(|e| format!("error enviando cuerpo HTTP a '{}': {}", url_actual, e))?;
+            }
+            flujo
+                .flush()
+                .map_err(|e| format!("error enviando petición HTTP a '{}': {}", url_actual, e))?;
+
+            let (estado, mapa_cabs, cuerpo_bytes) =
+                leer_respuesta_http(&mut flujo, &metodo_actual)?;
+            flujo.shutdown(Shutdown::Both);
+
+            if matches!(estado, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = mapa_cabs.get("location") {
+                    if saltos == MAX_HTTP_REDIRECTS {
+                        return Err(format!(
+                            "demasiadas redirecciones HTTP (máximo {})",
+                            MAX_HTTP_REDIRECTS
+                        ));
+                    }
+                    url_actual = resolver_location_http(es_tls, &host, port, &path, loc)?;
+                    if estado == 303 || ((estado == 301 || estado == 302) && metodo_actual == "POST")
+                    {
+                        metodo_actual = "GET".to_string();
+                        cuerpo_actual.clear();
+                    }
+                    continue;
+                }
+            }
+
+            return Ok(RespuestaHttp {
+                estado,
+                cuerpo: String::from_utf8_lossy(&cuerpo_bytes).to_string(),
+                cabeceras_json: cabeceras_a_json(&mapa_cabs),
+                url_final: url_actual,
+            });
+        }
+
+        Err(format!(
+            "demasiadas redirecciones HTTP (máximo {})",
+            MAX_HTTP_REDIRECTS
+        ))
+    }
+}
+
+// ======================== CLIENTE HTTP/HTTPS ========================
+
+fn validar_metodo_http(metodo: &str) -> Result<String, String> {
+    let m = metodo.trim().to_ascii_uppercase();
+    if matches!(
+        m.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
+        Ok(m)
+    } else {
+        Err(format!(
+            "método HTTP no soportado: '{}' (usa GET, POST, PUT, PATCH, DELETE, HEAD u OPTIONS)",
+            metodo
+        ))
+    }
+}
+
+fn parsear_url_http(url: &str) -> Result<(bool, String, u16, String, String), String> {
+    let u = url.trim();
+    let sin_frag = match u.find('#') {
+        Some(idx) => &u[..idx],
+        None => u,
+    };
+    let (es_tls, puerto_defecto, resto) = if let Some(r) = sin_frag.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = sin_frag.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        return Err(format!(
+            "URL HTTP inválida (debe iniciar con 'http://' o 'https://'): '{}'",
+            url
+        ));
+    };
+
+    let corte = resto.find(|c| c == '/' || c == '?');
+    let (autoridad, path) = match corte {
+        Some(idx) if resto.as_bytes()[idx] == b'?' => {
+            (&resto[..idx], format!("/{}", &resto[idx..]))
+        }
+        Some(idx) => (&resto[..idx], resto[idx..].to_string()),
+        None => (resto, "/".to_string()),
+    };
+
+    if autoridad.is_empty() {
+        return Err(format!("URL HTTP sin host: '{}'", url));
+    }
+
+    let (host, port) = if let Some(rest_v6) = autoridad.strip_prefix('[') {
+        let cierre = rest_v6
+            .find(']')
+            .ok_or_else(|| format!("host IPv6 inválido en '{}'", url))?;
+        let h = rest_v6[..cierre].to_string();
+        let cola = &rest_v6[cierre + 1..];
+        let p = if let Some(ps) = cola.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| format!("puerto inválido en '{}'", url))?
+        } else {
+            puerto_defecto
+        };
+        (h, p)
+    } else if let Some((h, ps)) = autoridad.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| format!("puerto inválido en '{}'", url))?;
+        (h.to_string(), p)
+    } else {
+        (autoridad.to_string(), puerto_defecto)
+    };
+
+    if host.is_empty() {
+        return Err(format!("URL HTTP sin host: '{}'", url));
+    }
+
+    let host_fmt = if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.clone()
+    };
+    let host_header = if port == puerto_defecto {
+        host_fmt
+    } else {
+        format!("{}:{}", host_fmt, port)
+    };
+
+    Ok((es_tls, host, port, path, host_header))
+}
+
+fn resolver_location_http(
+    es_tls: bool,
+    host: &str,
+    port: u16,
+    path_actual: &str,
+    location: &str,
+) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("cabecera Location vacía en redirección HTTP".to_string());
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    let esquema = if es_tls { "https" } else { "http" };
+    if loc.starts_with("//") {
+        return Ok(format!("{}:{}", esquema, loc));
+    }
+    let puerto_defecto = if es_tls { 443 } else { 80 };
+    let host_fmt = if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    let autoridad = if port == puerto_defecto {
+        host_fmt
+    } else {
+        format!("{}:{}", host_fmt, port)
+    };
+    if loc.starts_with('/') {
+        Ok(format!("{}://{}{}", esquema, autoridad, loc))
+    } else {
+        let sin_query = path_actual.split('?').next().unwrap_or("/");
+        let base_dir = match sin_query.rfind('/') {
+            Some(idx) => &sin_query[..=idx],
+            None => "/",
+        };
+        Ok(format!("{}://{}{}{}", esquema, autoridad, base_dir, loc))
+    }
+}
+
+fn leer_linea_http<R: BufRead>(lector: &mut R, limite: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut leidos = 0usize;
+    loop {
+        let disponible = lector
+            .fill_buf()
+            .map_err(|e| format!("error leyendo respuesta HTTP: {}", e))?;
+        if disponible.is_empty() {
+            break;
+        }
+        if let Some(pos) = disponible.iter().position(|&b| b == b'\n') {
+            let tomar = pos + 1;
+            leidos += tomar;
+            if leidos > limite {
+                return Err("línea HTTP excede el tamaño máximo permitido".to_string());
+            }
+            buf.extend_from_slice(&disponible[..tomar]);
+            lector.consume(tomar);
+            break;
+        }
+        let n = disponible.len();
+        leidos += n;
+        if leidos > limite {
+            return Err("línea HTTP excede el tamaño máximo permitido".to_string());
+        }
+        buf.extend_from_slice(disponible);
+        lector.consume(n);
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn leer_respuesta_http(
+    flujo: &mut Flujo,
+    metodo: &str,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    let mut lector = BufReader::new(flujo);
+    let mut total_hdr = 0usize;
+
+    let linea_estado = leer_linea_http(&mut lector, MAX_HTTP_RESP_HEADER)?;
+    total_hdr += linea_estado.len();
+    let estado_trim = linea_estado.trim();
+    if estado_trim.is_empty() {
+        return Err("respuesta HTTP vacía del servidor".to_string());
+    }
+    let mut partes_estado = estado_trim.split_whitespace();
+    let proto = partes_estado.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") {
+        return Err(format!("respuesta HTTP inválida: '{}'", estado_trim));
+    }
+    let estado: u16 = partes_estado
+        .next()
+        .ok_or_else(|| format!("código de estado HTTP faltante en '{}'", estado_trim))?
+        .parse()
+        .map_err(|_| format!("código de estado HTTP inválido en '{}'", estado_trim))?;
+
+    let mut cabeceras: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let linea = leer_linea_http(&mut lector, MAX_HTTP_RESP_HEADER)?;
+        total_hdr += linea.len();
+        if total_hdr > MAX_HTTP_RESP_HEADER {
+            return Err("cabeceras de respuesta HTTP demasiado grandes".to_string());
+        }
+        let t = linea.trim_end_matches(&['\r', '\n'][..]);
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let clave = k.trim().to_ascii_lowercase();
+            let valor = v.trim().to_string();
+            cabeceras
+                .entry(clave)
+                .and_modify(|prev| {
+                    prev.push_str(", ");
+                    prev.push_str(&valor);
+                })
+                .or_insert(valor);
+        }
+    }
+
+    if metodo == "HEAD" || estado == 204 || estado == 304 || (100..200).contains(&estado) {
+        return Ok((estado, cabeceras, Vec::new()));
+    }
+
+    let es_chunked = cabeceras
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+
+    let cuerpo = if es_chunked {
+        leer_cuerpo_chunked(&mut lector)?
+    } else if let Some(cl_str) = cabeceras.get("content-length") {
+        let cl: usize = cl_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("Content-Length inválido: '{}'", cl_str))?;
+        if cl > MAX_HTTP_BODY {
+            return Err("respuesta HTTP excede el límite máximo permitido (16 MB)".to_string());
+        }
+        let mut body = vec![0u8; cl];
+        if cl > 0 {
+            lector
+                .read_exact(&mut body)
+                .map_err(|e| format!("error leyendo cuerpo HTTP: {}", e))?;
+        }
+        body
+    } else {
+        leer_hasta_eof_http(&mut lector)?
+    };
+
+    Ok((estado, cabeceras, cuerpo))
+}
+
+fn leer_cuerpo_chunked<R: BufRead>(lector: &mut R) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    loop {
+        let linea = leer_linea_http(lector, 4096)?;
+        let hex_str = linea
+            .trim_end_matches(&['\r', '\n'][..])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if hex_str.is_empty() {
+            return Err("bloque chunked HTTP inesperado o vacío".to_string());
+        }
+        let tam = usize::from_str_radix(hex_str, 16)
+            .map_err(|_| format!("tamaño de chunk HTTP inválido: '{}'", hex_str))?;
+        if tam == 0 {
+            break;
+        }
+        if body.len().saturating_add(tam) > MAX_HTTP_BODY {
+            return Err("respuesta HTTP chunked excede el límite máximo (16 MB)".to_string());
+        }
+        let inicio = body.len();
+        body.resize(inicio + tam, 0);
+        lector
+            .read_exact(&mut body[inicio..])
+            .map_err(|e| format!("error leyendo bloque chunked HTTP: {}", e))?;
+        let _ = leer_linea_http(lector, 256)?;
+    }
+    Ok(body)
+}
+
+fn leer_hasta_eof_http<R: Read>(lector: &mut R) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match lector.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if body.len().saturating_add(n) > MAX_HTTP_BODY {
+                    return Err("respuesta HTTP excede el límite máximo permitido (16 MB)".to_string());
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("error leyendo cuerpo HTTP: {}", e)),
+        }
+    }
+    Ok(body)
+}
+
+fn escapar_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cabeceras_a_json(cabs: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in cabs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&escapar_json(k));
+        out.push(':');
+        out.push_str(&escapar_json(v));
+    }
+    out.push('}');
+    out
 }
 
 // ======================== TLS Y AUXILIARES NO BLOQUEANTES ========================

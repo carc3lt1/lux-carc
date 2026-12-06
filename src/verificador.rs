@@ -143,6 +143,21 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             Tipo::Entero,
         ),
         ("tls_aceptar", vec![Tipo::Entero], Tipo::Entero),
+        (
+            "http_obtener",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "http_enviar",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+            ],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         // sistema
         (
             "ejecutar_comando",
@@ -1386,6 +1401,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
+                    | "http_obtener" | "http_enviar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

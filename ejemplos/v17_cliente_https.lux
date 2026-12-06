@@ -1,0 +1,15 @@
+pide consola
+pide red "api.github.com:443"
+
+// Cliente HTTPS nativo en Lux v1.7 (TLS 1.3 con rustls + sandbox estricto)
+
+sea cabeceras: mapa<texto> = {
+    "Accept": "application/vnd.github+json",
+    "User-Agent": "Lux-v1.7"
+}
+
+sea resp = http_enviar("GET", "https://api.github.com/repos/carc3lt1/lux-lang", cabeceras, "")
+muestra "Estado HTTP : " + resp["estado"]
+muestra "Repositorio : " + json_ruta(resp["cuerpo"], "full_name")
+muestra "Descripción : " + json_ruta(resp["cuerpo"], "description")
+muestra "Estrellas   : " + json_ruta(resp["cuerpo"], "stargazers_count")

@@ -200,6 +200,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ws_puente_tcp", 25, Tipo::Vacio);
         add_host("tls_conectar", 8, Tipo::Entero);
         add_host("tls_aceptar", 21, Tipo::Entero);
+        add_host("http_obtener", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_enviar", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
         if caps.archivos {
             add_host("tls_escuchar", 26, Tipo::Entero);
         }
@@ -529,6 +531,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I64]); // 26: tls_escuchar
+    types.ty().function(
+        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+        [ValType::I32],
+    ); // 27: http_enviar
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -704,7 +710,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(27 + i as u32);
+        funcs.function(28 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);
@@ -726,6 +732,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         exports.export("__lux_alloc", ExportKind::Func, rt.alloc);
         exports.export("__lux_list_new", ExportKind::Func, rt.list_new);
         exports.export("__lux_list_push", ExportKind::Func, rt.list_push);
+        exports.export("__lux_map_new", ExportKind::Func, rt.map_new);
+        exports.export("__lux_map_set", ExportKind::Func, rt.map_set);
     }
     for (nombre, idx, _, _, _) in &defs_usuario {
         exports.export(nombre, ExportKind::Func, *idx);
