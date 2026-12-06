@@ -7,6 +7,7 @@ mod cripto;
 mod ejecutor;
 mod enjambre;
 mod formateador;
+mod lsp;
 mod plantillas;
 mod sanar;
 mod parser;
@@ -51,6 +52,7 @@ fn ejecutar_cli() -> Result<(), String> {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("lsp") => lsp::ejecutar_servidor_stdio(),
         Some("formatear") => {
             let mut verificar = false;
             let mut stdout = false;
@@ -752,6 +754,7 @@ fn mostrar_ayuda() {
            lux sanar <f.luxrec> <app.lux> [--aplicar] Auto-sanación verificada (3 candados + Replay)\n\
            lux formatear [--verificar] <ruta>        Formateador oficial de código .lux\n\
            lux nuevo <nombre> [--plantilla tipo]     Crea proyecto (basico, api, enjambre)\n\
+           lux lsp                                   Servidor LSP JSON-RPC (diagnósticos, hover, formato)\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
            lux ayuda                                  Muestra esta ayuda",
