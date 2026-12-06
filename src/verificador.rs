@@ -169,6 +169,12 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("db_confirmar", vec![Tipo::Entero], Tipo::Vacio),
         ("db_revertir", vec![Tipo::Entero], Tipo::Vacio),
         ("db_cerrar", vec![Tipo::Entero], Tipo::Vacio),
+        ("estado_guardar", vec![Tipo::Texto, Tipo::Texto], Tipo::Vacio),
+        ("estado_leer", vec![Tipo::Texto], Tipo::Texto),
+        ("estado_existe", vec![Tipo::Texto], Tipo::Booleano),
+        ("estado_borrar", vec![Tipo::Texto], Tipo::Booleano),
+        ("recarga_pendiente", vec![], Tipo::Booleano),
+        ("enjambre_migrar", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
             "https_escuchar",
@@ -272,6 +278,15 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         ));
                     }
                     v.capacidades.teclado = true;
+                }
+                "estado" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide estado' no acepta argumentos adicionales",
+                            linea
+                        ));
+                    }
+                    v.capacidades.estado = true;
                 }
                 "base_datos" => {
                     if let Some(r) = recurso {
@@ -1473,6 +1488,21 @@ impl Verificador {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de base de datos (agrega 'pide base_datos' al inicio)",
                             linea, nombre
+                        ));
+                    }
+                    "estado_guardar" | "estado_leer" | "estado_existe" | "estado_borrar"
+                    | "recarga_pendiente"
+                        if !self.capacidades.estado =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de estado (agrega 'pide estado' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "enjambre_migrar" if !self.capacidades.estado || !self.capacidades.red => {
+                        return Err(format!(
+                            "Línea {}: 'enjambre_migrar()' requiere 'pide estado' y 'pide red'",
+                            linea
                         ));
                     }
                     _ => {}

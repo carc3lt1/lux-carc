@@ -147,20 +147,64 @@ enum ServidorHttp {
     Tls(ServidorTls),
 }
 
+pub const SENAL_RECARGA_CALIENTE: &str = "__LUX_HOT_SWAP_RECARGA__";
+
+fn aceptar_tcp_con_recarga(
+    listener: &TcpListener,
+    senal: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ctx: &str,
+) -> Result<(TcpStream, std::net::SocketAddr), String> {
+    let Some(senal) = senal else {
+        return listener
+            .accept()
+            .map_err(|e| format!("error aceptando conexión {}: {}", ctx, e));
+    };
+    let _ = listener.set_nonblocking(true);
+    let res = loop {
+        if senal.load(Ordering::SeqCst) {
+            break Err(SENAL_RECARGA_CALIENTE.to_string());
+        }
+        match listener.accept() {
+            Ok((s, addr)) => {
+                let _ = s.set_nonblocking(false);
+                break Ok((s, addr));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                break Err(format!("error aceptando conexión {}: {}", ctx, e));
+            }
+        }
+    };
+    let _ = listener.set_nonblocking(false);
+    res
+}
+
 #[derive(Default)]
 pub struct GestorRed {
     siguiente_id: i64,
     servidores: HashMap<i64, TcpListener>,
+    servidores_dir: HashMap<String, i64>,
     conexiones: HashMap<i64, ConexionWs>,
     servidores_tcp: HashMap<i64, TcpListener>,
     servidores_tls: HashMap<i64, ServidorTls>,
     conexiones_tcp: HashMap<i64, Flujo>,
     servidores_http: HashMap<i64, ServidorHttp>,
+    servidores_http_dir: HashMap<String, i64>,
     conexiones_http: HashMap<i64, Flujo>,
     puentes_activos: Arc<AtomicUsize>,
+    senal_recarga: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl GestorRed {
+    pub fn configurar_senal_recarga(
+        &mut self,
+        senal: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        self.senal_recarga = senal;
+    }
+
     fn nuevo_id(&mut self) -> i64 {
         self.siguiente_id += 1;
         self.siguiente_id
@@ -227,10 +271,20 @@ impl GestorRed {
         let (host, port) = parsear_host_puerto(direccion)?;
         validar_destino_red(&host, port, permitidos)?;
 
+        if port != 0 {
+            if let Some(&id_ex) = self.servidores_dir.get(direccion) {
+                if self.servidores.contains_key(&id_ex) {
+                    return Ok(id_ex);
+                }
+            }
+        }
         let listener = TcpListener::bind(direccion)
             .map_err(|e| format!("error al escuchar en '{}': {}", direccion, e))?;
         let id = self.nuevo_id();
         self.servidores.insert(id, listener);
+        if port != 0 {
+            self.servidores_dir.insert(direccion.to_string(), id);
+        }
         Ok(id)
     }
 
@@ -246,14 +300,13 @@ impl GestorRed {
     }
 
     pub fn aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
+        let senal = self.senal_recarga.clone();
         let (mut stream, _) = {
             let listener = self
                 .servidores
                 .get(&srv_id)
                 .ok_or_else(|| format!("servidor WebSocket {} no existe", srv_id))?;
-            listener
-                .accept()
-                .map_err(|e| format!("error aceptando conexión WebSocket: {}", e))?
+            aceptar_tcp_con_recarga(listener, senal.as_ref(), "WebSocket")?
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -315,10 +368,34 @@ impl GestorRed {
     }
 
     pub fn recibir_bytes(&mut self, id: i64) -> Result<Vec<u8>, String> {
+        let senal = self.senal_recarga.clone();
         let conn = self
             .conexiones
             .get_mut(&id)
             .ok_or_else(|| format!("conexión WebSocket {} no existe", id))?;
+        if let Some(ref s) = senal {
+            if let Flujo::Plano(ref tcp) = conn.stream {
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut b = [0u8; 1];
+                loop {
+                    if s.load(Ordering::SeqCst) {
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        return Err(SENAL_RECARGA_CALIENTE.to_string());
+                    }
+                    match tcp.peek(&mut b) {
+                        Ok(_) => break,
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            }
+        }
         recibir_mensaje(&mut conn.stream, conn.es_cliente)
     }
 
@@ -329,6 +406,7 @@ impl GestorRed {
             return;
         }
         let _ = self.servidores.remove(&id);
+        self.servidores_dir.retain(|_, v| *v != id);
     }
 
     fn reservar_puente(&self) -> Result<GuardiaPuente, String> {
@@ -837,10 +915,20 @@ impl GestorRed {
     pub fn http_escuchar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
         validar_destino_red(&host, port, permitidos)?;
+        if port != 0 {
+            if let Some(&id_ex) = self.servidores_http_dir.get(direccion) {
+                if self.servidores_http.contains_key(&id_ex) {
+                    return Ok(id_ex);
+                }
+            }
+        }
         let listener = TcpListener::bind(direccion)
             .map_err(|e| format!("error al escuchar HTTP en '{}': {}", direccion, e))?;
         let id = self.nuevo_id();
         self.servidores_http.insert(id, ServidorHttp::Plano(listener));
+        if port != 0 {
+            self.servidores_http_dir.insert(direccion.to_string(), id);
+        }
         Ok(id)
     }
 
@@ -915,6 +1003,7 @@ impl GestorRed {
 
     pub fn http_cerrar(&mut self, id: i64) {
         let _ = self.servidores_http.remove(&id);
+        self.servidores_http_dir.retain(|_, v| *v != id);
         let _ = self.conexiones_http.remove(&id);
     }
 
@@ -925,6 +1014,7 @@ impl GestorRed {
                 MAX_CONEXIONES_HTTP_PENDIENTES
             ));
         }
+        let senal = self.senal_recarga.clone();
         let (stream, peer_ip, tls_cfg) = {
             let srv = self
                 .servidores_http
@@ -932,16 +1022,11 @@ impl GestorRed {
                 .ok_or_else(|| format!("servidor HTTP/HTTPS {} no existe", srv_id))?;
             match srv {
                 ServidorHttp::Plano(listener) => {
-                    let (s, addr) = listener
-                        .accept()
-                        .map_err(|e| format!("error aceptando conexión HTTP: {}", e))?;
+                    let (s, addr) = aceptar_tcp_con_recarga(listener, senal.as_ref(), "HTTP")?;
                     (s, addr.ip().to_string(), None)
                 }
                 ServidorHttp::Tls(tsrv) => {
-                    let (s, addr) = tsrv
-                        .listener
-                        .accept()
-                        .map_err(|e| format!("error aceptando conexión HTTPS: {}", e))?;
+                    let (s, addr) = aceptar_tcp_con_recarga(&tsrv.listener, senal.as_ref(), "HTTPS")?;
                     (s, addr.ip().to_string(), Some(Arc::clone(&tsrv.config)))
                 }
             }
@@ -1137,7 +1222,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/1.9\r\n");
+                req.push_str("User-Agent: Lux/2.0\r\n");
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");
@@ -1959,6 +2044,11 @@ fn parsear_host_puerto(dir: &str) -> Result<(String, u16), String> {
         return Err(format!("host vacío en '{}'", dir));
     }
     Ok((h.trim().to_string(), port))
+}
+
+pub fn validar_destino_cadena(destino: &str, permitidos: &[String]) -> Result<(), String> {
+    let (host, port) = parsear_host_puerto(destino)?;
+    validar_destino_red(&host, port, permitidos)
 }
 
 fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(), String> {

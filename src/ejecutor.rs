@@ -1,6 +1,10 @@
 use crate::ast::Capacidades;
 use crate::red::GestorRed;
-use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG};
+use crate::caja_negra::{
+    GrabacionCajaNegra, ModoCajaNegra, ReproductorCajaNegra, ResultadoEvento,
+    SENAL_DETENER_REBOBINADO,
+};
+use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_PTR};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -60,6 +64,12 @@ struct EstadoHost {
     rutas_base_datos: Vec<String>,
     base_datos_libre: bool,
     bd: crate::bd::GestorBd,
+    estado_persistente: std::collections::HashMap<String, String>,
+    senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    detenido_por_recarga: bool,
+    wasm_actual: Vec<u8>,
+    permisos_actuales: String,
+    caja_negra: ModoCajaNegra,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
     limites: StoreLimits,
@@ -91,6 +101,12 @@ pub fn ejecutar_wasm_con_limites(
         rutas_base_datos: caps.rutas_base_datos.clone(),
         base_datos_libre: caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
+        estado_persistente: std::collections::HashMap::new(),
+        senal_recarga: None,
+        detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+        caja_negra: ModoCajaNegra::Inactivo,
         salida_capturada: None,
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
@@ -127,6 +143,12 @@ pub fn ejecutar_wasm_capturado_con_limites(
         rutas_base_datos: caps.rutas_base_datos.clone(),
         base_datos_libre: caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
+        estado_persistente: std::collections::HashMap::new(),
+        senal_recarga: None,
+        detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+        caja_negra: ModoCajaNegra::Inactivo,
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
@@ -136,14 +158,311 @@ pub fn ejecutar_wasm_capturado_con_limites(
     Ok(String::from_utf8_lossy(&out).to_string())
 }
 
+#[derive(Debug, Clone)]
+pub struct ResultadoRebobinado {
+    pub salida: String,
+    pub pasos_ejecutados: usize,
+    pub detenido_en_corte: bool,
+    pub error_final: Option<String>,
+}
+
+pub struct SesionHotSwap {
+    estado: Option<EstadoHost>,
+    limites: LimitesEjecucion,
+    senal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SesionHotSwap {
+    pub fn nueva(
+        caps: &Capacidades,
+        args: Vec<String>,
+        limites: LimitesEjecucion,
+        capturar_salida: bool,
+    ) -> Self {
+        let senal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut red = GestorRed::default();
+        red.configurar_senal_recarga(Some(std::sync::Arc::clone(&senal)));
+        let estado = EstadoHost {
+            args,
+            rutas_archivos: caps.rutas_archivos.clone(),
+            comandos_sistema: caps.comandos_sistema.clone(),
+            vars_entorno: caps.vars_entorno.clone(),
+            destinos_red: caps.destinos_red.clone(),
+            red,
+            rutas_base_datos: caps.rutas_base_datos.clone(),
+            base_datos_libre: caps.base_datos_libre,
+            bd: crate::bd::GestorBd::default(),
+            estado_persistente: std::collections::HashMap::new(),
+            senal_recarga: Some(std::sync::Arc::clone(&senal)),
+            detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+            caja_negra: ModoCajaNegra::Inactivo,
+            salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+            entrada_simulada: None,
+            limites: construir_limites_store(limites.max_memoria_bytes),
+            max_combustible: limites.max_combustible,
+        };
+        Self {
+            estado: Some(estado),
+            limites,
+            senal,
+        }
+    }
+
+    pub fn senal_recarga(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.senal)
+    }
+
+    #[allow(dead_code)]
+    pub fn solicitar_recarga(&self) {
+        self.senal.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn ejecutar_ciclo(
+        &mut self,
+        wasm_bytes: &[u8],
+        caps: &Capacidades,
+    ) -> Result<bool, String> {
+        let mut estado = self
+            .estado
+            .take()
+            .ok_or("Sesión de Hot-Swap en estado inválido")?;
+        estado.rutas_archivos = caps.rutas_archivos.clone();
+        estado.comandos_sistema = caps.comandos_sistema.clone();
+        estado.vars_entorno = caps.vars_entorno.clone();
+        estado.destinos_red = caps.destinos_red.clone();
+        estado.rutas_base_datos = caps.rutas_base_datos.clone();
+        estado.base_datos_libre = caps.base_datos_libre;
+        estado.detenido_por_recarga = false;
+        self.senal.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let (estado_final, res) =
+            ejecutar_interno_con_estado(wasm_bytes, caps, estado, self.limites)?;
+        let fue_recarga = estado_final.detenido_por_recarga
+            || self.senal.load(std::sync::atomic::Ordering::SeqCst);
+        self.estado = Some(estado_final);
+        res.map(|()| fue_recarga)
+    }
+
+    #[allow(dead_code)]
+    pub fn salida_capturada(&self) -> String {
+        self.estado
+            .as_ref()
+            .and_then(|e| e.salida_capturada.as_ref())
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .unwrap_or_default()
+    }
+}
+
+pub fn ejecutar_wasm_desde_paquete(
+    paquete: &crate::enjambre::PaqueteMigracion,
+    limites: LimitesEjecucion,
+    capturar_salida: bool,
+) -> Result<String, String> {
+    let caps = paquete.capacidades();
+    let mut estado_persistente = std::collections::HashMap::new();
+    for (k, v) in &paquete.estado_persistente {
+        estado_persistente.insert(k.clone(), v.clone());
+    }
+    let estado = EstadoHost {
+        args: paquete.args.clone(),
+        rutas_archivos: caps.rutas_archivos.clone(),
+        comandos_sistema: caps.comandos_sistema.clone(),
+        vars_entorno: caps.vars_entorno.clone(),
+        destinos_red: caps.destinos_red.clone(),
+        red: GestorRed::default(),
+        rutas_base_datos: caps.rutas_base_datos.clone(),
+        base_datos_libre: caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
+        estado_persistente,
+        senal_recarga: None,
+        detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+        caja_negra: ModoCajaNegra::Inactivo,
+        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        entrada_simulada: None,
+        limites: construir_limites_store(limites.max_memoria_bytes),
+        max_combustible: limites.max_combustible,
+    };
+    let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+pub fn ejecutar_wasm_grabando(
+    programa: &str,
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    limites: LimitesEjecucion,
+    capturar_salida: bool,
+) -> Result<GrabacionCajaNegra, String> {
+    let grabacion = GrabacionCajaNegra::nueva(
+        programa,
+        wasm_bytes.to_vec(),
+        caps.clone(),
+        args.clone(),
+    );
+    let estado = EstadoHost {
+        args,
+        rutas_archivos: caps.rutas_archivos.clone(),
+        comandos_sistema: caps.comandos_sistema.clone(),
+        vars_entorno: caps.vars_entorno.clone(),
+        destinos_red: caps.destinos_red.clone(),
+        red: GestorRed::default(),
+        rutas_base_datos: caps.rutas_base_datos.clone(),
+        base_datos_libre: caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
+        estado_persistente: std::collections::HashMap::new(),
+        senal_recarga: None,
+        detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+        caja_negra: ModoCajaNegra::Grabar(grabacion),
+        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        entrada_simulada: None,
+        limites: construir_limites_store(limites.max_memoria_bytes),
+        max_combustible: limites.max_combustible,
+    };
+    let (estado_final, _res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
+    match estado_final.caja_negra {
+        ModoCajaNegra::Grabar(g) => Ok(g),
+        _ => Err("Estado interno inesperado al finalizar grabación".to_string()),
+    }
+}
+
+pub fn rebobinar_wasm(
+    grabacion: &GrabacionCajaNegra,
+    hasta_paso: Option<usize>,
+    limites: LimitesEjecucion,
+    capturar_salida: bool,
+) -> Result<ResultadoRebobinado, String> {
+    let estado = EstadoHost {
+        args: grabacion.args.clone(),
+        rutas_archivos: grabacion.caps.rutas_archivos.clone(),
+        comandos_sistema: grabacion.caps.comandos_sistema.clone(),
+        vars_entorno: grabacion.caps.vars_entorno.clone(),
+        destinos_red: grabacion.caps.destinos_red.clone(),
+        red: GestorRed::default(),
+        rutas_base_datos: grabacion.caps.rutas_base_datos.clone(),
+        base_datos_libre: grabacion.caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
+        estado_persistente: std::collections::HashMap::new(),
+        senal_recarga: None,
+        detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+        caja_negra: ModoCajaNegra::Reproducir(ReproductorCajaNegra::nuevo(
+            grabacion.eventos.clone(),
+            hasta_paso,
+        )),
+        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        entrada_simulada: Some((Vec::new(), 0)),
+        limites: construir_limites_store(limites.max_memoria_bytes),
+        max_combustible: limites.max_combustible,
+    };
+    let (estado_final, res) =
+        ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
+    let salida = String::from_utf8_lossy(
+        &estado_final.salida_capturada.unwrap_or_default(),
+    )
+    .to_string();
+    match estado_final.caja_negra {
+        ModoCajaNegra::Reproducir(rep) => Ok(ResultadoRebobinado {
+            salida,
+            pasos_ejecutados: rep.cursor,
+            detenido_en_corte: rep.detenido_en_corte,
+            error_final: if rep.detenido_en_corte { None } else { res.err() },
+        }),
+        _ => Err("Estado interno inesperado al finalizar rebobinado".to_string()),
+    }
+}
+
+enum PasoReplay {
+    NoActivo,
+    Valor(ResultadoEvento),
+    Detenido,
+}
+
+fn intentar_reproducir(caller: &mut Caller<'_, EstadoHost>, op: &str) -> PasoReplay {
+    let res = match &mut caller.data_mut().caja_negra {
+        ModoCajaNegra::Reproducir(rep) => rep.siguiente(op),
+        _ => return PasoReplay::NoActivo,
+    };
+    match res {
+        Ok(ev) => PasoReplay::Valor(ev),
+        Err(e) if e == SENAL_DETENER_REBOBINADO => {
+            let _ = wasmi::AsContextMut::as_context_mut(caller).set_fuel(0);
+            PasoReplay::Detenido
+        }
+        Err(e) => {
+            lanzar_error_host(caller, &e);
+            let _ = wasmi::AsContextMut::as_context_mut(caller).set_fuel(0);
+            PasoReplay::Detenido
+        }
+    }
+}
+
+fn leer_heap_ptr_wasm(caller: &Caller<'_, EstadoHost>) -> u32 {
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return 0;
+    };
+    let data = mem.data(caller);
+    let idx = ADDR_HEAP_PTR as usize;
+    if idx + 4 > data.len() {
+        return 0;
+    }
+    u32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
+}
+
+fn registrar_evento_wasm(
+    caller: &mut Caller<'_, EstadoHost>,
+    op: &str,
+    detalle: String,
+    resultado: ResultadoEvento,
+    con_snapshot: bool,
+) {
+    if !matches!(caller.data().caja_negra, ModoCajaNegra::Grabar(_)) {
+        return;
+    }
+    let heap_ptr = leer_heap_ptr_wasm(caller);
+    let mem_bytes = if con_snapshot {
+        caller
+            .get_export("memory")
+            .and_then(|e| e.into_memory())
+            .map(|m| m.data(&*caller).to_vec())
+    } else {
+        None
+    };
+    if let ModoCajaNegra::Grabar(ref mut g) = caller.data_mut().caja_negra {
+        g.registrar(op, detalle, resultado, heap_ptr, mem_bytes.as_deref());
+    }
+}
+
 fn ejecutar_interno(
     wasm_bytes: &[u8],
     caps: &Capacidades,
     estado: EstadoHost,
     limites: LimitesEjecucion,
 ) -> Result<Vec<u8>, String> {
+    let (estado_final, res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
+    res?;
+    Ok(estado_final.salida_capturada.unwrap_or_default())
+}
+
+fn ejecutar_interno_con_estado(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    mut estado: EstadoHost,
+    limites: LimitesEjecucion,
+) -> Result<(EstadoHost, Result<(), String>), String> {
+    estado.wasm_actual = wasm_bytes.to_vec();
+    estado.permisos_actuales = caps.serializar_permisos();
+    let es_replay = matches!(estado.caja_negra, ModoCajaNegra::Reproducir(_));
+    let es_hot_swap = estado.senal_recarga.is_some();
     let mut config = Config::default();
-    if limites.max_combustible > 0 {
+    if limites.max_combustible > 0 || es_replay || es_hot_swap {
         config.consume_fuel(true);
     }
     let engine = Engine::new(&config);
@@ -151,9 +470,14 @@ fn ejecutar_interno(
         .map_err(|e| format!("Error al cargar módulo WASM: {}", e))?;
     let mut store = Store::new(&engine, estado);
     store.limiter(|estado| &mut estado.limites);
-    if limites.max_combustible > 0 {
+    if limites.max_combustible > 0 || es_replay || es_hot_swap {
+        let fuel_inicial = if limites.max_combustible > 0 {
+            limites.max_combustible
+        } else {
+            u64::MAX / 2
+        };
         store
-            .set_fuel(limites.max_combustible)
+            .set_fuel(fuel_inicial)
             .map_err(|e| format!("Error configurando combustible WASM: {}", e))?;
     }
     let mut linker = <Linker<EstadoHost>>::new(&engine);
@@ -200,6 +524,9 @@ fn ejecutar_interno(
                         }
                     }
                     let escrito = buf.len() as u32;
+                    if let ModoCajaNegra::Grabar(ref mut g) = caller.data_mut().caja_negra {
+                        g.salida_consola.extend_from_slice(&buf);
+                    }
                     if let Some(ref mut cap) = caller.data_mut().salida_capturada {
                         cap.extend_from_slice(&buf);
                     } else {
@@ -656,11 +983,24 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "ahora_ms",
-                |_caller: Caller<'_, EstadoHost>| -> i64 {
-                    SystemTime::now()
+                |mut caller: Caller<'_, EstadoHost>| -> i64 {
+                    match intentar_reproducir(&mut caller, "ahora_ms") {
+                        PasoReplay::Valor(ResultadoEvento::Entero(ms)) => return ms,
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return 0,
+                        PasoReplay::NoActivo => {}
+                    }
+                    let ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    registrar_evento_wasm(
+                        &mut caller,
+                        "ahora_ms",
+                        String::new(),
+                        ResultadoEvento::Entero(ms),
+                        false,
+                    );
+                    ms
                 },
             )
             .map_err(|e| format!("Error enlazando ahora_ms: {}", e))?;
@@ -669,13 +1009,156 @@ fn ejecutar_interno(
             .func_wrap(
                 "lux",
                 "dormir",
-                |_caller: Caller<'_, EstadoHost>, ms: i64| {
+                |caller: Caller<'_, EstadoHost>, ms: i64| {
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
                     if ms > 0 {
                         thread::sleep(Duration::from_millis(ms as u64));
                     }
                 },
             )
             .map_err(|e| format!("Error enlazando dormir: {}", e))?;
+    }
+
+    // ---- LUX HOST: estado (Hot-Swapping / Enjambre) ----
+    if caps.estado {
+        linker
+            .func_wrap(
+                "lux",
+                "estado_guardar",
+                |mut caller: Caller<'_, EstadoHost>, clave_ptr: i32, valor_ptr: i32| {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    let valor = leer_texto_wasm(&caller, valor_ptr);
+                    caller.data_mut().estado_persistente.insert(clave, valor);
+                },
+            )
+            .map_err(|e| format!("Error enlazando estado_guardar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "estado_leer",
+                |mut caller: Caller<'_, EstadoHost>, clave_ptr: i32| -> i32 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    let val = caller.data().estado_persistente.get(&clave).cloned();
+                    match val {
+                        Some(v) => escribir_texto_wasm(&mut caller, &v),
+                        None => ADDR_EMPTY_STR,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando estado_leer: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "estado_existe",
+                |caller: Caller<'_, EstadoHost>, clave_ptr: i32| -> i32 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    if caller.data().estado_persistente.contains_key(&clave) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando estado_existe: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "estado_borrar",
+                |mut caller: Caller<'_, EstadoHost>, clave_ptr: i32| -> i32 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    if caller.data_mut().estado_persistente.remove(&clave).is_some() {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando estado_borrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "recarga_pendiente",
+                |caller: Caller<'_, EstadoHost>| -> i32 {
+                    let pendiente = caller
+                        .data()
+                        .senal_recarga
+                        .as_ref()
+                        .map(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+                        .unwrap_or(false);
+                    if pendiente { 1 } else { 0 }
+                },
+            )
+            .map_err(|e| format!("Error enlazando recarga_pendiente: {}", e))?;
+        if caps.red {
+            linker
+                .func_wrap(
+                    "lux",
+                    "enjambre_migrar",
+                    |mut caller: Caller<'_, EstadoHost>,
+                     dest_ptr: i32,
+                     clave_ptr: i32|
+                     -> i32 {
+                        let destino = leer_texto_wasm(&caller, dest_ptr);
+                        let clave = leer_texto_wasm(&caller, clave_ptr);
+                        let permitidos = caller.data().destinos_red.clone();
+                        if let Err(e) =
+                            crate::red::validar_destino_cadena(&destino, &permitidos)
+                        {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                        let heap_ptr = leer_heap_ptr_wasm(&caller);
+                        let snapshot = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .map(|m| {
+                                crate::caja_negra::SnapshotMemoria::capturar(
+                                    0,
+                                    m.data(&caller),
+                                    heap_ptr,
+                                )
+                            });
+                        let (wasm_bytes, permisos, args, estado_persistente) = {
+                            let d = caller.data();
+                            let est: Vec<(String, String)> = d
+                                .estado_persistente
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            (
+                                d.wasm_actual.clone(),
+                                d.permisos_actuales.clone(),
+                                d.args.clone(),
+                                est,
+                            )
+                        };
+                        let caps_paq = Capacidades::desde_permisos(Some(&permisos));
+                        let paquete = crate::enjambre::PaqueteMigracion::nuevo(
+                            "instancia-viva.lux",
+                            "nodo-origen",
+                            wasm_bytes,
+                            &caps_paq,
+                            args,
+                            estado_persistente,
+                            snapshot,
+                        );
+                        match crate::enjambre::enviar_migracion(&destino, &clave, &paquete) {
+                            Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                ADDR_EMPTY_STR
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| format!("Error enlazando enjambre_migrar: {}", e))?;
+        }
     }
 
     // ---- LUX HOST: base_datos (SQLite embebido) ----
@@ -686,11 +1169,36 @@ fn ejecutar_interno(
                 "db_abrir",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i64 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    match intentar_reproducir(&mut caller, "db_abrir") {
+                        PasoReplay::Valor(ResultadoEvento::Entero(id)) => return id,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
+                        PasoReplay::NoActivo => {}
+                    }
                     let permitidas = caller.data().rutas_base_datos.clone();
                     let libre = caller.data().base_datos_libre;
                     match caller.data_mut().bd.abrir(&ruta, &permitidas, libre) {
-                        Ok(id) => id,
+                        Ok(id) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_abrir",
+                                ruta,
+                                ResultadoEvento::Entero(id),
+                                false,
+                            );
+                            id
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_abrir",
+                                ruta,
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             -1
                         }
@@ -709,10 +1217,35 @@ fn ejecutar_interno(
                  params_ptr: i32|
                  -> i64 {
                     let sql = leer_texto_wasm(&caller, sql_ptr);
+                    match intentar_reproducir(&mut caller, "db_ejecutar") {
+                        PasoReplay::Valor(ResultadoEvento::Entero(n)) => return n,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
+                        PasoReplay::NoActivo => {}
+                    }
                     let params = leer_lista_textos_wasm(&caller, params_ptr);
                     match caller.data_mut().bd.ejecutar(db_id, &sql, &params) {
-                        Ok(n) => n,
+                        Ok(n) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_ejecutar",
+                                sql,
+                                ResultadoEvento::Entero(n),
+                                false,
+                            );
+                            n
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_ejecutar",
+                                sql,
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             -1
                         }
@@ -731,10 +1264,37 @@ fn ejecutar_interno(
                  params_ptr: i32|
                  -> i32 {
                     let sql = leer_texto_wasm(&caller, sql_ptr);
+                    match intentar_reproducir(&mut caller, "db_consultar") {
+                        PasoReplay::Valor(ResultadoEvento::Texto(json)) => {
+                            return escribir_texto_wasm(&mut caller, &json);
+                        }
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return 0,
+                        PasoReplay::NoActivo => {}
+                    }
                     let params = leer_lista_textos_wasm(&caller, params_ptr);
                     match caller.data_mut().bd.consultar(db_id, &sql, &params) {
-                        Ok(json) => escribir_texto_wasm(&mut caller, &json),
+                        Ok(json) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_consultar",
+                                sql,
+                                ResultadoEvento::Texto(json.clone()),
+                                false,
+                            );
+                            escribir_texto_wasm(&mut caller, &json)
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_consultar",
+                                sql,
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             0
                         }
@@ -753,14 +1313,41 @@ fn ejecutar_interno(
                  params_ptr: i32|
                  -> i32 {
                     let sql = leer_texto_wasm(&caller, sql_ptr);
+                    match intentar_reproducir(&mut caller, "db_consultar_uno") {
+                        PasoReplay::Valor(ResultadoEvento::Mapa(fila)) => {
+                            let pares: Vec<(&str, &str)> =
+                                fila.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            return escribir_mapa_textos_wasm(&mut caller, &pares);
+                        }
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return 0,
+                        PasoReplay::NoActivo => {}
+                    }
                     let params = leer_lista_textos_wasm(&caller, params_ptr);
                     match caller.data_mut().bd.consultar_uno(db_id, &sql, &params) {
                         Ok(fila) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_consultar_uno",
+                                sql,
+                                ResultadoEvento::Mapa(fila.clone()),
+                                false,
+                            );
                             let pares: Vec<(&str, &str)> =
                                 fila.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                             escribir_mapa_textos_wasm(&mut caller, &pares)
                         }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_consultar_uno",
+                                sql,
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             0
                         }
@@ -774,9 +1361,34 @@ fn ejecutar_interno(
                 "lux",
                 "db_ultimo_id",
                 |mut caller: Caller<'_, EstadoHost>, db_id: i64| -> i64 {
+                    match intentar_reproducir(&mut caller, "db_ultimo_id") {
+                        PasoReplay::Valor(ResultadoEvento::Entero(id)) => return id,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
+                        PasoReplay::NoActivo => {}
+                    }
                     match caller.data().bd.ultimo_id(db_id) {
-                        Ok(id) => id,
+                        Ok(id) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_ultimo_id",
+                                String::new(),
+                                ResultadoEvento::Entero(id),
+                                false,
+                            );
+                            id
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_ultimo_id",
+                                String::new(),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             -1
                         }
@@ -790,8 +1402,33 @@ fn ejecutar_interno(
                 "lux",
                 "db_iniciar",
                 |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
-                    if let Err(e) = caller.data_mut().bd.iniciar(db_id) {
-                        lanzar_error_host(&mut caller, &e);
+                    match intentar_reproducir(&mut caller, "db_iniciar") {
+                        PasoReplay::Valor(ResultadoEvento::Vacio) => return,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return,
+                        PasoReplay::NoActivo => {}
+                    }
+                    match caller.data_mut().bd.iniciar(db_id) {
+                        Ok(()) => registrar_evento_wasm(
+                            &mut caller,
+                            "db_iniciar",
+                            String::new(),
+                            ResultadoEvento::Vacio,
+                            false,
+                        ),
+                        Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_iniciar",
+                                String::new(),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
+                            lanzar_error_host(&mut caller, &e);
+                        }
                     }
                 },
             )
@@ -802,8 +1439,33 @@ fn ejecutar_interno(
                 "lux",
                 "db_confirmar",
                 |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
-                    if let Err(e) = caller.data_mut().bd.confirmar(db_id) {
-                        lanzar_error_host(&mut caller, &e);
+                    match intentar_reproducir(&mut caller, "db_confirmar") {
+                        PasoReplay::Valor(ResultadoEvento::Vacio) => return,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return,
+                        PasoReplay::NoActivo => {}
+                    }
+                    match caller.data_mut().bd.confirmar(db_id) {
+                        Ok(()) => registrar_evento_wasm(
+                            &mut caller,
+                            "db_confirmar",
+                            String::new(),
+                            ResultadoEvento::Vacio,
+                            false,
+                        ),
+                        Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_confirmar",
+                                String::new(),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
+                            lanzar_error_host(&mut caller, &e);
+                        }
                     }
                 },
             )
@@ -814,8 +1476,33 @@ fn ejecutar_interno(
                 "lux",
                 "db_revertir",
                 |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
-                    if let Err(e) = caller.data_mut().bd.revertir(db_id) {
-                        lanzar_error_host(&mut caller, &e);
+                    match intentar_reproducir(&mut caller, "db_revertir") {
+                        PasoReplay::Valor(ResultadoEvento::Vacio) => return,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return,
+                        PasoReplay::NoActivo => {}
+                    }
+                    match caller.data_mut().bd.revertir(db_id) {
+                        Ok(()) => registrar_evento_wasm(
+                            &mut caller,
+                            "db_revertir",
+                            String::new(),
+                            ResultadoEvento::Vacio,
+                            false,
+                        ),
+                        Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "db_revertir",
+                                String::new(),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
+                            lanzar_error_host(&mut caller, &e);
+                        }
                     }
                 },
             )
@@ -826,6 +1513,9 @@ fn ejecutar_interno(
                 "lux",
                 "db_cerrar",
                 |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
                     caller.data_mut().bd.cerrar(db_id);
                 },
             )
@@ -976,9 +1666,36 @@ fn ejecutar_interno(
                 "lux",
                 "aleatorio_bytes",
                 |mut caller: Caller<'_, EstadoHost>, n: i64| -> i32 {
+                    match intentar_reproducir(&mut caller, "aleatorio_bytes") {
+                        PasoReplay::Valor(ResultadoEvento::Bytes(bytes)) => {
+                            return escribir_bytes_wasm(&mut caller, &bytes);
+                        }
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return 0,
+                        PasoReplay::NoActivo => {}
+                    }
                     match crate::cripto::aleatorio_bytes(n) {
-                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Ok(bytes) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "aleatorio_bytes",
+                                format!("n={}", n),
+                                ResultadoEvento::Bytes(bytes.clone()),
+                                false,
+                            );
+                            escribir_bytes_wasm(&mut caller, &bytes)
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "aleatorio_bytes",
+                                format!("n={}", n),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             0
                         }
@@ -992,9 +1709,36 @@ fn ejecutar_interno(
                 "lux",
                 "uuid_v4",
                 |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                    match intentar_reproducir(&mut caller, "uuid_v4") {
+                        PasoReplay::Valor(ResultadoEvento::Texto(u)) => {
+                            return escribir_texto_wasm(&mut caller, &u);
+                        }
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return 0,
+                        PasoReplay::NoActivo => {}
+                    }
                     match crate::cripto::uuid_v4() {
-                        Ok(u) => escribir_texto_wasm(&mut caller, &u),
+                        Ok(u) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "uuid_v4",
+                                String::new(),
+                                ResultadoEvento::Texto(u.clone()),
+                                false,
+                            );
+                            escribir_texto_wasm(&mut caller, &u)
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "uuid_v4",
+                                String::new(),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             0
                         }
@@ -1088,6 +1832,11 @@ fn ejecutar_interno(
                             id
                         }
                         Err(e) => {
+                            if e == crate::red::SENAL_RECARGA_CALIENTE {
+                                caller.data_mut().detenido_por_recarga = true;
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                return -1;
+                            }
                             lanzar_error_host(&mut caller, &e);
                             -1
                         }
@@ -1117,6 +1866,11 @@ fn ejecutar_interno(
                     match caller.data_mut().red.recibir_texto(id) {
                         Ok(msg) => escribir_texto_wasm(&mut caller, &msg),
                         Err(e) => {
+                            if e == crate::red::SENAL_RECARGA_CALIENTE {
+                                caller.data_mut().detenido_por_recarga = true;
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                return ADDR_EMPTY_STR;
+                            }
                             lanzar_error_host(&mut caller, &e);
                             ADDR_EMPTY_STR
                         }
@@ -1433,10 +2187,35 @@ fn ejecutar_interno(
                 "http_escuchar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
+                    match intentar_reproducir(&mut caller, "http_escuchar") {
+                        PasoReplay::Valor(ResultadoEvento::Entero(id)) => return id,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
+                        PasoReplay::NoActivo => {}
+                    }
                     let permitidos = caller.data().destinos_red.clone();
                     match caller.data_mut().red.http_escuchar(&dir, &permitidos) {
-                        Ok(id) => id,
+                        Ok(id) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_escuchar",
+                                dir,
+                                ResultadoEvento::Entero(id),
+                                false,
+                            );
+                            id
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_escuchar",
+                                dir,
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             -1
                         }
@@ -1450,9 +2229,34 @@ fn ejecutar_interno(
                 "lux",
                 "http_puerto",
                 |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match intentar_reproducir(&mut caller, "http_puerto") {
+                        PasoReplay::Valor(ResultadoEvento::Entero(p)) => return p,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
+                        PasoReplay::NoActivo => {}
+                    }
                     match caller.data().red.http_puerto(srv_id) {
-                        Ok(p) => p,
+                        Ok(p) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_puerto",
+                                format!("srv={}", srv_id),
+                                ResultadoEvento::Entero(p),
+                                false,
+                            );
+                            p
+                        }
                         Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_puerto",
+                                format!("srv={}", srv_id),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             -1
                         }
@@ -1466,12 +2270,45 @@ fn ejecutar_interno(
                 "lux",
                 "http_aceptar",
                 |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    match intentar_reproducir(&mut caller, "http_aceptar") {
+                        PasoReplay::Valor(ResultadoEvento::Mapa(pares)) => {
+                            let fuel = caller.data().max_combustible;
+                            if fuel > 0 {
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                            }
+                            let refs: Vec<(&str, &str)> =
+                                pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            return escribir_mapa_textos_wasm(&mut caller, &refs);
+                        }
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return 0,
+                        PasoReplay::NoActivo => {}
+                    }
                     match caller.data_mut().red.http_aceptar(srv_id) {
                         Ok(req) => {
                             let fuel = caller.data().max_combustible;
                             if fuel > 0 {
                                 let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
                             }
+                            let pares = vec![
+                                ("id".to_string(), req.id.clone()),
+                                ("metodo".to_string(), req.metodo.clone()),
+                                ("ruta".to_string(), req.ruta.clone()),
+                                ("consulta".to_string(), req.consulta.clone()),
+                                ("cabeceras".to_string(), req.cabeceras_json.clone()),
+                                ("cuerpo".to_string(), req.cuerpo.clone()),
+                                ("ip".to_string(), req.ip.clone()),
+                            ];
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_aceptar",
+                                format!("{} {}", req.metodo, req.ruta),
+                                ResultadoEvento::Mapa(pares),
+                                true,
+                            );
                             escribir_mapa_textos_wasm(
                                 &mut caller,
                                 &[
@@ -1486,6 +2323,18 @@ fn ejecutar_interno(
                             )
                         }
                         Err(e) => {
+                            if e == crate::red::SENAL_RECARGA_CALIENTE {
+                                caller.data_mut().detenido_por_recarga = true;
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                return 0;
+                            }
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_aceptar",
+                                format!("srv={}", srv_id),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
                             lanzar_error_host(&mut caller, &e);
                             0
                         }
@@ -1503,15 +2352,40 @@ fn ejecutar_interno(
                  estado: i64,
                  cab_ptr: i32,
                  cuerpo_ptr: i32| {
+                    match intentar_reproducir(&mut caller, "http_responder") {
+                        PasoReplay::Valor(ResultadoEvento::Vacio) => return,
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return;
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => return,
+                        PasoReplay::NoActivo => {}
+                    }
                     let id = leer_texto_wasm(&caller, id_ptr);
                     let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
                     let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
-                    if let Err(e) = caller
+                    match caller
                         .data_mut()
                         .red
                         .http_responder(&id, estado, &cabeceras, &cuerpo)
                     {
-                        lanzar_error_host(&mut caller, &e);
+                        Ok(()) => registrar_evento_wasm(
+                            &mut caller,
+                            "http_responder",
+                            format!("status={}", estado),
+                            ResultadoEvento::Vacio,
+                            false,
+                        ),
+                        Err(e) => {
+                            registrar_evento_wasm(
+                                &mut caller,
+                                "http_responder",
+                                format!("status={}", estado),
+                                ResultadoEvento::Error(e.clone()),
+                                false,
+                            );
+                            lanzar_error_host(&mut caller, &e);
+                        }
                     }
                 },
             )
@@ -1522,6 +2396,9 @@ fn ejecutar_interno(
                 "lux",
                 "http_cerrar",
                 |mut caller: Caller<'_, EstadoHost>, id: i64| {
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
                     caller.data_mut().red.http_cerrar(id);
                 },
             )
@@ -1629,20 +2506,54 @@ fn ejecutar_interno(
         .map_err(|e| format!("El módulo WASM no exporta '_start': {}", e))?;
 
     if let Err(e) = start.call(&mut store, ()) {
-        if let Some(msg) = leer_error_no_capturado(&store, &instance) {
-            return Err(format!("Error no capturado: {}", msg));
+        if store.data().detenido_por_recarga
+            || matches!(&store.data().caja_negra, ModoCajaNegra::Reproducir(r) if r.detenido_en_corte)
+        {
+            return Ok((store.into_data(), Ok(())));
         }
-        let detalle = e.to_string();
-        if limites.max_combustible > 0 && detalle.to_lowercase().contains("fuel") {
-            return Err(format!(
-                "Límite de ejecución excedido: se agotó el combustible ({} pasos WASM)",
-                limites.max_combustible
-            ));
+        let err_msg = if let Some(msg) = leer_error_no_capturado(&store, &instance) {
+            format!("Error no capturado: {}", msg)
+        } else {
+            let detalle = e.to_string();
+            if limites.max_combustible > 0 && detalle.to_lowercase().contains("fuel") {
+                format!(
+                    "Límite de ejecución excedido: se agotó el combustible ({} pasos WASM)",
+                    limites.max_combustible
+                )
+            } else {
+                format!("Error en tiempo de ejecución: {}", detalle)
+            }
+        };
+        if matches!(store.data().caja_negra, ModoCajaNegra::Grabar(_)) {
+            let mem_snap = instance
+                .get_memory(&store, "memory")
+                .map(|m| {
+                    let data = m.data(&store);
+                    let idx = ADDR_HEAP_PTR as usize;
+                    let hp = if idx + 4 <= data.len() {
+                        u32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
+                    } else {
+                        0
+                    };
+                    (hp, data.to_vec())
+                });
+            if let ModoCajaNegra::Grabar(ref mut g) = store.data_mut().caja_negra {
+                g.error_final = Some(err_msg.clone());
+                if let Some((hp, bytes)) = mem_snap {
+                    g.registrar(
+                        "crash",
+                        "estado al fallar".to_string(),
+                        ResultadoEvento::Error(err_msg.clone()),
+                        hp,
+                        Some(&bytes),
+                    );
+                }
+            }
         }
-        return Err(format!("Error en tiempo de ejecución: {}", detalle));
+        return Ok((store.into_data(), Err(err_msg)));
     }
 
-    Ok(store.data().salida_capturada.clone().unwrap_or_default())
+    Ok((store.into_data(), Ok(())))
 }
 
 // ======================== SANDBOX DE RUTAS Y ERRORES ========================

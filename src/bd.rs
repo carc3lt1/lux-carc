@@ -8,6 +8,7 @@ const MAX_CONEXIONES_BD: usize = 64;
 pub struct GestorBd {
     siguiente_id: i64,
     conexiones: HashMap<i64, Connection>,
+    rutas_abiertas: HashMap<String, i64>,
 }
 
 impl GestorBd {
@@ -34,20 +35,37 @@ impl GestorBd {
             return Err("ruta de base de datos vacía".to_string());
         }
 
-        let conn = if ruta_trim == ":memory:" {
+        let (clave_cache, conn) = if ruta_trim == ":memory:" {
             if !libre && !permitidas.iter().any(|p| p == ":memory:") {
                 return Err(
                     "permiso denegado: ':memory:' no está autorizado en 'pide base_datos'"
                         .to_string(),
                 );
             }
-            Connection::open_in_memory()
-                .map_err(|e| format!("error abriendo SQLite en memoria: {}", e))?
+            if let Some(&id_existente) = self.rutas_abiertas.get(":memory:") {
+                if self.conexiones.contains_key(&id_existente) {
+                    return Ok(id_existente);
+                }
+            }
+            (
+                ":memory:".to_string(),
+                Connection::open_in_memory()
+                    .map_err(|e| format!("error abriendo SQLite en memoria: {}", e))?,
+            )
         } else {
             let destino = validar_ruta_bd(ruta_trim, permitidas, libre)?;
-            Connection::open(&destino).map_err(|e| {
-                format!("error abriendo SQLite en '{}': {}", destino.display(), e)
-            })?
+            let clave = destino.to_string_lossy().into_owned();
+            if let Some(&id_existente) = self.rutas_abiertas.get(&clave) {
+                if self.conexiones.contains_key(&id_existente) {
+                    return Ok(id_existente);
+                }
+            }
+            (
+                clave,
+                Connection::open(&destino).map_err(|e| {
+                    format!("error abriendo SQLite en '{}': {}", destino.display(), e)
+                })?,
+            )
         };
 
         let _ = conn.execute_batch(
@@ -56,6 +74,7 @@ impl GestorBd {
 
         let id = self.nuevo_id();
         self.conexiones.insert(id, conn);
+        self.rutas_abiertas.insert(clave_cache, id);
         Ok(id)
     }
 
@@ -237,6 +256,7 @@ impl GestorBd {
 
     pub fn cerrar(&mut self, id: i64) {
         let _ = self.conexiones.remove(&id);
+        self.rutas_abiertas.retain(|_, v| *v != id);
     }
 }
 

@@ -178,6 +178,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ahora_ms", 16, Tipo::Entero);
         add_host("dormir", 7, Tipo::Vacio);
     }
+    if caps.estado {
+        add_host("estado_guardar", 31, Tipo::Vacio);
+        add_host("estado_leer", 32, Tipo::Texto);
+        add_host("estado_existe", 32, Tipo::Booleano);
+        add_host("estado_borrar", 32, Tipo::Booleano);
+        add_host("recarga_pendiente", 9, Tipo::Booleano);
+        if caps.red {
+            add_host("enjambre_migrar", 6, Tipo::Texto);
+        }
+    }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);
         add_host("db_ejecutar", 29, Tipo::Entero);
@@ -580,6 +590,13 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I64, ValType::I32, ValType::I32],
         [ValType::I32],
     ); // 30: db_consultar
+
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32], []); // 31: estado_guardar
+    types
+        .ty()
+        .function([ValType::I32], [ValType::I32]); // 32: estado_leer / estado_existe / estado_borrar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
