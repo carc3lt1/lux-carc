@@ -431,6 +431,8 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         | "eliminar"
                         | "claves"
                         | "a_bytes"
+                        | "afirmar"
+                        | "afirmar_igual"
                 ) || v.funciones.contains_key(nombre)
                 {
                     return Err(format!(
@@ -1445,6 +1447,66 @@ impl Verificador {
                             "Línea {}: no se puede convertir '{}' a 'decimal'",
                             linea, t
                         ));
+                    }
+                    "afirmar" => {
+                        if argumentos.len() != 1 && argumentos.len() != 2 {
+                            return Err(format!(
+                                "Línea {}: 'afirmar' espera 1 o 2 argumentos (condición[, mensaje])",
+                                linea
+                            ));
+                        }
+                        let t_cond = self.verificar_expr(&argumentos[0])?;
+                        if t_cond != Tipo::Booleano {
+                            return Err(format!(
+                                "Línea {}: el primer argumento de 'afirmar' debe ser 'booleano', se recibió '{}'",
+                                linea, t_cond
+                            ));
+                        }
+                        if argumentos.len() == 2 {
+                            let t_msg = self.verificar_expr(&argumentos[1])?;
+                            if t_msg != Tipo::Texto {
+                                return Err(format!(
+                                    "Línea {}: el mensaje de 'afirmar' debe ser 'texto', se recibió '{}'",
+                                    linea, t_msg
+                                ));
+                            }
+                        }
+                        return Ok(Tipo::Vacio);
+                    }
+                    "afirmar_igual" => {
+                        if argumentos.len() != 2 && argumentos.len() != 3 {
+                            return Err(format!(
+                                "Línea {}: 'afirmar_igual' espera 2 o 3 argumentos (actual, esperado[, mensaje])",
+                                linea
+                            ));
+                        }
+                        let t1 = self.verificar_expr(&argumentos[0])?;
+                        let t2 = self.verificar_expr(&argumentos[1])?;
+                        if t1 != t2 {
+                            return Err(format!(
+                                "Línea {}: 'afirmar_igual' requiere tipos iguales, se recibió '{}' y '{}'",
+                                linea, t1, t2
+                            ));
+                        }
+                        if !matches!(
+                            t1,
+                            Tipo::Entero | Tipo::Decimal | Tipo::Booleano | Tipo::Texto
+                        ) {
+                            return Err(format!(
+                                "Línea {}: 'afirmar_igual' solo soporta entero, decimal, booleano o texto (no '{}')",
+                                linea, t1
+                            ));
+                        }
+                        if argumentos.len() == 3 {
+                            let t_msg = self.verificar_expr(&argumentos[2])?;
+                            if t_msg != Tipo::Texto {
+                                return Err(format!(
+                                    "Línea {}: el mensaje de 'afirmar_igual' debe ser 'texto', se recibió '{}'",
+                                    linea, t_msg
+                                ));
+                            }
+                        }
+                        return Ok(Tipo::Vacio);
                     }
                     "a_texto" => {
                         if argumentos.len() != 1 {
