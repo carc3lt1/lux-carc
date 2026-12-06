@@ -251,9 +251,66 @@ fn ejecutar_cli() -> Result<(), String> {
         }
         Some("vigilar") => {
             let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
+            let mut auto_sanar = false;
+            let mut max_sanaciones: usize = 3;
+            let mut cooldown_seg: u64 = 5;
+            let mut cfg_sanar = sanar::ConfigSanar::default();
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--auto-sanar" => {
+                        auto_sanar = true;
+                        i += 1;
+                    }
+                    "--max-sanaciones" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número tras --max-sanaciones")?;
+                        max_sanaciones = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-sanaciones: '{}'", val))?;
+                        i += 2;
+                    }
+                    "--cooldown" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número de segundos tras --cooldown")?;
+                        cooldown_seg = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --cooldown: '{}'", val))?;
+                        i += 2;
+                    }
+                    "--endpoint" => {
+                        cfg_sanar.endpoint = args
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta la URL tras --endpoint")?;
+                        i += 2;
+                    }
+                    "--modelo" => {
+                        cfg_sanar.modelo = args
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta el nombre de modelo tras --modelo")?;
+                        i += 2;
+                    }
+                    "--api-key" => {
+                        cfg_sanar.api_key = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .ok_or("Falta el valor tras --api-key")?,
+                        );
+                        i += 2;
+                    }
+                    "--intentos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número tras --intentos")?;
+                        cfg_sanar.max_intentos = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --intentos: '{}'", val))?;
+                        i += 2;
+                    }
                     "--max-memoria" => {
                         let val = args
                             .get(i + 1)
@@ -277,16 +334,25 @@ fn ejecutar_cli() -> Result<(), String> {
                     _ => break,
                 }
             }
+            cfg_sanar.limites = limites;
             let entrada = args
                 .get(i)
                 .cloned()
-                .ok_or("Indica un archivo .lux para vigilar (ej: lux vigilar servidor.lux)")?;
+                .ok_or("Indica un archivo .lux para vigilar (ej: lux vigilar [--auto-sanar] servidor.lux)")?;
             let prog_args = if args.len() > i + 1 {
                 args[i + 1..].to_vec()
             } else {
                 Vec::new()
             };
-            vigilar_archivo(&entrada, prog_args, limites)
+            vigilar_archivo(
+                &entrada,
+                prog_args,
+                limites,
+                auto_sanar,
+                max_sanaciones,
+                cooldown_seg,
+                cfg_sanar,
+            )
         }
         Some("grabar") => {
             let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
@@ -773,13 +839,18 @@ fn vigilar_archivo(
     entrada: &str,
     prog_args: Vec<String>,
     limites: ejecutor::LimitesEjecucion,
+    auto_sanar: bool,
+    max_sanaciones: usize,
+    cooldown_seg: u64,
+    cfg_sanar: sanar::ConfigSanar,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let (mut wasm_actual, mut caps_actual) = compilar_desde_archivo(entrada)?;
+    let caps_base_inmutable = caps_actual.clone();
     let bytes_iniciales = fs::read(entrada).unwrap_or_default();
 
     let mut sesion = ejecutor::SesionHotSwap::nueva(&caps_actual, prog_args, limites, false);
@@ -821,14 +892,25 @@ fn vigilar_archivo(
     });
 
     let mut version: u64 = 1;
-    eprintln!(
-        "[Hot-Swap] Ejecutando '{}' v{} (guarda cambios para actualizar en caliente)...",
-        entrada, version
-    );
+    let mut sanaciones_realizadas: usize = 0;
+    let mut ultima_sanacion: Option<Instant> = None;
 
+    if auto_sanar {
+        eprintln!(
+            "[Inmunidad] Vigilando '{}' v{} con auto-sanación activa (modelo: {}, máx. {} sanaciones, cooldown {}s)...",
+            entrada, version, cfg_sanar.modelo, max_sanaciones, cooldown_seg
+        );
+    } else {
+        eprintln!(
+            "[Hot-Swap] Ejecutando '{}' v{} (guarda cambios para actualizar en caliente)...",
+            entrada, version
+        );
+    }
+
+    let base_path = std::path::Path::new(entrada);
     let resultado = loop {
-        match sesion.ejecutar_ciclo(&wasm_actual, &caps_actual) {
-            Ok(true) => {
+        match sesion.ejecutar_ciclo_con_caja_negra(entrada, &wasm_actual, &caps_actual, auto_sanar)? {
+            ejecutor::ResultadoCicloHotSwap::RecargaSolicitada => {
                 if let Ok(mut guard) = pendiente.lock() {
                     if let Some((nuevo_wasm, nuevas_caps)) = guard.take() {
                         wasm_actual = nuevo_wasm;
@@ -841,8 +923,94 @@ fn vigilar_archivo(
                     }
                 }
             }
-            Ok(false) => break Ok(()),
-            Err(e) => break Err(e),
+            ejecutor::ResultadoCicloHotSwap::Terminado => break Ok(()),
+            ejecutor::ResultadoCicloHotSwap::Fallo { error, grabacion } => {
+                if !auto_sanar {
+                    break Err(error);
+                }
+                if sanaciones_realizadas >= max_sanaciones {
+                    break Err(format!(
+                        "[Inmunidad] Cortacircuitos activado ({}/{} sanaciones). Último fallo: {}",
+                        sanaciones_realizadas, max_sanaciones, error
+                    ));
+                }
+                if let Some(prev) = ultima_sanacion {
+                    let transcurrido = prev.elapsed();
+                    let min_espera = Duration::from_secs(cooldown_seg);
+                    if transcurrido < min_espera {
+                        let restante = min_espera - transcurrido;
+                        eprintln!(
+                            "[Inmunidad] Cooldown activo ({:.1}s) antes de iniciar auto-sanación...",
+                            restante.as_secs_f32()
+                        );
+                        thread::sleep(restante);
+                    }
+                }
+
+                let Some(mut grab) = grabacion else {
+                    break Err(format!(
+                        "[Inmunidad] Sin grabación de Caja Negra disponible tras fallo: {}",
+                        error
+                    ));
+                };
+                // Anclar el límite de permisos a las capacidades originales de arranque (anti-deriva)
+                grab.caps = caps_base_inmutable.clone();
+
+                let n_crash = sanaciones_realizadas + 1;
+                let ruta_crash = format!("{}.crash_{}.luxrec", entrada, n_crash);
+                if let Err(e) = grab.guardar_archivo(std::path::Path::new(&ruta_crash)) {
+                    eprintln!("[Inmunidad] Aviso: no se pudo guardar '{}': {}", ruta_crash, e);
+                } else {
+                    eprintln!(
+                        "\n[Inmunidad] Crash #{} capturado en '{}': {}",
+                        n_crash, ruta_crash, error
+                    );
+                }
+
+                let codigo_actual = match fs::read_to_string(entrada) {
+                    Ok(c) => c,
+                    Err(e) => break Err(format!("No se pudo leer '{}': {}", entrada, e)),
+                };
+
+                eprintln!(
+                    "[Inmunidad] Iniciando auto-sanación verificada (3 candados + Replay offline)..."
+                );
+                match sanar::sanar_con_proveedor(
+                    &codigo_actual,
+                    &grab,
+                    cfg_sanar.max_intentos,
+                    limites,
+                    |src| compilar_candidato_en_directorio(base_path, src),
+                    |sys, usr| sanar::consultar_llm_http(&cfg_sanar, sys, usr),
+                ) {
+                    Ok(res) => {
+                        let bak = sanar::aplicar_parche_con_respaldo(base_path, &res.codigo_parcheado)?;
+                        let (nuevo_wasm, nuevas_caps) = compilar_desde_archivo(entrada)?;
+                        wasm_actual = nuevo_wasm;
+                        caps_actual = nuevas_caps;
+                        // Limpiar recarga pendiente del watcher porque acabamos de escribir nosotros
+                        if let Ok(mut guard) = pendiente.lock() {
+                            *guard = None;
+                        }
+                        version += 1;
+                        sanaciones_realizadas += 1;
+                        ultima_sanacion = Some(Instant::now());
+                        eprintln!(
+                            "[Inmunidad] Auto-sanado en intento {} -> v{} (respaldo '{}', sockets/SQLite/estado preservados).\n--- Diff aplicado ---\n{}",
+                            res.intentos_usados,
+                            version,
+                            bak.display(),
+                            res.diff
+                        );
+                    }
+                    Err(e) => {
+                        break Err(format!(
+                            "[Inmunidad] No se pudo auto-sanar el crash #{}: {}",
+                            n_crash, e
+                        ));
+                    }
+                }
+            }
         }
     };
 
@@ -4337,5 +4505,130 @@ muestra "SANADO_OK:${req_id}"
         assert!(res.verificacion.salida_replay.starts_with("SANADO_OK:"));
         assert!(res.diff.contains("-"));
         assert!(!res.codigo_parcheado.contains("pide sistema"));
+    }
+
+    #[test]
+    fn test_v22_inmunidad_en_vivo_hot_swap_y_auto_sanar() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let codigo_roto = r#"
+pide consola
+pide estado
+pide cripto
+
+si no estado_existe("sesion") {
+    estado_guardar("sesion", "viva-123")
+}
+sea req = uuid_v4()
+si longitud(req) > 0 {
+    lanzar "CRASH_EN_VIVO"
+}
+muestra "RECUPERADO:" + estado_leer("sesion")
+"#;
+
+        let (wasm_roto, caps_roto) = compilar_fuente(codigo_roto).expect("compilar roto");
+        let mut sesion = ejecutor::SesionHotSwap::nueva(
+            &caps_roto,
+            vec![],
+            ejecutor::LimitesEjecucion::default(),
+            true,
+        );
+
+        // 1. El ciclo crashea en vivo, pero SesionHotSwap preserva `pide estado` y devuelve el .luxrec
+        let ciclo1 = sesion
+            .ejecutar_ciclo_con_caja_negra("srv.lux", &wasm_roto, &caps_roto, true)
+            .expect("ejecutar ciclo 1");
+        let grabacion = match ciclo1 {
+            ejecutor::ResultadoCicloHotSwap::Fallo { error, grabacion } => {
+                assert!(error.contains("CRASH_EN_VIVO"));
+                grabacion.expect("debía entregar grabación de Caja Negra")
+            }
+            _ => panic!("se esperaba fallo en ciclo 1"),
+        };
+
+        // 2. Mock LLM: intento 1 intenta escalar `pide sistema` (bloqueado), intento 2 sana el código
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = listener.local_addr().unwrap().port();
+        let respuestas = vec![
+            "```lux\npide consola\npide estado\npide cripto\npide sistema\nmuestra \"hack\"\n```",
+            "```lux\npide consola\npide estado\npide cripto\nsi no estado_existe(\"sesion\") {\n    estado_guardar(\"sesion\", \"viva-123\")\n}\nsea req = uuid_v4()\nmuestra \"RECUPERADO:\" + estado_leer(\"sesion\")\n```",
+        ];
+
+        let mock_srv = thread::spawn(move || {
+            for resp_txt in respuestas {
+                let (mut stream, _) = listener.accept().expect("aceptar mock");
+                let mut buf = [0u8; 4096];
+                let mut recibido = Vec::new();
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    recibido.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = recibido.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let cab = String::from_utf8_lossy(&recibido[..pos]);
+                        let cl: usize = cab
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if recibido.len() - (pos + 4) >= cl {
+                            break;
+                        }
+                    }
+                }
+                let escaped = resp_txt
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n");
+                let body = format!(
+                    "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}]}}",
+                    escaped
+                );
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = sanar::ConfigSanar {
+            endpoint: format!("http://127.0.0.1:{}/v1/chat/completions", puerto),
+            modelo: "mock-inmunidad".to_string(),
+            api_key: None,
+            max_intentos: 3,
+            limites: ejecutor::LimitesEjecucion::default(),
+        };
+
+        let sanado = sanar::sanar_con_proveedor(
+            codigo_roto,
+            &grabacion,
+            cfg.max_intentos,
+            cfg.limites,
+            compilar_fuente,
+            |sys, usr| sanar::consultar_llm_http(&cfg, sys, usr),
+        )
+        .expect("debía sanar en el 2do intento");
+        mock_srv.join().unwrap();
+        assert_eq!(sanado.intentos_usados, 2);
+
+        // 3. Reanudar en la MISMA SesionHotSwap y confirmar que `pide estado` sobrevivió al crash
+        let (wasm_sano, caps_sano) = compilar_fuente(&sanado.codigo_parcheado).expect("compilar sano");
+        let ciclo2 = sesion
+            .ejecutar_ciclo_con_caja_negra("srv.lux", &wasm_sano, &caps_sano, true)
+            .expect("ejecutar ciclo 2");
+        assert!(matches!(ciclo2, ejecutor::ResultadoCicloHotSwap::Terminado));
+        assert!(sesion.salida_capturada().contains("RECUPERADO:viva-123"));
     }
 }

@@ -167,6 +167,15 @@ pub struct ResultadoRebobinado {
     pub error_final: Option<String>,
 }
 
+pub enum ResultadoCicloHotSwap {
+    RecargaSolicitada,
+    Terminado,
+    Fallo {
+        error: String,
+        grabacion: Option<GrabacionCajaNegra>,
+    },
+}
+
 pub struct SesionHotSwap {
     estado: Option<EstadoHost>,
     limites: LimitesEjecucion,
@@ -220,6 +229,7 @@ impl SesionHotSwap {
         self.senal.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[allow(dead_code)]
     pub fn ejecutar_ciclo(
         &mut self,
         wasm_bytes: &[u8],
@@ -244,6 +254,63 @@ impl SesionHotSwap {
             || self.senal.load(std::sync::atomic::Ordering::SeqCst);
         self.estado = Some(estado_final);
         res.map(|()| fue_recarga)
+    }
+
+    pub fn ejecutar_ciclo_con_caja_negra(
+        &mut self,
+        programa: &str,
+        wasm_bytes: &[u8],
+        caps: &Capacidades,
+        grabar: bool,
+    ) -> Result<ResultadoCicloHotSwap, String> {
+        let mut estado = self
+            .estado
+            .take()
+            .ok_or("Sesión de Hot-Swap en estado inválido")?;
+        estado.rutas_archivos = caps.rutas_archivos.clone();
+        estado.comandos_sistema = caps.comandos_sistema.clone();
+        estado.vars_entorno = caps.vars_entorno.clone();
+        estado.destinos_red = caps.destinos_red.clone();
+        estado.rutas_base_datos = caps.rutas_base_datos.clone();
+        estado.base_datos_libre = caps.base_datos_libre;
+        estado.detenido_por_recarga = false;
+        self.senal.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        if grabar {
+            let grab = GrabacionCajaNegra::nueva(
+                programa,
+                wasm_bytes.to_vec(),
+                caps.clone(),
+                estado.args.clone(),
+            );
+            estado.caja_negra = ModoCajaNegra::Grabar(grab);
+        } else {
+            estado.caja_negra = ModoCajaNegra::Inactivo;
+        }
+
+        let (mut estado_final, res) =
+            ejecutar_interno_con_estado(wasm_bytes, caps, estado, self.limites)?;
+        let fue_recarga = estado_final.detenido_por_recarga
+            || self.senal.load(std::sync::atomic::Ordering::SeqCst);
+
+        let grabacion = match std::mem::replace(&mut estado_final.caja_negra, ModoCajaNegra::Inactivo)
+        {
+            ModoCajaNegra::Grabar(mut g) => {
+                if let Err(ref e) = res {
+                    g.error_final = Some(e.clone());
+                }
+                Some(g)
+            }
+            _ => None,
+        };
+
+        self.estado = Some(estado_final);
+
+        match res {
+            Ok(()) if fue_recarga => Ok(ResultadoCicloHotSwap::RecargaSolicitada),
+            Ok(()) => Ok(ResultadoCicloHotSwap::Terminado),
+            Err(error) => Ok(ResultadoCicloHotSwap::Fallo { error, grabacion }),
+        }
     }
 
     #[allow(dead_code)]
