@@ -198,6 +198,11 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("tcp_cerrar", 7, Tipo::Vacio);
         add_host("tcp_puente", 25, Tipo::Vacio);
         add_host("ws_puente_tcp", 25, Tipo::Vacio);
+        add_host("tls_conectar", 8, Tipo::Entero);
+        add_host("tls_aceptar", 21, Tipo::Entero);
+        if caps.archivos {
+            add_host("tls_escuchar", 26, Tipo::Entero);
+        }
     }
 
     let alloc = siguiente_fn;
@@ -521,6 +526,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types.ty().function([ValType::I64, ValType::I64], [ValType::I32]); // 23: tcp_leer
     types.ty().function([ValType::I64, ValType::I32], [ValType::I64]); // 24: tcp_escribir
     types.ty().function([ValType::I64, ValType::I64], []); // 25: tcp_timeout / tcp_puente / ws_puente_tcp
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I64]); // 26: tls_escuchar
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
@@ -696,7 +704,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         funcs.function(9); // read_line
     }
     for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(26 + i as u32);
+        funcs.function(27 + i as u32);
     }
     funcs.function(1); // _start
     module.section(&funcs);

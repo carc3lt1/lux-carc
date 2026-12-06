@@ -1,0 +1,55 @@
+pide consola
+pide red "0.0.0.0:8443"
+pide red "127.0.0.1:22"
+pide archivos "./certs"
+
+// Túnel Lux TLS nativo (HTTP-101 sobre TLS -> SSH/Dropbear) [CARC3LT]
+// Sandbox WASM: red acotada a 8443/22 y lectura de PEM acotada únicamente a ./certs.
+
+sea ESCUCHA = "0.0.0.0:8443"
+sea DESTINO = "127.0.0.1:22"
+sea CERT = "./certs/cert.pem"
+sea CLAVE = "./certs/clave.pem"
+sea RESPUESTA_101 = "HTTP/1.1 101 Switching Protocols\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "X-Powered-By: Lux-WASM-TLS\r\n\r\n"
+
+sea srv = tls_escuchar(ESCUCHA, CERT, CLAVE)
+muestra "Túnel Lux TLS v1.7 escuchando en " + ESCUCHA + " -> " + DESTINO
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea cli = tls_aceptar(srv)
+
+        intentar {
+            tcp_timeout(cli, 5)
+            sea cabecera_bytes = tcp_leer(cli, 4096)
+
+            si longitud(cabecera_bytes) > 0 {
+                sea cabecera = a_texto(cabecera_bytes)
+                sea _ = tcp_escribir(cli, a_bytes(RESPUESTA_101))
+
+                sea dst = tcp_conectar(DESTINO)
+
+                sea partes = dividir(cabecera, "\r\n\r\n")
+                si longitud(partes) > 1 y longitud(partes[1]) > 0 {
+                    sea _ = tcp_escribir(dst, a_bytes(partes[1]))
+                }
+
+                tcp_timeout(cli, 0)
+                tcp_timeout(dst, 0)
+                tcp_puente(cli, dst)
+            } sino {
+                tcp_cerrar(cli)
+            }
+        } capturar err_cli {
+            muestra "Cliente TLS rechazado: " + err_cli
+            intentar { tcp_cerrar(cli) } capturar _e {}
+        }
+    } capturar err_srv {
+        muestra "Error aceptando conexión TLS: " + err_srv
+    }
+    memoria_restaurar(marca)
+}

@@ -965,6 +965,94 @@ fn ejecutar_interno(
                 },
             )
             .map_err(|e| format!("Error enlazando ws_puente_tcp: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tls_conectar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.tls_conectar(&dir, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tls_conectar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tls_aceptar",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data_mut().red.tls_aceptar(srv_id) {
+                        Ok(id) => {
+                            let fuel = caller.data().max_combustible;
+                            if fuel > 0 {
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                            }
+                            id
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tls_aceptar: {}", e))?;
+
+        if caps.archivos {
+            linker
+                .func_wrap(
+                    "lux",
+                    "tls_escuchar",
+                    |mut caller: Caller<'_, EstadoHost>,
+                     dir_ptr: i32,
+                     cert_ptr: i32,
+                     clave_ptr: i32|
+                     -> i64 {
+                        let dir = leer_texto_wasm(&caller, dir_ptr);
+                        let cert = leer_texto_wasm(&caller, cert_ptr);
+                        let clave = leer_texto_wasm(&caller, clave_ptr);
+                        let permitidos = caller.data().destinos_red.clone();
+                        let rutas = caller.data().rutas_archivos.clone();
+
+                        let cert_path = match validar_ruta_archivo(&cert, &rutas) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        let clave_path = match validar_ruta_archivo(&clave, &rutas) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+
+                        match caller.data_mut().red.tls_escuchar(
+                            &dir,
+                            &cert_path,
+                            &clave_path,
+                            &permitidos,
+                        ) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                -1
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| format!("Error enlazando tls_escuchar: {}", e))?;
+        }
     }
 
     let instance = linker

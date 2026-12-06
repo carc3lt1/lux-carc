@@ -2215,5 +2215,73 @@ pide sistema "ffmpeg""#).expect("medio");
         let out = h_srv.join().unwrap();
         assert_eq!(out, "atendidos=5\n");
     }
-}
 
+    #[test]
+    fn test_v17_tls_capacidades_requeridas() {
+        let sin_red = r#"
+            sea _s = tls_conectar("api.github.com:443")
+        "#;
+        assert!(
+            compilar_fuente(sin_red).is_err(),
+            "tls_conectar sin pide red debe fallar"
+        );
+
+        let sin_archivos = r#"
+            pide red "127.0.0.1:8443"
+            sea _s = tls_escuchar("127.0.0.1:8443", "cert.pem", "clave.pem")
+        "#;
+        let err = compilar_fuente(sin_archivos).unwrap_err();
+        assert!(
+            err.contains("pide archivos"),
+            "debe exigir pide archivos, obtuvo: {}",
+            err
+        );
+
+        let sin_red_srv = r#"
+            pide archivos "./certs"
+            sea _s = tls_escuchar("127.0.0.1:8443", "./certs/cert.pem", "./certs/clave.pem")
+        "#;
+        assert!(
+            compilar_fuente(sin_red_srv).is_err(),
+            "tls_escuchar sin pide red debe fallar"
+        );
+    }
+
+    #[test]
+    fn test_v17_tls_y_wss_sandbox() {
+        let codigo = r#"
+            pide consola
+            pide red "permitido.local:443"
+            pide archivos "./solo_autorizado"
+
+            intentar {
+                sea _a = tls_conectar("bloqueado.local:443")
+                muestra "FALLO_TLS"
+            } capturar err_tls {
+                muestra "TLS:" + err_tls
+            }
+
+            intentar {
+                sea _b = ws_conectar("wss://bloqueado.local/socket")
+                muestra "FALLO_WSS"
+            } capturar err_wss {
+                muestra "WSS:" + err_wss
+            }
+
+            intentar {
+                sea _c = tls_escuchar("permitido.local:443", "./otra_ruta/cert.pem", "./otra_ruta/clave.pem")
+                muestra "FALLO_PEM"
+            } capturar err_pem {
+                muestra "PEM:" + err_pem
+            }
+        "#;
+
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar sandbox TLS/WSS");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar sandbox TLS/WSS");
+        assert!(out.contains("TLS:permiso denegado"), "salida: {}", out);
+        assert!(out.contains("bloqueado.local:443"), "salida: {}", out);
+        assert!(out.contains("PEM:permiso denegado"), "salida: {}", out);
+        assert!(!out.contains("FALLO_"), "salida: {}", out);
+    }
+}
