@@ -70,7 +70,7 @@ pide red "api.github.com:443"
 
 sea cabeceras: mapa<texto> = {
     "Accept": "application/vnd.github+json",
-    "User-Agent": "Lux-v1.7"
+    "User-Agent": "Lux-v1.8"
 }
 
 sea resp = http_enviar("GET", "https://api.github.com/repos/carc3lt1/lux-lang", cabeceras, "")
@@ -89,7 +89,7 @@ pide consola
 pide red "127.0.0.1:8080"
 
 sea srv = ws_escuchar("127.0.0.1:8080")
-muestra "Servidor Lux v1.7 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
+muestra "Servidor Lux v1.8 [CARC3LT] escuchando en ws://127.0.0.1:" + ws_puerto(srv)
 
 mientras verdadero {
     sea marca_srv = memoria_marca()
@@ -104,7 +104,7 @@ mientras verdadero {
                 sea msg = recortar(ws_recibir(cli))
                 sea resp: mapa<texto> = {}
                 resp["eco"] = a_mayusculas(msg)
-                resp["servidor"] = "Lux v1.7"
+                resp["servidor"] = "Lux v1.8"
                 resp["firma"] = "CARC3LT"
                 ws_enviar(cli, mapa_a_json(resp))
             } capturar err {

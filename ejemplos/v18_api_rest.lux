@@ -1,0 +1,59 @@
+pide consola
+pide red "127.0.0.1:8080"
+pide cripto
+
+// Microservicio API REST v1.8: servidor HTTP + JWT HS256 + coincidir + interpolación
+
+sea secreto = "clave-demo-v18"
+sea srv = http_escuchar("127.0.0.1:8080")
+sea puerto = http_puerto(srv)
+muestra "API Lux v1.8 escuchando en http://127.0.0.1:${puerto}"
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea req = http_aceptar(srv)
+        sea id = req["id"]
+        sea metodo = req["metodo"]
+        sea ruta = req["ruta"]
+        muestra "[${req["ip"]}] ${metodo} ${ruta}"
+
+        coincidir ruta {
+            "/salud", "/health" => {
+                sea body = "{\"ok\":true,\"id\":\"${uuid_v4()}\",\"version\":\"1.8.0\"}"
+                http_responder(id, 200, {"Content-Type": "application/json"}, body)
+            }
+            "/token" => {
+                sea h = base64url_codificar(a_bytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+                sea p = base64url_codificar(a_bytes("{\"sub\":\"invitado\",\"rol\":\"user\"}"))
+                sea f = base64url_codificar(hmac_sha256_bytes(secreto, "${h}.${p}"))
+                http_responder(id, 200, {"Content-Type": "application/json"}, "{\"token\":\"${h}.${p}.${f}\"}")
+            }
+            "/privado" => {
+                sea cab = json_a_mapa(req["cabeceras"])
+                si contiene(cab, "authorization") y empieza_con(cab["authorization"], "Bearer ") {
+                    sea auth = cab["authorization"]
+                    sea tok = subcadena(auth, 7, longitud(auth))
+                    sea partes = dividir(tok, ".")
+                    si longitud(partes) == 3 {
+                        sea esp = base64url_codificar(hmac_sha256_bytes(secreto, "${partes[0]}.${partes[1]}"))
+                        si comparar_constante(partes[2], esp) {
+                            sea pay = a_texto(base64url_decodificar(partes[1]))
+                            http_responder(id, 200, {"Content-Type": "application/json"}, "{\"acceso\":\"permitido\",\"sub\":\"${json_ruta(pay, "sub")}\"}")
+                        } sino {
+                            http_responder(id, 401, {}, "Firma JWT inválida")
+                        }
+                    } sino {
+                        http_responder(id, 401, {}, "Token malformado")
+                    }
+                } sino {
+                    http_responder(id, 401, {}, "Falta cabecera Authorization: Bearer <token>")
+                }
+            }
+            _ => http_responder(id, 404, {}, "Ruta no encontrada: ${ruta}")
+        }
+    } capturar err {
+        muestra "Error en petición: ${err}"
+    }
+    memoria_restaurar(marca)
+}
