@@ -184,6 +184,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("estado_existe", 32, Tipo::Booleano);
         add_host("estado_borrar", 32, Tipo::Booleano);
         add_host("recarga_pendiente", 9, Tipo::Booleano);
+        if caps.red {
+            add_host("enjambre_migrar", 6, Tipo::Texto);
+        }
     }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);

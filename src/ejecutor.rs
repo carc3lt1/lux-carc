@@ -67,6 +67,8 @@ struct EstadoHost {
     estado_persistente: std::collections::HashMap<String, String>,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     detenido_por_recarga: bool,
+    wasm_actual: Vec<u8>,
+    permisos_actuales: String,
     caja_negra: ModoCajaNegra,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
@@ -102,6 +104,8 @@ pub fn ejecutar_wasm_con_limites(
         estado_persistente: std::collections::HashMap::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Inactivo,
         salida_capturada: None,
         entrada_simulada: None,
@@ -142,6 +146,8 @@ pub fn ejecutar_wasm_capturado_con_limites(
         estado_persistente: std::collections::HashMap::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Inactivo,
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
@@ -189,6 +195,8 @@ impl SesionHotSwap {
             estado_persistente: std::collections::HashMap::new(),
             senal_recarga: Some(std::sync::Arc::clone(&senal)),
             detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
             caja_negra: ModoCajaNegra::Inactivo,
             salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
             entrada_simulada: None,
@@ -247,6 +255,41 @@ impl SesionHotSwap {
     }
 }
 
+pub fn ejecutar_wasm_desde_paquete(
+    paquete: &crate::enjambre::PaqueteMigracion,
+    limites: LimitesEjecucion,
+    capturar_salida: bool,
+) -> Result<String, String> {
+    let caps = paquete.capacidades();
+    let mut estado_persistente = std::collections::HashMap::new();
+    for (k, v) in &paquete.estado_persistente {
+        estado_persistente.insert(k.clone(), v.clone());
+    }
+    let estado = EstadoHost {
+        args: paquete.args.clone(),
+        rutas_archivos: caps.rutas_archivos.clone(),
+        comandos_sistema: caps.comandos_sistema.clone(),
+        vars_entorno: caps.vars_entorno.clone(),
+        destinos_red: caps.destinos_red.clone(),
+        red: GestorRed::default(),
+        rutas_base_datos: caps.rutas_base_datos.clone(),
+        base_datos_libre: caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
+        estado_persistente,
+        senal_recarga: None,
+        detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
+        caja_negra: ModoCajaNegra::Inactivo,
+        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        entrada_simulada: None,
+        limites: construir_limites_store(limites.max_memoria_bytes),
+        max_combustible: limites.max_combustible,
+    };
+    let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
 pub fn ejecutar_wasm_grabando(
     programa: &str,
     wasm_bytes: &[u8],
@@ -274,6 +317,8 @@ pub fn ejecutar_wasm_grabando(
         estado_persistente: std::collections::HashMap::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Grabar(grabacion),
         salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
         entrada_simulada: None,
@@ -306,6 +351,8 @@ pub fn rebobinar_wasm(
         estado_persistente: std::collections::HashMap::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
+        wasm_actual: Vec::new(),
+        permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Reproducir(ReproductorCajaNegra::nuevo(
             grabacion.eventos.clone(),
             hasta_paso,
@@ -407,9 +454,11 @@ fn ejecutar_interno(
 fn ejecutar_interno_con_estado(
     wasm_bytes: &[u8],
     caps: &Capacidades,
-    estado: EstadoHost,
+    mut estado: EstadoHost,
     limites: LimitesEjecucion,
 ) -> Result<(EstadoHost, Result<(), String>), String> {
+    estado.wasm_actual = wasm_bytes.to_vec();
+    estado.permisos_actuales = caps.serializar_permisos();
     let es_replay = matches!(estado.caja_negra, ModoCajaNegra::Reproducir(_));
     let es_hot_swap = estado.senal_recarga.is_some();
     let mut config = Config::default();
@@ -1046,6 +1095,70 @@ fn ejecutar_interno_con_estado(
                 },
             )
             .map_err(|e| format!("Error enlazando recarga_pendiente: {}", e))?;
+        if caps.red {
+            linker
+                .func_wrap(
+                    "lux",
+                    "enjambre_migrar",
+                    |mut caller: Caller<'_, EstadoHost>,
+                     dest_ptr: i32,
+                     clave_ptr: i32|
+                     -> i32 {
+                        let destino = leer_texto_wasm(&caller, dest_ptr);
+                        let clave = leer_texto_wasm(&caller, clave_ptr);
+                        let permitidos = caller.data().destinos_red.clone();
+                        if let Err(e) =
+                            crate::red::validar_destino_cadena(&destino, &permitidos)
+                        {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                        let heap_ptr = leer_heap_ptr_wasm(&caller);
+                        let snapshot = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .map(|m| {
+                                crate::caja_negra::SnapshotMemoria::capturar(
+                                    0,
+                                    m.data(&caller),
+                                    heap_ptr,
+                                )
+                            });
+                        let (wasm_bytes, permisos, args, estado_persistente) = {
+                            let d = caller.data();
+                            let est: Vec<(String, String)> = d
+                                .estado_persistente
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            (
+                                d.wasm_actual.clone(),
+                                d.permisos_actuales.clone(),
+                                d.args.clone(),
+                                est,
+                            )
+                        };
+                        let caps_paq = Capacidades::desde_permisos(Some(&permisos));
+                        let paquete = crate::enjambre::PaqueteMigracion::nuevo(
+                            "instancia-viva.lux",
+                            "nodo-origen",
+                            wasm_bytes,
+                            &caps_paq,
+                            args,
+                            estado_persistente,
+                            snapshot,
+                        );
+                        match crate::enjambre::enviar_migracion(&destino, &clave, &paquete) {
+                            Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                ADDR_EMPTY_STR
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| format!("Error enlazando enjambre_migrar: {}", e))?;
+        }
     }
 
     // ---- LUX HOST: base_datos (SQLite embebido) ----

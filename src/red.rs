@@ -2046,6 +2046,11 @@ fn parsear_host_puerto(dir: &str) -> Result<(String, u16), String> {
     Ok((h.trim().to_string(), port))
 }
 
+pub fn validar_destino_cadena(destino: &str, permitidos: &[String]) -> Result<(), String> {
+    let (host, port) = parsear_host_puerto(destino)?;
+    validar_destino_red(&host, port, permitidos)
+}
+
 fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(), String> {
     if permitidos.is_empty() {
         return Ok(());

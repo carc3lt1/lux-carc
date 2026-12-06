@@ -5,6 +5,7 @@ mod cargador;
 mod codegen;
 mod cripto;
 mod ejecutor;
+mod enjambre;
 mod parser;
 mod red;
 mod runtime;
@@ -45,6 +46,115 @@ fn ejecutar_cli() -> Result<(), String> {
     match args.get(1).map(|s| s.as_str()) {
         Some("version" | "--version" | "-V") => {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("nodo") => {
+            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
+            let mut direccion: Option<String> = None;
+            let mut clave: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--clave" | "-k" => {
+                        clave = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .ok_or("Falta el secreto tras --clave")?,
+                        );
+                        i += 2;
+                    }
+                    "--max-memoria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor en MB para --max-memoria")?;
+                        let mb: usize = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                        i += 2;
+                    }
+                    "--max-pasos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor numérico para --max-pasos")?;
+                        let pasos: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                        limites.max_combustible = pasos;
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux nodo': '{}'", arg));
+                    }
+                    arg => {
+                        if direccion.is_none() {
+                            direccion = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let dir = direccion.unwrap_or_else(|| "127.0.0.1:9443".to_string());
+            let secreto = clave
+                .or_else(|| env::var("LUX_ENJAMBRE_CLAVE").ok())
+                .ok_or("Indica --clave <secreto> o define LUX_ENJAMBRE_CLAVE para autenticar el nodo")?;
+            iniciar_nodo_enjambre(&dir, &secreto, limites)
+        }
+        Some("migrar") => {
+            let mut entrada: Option<String> = None;
+            let mut destino: Option<String> = None;
+            let mut clave: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--clave" | "-k" => {
+                        clave = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .ok_or("Falta el secreto tras --clave")?,
+                        );
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux migrar': '{}'", arg));
+                    }
+                    arg => {
+                        if entrada.is_none() {
+                            entrada = Some(arg.to_string());
+                        } else if destino.is_none() {
+                            destino = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let ruta = entrada
+                .ok_or("Uso: lux migrar <archivo.lux|.wasm> <ip:puerto> --clave <secreto>")?;
+            let dest = destino
+                .ok_or("Indica el nodo destino (ej: 127.0.0.1:9443)")?;
+            let secreto = clave
+                .or_else(|| env::var("LUX_ENJAMBRE_CLAVE").ok())
+                .ok_or("Indica --clave <secreto> o define LUX_ENJAMBRE_CLAVE")?;
+            let (wasm_bytes, caps) = if ruta.ends_with(".wasm") {
+                let bytes = fs::read(&ruta)
+                    .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+                let rep = inspeccionar_wasm(&bytes)?;
+                let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+                (bytes, caps)
+            } else {
+                compilar_desde_archivo(&ruta)?
+            };
+            let paquete = enjambre::PaqueteMigracion::nuevo(
+                &ruta,
+                "cli-local",
+                wasm_bytes,
+                &caps,
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+            let resp = enjambre::enviar_migracion(&dest, &secreto, &paquete)?;
+            println!("[Enjambre] Migración confirmada por {}: {}", dest, resp);
             Ok(())
         }
         Some("vigilar") => {
@@ -392,12 +502,67 @@ fn mostrar_ayuda() {
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\
            lux vigilar <archivo.lux> [args...]        Hot-Swapping en caliente (preserva sockets y estado)\n\
+           lux nodo <ip:puerto> --clave <sec>         Inicia nodo receptor de Enjambre (HMAC-SHA256)\n\
+           lux migrar <app.lux> <ip:p> --clave <sec>  Envía programa/estado firmado a otro nodo\n\
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
            lux ayuda                                  Muestra esta ayuda",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn iniciar_nodo_enjambre(
+    direccion: &str,
+    clave: &str,
+    limites: ejecutor::LimitesEjecucion,
+) -> Result<(), String> {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind(direccion)
+        .map_err(|e| format!("No se pudo abrir nodo Enjambre en '{}': {}", direccion, e))?;
+    eprintln!(
+        "[Enjambre] Nodo Lux escuchando en {} (autenticación HMAC-SHA256 activa)...",
+        direccion
+    );
+
+    for flujo in listener.incoming() {
+        let mut stream = match flujo {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[Enjambre] Error aceptando conexión: {}", e);
+                continue;
+            }
+        };
+        let peer = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "desconocido".to_string());
+        match enjambre::recibir_migracion(&mut stream, clave) {
+            Ok(paquete) => {
+                let resumen = format!(
+                    "aceptado '{}' ({} claves de estado, {} bytes WASM)",
+                    paquete.programa,
+                    paquete.estado_persistente.len(),
+                    paquete.wasm_bytes.len()
+                );
+                enjambre::responder_nodo(&mut stream, true, &resumen);
+                eprintln!("[Enjambre] Desde {}: {}", peer, resumen);
+                thread::spawn(move || {
+                    if let Err(e) = ejecutor::ejecutar_wasm_desde_paquete(&paquete, limites, false)
+                    {
+                        eprintln!("[Enjambre] Error ejecutando instancia migrada: {}", e);
+                    }
+                });
+            }
+            Err(e) => {
+                enjambre::responder_nodo(&mut stream, false, &e);
+                eprintln!("[Enjambre] Rechazado desde {}: {}", peer, e);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn vigilar_archivo(
@@ -3755,5 +3920,83 @@ pide sistema "ffmpeg""#).expect("medio");
             "salida={}",
             sesion.salida_capturada()
         );
+    }
+
+    #[test]
+    fn test_v20_enjambre_migracion_en_vivo_entre_nodos() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto_b = listener_b.local_addr().unwrap().port();
+        let secreto = "clave-enjambre-v20";
+
+        let (tx_salida_b, rx_salida_b) = mpsc::channel();
+
+        // Nodo B: recibe paquete firmado, valida HMAC + SHA-256 de memoria y reanuda la instancia
+        let nodo_b = thread::spawn(move || {
+            let (mut stream, _) = listener_b.accept().expect("aceptar migración en Nodo B");
+            let paquete =
+                enjambre::recibir_migracion(&mut stream, secreto).expect("verificar paquete");
+            assert!(
+                paquete
+                    .snapshot_memoria
+                    .as_ref()
+                    .map(|s| s.verificar_integridad() && s.heap_ptr > 0)
+                    .unwrap_or(false),
+                "debía incluir snapshot de memoria lineal íntegro"
+            );
+            enjambre::responder_nodo(&mut stream, true, "REANUDADO_EN_NODO_B");
+            drop(stream);
+
+            let out_b = ejecutor::ejecutar_wasm_desde_paquete(
+                &paquete,
+                ejecutor::LimitesEjecucion::default(),
+                true,
+            )
+            .expect("ejecutar instancia migrada en Nodo B");
+            tx_salida_b.send(out_b).unwrap();
+        });
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide estado
+            pide red "127.0.0.1:{pb}"
+
+            si estado_existe("jwt_sesion") {{
+                // Ejecutándose en Nodo B tras la migración
+                sea jwt = estado_leer("jwt_sesion")
+                sea rol = estado_leer("rol")
+                muestra "NODO_B_REANUDADO:${{jwt}}:${{rol}}"
+            }} sino {{
+                // Ejecutándose en Nodo A: guarda sesión, migra y sigue vivo
+                estado_guardar("jwt_sesion", "eyJ.lesly.firma")
+                estado_guardar("rol", "superadmin")
+                sea resp = enjambre_migrar("127.0.0.1:{pb}", "{sec}")
+                muestra "NODO_A_MIGRO:${{resp}}"
+                muestra "NODO_A_SIGUE_VIVO"
+            }}
+        "#,
+            pb = puerto_b,
+            sec = secreto
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar app enjambre");
+        let out_a = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar en Nodo A");
+
+        let out_b = rx_salida_b
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recibir salida de Nodo B");
+        nodo_b.join().unwrap();
+
+        assert_eq!(
+            out_a,
+            "NODO_A_MIGRO:REANUDADO_EN_NODO_B\nNODO_A_SIGUE_VIVO\n"
+        );
+        assert_eq!(out_b, "NODO_B_REANUDADO:eyJ.lesly.firma:superadmin\n");
     }
 }

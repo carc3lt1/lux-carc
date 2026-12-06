@@ -174,6 +174,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("estado_existe", vec![Tipo::Texto], Tipo::Booleano),
         ("estado_borrar", vec![Tipo::Texto], Tipo::Booleano),
         ("recarga_pendiente", vec![], Tipo::Booleano),
+        ("enjambre_migrar", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
             "https_escuchar",
@@ -1496,6 +1497,12 @@ impl Verificador {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de estado (agrega 'pide estado' al inicio)",
                             linea, nombre
+                        ));
+                    }
+                    "enjambre_migrar" if !self.capacidades.estado || !self.capacidades.red => {
+                        return Err(format!(
+                            "Línea {}: 'enjambre_migrar()' requiere 'pide estado' y 'pide red'",
+                            linea
                         ));
                     }
                     _ => {}
