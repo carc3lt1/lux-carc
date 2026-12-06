@@ -1,3 +1,3 @@
-* **Inmunidad en vivo (`lux vigilar --auto-sanar`):** conecta Hot-Swapping + Caja Negra + `lux sanar` en un solo bucle cerrado. Ante un crash en ejecución, captura el `.luxrec` al vuelo, verifica el parche con los 3 candados (compilación, invariancia de `pide` y replay offline) y recarga en caliente preservando sockets, SQLite y `pide estado`.
-* **Cortacircuitos y anti-deriva de permisos:** `--max-sanaciones <N>` (default `3`), `--cooldown <seg>` (default `5`), guardado post-mortem `<app>.crash_<n>.luxrec` y anclaje inmutable a las capacidades originales de arranque.
-* **Base `v2.1.0` incluida:** `lux sanar` con triple candado, cliente LLM nativo (0 dependencias nuevas) y 73 pruebas automáticas en verde.
+* **Formateador oficial (`lux formatear`):** formateo determinista con sangría configurable (`--sangria`), preservación de comentarios `//` e interpolaciones `${...}`, modo CI (`--verificar`), modo editor (`--stdout`) y candado de compilación antes de escribir en disco.
+* **Generador de proyectos (`lux nuevo`):** plantillas embebidas listas para ejecutar (`basico`, `api` con SQLite y `pide estado`, y `enjambre`), con `.gitignore` y `README.md` generados automáticamente.
+* **75 pruebas automáticas en verde** (0 warnings, 0 dependencias nuevas).
