@@ -1,4 +1,5 @@
 mod ast;
+mod bd;
 mod cargador;
 mod codegen;
 mod cripto;
@@ -223,9 +224,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.red_libre {
         advertencias.push("'pide red' sin destino restringido permite conexiones a cualquier host".to_string());
     }
+    if caps.base_datos_libre {
+        advertencias.push("'pide base_datos' sin ruta restringida permite acceder a cualquier base de datos SQLite del usuario".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos {
         "MEDIO"
     } else {
         "BAJO"
@@ -273,7 +277,8 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"archivos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
             "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
-            "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}}\n",
+            "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}},\n",
+            "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}}\n",
             "  }},\n",
             "  \"advertencias\": {}\n",
             "}}"
@@ -297,6 +302,9 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.red,
         caps.red_libre,
         lista_json(&caps.destinos_red),
+        caps.base_datos,
+        caps.base_datos_libre,
+        lista_json(&caps.rutas_base_datos),
         lista_json(&advertencias),
     )
 }
@@ -480,6 +488,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             "LIBRE (sin restricción)".to_string()
         } else {
             format!("restringido a {:?}", caps.rutas_archivos)
+        }
+    );
+    println!(
+        "  base_datos: {}",
+        if !caps.base_datos {
+            "no".to_string()
+        } else if caps.base_datos_libre {
+            "LIBRE (sin restricción)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.rutas_base_datos)
         }
     );
     println!(
@@ -2843,5 +2861,325 @@ pide sistema "ffmpeg""#).expect("medio");
         "#;
         let err = compilar_fuente(malo).unwrap_err();
         assert!(err.contains("incompatible"), "error inesperado: {}", err);
+    }
+
+    #[test]
+    fn test_v19_base_datos_capacidad_y_auditoria() {
+        let sin_pide = r#"
+            sea _db = db_abrir(":memory:")
+        "#;
+        let err = compilar_fuente(sin_pide).unwrap_err();
+        assert!(err.contains("pide base_datos"), "error inesperado: {}", err);
+
+        let restringido = r#"
+            pide base_datos ":memory:"
+            sea db = db_abrir(":memory:")
+            db_cerrar(db)
+        "#;
+        let (_, caps) = compilar_fuente(restringido).expect("compilar bd restringida");
+        assert!(caps.base_datos && !caps.base_datos_libre);
+        assert_eq!(clasificar_riesgo(&caps).0, "MEDIO");
+        assert!(caps.serializar_permisos().contains("base_datos(:memory:)"));
+
+        let libre = r#"
+            pide base_datos
+            sea db = db_abrir(":memory:")
+            db_cerrar(db)
+        "#;
+        let (_, caps_libre) = compilar_fuente(libre).expect("compilar bd libre");
+        assert!(caps_libre.base_datos_libre);
+        assert_eq!(clasificar_riesgo(&caps_libre).0, "ALTO");
+    }
+
+    #[test]
+    fn test_v19_sqlite_crud_parametrizado_y_sandbox() {
+        let ruta_db = "./.tmp_test_v19_lux.db";
+        for suf in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", ruta_db, suf));
+        }
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide cripto
+            pide base_datos "{db}"
+
+            sea db = db_abrir("{db}")
+            db_ejecutar(db, "CREATE TABLE IF NOT EXISTS usuarios (id INTEGER PRIMARY KEY, user TEXT UNIQUE, hash TEXT)", [])
+
+            sea malicioso = "admin' OR '1'='1"
+            sea h = sha256("clave-segura")
+            sea ins = db_ejecutar(db, "INSERT INTO usuarios (user, hash) VALUES (?, ?)", [malicioso, h])
+            muestra "INS:${{ins}}"
+
+            sea filas = db_consultar(db, "SELECT user, hash FROM usuarios WHERE user = ?", [malicioso])
+            muestra "FILAS:${{filas}}"
+
+            // Intento de escape fuera de la lista blanca debe capturarse en runtime
+            intentar {{
+                sea _otra = db_abrir("./otra_no_autorizada.db")
+                muestra "FALLO_SANDBOX"
+            }} capturar err {{
+                muestra "BLOQ:${{err}}"
+            }}
+
+            // Consulta de lectura inexistente no devuelve datos
+            sea sin_res = db_consultar(db, "SELECT user FROM usuarios WHERE user = ?", ["admin"])
+            muestra "VACIO:${{sin_res}}"
+
+            db_cerrar(db)
+        "#,
+            db = ruta_db
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar sqlite v19");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar sqlite v19");
+
+        for suf in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", ruta_db, suf));
+        }
+
+        assert!(out.contains("INS:1\n"), "out={}", out);
+        assert!(out.contains(r#""user":"admin' OR '1'='1""#), "out={}", out);
+        assert!(out.contains("BLOQ:permiso denegado"), "out={}", out);
+        assert!(!out.contains("FALLO_SANDBOX"), "out={}", out);
+        assert!(out.contains("VACIO:[]\n"), "out={}", out);
+    }
+
+    #[test]
+    fn test_v19_transacciones_ultimo_id_y_consultar_uno() {
+        let codigo = r#"
+            pide consola
+            pide base_datos ":memory:"
+
+            sea db = db_abrir(":memory:")
+            db_ejecutar(db, "CREATE TABLE cuentas (id INTEGER PRIMARY KEY AUTOINCREMENT, titular TEXT UNIQUE, saldo INTEGER)", [])
+
+            // Transacción confirmada + db_ultimo_id
+            db_iniciar(db)
+            db_ejecutar(db, "INSERT INTO cuentas (titular, saldo) VALUES (?, ?)", ["ana", "100"])
+            sea id1 = db_ultimo_id(db)
+            db_ejecutar(db, "INSERT INTO cuentas (titular, saldo) VALUES (?, ?)", ["luis", "50"])
+            sea id2 = db_ultimo_id(db)
+            db_confirmar(db)
+            muestra "IDS:${id1},${id2}"
+
+            // Transacción fallida con rollback en capturar (violación UNIQUE)
+            db_iniciar(db)
+            intentar {
+                db_ejecutar(db, "UPDATE cuentas SET saldo = saldo - 30 WHERE titular = ?", ["ana"])
+                db_ejecutar(db, "INSERT INTO cuentas (titular, saldo) VALUES (?, ?)", ["ana", "999"])
+                db_confirmar(db)
+            } capturar err {
+                db_revertir(db)
+                muestra "ROLLBACK_OK"
+            }
+
+            // db_consultar_uno con fila existente
+            sea ana = db_consultar_uno(db, "SELECT id, titular, saldo FROM cuentas WHERE titular = ?", ["ana"])
+            muestra "ANA:${ana["id"]}:${ana["saldo"]}"
+
+            // db_consultar_uno sin resultados devuelve mapa vacío {}
+            sea nadie = db_consultar_uno(db, "SELECT id FROM cuentas WHERE titular = ?", ["fantasma"])
+            si contiene(nadie, "id") {
+                muestra "ERROR_EXISTE"
+            } sino {
+                muestra "NO_EXISTE_OK"
+            }
+
+            db_cerrar(db)
+        "#;
+
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar transacciones v19");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar transacciones v19");
+
+        assert_eq!(
+            out,
+            concat!(
+                "IDS:1,2\n",
+                "ROLLBACK_OK\n",
+                "ANA:1:100\n",
+                "NO_EXISTE_OK\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_v19_api_fullstack_http_jwt_sqlite() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        let puerto = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p}"
+            pide cripto
+            pide base_datos ":memory:"
+
+            sea secreto = "clave-e2e-v19"
+            sea db = db_abrir(":memory:")
+            db_ejecutar(db, "CREATE TABLE usuarios (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT UNIQUE, sal TEXT, hash TEXT)", [])
+            db_ejecutar(db, "CREATE TABLE notas (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, texto TEXT)", [])
+
+            funcion firmar_jwt(u: texto) -> texto {{
+                sea h = base64url_codificar(a_bytes("{{\"alg\":\"HS256\"}}"))
+                sea b = base64url_codificar(a_bytes("{{\"sub\":\"${{u}}\"}}"))
+                sea f = base64url_codificar(hmac_sha256_bytes(secreto, "${{h}}.${{b}}"))
+                retorna "${{h}}.${{b}}.${{f}}"
+            }}
+
+            funcion validar_jwt(cab_json: texto) -> texto {{
+                sea cab = json_a_mapa(cab_json)
+                si contiene(cab, "authorization") y empieza_con(cab["authorization"], "Bearer ") {{
+                    sea auth = cab["authorization"]
+                    sea tok = subcadena(auth, 7, longitud(auth))
+                    sea partes = dividir(tok, ".")
+                    si longitud(partes) == 3 {{
+                        sea esp = base64url_codificar(hmac_sha256_bytes(secreto, "${{partes[0]}}.${{partes[1]}}"))
+                        si comparar_constante(partes[2], esp) {{
+                            sea pay = a_texto(base64url_decodificar(partes[1]))
+                            retorna json_ruta(pay, "sub")
+                        }}
+                    }}
+                }}
+                retorna ""
+            }}
+
+            sea srv = http_escuchar("127.0.0.1:{p}")
+
+            para i en 0..6 {{
+                sea marca = memoria_marca()
+                sea req = http_aceptar(srv)
+                sea id = req["id"]
+                sea metodo = req["metodo"]
+                sea ruta = req["ruta"]
+
+                coincidir ruta {{
+                    "/registro" => {{
+                        sea d = json_a_mapa(req["cuerpo"])
+                        sea sal = uuid_v4()
+                        sea hash = sha256("${{sal}}:${{d["pass"]}}")
+                        intentar {{
+                            db_ejecutar(db, "INSERT INTO usuarios (user, sal, hash) VALUES (?, ?, ?)", [d["user"], sal, hash])
+                            http_responder(id, 201, {{"Content-Type": "application/json"}}, "{{\"id\":${{db_ultimo_id(db)}}}}")
+                        }} capturar err {{
+                            http_responder(id, 409, {{}}, "DUPLICADO")
+                        }}
+                    }}
+                    "/login" => {{
+                        sea d = json_a_mapa(req["cuerpo"])
+                        sea fila = db_consultar_uno(db, "SELECT sal, hash FROM usuarios WHERE user = ?", [d["user"]])
+                        si contiene(fila, "hash") y comparar_constante(sha256("${{fila["sal"]}}:${{d["pass"]}}"), fila["hash"]) {{
+                            http_responder(id, 200, {{}}, firmar_jwt(d["user"]))
+                        }} sino {{
+                            http_responder(id, 401, {{}}, "DENEGADO")
+                        }}
+                    }}
+                    "/notas" => {{
+                        sea sub = validar_jwt(req["cabeceras"])
+                        si sub == "" {{
+                            http_responder(id, 401, {{}}, "SIN_AUTH")
+                        }} sino {{
+                            coincidir metodo {{
+                                "POST" => {{
+                                    sea d = json_a_mapa(req["cuerpo"])
+                                    db_ejecutar(db, "INSERT INTO notas (user, texto) VALUES (?, ?)", [sub, d["texto"]])
+                                    http_responder(id, 201, {{}}, "NOTA:${{db_ultimo_id(db)}}")
+                                }}
+                                "GET" => {{
+                                    sea filas = db_consultar(db, "SELECT id, texto FROM notas WHERE user = ? ORDER BY id", [sub])
+                                    http_responder(id, 200, {{"Content-Type": "application/json"}}, filas)
+                                }}
+                                _ => http_responder(id, 405, {{}}, "METODO")
+                            }}
+                        }}
+                    }}
+                    _ => http_responder(id, 404, {{}}, "404")
+                }}
+                memoria_restaurar(marca)
+            }}
+
+            http_cerrar(srv)
+            db_cerrar(db)
+            muestra "FULLSTACK_OK"
+        "#,
+            p = puerto
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar api fullstack v19");
+
+        let enviar = move |metodo: &str, ruta: &str, auth: Option<&str>, cuerpo: &str| -> String {
+            let mut stream = None;
+            for _ in 0..40 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", puerto)) {
+                    stream = Some(s);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let mut s = stream.expect("conectar a API Full-Stack Lux");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = format!(
+                "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n",
+                metodo,
+                ruta,
+                cuerpo.len()
+            );
+            if let Some(tok) = auth {
+                req.push_str(&format!("Authorization: Bearer {}\r\n", tok));
+            }
+            req.push_str("\r\n");
+            req.push_str(cuerpo);
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        let cliente = thread::spawn(move || {
+            // 1. Registro exitoso
+            let r1 = enviar("POST", "/registro", None, r#"{"user":"lesly","pass":"s3cr3t"}"#);
+            assert!(r1.starts_with("HTTP/1.1 201 Created\r\n"), "r1={}", r1);
+            assert!(r1.ends_with(r#"{"id":1}"#), "r1={}", r1);
+
+            // 2. Registro duplicado -> 409
+            let r2 = enviar("POST", "/registro", None, r#"{"user":"lesly","pass":"otra"}"#);
+            assert!(r2.starts_with("HTTP/1.1 409 Conflict\r\n"), "r2={}", r2);
+
+            // 3. Login -> JWT
+            let r3 = enviar("POST", "/login", None, r#"{"user":"lesly","pass":"s3cr3t"}"#);
+            assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={}", r3);
+            let token = r3.split("\r\n\r\n").nth(1).unwrap().trim().to_string();
+            assert_eq!(token.split('.').count(), 3, "token={}", token);
+
+            // 4. POST /notas con JWT -> persiste en SQLite
+            let r4 = enviar("POST", "/notas", Some(&token), r#"{"texto":"Hola desde Lux v1.9"}"#);
+            assert!(r4.starts_with("HTTP/1.1 201 Created\r\n"), "r4={}", r4);
+            assert!(r4.ends_with("NOTA:1"), "r4={}", r4);
+
+            // 5. GET /notas con JWT -> lee de SQLite en JSON
+            let r5 = enviar("GET", "/notas", Some(&token), "");
+            assert!(r5.starts_with("HTTP/1.1 200 OK\r\n"), "r5={}", r5);
+            assert!(r5.ends_with(r#"[{"id":1,"texto":"Hola desde Lux v1.9"}]"#), "r5={}", r5);
+
+            // 6. GET /notas sin JWT -> 401
+            let r6 = enviar("GET", "/notas", None, "");
+            assert!(r6.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "r6={}", r6);
+        });
+
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar api fullstack v19");
+        cliente.join().unwrap();
+
+        assert!(out.contains("FULLSTACK_OK\n"), "out={}", out);
     }
 }

@@ -57,6 +57,9 @@ struct EstadoHost {
     vars_entorno: Vec<String>,
     destinos_red: Vec<String>,
     red: GestorRed,
+    rutas_base_datos: Vec<String>,
+    base_datos_libre: bool,
+    bd: crate::bd::GestorBd,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
     limites: StoreLimits,
@@ -85,6 +88,9 @@ pub fn ejecutar_wasm_con_limites(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        rutas_base_datos: caps.rutas_base_datos.clone(),
+        base_datos_libre: caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
         salida_capturada: None,
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
@@ -118,6 +124,9 @@ pub fn ejecutar_wasm_capturado_con_limites(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        rutas_base_datos: caps.rutas_base_datos.clone(),
+        base_datos_libre: caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
         salida_capturada: Some(Vec::new()),
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
@@ -667,6 +676,160 @@ fn ejecutar_interno(
                 },
             )
             .map_err(|e| format!("Error enlazando dormir: {}", e))?;
+    }
+
+    // ---- LUX HOST: base_datos (SQLite embebido) ----
+    if caps.base_datos {
+        linker
+            .func_wrap(
+                "lux",
+                "db_abrir",
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i64 {
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let permitidas = caller.data().rutas_base_datos.clone();
+                    let libre = caller.data().base_datos_libre;
+                    match caller.data_mut().bd.abrir(&ruta, &permitidas, libre) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_abrir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_ejecutar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 db_id: i64,
+                 sql_ptr: i32,
+                 params_ptr: i32|
+                 -> i64 {
+                    let sql = leer_texto_wasm(&caller, sql_ptr);
+                    let params = leer_lista_textos_wasm(&caller, params_ptr);
+                    match caller.data_mut().bd.ejecutar(db_id, &sql, &params) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_ejecutar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_consultar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 db_id: i64,
+                 sql_ptr: i32,
+                 params_ptr: i32|
+                 -> i32 {
+                    let sql = leer_texto_wasm(&caller, sql_ptr);
+                    let params = leer_lista_textos_wasm(&caller, params_ptr);
+                    match caller.data_mut().bd.consultar(db_id, &sql, &params) {
+                        Ok(json) => escribir_texto_wasm(&mut caller, &json),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_consultar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_consultar_uno",
+                |mut caller: Caller<'_, EstadoHost>,
+                 db_id: i64,
+                 sql_ptr: i32,
+                 params_ptr: i32|
+                 -> i32 {
+                    let sql = leer_texto_wasm(&caller, sql_ptr);
+                    let params = leer_lista_textos_wasm(&caller, params_ptr);
+                    match caller.data_mut().bd.consultar_uno(db_id, &sql, &params) {
+                        Ok(fila) => {
+                            let pares: Vec<(&str, &str)> =
+                                fila.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_consultar_uno: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_ultimo_id",
+                |mut caller: Caller<'_, EstadoHost>, db_id: i64| -> i64 {
+                    match caller.data().bd.ultimo_id(db_id) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_ultimo_id: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_iniciar",
+                |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
+                    if let Err(e) = caller.data_mut().bd.iniciar(db_id) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_iniciar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_confirmar",
+                |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
+                    if let Err(e) = caller.data_mut().bd.confirmar(db_id) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_confirmar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_revertir",
+                |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
+                    if let Err(e) = caller.data_mut().bd.revertir(db_id) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_revertir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, db_id: i64| {
+                    caller.data_mut().bd.cerrar(db_id);
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_cerrar: {}", e))?;
     }
 
     // ---- LUX HOST: cripto (ring) ----

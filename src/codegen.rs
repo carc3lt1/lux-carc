@@ -178,6 +178,17 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ahora_ms", 16, Tipo::Entero);
         add_host("dormir", 7, Tipo::Vacio);
     }
+    if caps.base_datos {
+        add_host("db_abrir", 8, Tipo::Entero);
+        add_host("db_ejecutar", 29, Tipo::Entero);
+        add_host("db_consultar", 30, Tipo::Texto);
+        add_host("db_consultar_uno", 30, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("db_ultimo_id", 21, Tipo::Entero);
+        add_host("db_iniciar", 7, Tipo::Vacio);
+        add_host("db_confirmar", 7, Tipo::Vacio);
+        add_host("db_revertir", 7, Tipo::Vacio);
+        add_host("db_cerrar", 7, Tipo::Vacio);
+    }
     if caps.cripto {
         add_host("sha256", 2, Tipo::Texto);
         add_host("sha256_bytes", 2, Tipo::Texto);
@@ -560,6 +571,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I32, ValType::I64, ValType::I32, ValType::I32],
         [],
     ); // 28: http_responder
+
+    types.ty().function(
+        [ValType::I64, ValType::I32, ValType::I32],
+        [ValType::I64],
+    ); // 29: db_ejecutar
+    types.ty().function(
+        [ValType::I64, ValType::I32, ValType::I32],
+        [ValType::I32],
+    ); // 30: db_consultar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
