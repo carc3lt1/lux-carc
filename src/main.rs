@@ -9,6 +9,7 @@ mod enjambre;
 mod formateador;
 mod lsp;
 mod plantillas;
+mod probador;
 mod sanar;
 mod parser;
 mod red;
@@ -51,6 +52,136 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("version" | "--version" | "-V") => {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        Some("probar") => {
+            let mut cfg = probador::ConfigProbar {
+                limites: ejecutor::LimitesEjecucion::desde_entorno(),
+                ..probador::ConfigProbar::default()
+            };
+            let mut en_json = false;
+            let mut ruta: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        en_json = true;
+                        i += 1;
+                    }
+                    "--filtro" | "-f" => {
+                        cfg.filtro = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .ok_or("Falta el patrón de texto tras --filtro")?,
+                        );
+                        i += 2;
+                    }
+                    "--grabar-fallos" => {
+                        cfg.grabar_fallos = true;
+                        i += 1;
+                    }
+                    "--max-memoria" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor en MB para --max-memoria")?;
+                        let mb: usize = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        cfg.limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                        i += 2;
+                    }
+                    "--max-pasos" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el valor numérico para --max-pasos")?;
+                        let pasos: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                        cfg.limites.max_combustible = pasos;
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("Opción desconocida para 'lux probar': '{}'", arg));
+                    }
+                    arg => {
+                        if ruta.is_none() {
+                            ruta = Some(arg.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let objetivo = ruta.unwrap_or_else(|| ".".to_string());
+            let modo_aislado_estricto = cfg.filtro.is_some() || cfg.grabar_fallos;
+
+            match probador::ejecutar_pruebas_en_ruta(std::path::Path::new(&objetivo), &cfg) {
+                Ok(resumen) if !resumen.resultados.is_empty() => {
+                    if en_json {
+                        let items: Vec<String> = resumen
+                            .resultados
+                            .iter()
+                            .map(|r| {
+                                let err_json = match &r.error {
+                                    Some(e) => format!("\"{}\"", escapar_json(e)),
+                                    None => "null".to_string(),
+                                };
+                                let rec_json = match &r.grabacion_fallo {
+                                    Some(p) => format!("\"{}\"", escapar_json(&p.display().to_string())),
+                                    None => "null".to_string(),
+                                };
+                                format!(
+                                    "    {{\"archivo\": \"{}\", \"nombre\": \"{}\", \"ok\": {}, \"duracion_ms\": {}, \"error\": {}, \"grabacion_fallo\": {}}}",
+                                    escapar_json(&r.archivo),
+                                    escapar_json(&r.nombre),
+                                    r.ok,
+                                    r.duracion_ms,
+                                    err_json,
+                                    rec_json
+                                )
+                            })
+                            .collect();
+                        println!(
+                            "{{\n  \"total\": {},\n  \"pasaron\": {},\n  \"fallaron\": {},\n  \"duracion_total_ms\": {},\n  \"pruebas\": [\n{}\n  ]\n}}",
+                            resumen.resultados.len(),
+                            resumen.aprobadas,
+                            resumen.fallidas,
+                            resumen.duracion_total_ms,
+                            items.join(",\n")
+                        );
+                    } else {
+                        for r in &resumen.resultados {
+                            if r.ok {
+                                println!("  [OK] {}::{} ({} ms)", r.archivo, r.nombre, r.duracion_ms);
+                            } else {
+                                println!(
+                                    "  [FALLO] {}::{} ({} ms): {}",
+                                    r.archivo,
+                                    r.nombre,
+                                    r.duracion_ms,
+                                    r.error.as_deref().unwrap_or("error desconocido")
+                                );
+                                if let Some(ref rec) = r.grabacion_fallo {
+                                    println!("          Caja Negra guardada: {}", rec.display());
+                                }
+                            }
+                        }
+                        println!(
+                            "\nResultado: {} aprobadas, {} fallidas ({} ms)",
+                            resumen.aprobadas, resumen.fallidas, resumen.duracion_total_ms
+                        );
+                    }
+                    if resumen.fallidas > 0 {
+                        Err(format!("{} prueba(s) fallaron", resumen.fallidas))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Ok(_) if modo_aislado_estricto => Err(format!(
+                    "No se ejecutó ninguna función 'prueba_*' en '{}'",
+                    objetivo
+                )),
+                Err(e) if modo_aislado_estricto => Err(e),
+                _ => probar_ruta(&objetivo, en_json, cfg.limites),
+            }
         }
         Some("lsp") => lsp::ejecutar_servidor_stdio(),
         Some("formatear") => {
@@ -657,51 +788,6 @@ fn ejecutar_cli() -> Result<(), String> {
                 .ok_or("Indica un archivo .lux para auditar (ej: lux auditar programa.lux --json)")?;
             auditar_archivo(&ruta, en_json)
         }
-        Some("probar") => {
-            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
-            let mut en_json = false;
-            let mut ruta: Option<String> = None;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--json" => {
-                        en_json = true;
-                        i += 1;
-                    }
-                    "--max-memoria" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
-                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
-                        i += 2;
-                    }
-                    "--max-pasos" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
-                        i += 2;
-                    }
-                    arg if arg.starts_with("--") => {
-                        return Err(format!("Opción desconocida para 'lux probar': '{}'", arg));
-                    }
-                    arg => {
-                        if ruta.is_none() {
-                            ruta = Some(arg.to_string());
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            let objetivo = ruta.unwrap_or_else(|| ".".to_string());
-            probar_ruta(&objetivo, en_json, limites)
-        }
         Some("inspeccionar") => {
             let ruta = args
                 .get(2)
@@ -743,7 +829,7 @@ fn mostrar_ayuda() {
            lux ejecutar [--max-memoria MB] [--max-pasos N] <archivo.lux|.wasm> [args...]\n\
                                                       Ejecuta en sandbox WASM con límites de RAM y CPU\n\
            lux auditar <archivo.lux> [--json]         Audita permisos y riesgo sin ejecutar el código\n\
-           lux probar [ruta] [--json]                 Ejecuta pruebas (test_*.lux / prueba_*.lux) en sandbox\n\
+           lux probar [ruta] [--json] [--filtro txt]  Ejecuta pruebas en sandbox y funciones prueba_*()\n\
            lux compilar <archivo.lux> [salida.wasm]   Compila a WebAssembly nativo\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports y exports del binario\n\

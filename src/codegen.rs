@@ -1057,7 +1057,7 @@ impl Generador {
                     Tipo::Booleano
                 }
                 "claves" | "dividir" => Tipo::Lista(Box::new(Tipo::Texto)),
-                "agregar" => Tipo::Vacio,
+                "agregar" | "afirmar" | "afirmar_igual" => Tipo::Vacio,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
                     _ => Tipo::Entero,
@@ -2089,6 +2089,75 @@ impl Generador {
                         Tipo::Entero => ctx.instrs.push(Instruction::F64ConvertI64S),
                         _ => {}
                     }
+                }
+                "afirmar" => {
+                    self.emitir_expr(&argumentos[0], ctx);
+                    ctx.instrs.push(Instruction::I32Eqz);
+                    ctx.instrs.push(Instruction::If(wasm_encoder::BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_MSG));
+                    if argumentos.len() == 2 {
+                        self.emitir_expr(&argumentos[1], ctx);
+                    } else {
+                        self.emitir_expr(&Expr::Texto("Aserción fallida".to_string(), 0), ctx);
+                    }
+                    ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Const(1));
+                    ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
+                }
+                "afirmar_igual" => {
+                    let tipo = self.inferir_tipo(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    match tipo {
+                        Tipo::Entero => ctx.instrs.push(Instruction::I64Ne),
+                        Tipo::Decimal => ctx.instrs.push(Instruction::F64Ne),
+                        Tipo::Booleano => ctx.instrs.push(Instruction::I32Ne),
+                        Tipo::Texto => {
+                            ctx.instrs.push(Instruction::Call(self.rt.str_eq));
+                            ctx.instrs.push(Instruction::I32Eqz);
+                        }
+                        _ => ctx.instrs.push(Instruction::I32Ne),
+                    }
+                    ctx.instrs.push(Instruction::If(wasm_encoder::BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_MSG));
+                    if argumentos.len() == 3 {
+                        self.emitir_expr(&argumentos[2], ctx);
+                    } else {
+                        self.emitir_expr(
+                            &Expr::Texto("afirmar_igual falló: actual='".to_string(), 0),
+                            ctx,
+                        );
+                        self.emitir_como_texto(&argumentos[0], ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                        self.emitir_expr(
+                            &Expr::Texto("' != esperado='".to_string(), 0),
+                            ctx,
+                        );
+                        ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                        self.emitir_como_texto(&argumentos[1], ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                        self.emitir_expr(&Expr::Texto("'".to_string(), 0), ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                    }
+                    ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Const(1));
+                    ctx.instrs.push(Instruction::I32Store(mem(2)));
+
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
                 }
                 "a_texto" => {
                     self.emitir_como_texto(&argumentos[0], ctx);

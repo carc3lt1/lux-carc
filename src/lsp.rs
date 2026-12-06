@@ -454,6 +454,8 @@ const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("mapa_a_json", 3, "mapa_a_json(m: mapa<texto>) -> texto", "Serializa un mapa de textos a JSON."),
     ("longitud", 3, "longitud(valor) -> entero", "Devuelve la longitud de un texto, lista o mapa."),
     ("a_entero", 3, "a_entero(valor) -> entero", "Convierte un texto o número a entero."),
+    ("afirmar", 3, "afirmar(condicion: booleano[, mensaje: texto])", "Verifica una condición booleana; si es falsa lanza un error de prueba."),
+    ("afirmar_igual", 3, "afirmar_igual(actual, esperado[, mensaje: texto])", "Verifica igualdad exacta entre dos valores del mismo tipo (entero, decimal, booleano o texto)."),
     ("a_texto", 3, "a_texto(valor) -> texto", "Convierte cualquier valor a su representación textual."),
 ];
 
