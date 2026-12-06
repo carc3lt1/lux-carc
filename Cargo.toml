@@ -21,3 +21,4 @@ pest_derive = "2.7"
 wasmi = "2.0.5"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
+ring = "0.17"

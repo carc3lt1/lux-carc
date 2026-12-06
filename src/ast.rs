@@ -12,6 +12,7 @@ pub struct Capacidades {
     pub entorno_libre: bool,
     pub vars_entorno: Vec<String>,
     pub tiempo: bool,
+    pub cripto: bool,
     pub red: bool,
     pub red_libre: bool,
     pub destinos_red: Vec<String>,
@@ -19,7 +20,7 @@ pub struct Capacidades {
 
 impl Capacidades {
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.red
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red
     }
 
     pub fn agregar_archivos(&mut self, recurso: Option<&str>) {
@@ -120,6 +121,9 @@ impl Capacidades {
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
+        if self.cripto {
+            lista.push("cripto".to_string());
+        }
         if self.red {
             if self.destinos_red.is_empty() {
                 lista.push("red".to_string());
@@ -168,6 +172,8 @@ impl Capacidades {
                     c.agregar_entorno(Some(var));
                 } else if it == "tiempo" {
                     c.tiempo = true;
+                } else if it == "cripto" {
+                    c.cripto = true;
                 } else if it == "red" {
                     c.agregar_red(None);
                 } else if let Some(dest) = it.strip_prefix("red(").and_then(|s| s.strip_suffix(')'))

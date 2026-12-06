@@ -117,6 +117,7 @@ version = "1.7.0"
 dependencies = [
  "pest",
  "pest_derive",
+ "ring",
  "rustls",
  "wasm-encoder 0.229.0",
  "wasmi",

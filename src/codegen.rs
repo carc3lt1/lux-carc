@@ -178,6 +178,21 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("ahora_ms", 16, Tipo::Entero);
         add_host("dormir", 7, Tipo::Vacio);
     }
+    if caps.cripto {
+        add_host("sha256", 2, Tipo::Texto);
+        add_host("sha256_bytes", 2, Tipo::Texto);
+        add_host("hmac_sha256", 6, Tipo::Texto);
+        add_host("hmac_sha256_bytes", 6, Tipo::Bytes);
+        add_host("hex_codificar", 2, Tipo::Texto);
+        add_host("hex_decodificar", 2, Tipo::Bytes);
+        add_host("base64_codificar", 2, Tipo::Texto);
+        add_host("base64_decodificar", 2, Tipo::Bytes);
+        add_host("base64url_codificar", 2, Tipo::Texto);
+        add_host("base64url_decodificar", 2, Tipo::Bytes);
+        add_host("aleatorio_bytes", 5, Tipo::Bytes);
+        add_host("uuid_v4", 9, Tipo::Texto);
+        add_host("comparar_constante", 6, Tipo::Booleano);
+    }
     if caps.red {
         add_host("ws_conectar", 8, Tipo::Entero);
         add_host("ws_escuchar", 8, Tipo::Entero);

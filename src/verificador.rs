@@ -170,6 +170,28 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         // tiempo
         ("ahora_ms", vec![], Tipo::Entero),
         ("dormir", vec![Tipo::Entero], Tipo::Vacio),
+        // cripto (ring)
+        ("sha256", vec![Tipo::Texto], Tipo::Texto),
+        ("sha256_bytes", vec![Tipo::Bytes], Tipo::Texto),
+        ("hmac_sha256", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        (
+            "hmac_sha256_bytes",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Bytes,
+        ),
+        ("hex_codificar", vec![Tipo::Bytes], Tipo::Texto),
+        ("hex_decodificar", vec![Tipo::Texto], Tipo::Bytes),
+        ("base64_codificar", vec![Tipo::Bytes], Tipo::Texto),
+        ("base64_decodificar", vec![Tipo::Texto], Tipo::Bytes),
+        ("base64url_codificar", vec![Tipo::Bytes], Tipo::Texto),
+        ("base64url_decodificar", vec![Tipo::Texto], Tipo::Bytes),
+        ("aleatorio_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        ("uuid_v4", vec![], Tipo::Texto),
+        (
+            "comparar_constante",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
     ];
     for (nombre, parametros, retorno) in nativas {
         v.funciones.insert(
@@ -250,6 +272,15 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         v.capacidades.agregar_entorno(None);
                     }
                 }
+                "cripto" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide cripto' no acepta un recurso específico",
+                            linea
+                        ));
+                    }
+                    v.capacidades.cripto = true;
+                }
                 "tiempo" => {
                     if recurso.is_some() {
                         return Err(format!(
@@ -274,7 +305,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 }
                 otra => {
                     return Err(format!(
-                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, red)",
+                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, cripto, red)",
                         linea, otra
                     ));
                 }
@@ -1382,6 +1413,26 @@ impl Verificador {
                         return Err(format!(
                             "Línea {}: 'ejecutar_shell()' no está permitido con 'pide sistema' restringido a comandos específicos",
                             linea
+                        ));
+                    }
+                    "sha256"
+                    | "sha256_bytes"
+                    | "hmac_sha256"
+                    | "hmac_sha256_bytes"
+                    | "hex_codificar"
+                    | "hex_decodificar"
+                    | "base64_codificar"
+                    | "base64_decodificar"
+                    | "base64url_codificar"
+                    | "base64url_decodificar"
+                    | "aleatorio_bytes"
+                    | "uuid_v4"
+                    | "comparar_constante"
+                        if !self.capacidades.cripto =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de criptografía (agrega 'pide cripto' al inicio)",
+                            linea, nombre
                         ));
                     }
                     "ahora_ms" | "dormir" if !self.capacidades.tiempo => {
