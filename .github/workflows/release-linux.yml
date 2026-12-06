@@ -85,23 +85,53 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout código (historial para notas de release)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
       - name: Descargar binarios compilados
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Crear release si no existe y subir binarios
+      - name: Generar notas y publicar GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          TAG_MSG=$(git tag -l --format='%(contents)' "$TAG" | sed '/^[[:space:]]*$/d')
+
+          {
+            echo "## Novedades en Lux $TAG"
+            echo ""
+            if [ -f "NOTAS_RELEASE.md" ]; then
+              cat NOTAS_RELEASE.md
+              echo ""
+            elif [ -n "$TAG_MSG" ]; then
+              echo "$TAG_MSG"
+              echo ""
+            fi
+            if [ -n "$PREV_TAG" ]; then
+              echo "### Cambios incluidos ($PREV_TAG → $TAG)"
+              git log "${PREV_TAG}..${TAG}" --no-merges --pretty=format:"* %s (\`%h\`)"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GH_REPO}/compare/${PREV_TAG}...${TAG}"
+            fi
+          } > /tmp/release_notes.md
+
           cd dist
           sha256sum lux-* > SHA256SUMS.txt
 
-          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GH_REPO" --title "Lux $TAG" --generate-notes
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GH_REPO" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" --repo "$GH_REPO" --title "Lux $TAG" --notes-file /tmp/release_notes.md
           fi
 
           gh release upload "$TAG" --repo "$GH_REPO" lux-* SHA256SUMS.txt --clobber
