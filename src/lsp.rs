@@ -1,0 +1,826 @@
+use crate::{cargador, formateador, verificador};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+
+#[derive(Debug, Clone)]
+struct Diagnostico {
+    linea: u32,
+    columna: u32,
+    mensaje: String,
+}
+
+#[derive(Debug, Clone)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn get(&self, clave: &str) -> Option<&JsonVal> {
+        if let JsonVal::Obj(pares) = self {
+            for (k, v) in pares {
+                if k == clave {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if let JsonVal::Str(s) = self {
+            Some(s.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        if let JsonVal::Arr(a) = self {
+            Some(a.as_slice())
+        } else {
+            None
+        }
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        if let JsonVal::Num(n) = self {
+            n.parse::<u32>().ok()
+        } else {
+            None
+        }
+    }
+
+    fn a_json(&self) -> String {
+        match self {
+            JsonVal::Null => "null".to_string(),
+            JsonVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            JsonVal::Num(n) => n.clone(),
+            JsonVal::Str(s) => json_escapar(s),
+            JsonVal::Arr(items) => {
+                let partes: Vec<String> = items.iter().map(|v| v.a_json()).collect();
+                format!("[{}]", partes.join(","))
+            }
+            JsonVal::Obj(pares) => {
+                let partes: Vec<String> = pares
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", json_escapar(k), v.a_json()))
+                    .collect();
+                format!("{{{}}}", partes.join(","))
+            }
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn saltar_espacios(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parsear(&mut self) -> Result<JsonVal, String> {
+        self.saltar_espacios();
+        let b = *self.bytes.get(self.pos).ok_or("JSON incompleto")?;
+        match b {
+            b'{' => self.parsear_obj(),
+            b'[' => self.parsear_arr(),
+            b'"' => self.parsear_str().map(JsonVal::Str),
+            b't' => self.consumir_lit(b"true").map(|()| JsonVal::Bool(true)),
+            b'f' => self.consumir_lit(b"false").map(|()| JsonVal::Bool(false)),
+            b'n' => self.consumir_lit(b"null").map(|()| JsonVal::Null),
+            b'-' | b'0'..=b'9' => self.parsear_num().map(JsonVal::Num),
+            _ => Err(format!("carácter JSON inesperado en posición {}", self.pos)),
+        }
+    }
+
+    fn consumir_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("literal JSON inválido".to_string())
+        }
+    }
+
+    fn parsear_num(&mut self) -> Result<String, String> {
+        let inicio = self.pos;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' => self.pos += 1,
+                _ => break,
+            }
+        }
+        std::str::from_utf8(&self.bytes[inicio..self.pos])
+            .map(|s| s.to_string())
+            .map_err(|_| "número JSON inválido".to_string())
+    }
+
+    fn parsear_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("escape \\u incompleto".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "escape \\u inválido")?;
+        let v = u16::from_str_radix(s, 16).map_err(|_| "escape \\u no hex")?;
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn parsear_str(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("se esperaba '\"'".to_string());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos).ok_or("escape JSON incompleto")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let u1 = self.parsear_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && self.bytes.get(self.pos) == Some(&b'\\')
+                            && self.bytes.get(self.pos + 1) == Some(&b'u')
+                        {
+                            self.pos += 2;
+                            let u2 = self.parsear_hex4()?;
+                            let cp = 0x10000
+                                + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                            if let Some(c) = char::from_u32(cp) {
+                                out.push(c);
+                            }
+                        } else if let Some(c) = char::from_u32(u1 as u32) {
+                            out.push(c);
+                        }
+                    }
+                    _ => return Err("escape JSON desconocido".to_string()),
+                }
+            } else {
+                let resto = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "UTF-8 inválido en JSON")?;
+                let ch = resto.chars().next().ok_or("EOF inesperado en JSON")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("cadena JSON sin cierre".to_string())
+    }
+
+    fn parsear_arr(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.saltar_espacios();
+            if self.bytes.get(self.pos) == Some(&b']') {
+                self.pos += 1;
+                return Ok(JsonVal::Arr(items));
+            }
+            items.push(self.parsear()?);
+            self.saltar_espacios();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                _ => return Err("se esperaba ',' o ']' en arreglo JSON".to_string()),
+            }
+        }
+    }
+
+    fn parsear_obj(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        let mut pares = Vec::new();
+        loop {
+            self.saltar_espacios();
+            if self.bytes.get(self.pos) == Some(&b'}') {
+                self.pos += 1;
+                return Ok(JsonVal::Obj(pares));
+            }
+            let clave = self.parsear_str()?;
+            self.saltar_espacios();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err("se esperaba ':' en objeto JSON".to_string());
+            }
+            self.pos += 1;
+            let val = self.parsear()?;
+            pares.push((clave, val));
+            self.saltar_espacios();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(pares));
+                }
+                _ => return Err("se esperaba ',' o '}' en objeto JSON".to_string()),
+            }
+        }
+    }
+}
+
+fn parsear_json(texto: &str) -> Result<JsonVal, String> {
+    let mut p = JsonParser {
+        bytes: texto.as_bytes(),
+        pos: 0,
+    };
+    p.parsear()
+}
+
+fn json_escapar(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Lee un mensaje JSON-RPC 2.0 con cabecera `Content-Length`.
+fn leer_mensaje_lsp<R: BufRead>(lector: &mut R) -> Result<Option<String>, String> {
+    let mut content_length: Option<usize> = None;
+    let mut linea = String::new();
+
+    loop {
+        linea.clear();
+        let n = lector
+            .read_line(&mut linea)
+            .map_err(|e| format!("Error leyendo cabecera LSP: {}", e))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let rec = linea.trim();
+        if rec.is_empty() {
+            if content_length.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some((k, v)) = rec.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    v.trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("Content-Length inválido: '{}'", v.trim()))?,
+                );
+            }
+        }
+    }
+
+    let len = content_length.ok_or("Mensaje LSP sin cabecera Content-Length")?;
+    let mut buf = vec![0u8; len];
+    lector
+        .read_exact(&mut buf)
+        .map_err(|e| format!("Error leyendo cuerpo LSP ({} bytes): {}", len, e))?;
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("UTF-8 inválido en mensaje LSP: {}", e))
+}
+
+fn escribir_mensaje_lsp<W: Write>(escritor: &mut W, cuerpo_json: &str) -> Result<(), String> {
+    write!(
+        escritor,
+        "Content-Length: {}\r\n\r\n{}",
+        cuerpo_json.len(),
+        cuerpo_json
+    )
+    .map_err(|e| format!("Error escribiendo mensaje LSP: {}", e))?;
+    escritor
+        .flush()
+        .map_err(|e| format!("Error haciendo flush LSP: {}", e))
+}
+
+/// Extrae `(linea_0based, columna_0based)` desde mensajes de error de `pest` o del verificador Lux.
+pub fn extraer_posicion_error(mensaje: &str, total_lineas: usize) -> (u32, u32) {
+    let max_linea = total_lineas.saturating_sub(1) as u32;
+
+    // 1. Formato pest: " --> 3:12"
+    if let Some(pos) = mensaje.find("-->") {
+        let resto = mensaje[pos + 3..].trim_start();
+        let token = resto.split_whitespace().next().unwrap_or("");
+        if let Some((l_str, c_str)) = token.split_once(':') {
+            if let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u32>()) {
+                return (l.saturating_sub(1).min(max_linea), c.saturating_sub(1));
+            }
+        }
+    }
+
+    // 2. Formato verificador: "línea 5" / "linea 5" / "Línea 5"
+    let lower = mensaje.to_lowercase();
+    for patron in ["línea ", "linea "] {
+        if let Some(pos) = lower.find(patron) {
+            let digitos: String = lower[pos + patron.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(l) = digitos.parse::<u32>() {
+                return (l.saturating_sub(1).min(max_linea), 0);
+            }
+        }
+    }
+
+    (0, 0)
+}
+
+fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
+    let total_lineas = codigo.lines().count().max(1);
+    let programa = match cargador::cargar_desde_codigo(codigo, None) {
+        Ok(p) => p,
+        Err(e) => {
+            let (linea, columna) = extraer_posicion_error(&e, total_lineas);
+            return vec![Diagnostico {
+                linea,
+                columna,
+                mensaje: e,
+            }];
+        }
+    };
+    if let Err(e) = verificador::verificar(&programa) {
+        let (linea, columna) = extraer_posicion_error(&e, total_lineas);
+        return vec![Diagnostico {
+            linea,
+            columna,
+            mensaje: e,
+        }];
+    }
+    Vec::new()
+}
+
+fn publicar_diagnosticos<W: Write>(
+    escritor: &mut W,
+    uri: &str,
+    codigo: &str,
+    limpiar: bool,
+) -> Result<(), String> {
+    let diags = if limpiar {
+        Vec::new()
+    } else {
+        analizar_documento(codigo)
+    };
+    let mut items = Vec::with_capacity(diags.len());
+    for d in diags {
+        let fin_col = d.columna.saturating_add(1);
+        items.push(format!(
+            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"lux\",\"message\":{}}}",
+            d.linea,
+            d.columna,
+            d.linea,
+            fin_col,
+            json_escapar(&d.mensaje)
+        ));
+    }
+    let notif = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[{}]}}}}",
+        json_escapar(uri),
+        items.join(",")
+    );
+    escribir_mensaje_lsp(escritor, &notif)
+}
+
+const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
+    ("pide", 14, "Declaración de capacidad", "Declara un permiso explícito del sandbox WASM (`pide consola`, `pide red \"host\"`, `pide base_datos \":memory:\"`, `pide estado`)."),
+    ("sea", 14, "Declaración de variable", "Declara una variable local: `sea nombre = valor` o tipada `sea m: mapa<texto> = {}`."),
+    ("funcion", 14, "Declaración de función", "Define una función reutilizable: `funcion suma(a: entero, b: entero) -> entero { ... }`."),
+    ("retorna", 14, "Retorno de función", "Devuelve un valor desde la función actual."),
+    ("si", 14, "Condicional", "Evalúa una condición booleana: `si cond { ... } sino { ... }`."),
+    ("sino", 14, "Rama alternativa", "Bloque alternativo tras `si`."),
+    ("mientras", 14, "Bucle condicional", "Repite un bloque mientras la condición sea verdadera."),
+    ("para", 14, "Bucle iterativo", "Itera sobre rangos (`para i en 0..10`) o listas."),
+    ("coincidir", 14, "Pattern matching", "Compara un valor contra múltiples patrones: `coincidir x { \"a\" => { ... } _ => { ... } }`."),
+    ("intentar", 14, "Manejo de errores", "Ejecuta un bloque protegido: `intentar { ... } capturar err { ... }`."),
+    ("capturar", 14, "Captura de error", "Recibe el mensaje lanzado por `lanzar` o un fallo del host."),
+    ("lanzar", 14, "Lanzar error", "Interrumpe el flujo normal lanzando un mensaje de error capturable."),
+    ("estructura", 14, "Tipo compuesto", "Define una estructura de datos con campos tipados."),
+    ("importar", 14, "Importar módulo", "Carga otro archivo `.lux` relativo al módulo actual."),
+    ("muestra", 3, "Salida estándar", "Imprime un valor en consola (requiere `pide consola`)."),
+    ("consola", 9, "Capacidad `pide consola`", "Habilita `muestra` para escribir en salida estándar."),
+    ("estado", 9, "Capacidad `pide estado`", "Estado clave-valor que sobrevive a Hot-Swapping y migraciones en Enjambre."),
+    ("base_datos", 9, "Capacidad `pide base_datos`", "Habilita SQLite embebido (soporta ruta granular o `\":memory:\"`)."),
+    ("red", 9, "Capacidad `pide red`", "Habilita cliente/servidor HTTP, HTTPS y WebSockets con control granular de destinos."),
+    ("cripto", 9, "Capacidad `pide cripto`", "Habilita `uuid_v4`, `sha256`, `hmac_sha256` y primitivas `ring`."),
+    ("archivos", 9, "Capacidad `pide archivos`", "Habilita lectura y escritura de archivos con restricción opcional por ruta."),
+    ("sistema", 9, "Capacidad `pide sistema`", "Capacidad privilegiada para ejecutar comandos del sistema operativo."),
+    ("db_abrir", 3, "db_abrir(ruta: texto) -> entero", "Abre una base de datos SQLite embebida y devuelve su manejador (requiere `pide base_datos`)."),
+    ("db_ejecutar", 3, "db_ejecutar(db, sql, params) -> entero", "Ejecuta una sentencia SQL preparada (INSERT/UPDATE/CREATE) y devuelve filas afectadas."),
+    ("db_consultar", 3, "db_consultar(db, sql, params) -> lista<mapa<texto>>", "Ejecuta un SELECT parametrizado y devuelve la lista de filas."),
+    ("db_cerrar", 3, "db_cerrar(db)", "Cierra el manejador de base de datos SQLite."),
+    ("estado_guardar", 3, "estado_guardar(clave: texto, valor: texto)", "Persiste un valor en el host para sobrevivir a recargas en caliente (requiere `pide estado`)."),
+    ("estado_leer", 3, "estado_leer(clave: texto) -> texto", "Lee una clave persistida en el estado del host."),
+    ("estado_existe", 3, "estado_existe(clave: texto) -> booleano", "Indica si existe una clave en el estado persistente del host."),
+    ("estado_borrar", 3, "estado_borrar(clave: texto) -> booleano", "Elimina una clave del estado persistente."),
+    ("recarga_pendiente", 3, "recarga_pendiente() -> booleano", "Devuelve verdadero cuando `lux vigilar` tiene una nueva versión lista para Hot-Swap."),
+    ("enjambre_migrar", 3, "enjambre_migrar(destino: texto, secreto: texto)", "Empaqueta y migra el estado vivo del programa a otro `lux nodo` remoto."),
+    ("http_servidor", 3, "http_servidor(direccion: texto) -> entero", "Inicia un servidor HTTP local preservado durante Hot-Swapping (requiere `pide red`)."),
+    ("http_aceptar", 3, "http_aceptar(srv: entero) -> mapa<texto>", "Acepta la siguiente petición HTTP entrante."),
+    ("http_responder", 3, "http_responder(req_id, estado, cabeceras, cuerpo)", "Envía la respuesta HTTP para una petición aceptada."),
+    ("http_get", 3, "http_get(url: texto) -> mapa<texto>", "Realiza una petición HTTP/HTTPS GET."),
+    ("http_post", 3, "http_post(url: texto, cuerpo: texto) -> mapa<texto>", "Realiza una petición HTTP/HTTPS POST."),
+    ("uuid_v4", 3, "uuid_v4() -> texto", "Genera un UUID v4 criptográficamente seguro (registrado en Caja Negra)."),
+    ("sha256", 3, "sha256(datos: texto) -> texto", "Calcula el hash SHA-256 en hexadecimal."),
+    ("json_ruta", 3, "json_ruta(json: texto, ruta: texto) -> texto", "Extrae un campo desde una cadena JSON."),
+    ("mapa_a_json", 3, "mapa_a_json(m: mapa<texto>) -> texto", "Serializa un mapa de textos a JSON."),
+    ("longitud", 3, "longitud(valor) -> entero", "Devuelve la longitud de un texto, lista o mapa."),
+    ("a_entero", 3, "a_entero(valor) -> entero", "Convierte un texto o número a entero."),
+    ("a_texto", 3, "a_texto(valor) -> texto", "Convierte cualquier valor a su representación textual."),
+];
+
+pub fn palabra_en_posicion(texto: &str, linea: u32, caracter: u32) -> Option<String> {
+    let linea_txt = texto.lines().nth(linea as usize)?;
+    let chars: Vec<char> = linea_txt.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = (caracter as usize).min(chars.len().saturating_sub(1));
+    let es_id = |c: char| c.is_alphanumeric() || c == '_';
+    let pos = if es_id(chars[idx]) {
+        idx
+    } else if idx > 0 && es_id(chars[idx - 1]) {
+        idx - 1
+    } else {
+        return None;
+    };
+
+    let mut inicio = pos;
+    while inicio > 0 && es_id(chars[inicio - 1]) {
+        inicio -= 1;
+    }
+    let mut fin = pos + 1;
+    while fin < chars.len() && es_id(chars[fin]) {
+        fin += 1;
+    }
+    Some(chars[inicio..fin].iter().collect())
+}
+
+fn construir_completaciones(codigo: Option<&str>) -> String {
+    let mut items = Vec::new();
+    for (label, kind, detail, doc) in CATALOGO_HOVER {
+        items.push(format!(
+            "{{\"label\":{},\"kind\":{},\"detail\":{},\"documentation\":{}}}",
+            json_escapar(label),
+            kind,
+            json_escapar(detail),
+            json_escapar(doc)
+        ));
+    }
+
+    // Agregar símbolos definidos por el usuario en el documento abierto
+    if let Some(src) = codigo {
+        let mut vistos = std::collections::HashSet::new();
+        for linea in src.lines() {
+            let t = linea.trim();
+            if let Some(resto) = t.strip_prefix("funcion ") {
+                let nombre: String = resto
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
+                    items.push(format!(
+                        "{{\"label\":{},\"kind\":3,\"detail\":\"Función local\"}}",
+                        json_escapar(&nombre)
+                    ));
+                }
+            } else if let Some(resto) = t.strip_prefix("sea ") {
+                let nombre: String = resto
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
+                    items.push(format!(
+                        "{{\"label\":{},\"kind\":6,\"detail\":\"Variable local\"}}",
+                        json_escapar(&nombre)
+                    ));
+                }
+            }
+        }
+    }
+
+    format!("[{}]", items.join(","))
+}
+
+fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
+    let Some(palabra) = palabra_en_posicion(codigo, linea, caracter) else {
+        return "null".to_string();
+    };
+    for (label, _, detail, doc) in CATALOGO_HOVER {
+        if *label == palabra {
+            let md = format!("**`{}`** — {}\n\n{}", label, detail, doc);
+            return format!(
+                "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+                json_escapar(&md)
+            );
+        }
+    }
+    "null".to_string()
+}
+
+fn construir_edicion_formateo(codigo: &str, sangria: usize) -> String {
+    let formateado = formateador::formatear_codigo(codigo, sangria);
+    if formateado == codigo {
+        return "[]".to_string();
+    }
+    let lineas: Vec<&str> = codigo.split('\n').collect();
+    let ultima_linea = lineas.len().saturating_sub(1);
+    let ultima_col = lineas.last().map(|l| l.chars().count()).unwrap_or(0);
+    format!(
+        "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
+        ultima_linea,
+        ultima_col,
+        json_escapar(&formateado)
+    )
+}
+
+/// Ejecuta el bucle LSP sobre cualquier lector/escritor (stdio real o buffers de prueba).
+pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
+    lector: &mut R,
+    escritor: &mut W,
+) -> Result<(), String> {
+    let mut documentos: HashMap<String, String> = HashMap::new();
+    let mut apagando = false;
+
+    while let Some(crudo) = leer_mensaje_lsp(lector)? {
+        let msg = match parsear_json(&crudo) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[lux-lsp] Error parseando JSON-RPC: {}", e);
+                continue;
+            }
+        };
+
+        let id = msg.get("id");
+        let metodo = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = msg.get("params");
+
+        match metodo {
+            "initialize" => {
+                if let Some(id_val) = id {
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"_\",\"\\\"\"]}}}},\"serverInfo\":{{\"name\":\"lux-lsp\",\"version\":{}}}}}}}",
+                        id_val.a_json(),
+                        json_escapar(env!("CARGO_PKG_VERSION"))
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "initialized" => {}
+            "shutdown" => {
+                apagando = true;
+                if let Some(id_val) = id {
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}",
+                        id_val.a_json()
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "exit" => {
+                let _ = apagando;
+                break;
+            }
+            "textDocument/didOpen" => {
+                if let Some(td) = params.and_then(|p| p.get("textDocument")) {
+                    if let (Some(uri), Some(texto)) = (
+                        td.get("uri").and_then(|v| v.as_str()),
+                        td.get("text").and_then(|v| v.as_str()),
+                    ) {
+                        documentos.insert(uri.to_string(), texto.to_string());
+                        publicar_diagnosticos(escritor, uri, texto, false)?;
+                    }
+                }
+            }
+            "textDocument/didChange" => {
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|t| t.get("uri"))
+                    .and_then(|v| v.as_str());
+                let texto = params
+                    .and_then(|p| p.get("contentChanges"))
+                    .and_then(|c| c.as_arr())
+                    .and_then(|a| a.last())
+                    .and_then(|item| item.get("text"))
+                    .and_then(|v| v.as_str());
+                if let (Some(u), Some(t)) = (uri, texto) {
+                    documentos.insert(u.to_string(), t.to_string());
+                    publicar_diagnosticos(escritor, u, t, false)?;
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(u) = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|t| t.get("uri"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Some(t) = params.and_then(|p| p.get("text")).and_then(|v| v.as_str()) {
+                        documentos.insert(u.to_string(), t.to_string());
+                    }
+                    if let Some(actual) = documentos.get(u) {
+                        publicar_diagnosticos(escritor, u, actual, false)?;
+                    }
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(u) = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|t| t.get("uri"))
+                    .and_then(|v| v.as_str())
+                {
+                    documentos.remove(u);
+                    publicar_diagnosticos(escritor, u, "", true)?;
+                }
+            }
+            "textDocument/formatting" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let sangria = params
+                        .and_then(|p| p.get("options"))
+                        .and_then(|o| o.get("tabSize"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(4) as usize;
+                    let resultado = uri
+                        .and_then(|u| documentos.get(u))
+                        .map(|src| construir_edicion_formateo(src, sangria))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        resultado
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let codigo = uri.and_then(|u| documentos.get(u)).map(|s| s.as_str());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        construir_completaciones(codigo)
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let linea = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("line"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let caracter = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("character"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let resultado = uri
+                        .and_then(|u| documentos.get(u))
+                        .map(|src| construir_hover(src, linea, caracter))
+                        .unwrap_or_else(|| "null".to_string());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        resultado
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            _ => {
+                if let Some(id_val) = id {
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":{}}}}}",
+                        id_val.a_json(),
+                        json_escapar(&format!("Método LSP no soportado: '{}'", metodo))
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn ejecutar_servidor_stdio() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut lector = BufReader::new(stdin.lock());
+    let mut escritor = stdout.lock();
+    ejecutar_servidor_con_io(&mut lector, &mut escritor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn enmarcar(json: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+    }
+
+    #[test]
+    fn test_extractor_posicion_y_hover() {
+        assert_eq!(extraer_posicion_error("Error --> 4:9 inesperado", 10), (3, 8));
+        assert_eq!(extraer_posicion_error("Error en línea 6: tipo inválido", 10), (5, 0));
+        let src = "pide base_datos \":memory:\"\nsea db = db_abrir(\":memory:\")\n";
+        assert_eq!(palabra_en_posicion(src, 1, 12).as_deref(), Some("db_abrir"));
+    }
+
+    #[test]
+    fn test_v24_sesion_lsp_completa_jsonrpc() {
+        let mut entrada = String::new();
+        // 1. initialize
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        // 2. didOpen con error (usa muestra sin `pide consola`)
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///app.lux","languageId":"lux","version":1,"text":"sea db = db_abrir(\":memory:\")\n"}}}"#,
+        ));
+        // 3. didChange corregido pero sin formato canónico
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///app.lux","version":2},"contentChanges":[{"text":"pide consola\nsi verdadero{\nmuestra \"ok\"\n}\n"}]}}"#,
+        ));
+        // 4. hover sobre `muestra`
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///app.lux"},"position":{"line":2,"character":2}}}"#,
+        ));
+        // 5. completion
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///app.lux"},"position":{"line":0,"character":0}}}"#,
+        ));
+        // 6. formatting
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///app.lux"},"options":{"tabSize":4,"insertSpaces":true}}}"#,
+        ));
+        // 7. shutdown + exit
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":5,"method":"shutdown","params":null}"#,
+        ));
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut lector = BufReader::new(Cursor::new(entrada.into_bytes()));
+        let mut salida = Vec::new();
+        ejecutar_servidor_con_io(&mut lector, &mut salida).expect("sesión LSP ok");
+
+        // Parsear todos los mensajes emitidos por el servidor
+        let mut lector_out = BufReader::new(Cursor::new(salida));
+        let mut mensajes = Vec::new();
+        while let Some(m) = leer_mensaje_lsp(&mut lector_out).expect("leer salida LSP") {
+            mensajes.push(m);
+        }
+
+        // Esperamos: initialize(id:1), diag error, diag limpio, hover(id:2), completion(id:3), formatting(id:4), shutdown(id:5)
+        assert_eq!(mensajes.len(), 7);
+        assert!(mensajes[0].contains("\"name\":\"lux-lsp\""));
+        assert!(mensajes[1].contains("\"textDocument/publishDiagnostics\"") && mensajes[1].contains("\"severity\":1"), "diagnostico inesperado: {}", mensajes[1]);
+        assert!(mensajes[2].contains("\"diagnostics\":[]"));
+        assert!(mensajes[3].contains("Salida estándar"));
+        assert!(mensajes[4].contains("\"db_abrir\""));
+        assert!(mensajes[5].contains("si verdadero {\\n    muestra"));
+        assert!(mensajes[6].contains("\"id\":5") && mensajes[6].contains("\"result\":null"));
+    }
+}
