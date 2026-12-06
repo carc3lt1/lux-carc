@@ -141,6 +141,100 @@ impl GestorBd {
         Ok(out)
     }
 
+    pub fn consultar_uno(
+        &mut self,
+        id: i64,
+        sql: &str,
+        params: &[String],
+    ) -> Result<Vec<(String, String)>, String> {
+        let conn = self
+            .conexiones
+            .get(&id)
+            .ok_or_else(|| format!("conexión de base de datos {} no existe", id))?;
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| format!("error preparando consulta SQL: {}", e))?;
+        let columnas: Vec<String> = stmt
+            .column_names()
+            .into_iter()
+            .map(|c| c.to_string())
+            .collect();
+
+        let mut filas = stmt
+            .query(params_from_iter(params.iter()))
+            .map_err(|e| format!("error ejecutando consulta SQL: {}", e))?;
+
+        let Some(fila) = filas
+            .next()
+            .map_err(|e| format!("error leyendo fila SQL: {}", e))?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut mapa = Vec::with_capacity(columnas.len());
+        for (i, col) in columnas.into_iter().enumerate() {
+            let val = match fila
+                .get_ref(i)
+                .map_err(|e| format!("error leyendo columna '{}': {}", col, e))?
+            {
+                ValueRef::Null => String::new(),
+                ValueRef::Integer(n) => n.to_string(),
+                ValueRef::Real(f) => {
+                    if f.is_finite() {
+                        f.to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+                ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                ValueRef::Blob(b) => {
+                    let mut hex = String::with_capacity(b.len() * 2);
+                    for byte in b {
+                        hex.push_str(&format!("{:02x}", byte));
+                    }
+                    hex
+                }
+            };
+            mapa.push((col, val));
+        }
+        Ok(mapa)
+    }
+
+    pub fn ultimo_id(&self, id: i64) -> Result<i64, String> {
+        let conn = self
+            .conexiones
+            .get(&id)
+            .ok_or_else(|| format!("conexión de base de datos {} no existe", id))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn iniciar(&mut self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conexiones
+            .get(&id)
+            .ok_or_else(|| format!("conexión de base de datos {} no existe", id))?;
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("error iniciando transacción SQL: {}", e))
+    }
+
+    pub fn confirmar(&mut self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conexiones
+            .get(&id)
+            .ok_or_else(|| format!("conexión de base de datos {} no existe", id))?;
+        conn.execute_batch("COMMIT;")
+            .map_err(|e| format!("error confirmando transacción SQL: {}", e))
+    }
+
+    pub fn revertir(&mut self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conexiones
+            .get(&id)
+            .ok_or_else(|| format!("conexión de base de datos {} no existe", id))?;
+        conn.execute_batch("ROLLBACK;")
+            .map_err(|e| format!("error revirtiendo transacción SQL: {}", e))
+    }
+
     pub fn cerrar(&mut self, id: i64) {
         let _ = self.conexiones.remove(&id);
     }

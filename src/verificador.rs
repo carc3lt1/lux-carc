@@ -159,6 +159,15 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
             Tipo::Texto,
         ),
+        (
+            "db_consultar_uno",
+            vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        ("db_ultimo_id", vec![Tipo::Entero], Tipo::Entero),
+        ("db_iniciar", vec![Tipo::Entero], Tipo::Vacio),
+        ("db_confirmar", vec![Tipo::Entero], Tipo::Vacio),
+        ("db_revertir", vec![Tipo::Entero], Tipo::Vacio),
         ("db_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -1458,7 +1467,7 @@ impl Verificador {
                             }
                         }
                     }
-                    "db_abrir" | "db_ejecutar" | "db_consultar" | "db_cerrar"
+                    "db_abrir" | "db_ejecutar" | "db_consultar" | "db_consultar_uno" | "db_ultimo_id" | "db_iniciar" | "db_confirmar" | "db_revertir" | "db_cerrar"
                         if !self.capacidades.base_datos =>
                     {
                         return Err(format!(

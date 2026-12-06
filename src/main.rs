@@ -2946,4 +2946,63 @@ pide sistema "ffmpeg""#).expect("medio");
         assert!(!out.contains("FALLO_SANDBOX"), "out={}", out);
         assert!(out.contains("VACIO:[]\n"), "out={}", out);
     }
+
+    #[test]
+    fn test_v19_transacciones_ultimo_id_y_consultar_uno() {
+        let codigo = r#"
+            pide consola
+            pide base_datos ":memory:"
+
+            sea db = db_abrir(":memory:")
+            db_ejecutar(db, "CREATE TABLE cuentas (id INTEGER PRIMARY KEY AUTOINCREMENT, titular TEXT UNIQUE, saldo INTEGER)", [])
+
+            // Transacción confirmada + db_ultimo_id
+            db_iniciar(db)
+            db_ejecutar(db, "INSERT INTO cuentas (titular, saldo) VALUES (?, ?)", ["ana", "100"])
+            sea id1 = db_ultimo_id(db)
+            db_ejecutar(db, "INSERT INTO cuentas (titular, saldo) VALUES (?, ?)", ["luis", "50"])
+            sea id2 = db_ultimo_id(db)
+            db_confirmar(db)
+            muestra "IDS:${id1},${id2}"
+
+            // Transacción fallida con rollback en capturar (violación UNIQUE)
+            db_iniciar(db)
+            intentar {
+                db_ejecutar(db, "UPDATE cuentas SET saldo = saldo - 30 WHERE titular = ?", ["ana"])
+                db_ejecutar(db, "INSERT INTO cuentas (titular, saldo) VALUES (?, ?)", ["ana", "999"])
+                db_confirmar(db)
+            } capturar err {
+                db_revertir(db)
+                muestra "ROLLBACK_OK"
+            }
+
+            // db_consultar_uno con fila existente
+            sea ana = db_consultar_uno(db, "SELECT id, titular, saldo FROM cuentas WHERE titular = ?", ["ana"])
+            muestra "ANA:${ana["id"]}:${ana["saldo"]}"
+
+            // db_consultar_uno sin resultados devuelve mapa vacío {}
+            sea nadie = db_consultar_uno(db, "SELECT id FROM cuentas WHERE titular = ?", ["fantasma"])
+            si contiene(nadie, "id") {
+                muestra "ERROR_EXISTE"
+            } sino {
+                muestra "NO_EXISTE_OK"
+            }
+
+            db_cerrar(db)
+        "#;
+
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar transacciones v19");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar transacciones v19");
+
+        assert_eq!(
+            out,
+            concat!(
+                "IDS:1,2\n",
+                "ROLLBACK_OK\n",
+                "ANA:1:100\n",
+                "NO_EXISTE_OK\n",
+            )
+        );
+    }
 }

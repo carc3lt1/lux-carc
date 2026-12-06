@@ -182,6 +182,11 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("db_abrir", 8, Tipo::Entero);
         add_host("db_ejecutar", 29, Tipo::Entero);
         add_host("db_consultar", 30, Tipo::Texto);
+        add_host("db_consultar_uno", 30, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("db_ultimo_id", 21, Tipo::Entero);
+        add_host("db_iniciar", 7, Tipo::Vacio);
+        add_host("db_confirmar", 7, Tipo::Vacio);
+        add_host("db_revertir", 7, Tipo::Vacio);
         add_host("db_cerrar", 7, Tipo::Vacio);
     }
     if caps.cripto {
