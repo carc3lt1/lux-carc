@@ -28,6 +28,18 @@ pub struct RespuestaHttp {
     pub url_final: String,
 }
 
+pub struct PeticionHttp {
+    pub id: String,
+    pub metodo: String,
+    pub ruta: String,
+    pub consulta: String,
+    pub cabeceras_json: String,
+    pub cuerpo: String,
+    pub ip: String,
+}
+
+const MAX_CONEXIONES_HTTP_PENDIENTES: usize = 1024;
+
 static NONCE_CTR: AtomicU64 = AtomicU64::new(1);
 
 struct GuardiaPuente(Arc<AtomicUsize>);
@@ -130,6 +142,11 @@ struct ServidorTls {
     config: Arc<ServerConfig>,
 }
 
+enum ServidorHttp {
+    Plano(TcpListener),
+    Tls(ServidorTls),
+}
+
 #[derive(Default)]
 pub struct GestorRed {
     siguiente_id: i64,
@@ -138,6 +155,8 @@ pub struct GestorRed {
     servidores_tcp: HashMap<i64, TcpListener>,
     servidores_tls: HashMap<i64, ServidorTls>,
     conexiones_tcp: HashMap<i64, Flujo>,
+    servidores_http: HashMap<i64, ServidorHttp>,
+    conexiones_http: HashMap<i64, Flujo>,
     puentes_activos: Arc<AtomicUsize>,
 }
 
@@ -815,6 +834,224 @@ impl GestorRed {
         Ok(())
     }
 
+    pub fn http_escuchar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
+        let (host, port) = parsear_host_puerto(direccion)?;
+        validar_destino_red(&host, port, permitidos)?;
+        let listener = TcpListener::bind(direccion)
+            .map_err(|e| format!("error al escuchar HTTP en '{}': {}", direccion, e))?;
+        let id = self.nuevo_id();
+        self.servidores_http.insert(id, ServidorHttp::Plano(listener));
+        Ok(id)
+    }
+
+    pub fn https_escuchar(
+        &mut self,
+        direccion: &str,
+        cert_path: &Path,
+        clave_path: &Path,
+        permitidos: &[String],
+    ) -> Result<i64, String> {
+        let (host, port) = parsear_host_puerto(direccion)?;
+        validar_destino_red(&host, port, permitidos)?;
+
+        let cert_bytes = std::fs::read(cert_path)
+            .map_err(|e| format!("error leyendo certificado '{}': {}", cert_path.display(), e))?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("error parseando certificado PEM '{}': {}", cert_path.display(), e))?;
+        if certs.is_empty() {
+            return Err(format!(
+                "no se encontraron certificados PEM en '{}'",
+                cert_path.display()
+            ));
+        }
+
+        let clave_bytes = std::fs::read(clave_path)
+            .map_err(|e| format!("error leyendo clave privada '{}': {}", clave_path.display(), e))?;
+        let clave = PrivateKeyDer::from_pem_slice(&clave_bytes).map_err(|e| {
+            format!(
+                "error parseando clave privada PEM '{}': {}",
+                clave_path.display(),
+                e
+            )
+        })?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("error inicializando configuración HTTPS: {}", e))?
+            .with_no_client_auth()
+            .with_single_cert(certs, clave)
+            .map_err(|e| format!("certificado/clave HTTPS inválidos: {}", e))?;
+
+        let listener = TcpListener::bind(direccion)
+            .map_err(|e| format!("error al escuchar HTTPS en '{}': {}", direccion, e))?;
+        let id = self.nuevo_id();
+        self.servidores_http.insert(
+            id,
+            ServidorHttp::Tls(ServidorTls {
+                listener,
+                config: Arc::new(config),
+            }),
+        );
+        Ok(id)
+    }
+
+    pub fn http_puerto(&self, srv_id: i64) -> Result<i64, String> {
+        let srv = self
+            .servidores_http
+            .get(&srv_id)
+            .ok_or_else(|| format!("servidor HTTP/HTTPS {} no existe", srv_id))?;
+        let listener = match srv {
+            ServidorHttp::Plano(l) => l,
+            ServidorHttp::Tls(t) => &t.listener,
+        };
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("error consultando puerto HTTP local: {}", e))?;
+        Ok(addr.port() as i64)
+    }
+
+    pub fn http_cerrar(&mut self, id: i64) {
+        let _ = self.servidores_http.remove(&id);
+        let _ = self.conexiones_http.remove(&id);
+    }
+
+    pub fn http_aceptar(&mut self, srv_id: i64) -> Result<PeticionHttp, String> {
+        if self.conexiones_http.len() >= MAX_CONEXIONES_HTTP_PENDIENTES {
+            return Err(format!(
+                "límite de peticiones HTTP sin responder alcanzado ({})",
+                MAX_CONEXIONES_HTTP_PENDIENTES
+            ));
+        }
+        let (stream, peer_ip, tls_cfg) = {
+            let srv = self
+                .servidores_http
+                .get(&srv_id)
+                .ok_or_else(|| format!("servidor HTTP/HTTPS {} no existe", srv_id))?;
+            match srv {
+                ServidorHttp::Plano(listener) => {
+                    let (s, addr) = listener
+                        .accept()
+                        .map_err(|e| format!("error aceptando conexión HTTP: {}", e))?;
+                    (s, addr.ip().to_string(), None)
+                }
+                ServidorHttp::Tls(tsrv) => {
+                    let (s, addr) = tsrv
+                        .listener
+                        .accept()
+                        .map_err(|e| format!("error aceptando conexión HTTPS: {}", e))?;
+                    (s, addr.ip().to_string(), Some(Arc::clone(&tsrv.config)))
+                }
+            }
+        };
+
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let mut flujo = if let Some(config) = tls_cfg {
+            let conn = ServerConnection::new(config)
+                .map_err(|e| format!("error creando sesión HTTPS: {}", e))?;
+            let mut tls = StreamOwned::new(conn, stream);
+            while tls.conn.is_handshaking() {
+                tls.conn
+                    .complete_io(&mut tls.sock)
+                    .map_err(|e| format!("error en handshake HTTPS: {}", e))?;
+            }
+            Flujo::TlsServidor(Box::new(tls))
+        } else {
+            Flujo::Plano(stream)
+        };
+
+        let (metodo, ruta, consulta, cabeceras, cuerpo_bytes) =
+            leer_peticion_http_entrante(&mut flujo)?;
+
+        let conn_id = self.nuevo_id();
+        self.conexiones_http.insert(conn_id, flujo);
+
+        Ok(PeticionHttp {
+            id: conn_id.to_string(),
+            metodo,
+            ruta,
+            consulta,
+            cabeceras_json: serializar_mapa_json_http(&cabeceras),
+            cuerpo: String::from_utf8_lossy(&cuerpo_bytes).into_owned(),
+            ip: peer_ip,
+        })
+    }
+
+    pub fn http_responder(
+        &mut self,
+        id_str: &str,
+        estado: i64,
+        cabeceras: &[(String, String)],
+        cuerpo: &str,
+    ) -> Result<(), String> {
+        let id: i64 = id_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("id de petición HTTP inválido: '{}'", id_str))?;
+        if !(100..=599).contains(&estado) {
+            return Err(format!("código de estado HTTP inválido: {}", estado));
+        }
+        let mut flujo = self
+            .conexiones_http
+            .remove(&id)
+            .ok_or_else(|| format!("petición HTTP {} no existe o ya fue respondida", id))?;
+
+        let razon = razon_http(estado as u16);
+        let mut resp = format!("HTTP/1.1 {} {}\r\n", estado, razon);
+        let mut tiene_content_type = false;
+
+        for (k, v) in cabeceras {
+            if k.is_empty()
+                || k.contains('\r')
+                || k.contains('\n')
+                || k.contains(':')
+                || k.contains('\0')
+                || v.contains('\r')
+                || v.contains('\n')
+                || v.contains('\0')
+            {
+                return Err(format!("cabecera HTTP inválida o insegura: '{}'", k));
+            }
+            let lower = k.to_ascii_lowercase();
+            if lower == "content-length" || lower == "connection" || lower == "transfer-encoding" {
+                continue;
+            }
+            if lower == "content-type" {
+                tiene_content_type = true;
+            }
+            resp.push_str(k);
+            resp.push_str(": ");
+            resp.push_str(v);
+            resp.push_str("\r\n");
+        }
+
+        if !tiene_content_type {
+            resp.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        }
+        resp.push_str(&format!("Content-Length: {}\r\n", cuerpo.len()));
+        resp.push_str("Connection: close\r\n\r\n");
+
+        flujo
+            .write_all(resp.as_bytes())
+            .map_err(|e| format!("error enviando cabeceras HTTP: {}", e))?;
+        if !cuerpo.is_empty() {
+            flujo
+                .write_all(cuerpo.as_bytes())
+                .map_err(|e| format!("error enviando cuerpo HTTP: {}", e))?;
+        }
+        let _ = flujo.flush();
+        if let Flujo::TlsServidor(ref mut tls) = flujo {
+            tls.conn.send_close_notify();
+            let _ = tls.conn.complete_io(&mut tls.sock);
+        }
+        Ok(())
+    }
+
     pub fn http_obtener(
         &mut self,
         url: &str,
@@ -1123,6 +1360,152 @@ fn leer_linea_http<R: BufRead>(lector: &mut R, limite: usize) -> Result<String, 
         lector.consume(n);
     }
     Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn razon_http(codigo: u16) -> &'static str {
+    match codigo {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "OK",
+    }
+}
+
+fn escapar_json_http(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn serializar_mapa_json_http(mapa: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in mapa.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&escapar_json_http(k));
+        out.push_str("\":\"");
+        out.push_str(&escapar_json_http(v));
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+fn leer_peticion_http_entrante(
+    flujo: &mut Flujo,
+) -> Result<(String, String, String, BTreeMap<String, String>, Vec<u8>), String> {
+    let mut lector = BufReader::new(flujo);
+    let mut total_hdr = 0usize;
+
+    let linea_req = leer_linea_http(&mut lector, MAX_HTTP_RESP_HEADER)?;
+    total_hdr += linea_req.len();
+    let req_trim = linea_req.trim();
+    if req_trim.is_empty() {
+        return Err("petición HTTP vacía".to_string());
+    }
+
+    let mut partes = req_trim.split_whitespace();
+    let metodo = partes
+        .next()
+        .ok_or_else(|| "método HTTP faltante".to_string())?
+        .to_ascii_uppercase();
+    let objetivo = partes
+        .next()
+        .ok_or_else(|| "ruta HTTP faltante".to_string())?;
+    let proto = partes
+        .next()
+        .ok_or_else(|| "versión HTTP faltante".to_string())?;
+    if !proto.starts_with("HTTP/") {
+        return Err(format!("protocolo HTTP inválido: '{}'", proto));
+    }
+
+    let (ruta, consulta) = match objetivo.split_once('?') {
+        Some((r, q)) => (r.to_string(), q.to_string()),
+        None => (objetivo.to_string(), String::new()),
+    };
+
+    let mut cabeceras: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let linea = leer_linea_http(&mut lector, MAX_HTTP_RESP_HEADER)?;
+        total_hdr += linea.len();
+        if total_hdr > MAX_HTTP_RESP_HEADER {
+            return Err("cabeceras de petición HTTP demasiado grandes".to_string());
+        }
+        let t = linea.trim_end_matches(&['\r', '\n'][..]);
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let clave = k.trim().to_ascii_lowercase();
+            let valor = v.trim().to_string();
+            cabeceras
+                .entry(clave)
+                .and_modify(|prev| {
+                    prev.push_str(", ");
+                    prev.push_str(&valor);
+                })
+                .or_insert(valor);
+        }
+    }
+
+    let es_chunked = cabeceras
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+
+    let cuerpo = if es_chunked {
+        leer_cuerpo_chunked(&mut lector)?
+    } else if let Some(cl_str) = cabeceras.get("content-length") {
+        let cl: usize = cl_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("Content-Length inválido: '{}'", cl_str))?;
+        if cl > MAX_HTTP_BODY {
+            return Err("cuerpo de petición HTTP excede el límite máximo (16 MB)".to_string());
+        }
+        let mut body = vec![0u8; cl];
+        if cl > 0 {
+            lector
+                .read_exact(&mut body)
+                .map_err(|e| format!("error leyendo cuerpo de petición HTTP: {}", e))?;
+        }
+        body
+    } else {
+        Vec::new()
+    };
+
+    Ok((metodo, ruta, consulta, cabeceras, cuerpo))
 }
 
 fn leer_respuesta_http(

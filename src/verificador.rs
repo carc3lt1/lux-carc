@@ -148,6 +148,29 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Texto],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
+        (
+            "https_escuchar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto],
+            Tipo::Entero,
+        ),
+        ("http_puerto", vec![Tipo::Entero], Tipo::Entero),
+        (
+            "http_aceptar",
+            vec![Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "http_responder",
+            vec![
+                Tipo::Texto,
+                Tipo::Entero,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+            ],
+            Tipo::Vacio,
+        ),
+        ("http_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         (
             "http_enviar",
             vec![
@@ -1441,10 +1464,10 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "tls_escuchar" if !self.capacidades.red || !self.capacidades.archivos => {
+                    "tls_escuchar" | "https_escuchar" if !self.capacidades.red || !self.capacidades.archivos => {
                         return Err(format!(
-                            "Línea {}: 'tls_escuchar()' requiere permisos de red y archivos (agrega 'pide red' y 'pide archivos' al inicio)",
-                            linea
+                            "Línea {}: '{}()' requiere permisos de red y archivos (agrega 'pide red' y 'pide archivos' al inicio)",
+                            linea, nombre
                         ));
                     }
                     "ws_conectar" | "ws_escuchar" | "ws_puerto" | "ws_aceptar" | "ws_enviar"
@@ -1452,7 +1475,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar"
+                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

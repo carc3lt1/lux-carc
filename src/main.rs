@@ -2611,4 +2611,145 @@ pide sistema "ffmpeg""#).expect("medio");
         assert!(out.contains("ERR_B64:base64 inválido"), "salida: {}", out);
         assert!(!out.contains("FALLO_ERR"), "salida: {}", out);
     }
+
+    #[test]
+    fn test_v18_https_escuchar_requiere_red_y_archivos() {
+        let sin_archivos = r#"
+            pide red "127.0.0.1:8443"
+            sea _s = https_escuchar("127.0.0.1:8443", "./cert.pem", "./key.pem")
+        "#;
+        let err = compilar_fuente(sin_archivos).unwrap_err();
+        assert!(err.contains("pide archivos"), "error inesperado: {}", err);
+
+        let sin_red = r#"
+            pide archivos "./certs"
+            sea _s = https_escuchar("127.0.0.1:8443", "./certs/cert.pem", "./certs/key.pem")
+        "#;
+        let err2 = compilar_fuente(sin_red).unwrap_err();
+        assert!(err2.contains("pide red"), "error inesperado: {}", err2);
+    }
+
+    #[test]
+    fn test_v18_servidor_http_nativo_con_jwt_y_chunked() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        let puerto = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1:{p}"
+            pide cripto
+
+            sea secreto = "secreto-api-v18"
+            sea srv = http_escuchar("127.0.0.1:{p}")
+            muestra "PUERTO:" + a_texto(http_puerto(srv))
+
+            para i en 0..4 {{
+                sea marca = memoria_marca()
+                sea req = http_aceptar(srv)
+                sea id = req["id"]
+                sea ruta = req["ruta"]
+                sea metodo = req["metodo"]
+
+                si ruta == "/salud" {{
+                    sea hdrs: mapa<texto> = {{"Content-Type": "application/json"}}
+                    http_responder(id, 200, hdrs, "{{\"ok\":true,\"q\":\"" + req["consulta"] + "\"}}")
+                }} sino si ruta == "/login" y metodo == "POST" {{
+                    sea h = base64url_codificar(a_bytes("{{\"alg\":\"HS256\"}}"))
+                    sea p_b64 = base64url_codificar(a_bytes(req["cuerpo"]))
+                    sea firma = base64url_codificar(hmac_sha256_bytes(secreto, h + "." + p_b64))
+                    http_responder(id, 200, {{"Content-Type": "text/plain"}}, h + "." + p_b64 + "." + firma)
+                }} sino si ruta == "/privado" {{
+                    sea cab_map = json_a_mapa(req["cabeceras"])
+                    si contiene(cab_map, "authorization") {{
+                        sea auth = cab_map["authorization"]
+                        si empieza_con(auth, "Bearer ") {{
+                            sea tok = subcadena(auth, 7, longitud(auth))
+                            sea partes = dividir(tok, ".")
+                            si longitud(partes) == 3 {{
+                                sea esp = base64url_codificar(hmac_sha256_bytes(secreto, partes[0] + "." + partes[1]))
+                                si comparar_constante(partes[2], esp) {{
+                                    sea pay = a_texto(base64url_decodificar(partes[1]))
+                                    http_responder(id, 200, {{}}, "BIENVENIDO:" + json_ruta(pay, "user"))
+                                }} sino {{
+                                    http_responder(id, 401, {{}}, "FIRMA_INVALIDA")
+                                }}
+                            }} sino {{
+                                http_responder(id, 401, {{}}, "FORMATO_INVALIDO")
+                            }}
+                        }} sino {{
+                            http_responder(id, 401, {{}}, "SIN_BEARER")
+                        }}
+                    }} sino {{
+                        http_responder(id, 401, {{}}, "SIN_TOKEN")
+                    }}
+                }} sino {{
+                    http_responder(id, 404, {{}}, "NO_ENCONTRADO")
+                }}
+                memoria_restaurar(marca)
+            }}
+            http_cerrar(srv)
+            muestra "SRV_OK"
+        "#,
+            p = puerto
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar servidor http");
+
+        let enviar_raw = move |req_raw: &str| -> String {
+            let mut stream = None;
+            for _ in 0..40 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", puerto)) {
+                    stream = Some(s);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let mut s = stream.expect("conectar al servidor HTTP Lux");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            s.write_all(req_raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        let cliente = thread::spawn(move || {
+            let r1 = enviar_raw("GET /salud?v=18 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "r1={}", r1);
+            assert!(r1.contains(r#"{"ok":true,"q":"v=18"}"#), "r1={}", r1);
+
+            let r2 = enviar_raw(
+                "POST /login HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 12\r\n{\"user\":\"carc3lt\"}\r\n0\r\n\r\n",
+            );
+            assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "r2={}", r2);
+            let token = r2.split("\r\n\r\n").nth(1).unwrap().trim().to_string();
+            assert_eq!(token.split('.').count(), 3, "token={}", token);
+
+            let r3 = enviar_raw(&format!(
+                "GET /privado HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                token
+            ));
+            assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={}", r3);
+            assert!(r3.ends_with("BIENVENIDO:carc3lt"), "r3={}", r3);
+
+            let r4 = enviar_raw("GET /privado HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(r4.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "r4={}", r4);
+            assert!(r4.ends_with("SIN_TOKEN"), "r4={}", r4);
+        });
+
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar servidor http");
+        cliente.join().unwrap();
+
+        assert!(out.contains(&format!("PUERTO:{}\n", puerto)), "out={}", out);
+        assert!(out.contains("SRV_OK\n"), "out={}", out);
+    }
 }

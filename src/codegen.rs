@@ -217,8 +217,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("tls_aceptar", 21, Tipo::Entero);
         add_host("http_obtener", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_enviar", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_escuchar", 8, Tipo::Entero);
+        add_host("http_puerto", 21, Tipo::Entero);
+        add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_responder", 28, Tipo::Vacio);
+        add_host("http_cerrar", 7, Tipo::Vacio);
         if caps.archivos {
             add_host("tls_escuchar", 26, Tipo::Entero);
+            add_host("https_escuchar", 26, Tipo::Entero);
         }
     }
 
@@ -550,6 +556,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
         [ValType::I32],
     ); // 27: http_enviar
+    types.ty().function(
+        [ValType::I32, ValType::I64, ValType::I32, ValType::I32],
+        [],
+    ); // 28: http_responder
 
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {

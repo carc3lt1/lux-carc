@@ -1264,7 +1264,151 @@ fn ejecutar_interno(
             )
             .map_err(|e| format!("Error enlazando http_enviar: {}", e))?;
 
+        linker
+            .func_wrap(
+                "lux",
+                "http_escuchar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.http_escuchar(&dir, &permitidos) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_escuchar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_puerto",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data().red.http_puerto(srv_id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_puerto: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_aceptar",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    match caller.data_mut().red.http_aceptar(srv_id) {
+                        Ok(req) => {
+                            let fuel = caller.data().max_combustible;
+                            if fuel > 0 {
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                            }
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("id", &req.id),
+                                    ("metodo", &req.metodo),
+                                    ("ruta", &req.ruta),
+                                    ("consulta", &req.consulta),
+                                    ("cabeceras", &req.cabeceras_json),
+                                    ("cuerpo", &req.cuerpo),
+                                    ("ip", &req.ip),
+                                ],
+                            )
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_aceptar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_responder",
+                |mut caller: Caller<'_, EstadoHost>,
+                 id_ptr: i32,
+                 estado: i64,
+                 cab_ptr: i32,
+                 cuerpo_ptr: i32| {
+                    let id = leer_texto_wasm(&caller, id_ptr);
+                    let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
+                    let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
+                    if let Err(e) = caller
+                        .data_mut()
+                        .red
+                        .http_responder(&id, estado, &cabeceras, &cuerpo)
+                    {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_responder: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| {
+                    caller.data_mut().red.http_cerrar(id);
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_cerrar: {}", e))?;
+
         if caps.archivos {
+            linker
+                .func_wrap(
+                    "lux",
+                    "https_escuchar",
+                    |mut caller: Caller<'_, EstadoHost>,
+                     dir_ptr: i32,
+                     cert_ptr: i32,
+                     clave_ptr: i32|
+                     -> i64 {
+                        let dir = leer_texto_wasm(&caller, dir_ptr);
+                        let cert = leer_texto_wasm(&caller, cert_ptr);
+                        let clave = leer_texto_wasm(&caller, clave_ptr);
+                        let permitidos = caller.data().destinos_red.clone();
+                        let rutas = caller.data().rutas_archivos.clone();
+
+                        let cert_path = match validar_ruta_archivo(&cert, &rutas) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        let clave_path = match validar_ruta_archivo(&clave, &rutas) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        match caller.data_mut().red.https_escuchar(
+                            &dir,
+                            &cert_path,
+                            &clave_path,
+                            &permitidos,
+                        ) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                -1
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| format!("Error enlazando https_escuchar: {}", e))?;
             linker
                 .func_wrap(
                     "lux",
