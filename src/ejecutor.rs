@@ -58,6 +58,10 @@ pub(crate) type PoolsWorkers = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<crate::workers::ControlPoolWorkers>>>,
 >;
 
+pub(crate) type EnrutadoresRed = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<crate::enrutador::ControlEnrutador>>>,
+>;
+
 pub(crate) struct EstadoHost {
     pub(crate) caps: Capacidades,
     args: Vec<String>,
@@ -71,6 +75,7 @@ pub(crate) struct EstadoHost {
     bd: crate::bd::GestorBd,
     estado_persistente: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pools_workers: PoolsWorkers,
+    enrutadores: EnrutadoresRed,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     detenido_por_recarga: bool,
     wasm_actual: Vec<u8>,
@@ -104,6 +109,7 @@ pub(crate) fn crear_estado_worker(
         bd: crate::bd::GestorBd::default(),
         estado_persistente,
         pools_workers,
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga,
         detenido_por_recarga: false,
         wasm_actual,
@@ -145,6 +151,7 @@ pub fn ejecutar_wasm_con_limites(
         bd: crate::bd::GestorBd::default(),
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -190,6 +197,7 @@ pub fn ejecutar_wasm_capturado_con_limites(
         bd: crate::bd::GestorBd::default(),
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -252,6 +260,7 @@ impl SesionHotSwap {
             bd: crate::bd::GestorBd::default(),
             estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             senal_recarga: Some(std::sync::Arc::clone(&senal)),
             detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -396,6 +405,7 @@ pub fn ejecutar_wasm_desde_paquete(
         bd: crate::bd::GestorBd::default(),
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(estado_persistente)),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -438,6 +448,7 @@ pub fn ejecutar_wasm_grabando(
         bd: crate::bd::GestorBd::default(),
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -475,6 +486,7 @@ pub fn rebobinar_wasm(
         bd: crate::bd::GestorBd::default(),
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -2761,6 +2773,167 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando http_workers_estadisticas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "red_enrutar_con",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64, fn_ptr: i32, max_conexiones: i64| {
+                    let nombre_fn = leer_texto_wasm(&caller, fn_ptr);
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
+                    let memoria_estatica: Vec<u8> = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .map(|mem| {
+                            let data = mem.data(&caller);
+                            let off = ADDR_HEAP_BASE as usize;
+                            let heap_base = if off + 4 <= data.len() {
+                                u32::from_le_bytes([
+                                    data[off],
+                                    data[off + 1],
+                                    data[off + 2],
+                                    data[off + 3],
+                                ]) as usize
+                            } else {
+                                0
+                            };
+                            let limite = heap_base.min(data.len());
+                            data[..limite].to_vec()
+                        })
+                        .unwrap_or_default();
+
+                    let extraido = match caller.data_mut().red.extraer_servidor_enrutador(srv_id) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return;
+                        }
+                    };
+
+                    let cfg = {
+                        let d = caller.data();
+                        crate::enrutador::ConfigEnrutador {
+                            srv_id,
+                            nombre_fn,
+                            max_conexiones,
+                            wasm_bytes: d.wasm_actual.clone(),
+                            memoria_estatica,
+                            destinos_red: d.destinos_red.clone(),
+                            enrutadores: std::sync::Arc::clone(&d.enrutadores),
+                            senal_recarga: d.senal_recarga.clone(),
+                        }
+                    };
+
+                    let (extraido_devuelto, res) =
+                        crate::enrutador::ejecutar_enrutador(cfg, extraido);
+                    caller
+                        .data_mut()
+                        .red
+                        .restaurar_servidor_enrutador(srv_id, extraido_devuelto);
+
+                    match res {
+                        Ok(true) => {
+                            caller.data_mut().detenido_por_recarga = true;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando red_enrutar_con: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "red_enrutador_estadisticas",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    let pares = caller
+                        .data()
+                        .enrutadores
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&srv_id).cloned())
+                        .map(|ctrl| ctrl.estadisticas())
+                        .unwrap_or_else(|| {
+                            vec![
+                                ("activo".to_string(), "falso".to_string()),
+                                ("funcion".to_string(), String::new()),
+                                ("enrutadas".to_string(), "0".to_string()),
+                                ("bloqueadas".to_string(), "0".to_string()),
+                                ("errores_backend".to_string(), "0".to_string()),
+                                ("rechazadas_limite".to_string(), "0".to_string()),
+                                ("activas".to_string(), "0".to_string()),
+                                ("bytes_enviados".to_string(), "0".to_string()),
+                                ("bytes_recibidos".to_string(), "0".to_string()),
+                                ("ultimo_us".to_string(), "0".to_string()),
+                                ("promedio_us".to_string(), "0".to_string()),
+                            ]
+                        });
+                    let refs: Vec<(&str, &str)> =
+                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    escribir_mapa_textos_wasm(&mut caller, &refs)
+                },
+            )
+            .map_err(|e| format!("Error enlazando red_enrutador_estadisticas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "enrutador_balancear",
+                |mut caller: Caller<'_, EstadoHost>, _g: i32, _c: i32| -> i32 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "enrutador_balancear() solo puede usarse dentro de una función registrada con red_enrutar_con()",
+                    );
+                    ADDR_EMPTY_STR
+                },
+            )
+            .map_err(|e| format!("Error enlazando enrutador_balancear: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "enrutador_sni",
+                |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "enrutador_sni() solo puede usarse dentro de una función registrada con red_enrutar_con()",
+                    );
+                    ADDR_EMPTY_STR
+                },
+            )
+            .map_err(|e| format!("Error enlazando enrutador_sni: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "enrutador_sano",
+                |mut caller: Caller<'_, EstadoHost>, _d: i32| -> i32 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "enrutador_sano() solo puede usarse dentro de una función registrada con red_enrutar_con()",
+                    );
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando enrutador_sano: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "enrutador_detener",
+                |mut caller: Caller<'_, EstadoHost>| {
+                    lanzar_error_host(
+                        &mut caller,
+                        "enrutador_detener() solo puede usarse dentro de una función registrada con red_enrutar_con()",
+                    );
+                },
+            )
+            .map_err(|e| format!("Error enlazando enrutador_detener: {}", e))?;
 
         if caps.archivos {
             linker

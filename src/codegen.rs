@@ -258,6 +258,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             5,
             Tipo::Mapa(Box::new(Tipo::Texto)),
         );
+        add_host("red_enrutar_con", 33, Tipo::Vacio);
+        add_host("enrutador_balancear", 6, Tipo::Texto);
+        add_host("enrutador_sni", 9, Tipo::Texto);
+        add_host("enrutador_sano", 2, Tipo::Booleano);
+        add_host("enrutador_detener", 1, Tipo::Vacio);
+        add_host(
+            "red_enrutador_estadisticas",
+            5,
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        );
         if caps.archivos {
             add_host("tls_escuchar", 26, Tipo::Entero);
             add_host("https_escuchar", 26, Tipo::Entero);
@@ -1075,7 +1085,7 @@ impl Generador {
                     Tipo::Booleano
                 }
                 "claves" | "dividir" => Tipo::Lista(Box::new(Tipo::Texto)),
-                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" | "http_servir_con" => Tipo::Vacio,
+                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" | "http_servir_con" | "red_enrutar_con" => Tipo::Vacio,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
                     _ => Tipo::Entero,
@@ -2107,6 +2117,30 @@ impl Generador {
                         Tipo::Entero => ctx.instrs.push(Instruction::F64ConvertI64S),
                         _ => {}
                     }
+                }
+                "red_enrutar_con" => {
+                    let info = self.funciones.get("red_enrutar_con").unwrap().clone();
+                    self.emitir_expr(&argumentos[0], ctx);
+                    match &argumentos[1] {
+                        Expr::Variable(fn_nombre, _) => {
+                            self.emitir_expr(&Expr::Texto(fn_nombre.clone(), 0), ctx);
+                        }
+                        Expr::Texto(fn_nombre, _) => {
+                            self.emitir_expr(&Expr::Texto(fn_nombre.clone(), 0), ctx);
+                        }
+                        otro => {
+                            self.emitir_expr(otro, ctx);
+                        }
+                    }
+                    self.emitir_expr(&argumentos[2], ctx);
+                    ctx.instrs.push(Instruction::Call(info.fn_idx));
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Load(mem(2)));
+                    ctx.instrs.push(Instruction::If(BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
                 }
                 "http_servir_con" => {
                     let info = self.funciones.get("http_servir_con").unwrap().clone();
