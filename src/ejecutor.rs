@@ -868,10 +868,7 @@ pub(crate) fn construir_linker(
                             return 0;
                         }
                     };
-                    let ok = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&ruta_segura)
+                    let ok = aplicar_no_follow(OpenOptions::new().create(true).append(true)).open(&ruta_segura)
                         .and_then(|mut f| f.write_all(cont.as_bytes()))
                         .is_ok();
                     if ok {

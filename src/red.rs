@@ -2166,6 +2166,9 @@ fn es_ip_interna_restringida(ip: std::net::IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return es_ip_interna_restringida(std::net::IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -2856,5 +2859,11 @@ mod tests {
         // IP literal y localhost autorizados explícitamente por pide red siguen permitidos
         assert!(validar_ip_resuelta_anti_rebinding("127.0.0.1", ip_local).is_ok());
         assert!(validar_ip_resuelta_anti_rebinding("localhost", ip_local).is_ok());
+        let ip_v4_mapped_local: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let ip_v4_mapped_meta: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        let ip_ula: IpAddr = "fc00::1".parse().unwrap();
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_v4_mapped_local).is_err());
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_v4_mapped_meta).is_err());
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_ula).is_err());
     }
 }

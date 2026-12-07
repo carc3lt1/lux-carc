@@ -41,7 +41,7 @@ cargo build --release
 
 ---
 
-## Características principales (v3.0.0)
+## Características principales (v3.1.0)
 
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`, 0 dependencias externas nuevas):**
   * **Firewall WASM / eBPF-Light (`v2.6`):** filtrado de conexiones TCP/HTTP en instancias WASM aisladas antes del bucle de aplicación, con baneo temporal automático por IP y métricas en vivo (`ejemplos/v26_firewall.lux`).

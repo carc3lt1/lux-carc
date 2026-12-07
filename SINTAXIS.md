@@ -561,7 +561,7 @@ lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fal
 
 ---
 
-## 13. Ejemplo integrador v3.0.0
+## 13. Ejemplo integrador v3.1.0
 
 Plataforma Edge completa con workers multi-núcleo, caché HTTP Zero-WASM, colas asíncronas con DLQ, tarea Cron periódica y endpoint `/metrics` en formato Prometheus:
 

@@ -1,4 +1,4 @@
-name: Lux CI (v3.0.0)
+name: Lux CI (v3.1.0)
 
 on:
   push:
