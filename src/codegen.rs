@@ -183,6 +183,12 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("estado_leer", 32, Tipo::Texto);
         add_host("estado_existe", 32, Tipo::Booleano);
         add_host("estado_borrar", 32, Tipo::Booleano);
+        add_host("kv_poner", 17, Tipo::Vacio);
+        add_host("kv_obtener", 32, Tipo::Texto);
+        add_host("kv_incrementar", 34, Tipo::Entero);
+        add_host("kv_cas", 35, Tipo::Booleano);
+        add_host("kv_borrar", 32, Tipo::Booleano);
+        add_host("kv_estadisticas", 9, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("recarga_pendiente", 9, Tipo::Booleano);
         if caps.red {
             add_host("enjambre_migrar", 6, Tipo::Texto);
@@ -265,6 +271,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("enrutador_detener", 1, Tipo::Vacio);
         add_host(
             "red_enrutador_estadisticas",
+            5,
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        );
+        add_host("http_cache_activar", 36, Tipo::Vacio);
+        add_host("http_responder_cache", 37, Tipo::Vacio);
+        add_host("cache_invalidar", 24, Tipo::Entero);
+        add_host("cache_invalidar_prefijo", 24, Tipo::Entero);
+        add_host(
+            "http_cache_estadisticas",
             5,
             Tipo::Mapa(Box::new(Tipo::Texto)),
         );
@@ -625,6 +640,21 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I64, ValType::I32, ValType::I64], []); // 33: http_servir_con
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64, ValType::I64], [ValType::I64]); // 34: kv_incrementar
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32, ValType::I32, ValType::I64], [ValType::I32]); // 35: kv_cas
+    types
+        .ty()
+        .function([ValType::I64, ValType::I64, ValType::I64], []); // 36: http_cache_activar
+    types
+        .ty()
+        .function(
+            [ValType::I64, ValType::I32, ValType::I64, ValType::I32, ValType::I32, ValType::I64],
+            [],
+        ); // 37: http_responder_cache
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();

@@ -1,0 +1,65 @@
+// Lux v2.9.0 — Edge KV Atómico (TTL + LRU + CAS) y Caché HTTP de Borde Zero-WASM
+// Compilar y ejecutar:
+//   cargo build
+//   ./target/debug/lux ejecutar ejemplos/v29_cache_edge.lux
+// Probar en otra terminal:
+//   curl -i "http://127.0.0.1:8080/catalogo"   # 1ra vez: X-Lux-Cache: MISS
+//   curl -i "http://127.0.0.1:8080/catalogo"   # Siguientes 30s: X-Lux-Cache: HIT (Zero-WASM)
+//   curl -i "http://127.0.0.1:8080/lock"
+//   curl -s "http://127.0.0.1:8080/metricas"
+
+pide consola
+pide red "127.0.0.1:8080"
+pide estado
+
+funcion manejar(req: mapa<texto>) -> vacio {
+    sea id = req["id"]
+    sea srv = a_entero(estado_leer("srv_id"))
+
+    coincidir req["ruta"] {
+        "/catalogo" => {
+            sea ejec = kv_incrementar("calculos:catalogo", 1, 60000)
+            sea json = "{\"items\":[\"cafe\",\"cacao\",\"cardamomo\"],\"calculo_wasm\":" + a_texto(ejec) + "}"
+            http_responder_cache(
+                srv,
+                id,
+                200,
+                {"Content-Type": "application/json"},
+                json,
+                30000
+            )
+        }
+        "/catalogo/invalidar" => {
+            sea n = cache_invalidar_prefijo(srv, "/catalogo")
+            http_responder(id, 200, {}, "Entradas purgadas: " + a_texto(n))
+        }
+        "/lock" => {
+            si kv_cas("job:cierre", "", "ocupado", 5000) {
+                http_responder(id, 200, {}, "Lock atómico adquirido por 5s")
+            } sino {
+                http_responder(id, 409, {}, "Lock ya ocupado en otro worker")
+            }
+        }
+        "/metricas" => {
+            sea k = kv_estadisticas()
+            sea c = http_cache_estadisticas(srv)
+            sea w = http_workers_estadisticas(srv)
+            sea out = "{\"kv\":" + mapa_a_json(k) + ",\"cache\":" + mapa_a_json(c) + ",\"workers\":" + mapa_a_json(w) + "}"
+            http_responder(id, 200, {"Content-Type": "application/json"}, out)
+        }
+        "/detener" => {
+            http_responder(id, 200, {}, "Apagando servidor...")
+            http_servir_detener(srv)
+        }
+        _ => http_responder(id, 404, {}, "Ruta no encontrada")
+    }
+}
+
+sea srv = http_escuchar("127.0.0.1:8080")
+estado_guardar("srv_id", a_texto(srv))
+http_cache_activar(srv, 1024, 16)
+
+muestra "Lux v2.9.0 Edge KV + Caché HTTP Zero-WASM en http://127.0.0.1:${http_puerto(srv)} (4 workers)"
+http_servir_con(srv, manejar, 4)
+http_cerrar(srv)
+muestra "Servidor detenido limpiamente."

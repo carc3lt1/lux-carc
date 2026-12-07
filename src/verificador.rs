@@ -173,6 +173,12 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("estado_leer", vec![Tipo::Texto], Tipo::Texto),
         ("estado_existe", vec![Tipo::Texto], Tipo::Booleano),
         ("estado_borrar", vec![Tipo::Texto], Tipo::Booleano),
+        ("kv_poner", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Vacio),
+        ("kv_obtener", vec![Tipo::Texto], Tipo::Texto),
+        ("kv_incrementar", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        ("kv_cas", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Booleano),
+        ("kv_borrar", vec![Tipo::Texto], Tipo::Booleano),
+        ("kv_estadisticas", vec![], Tipo::Mapa(Box::new(Tipo::Texto))),
         ("recarga_pendiente", vec![], Tipo::Booleano),
         ("enjambre_migrar", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
@@ -217,6 +223,26 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("enrutador_detener", vec![], Tipo::Vacio),
         (
             "red_enrutador_estadisticas",
+            vec![Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        ("http_cache_activar", vec![Tipo::Entero, Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        (
+            "http_responder_cache",
+            vec![
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Entero,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+                Tipo::Entero,
+            ],
+            Tipo::Vacio,
+        ),
+        ("cache_invalidar", vec![Tipo::Entero, Tipo::Texto], Tipo::Entero),
+        ("cache_invalidar_prefijo", vec![Tipo::Entero, Tipo::Texto], Tipo::Entero),
+        (
+            "http_cache_estadisticas",
             vec![Tipo::Entero],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
@@ -1730,6 +1756,8 @@ impl Verificador {
                         ));
                     }
                     "estado_guardar" | "estado_leer" | "estado_existe" | "estado_borrar"
+                    | "kv_poner" | "kv_obtener" | "kv_incrementar" | "kv_cas"
+                    | "kv_borrar" | "kv_estadisticas"
                     | "recarga_pendiente"
                         if !self.capacidades.estado =>
                     {
@@ -1824,7 +1852,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas"
+                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

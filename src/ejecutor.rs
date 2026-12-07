@@ -62,6 +62,14 @@ pub(crate) type EnrutadoresRed = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<crate::enrutador::ControlEnrutador>>>,
 >;
 
+pub(crate) type KvCompartido = std::sync::Arc<std::sync::Mutex<crate::cache::MotorKv>>;
+
+pub(crate) type CachesHttp = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<i64, std::sync::Arc<std::sync::Mutex<crate::cache::CacheHttp>>>,
+    >,
+>;
+
 pub(crate) struct EstadoHost {
     pub(crate) caps: Capacidades,
     args: Vec<String>,
@@ -76,6 +84,8 @@ pub(crate) struct EstadoHost {
     estado_persistente: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pools_workers: PoolsWorkers,
     enrutadores: EnrutadoresRed,
+    kv: KvCompartido,
+    caches_http: CachesHttp,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     detenido_por_recarga: bool,
     wasm_actual: Vec<u8>,
@@ -92,6 +102,8 @@ pub(crate) fn crear_estado_worker(
     args: Vec<String>,
     wasm_actual: Vec<u8>,
     estado_persistente: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    kv: KvCompartido,
+    caches_http: CachesHttp,
     pools_workers: PoolsWorkers,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     limites: LimitesEjecucion,
@@ -110,6 +122,8 @@ pub(crate) fn crear_estado_worker(
         estado_persistente,
         pools_workers,
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv,
+        caches_http,
         senal_recarga,
         detenido_por_recarga: false,
         wasm_actual,
@@ -152,6 +166,8 @@ pub fn ejecutar_wasm_con_limites(
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -198,6 +214,8 @@ pub fn ejecutar_wasm_capturado_con_limites(
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -261,6 +279,8 @@ impl SesionHotSwap {
             estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             senal_recarga: Some(std::sync::Arc::clone(&senal)),
             detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -406,6 +426,8 @@ pub fn ejecutar_wasm_desde_paquete(
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(estado_persistente)),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -449,6 +471,8 @@ pub fn ejecutar_wasm_grabando(
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -487,6 +511,8 @@ pub fn rebobinar_wasm(
         estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -1211,6 +1237,123 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando estado_borrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kv_poner",
+                |caller: Caller<'_, EstadoHost>, clave_ptr: i32, valor_ptr: i32, ttl_ms: i64| {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    let valor = leer_texto_wasm(&caller, valor_ptr);
+                    if let Ok(mut kv) = caller.data().kv.lock() {
+                        kv.poner(&clave, &valor, ttl_ms);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kv_poner: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kv_obtener",
+                |mut caller: Caller<'_, EstadoHost>, clave_ptr: i32| -> i32 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    let val = caller
+                        .data()
+                        .kv
+                        .lock()
+                        .ok()
+                        .and_then(|mut kv| kv.obtener(&clave));
+                    match val {
+                        Some(v) => escribir_texto_wasm(&mut caller, &v),
+                        None => ADDR_EMPTY_STR,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kv_obtener: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kv_incrementar",
+                |caller: Caller<'_, EstadoHost>, clave_ptr: i32, delta: i64, ttl_ms: i64| -> i64 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    caller
+                        .data()
+                        .kv
+                        .lock()
+                        .map(|mut kv| kv.incrementar(&clave, delta, ttl_ms))
+                        .unwrap_or(0)
+                },
+            )
+            .map_err(|e| format!("Error enlazando kv_incrementar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kv_cas",
+                |caller: Caller<'_, EstadoHost>,
+                 clave_ptr: i32,
+                 esp_ptr: i32,
+                 nuevo_ptr: i32,
+                 ttl_ms: i64|
+                 -> i32 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    let esperado = leer_texto_wasm(&caller, esp_ptr);
+                    let nuevo = leer_texto_wasm(&caller, nuevo_ptr);
+                    if caller
+                        .data()
+                        .kv
+                        .lock()
+                        .map(|mut kv| kv.cas(&clave, &esperado, &nuevo, ttl_ms))
+                        .unwrap_or(false)
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kv_cas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kv_borrar",
+                |caller: Caller<'_, EstadoHost>, clave_ptr: i32| -> i32 {
+                    let clave = leer_texto_wasm(&caller, clave_ptr);
+                    if caller
+                        .data()
+                        .kv
+                        .lock()
+                        .map(|mut kv| kv.borrar(&clave))
+                        .unwrap_or(false)
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kv_borrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kv_estadisticas",
+                |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                    let pares = caller
+                        .data()
+                        .kv
+                        .lock()
+                        .map(|kv| kv.estadisticas())
+                        .unwrap_or_default();
+                    let refs: Vec<(&str, &str)> =
+                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    escribir_mapa_textos_wasm(&mut caller, &refs)
+                },
+            )
+            .map_err(|e| format!("Error enlazando kv_estadisticas: {}", e))?;
 
         linker
             .func_wrap(
@@ -2701,6 +2844,8 @@ pub(crate) fn construir_linker(
                             caps: d.caps.clone(),
                             args: d.args.clone(),
                             estado_persistente: std::sync::Arc::clone(&d.estado_persistente),
+                            kv: std::sync::Arc::clone(&d.kv),
+                            caches_http: std::sync::Arc::clone(&d.caches_http),
                             pools_workers: std::sync::Arc::clone(&d.pools_workers),
                             senal_recarga: d.senal_recarga.clone(),
                             limites: LimitesEjecucion {
@@ -2934,6 +3079,158 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando enrutador_detener: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_cache_activar",
+                |caller: Caller<'_, EstadoHost>, srv_id: i64, max_entradas: i64, max_mb: i64| {
+                    if let Ok(mut mapa) = caller.data().caches_http.lock() {
+                        mapa.insert(
+                            srv_id,
+                            std::sync::Arc::new(std::sync::Mutex::new(
+                                crate::cache::CacheHttp::nueva(max_entradas, max_mb),
+                            )),
+                        );
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_cache_activar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_responder_cache",
+                |mut caller: Caller<'_, EstadoHost>,
+                 srv_id: i64,
+                 id_ptr: i32,
+                 estado: i64,
+                 cab_ptr: i32,
+                 cuerpo_ptr: i32,
+                 ttl_ms: i64| {
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
+                    let id = leer_texto_wasm(&caller, id_ptr);
+                    let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
+                    let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
+                    let clave_opt = caller.data_mut().red.tomar_clave_cache_http(&id);
+
+                    let mut cab_miss: Vec<(String, String)> = cabeceras
+                        .iter()
+                        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-lux-cache"))
+                        .cloned()
+                        .collect();
+                    cab_miss.push(("X-Lux-Cache".to_string(), "MISS".to_string()));
+
+                    if let Err(e) = caller
+                        .data_mut()
+                        .red
+                        .http_responder(&id, estado, &cab_miss, &cuerpo)
+                    {
+                        lanzar_error_host(&mut caller, &e);
+                        return;
+                    }
+
+                    if ttl_ms > 0 {
+                        if let Some(clave) = clave_opt {
+                            let cache_opt = caller
+                                .data()
+                                .caches_http
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(&srv_id).cloned());
+                            if let Some(cache_arc) = cache_opt {
+                                let es_head = clave.starts_with("HEAD ");
+                                let bytes_hit = crate::cache::serializar_respuesta_http_cache(
+                                    estado,
+                                    &cabeceras,
+                                    &cuerpo,
+                                    es_head,
+                                );
+                                if let Ok(mut cache) = cache_arc.lock() {
+                                    cache.guardar(clave, bytes_hit, ttl_ms);
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_responder_cache: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cache_invalidar",
+                |caller: Caller<'_, EstadoHost>, srv_id: i64, ruta_ptr: i32| -> i64 {
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let cache_opt = caller
+                        .data()
+                        .caches_http
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&srv_id).cloned());
+                    if let Some(cache_arc) = cache_opt {
+                        if let Ok(mut cache) = cache_arc.lock() {
+                            return cache.invalidar_exacta(&ruta);
+                        }
+                    }
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando cache_invalidar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cache_invalidar_prefijo",
+                |caller: Caller<'_, EstadoHost>, srv_id: i64, pref_ptr: i32| -> i64 {
+                    let prefijo = leer_texto_wasm(&caller, pref_ptr);
+                    let cache_opt = caller
+                        .data()
+                        .caches_http
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&srv_id).cloned());
+                    if let Some(cache_arc) = cache_opt {
+                        if let Ok(mut cache) = cache_arc.lock() {
+                            return cache.invalidar_prefijo(&prefijo);
+                        }
+                    }
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando cache_invalidar_prefijo: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "http_cache_estadisticas",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    let pares = caller
+                        .data()
+                        .caches_http
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&srv_id).cloned())
+                        .and_then(|c| c.lock().ok().map(|guard| guard.estadisticas()))
+                        .unwrap_or_else(|| {
+                            vec![
+                                ("activo".to_string(), "falso".to_string()),
+                                ("entradas".to_string(), "0".to_string()),
+                                ("bytes_usados".to_string(), "0".to_string()),
+                                ("hits".to_string(), "0".to_string()),
+                                ("misses".to_string(), "0".to_string()),
+                                ("evicciones".to_string(), "0".to_string()),
+                                ("invalidaciones".to_string(), "0".to_string()),
+                            ]
+                        });
+                    let refs: Vec<(&str, &str)> =
+                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    escribir_mapa_textos_wasm(&mut caller, &refs)
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_cache_estadisticas: {}", e))?;
 
         if caps.archivos {
             linker
