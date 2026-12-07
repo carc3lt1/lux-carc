@@ -142,6 +142,25 @@ struct ServidorTls {
     config: Arc<ServerConfig>,
 }
 
+pub(crate) fn validar_destino_tcp(direccion: &str, permitidos: &[String]) -> Result<(), String> {
+    let (host, port) = parsear_host_puerto(direccion)?;
+    validar_destino_red(&host, port, permitidos)
+}
+
+pub enum OrigenServidorEnrutador {
+    Tcp,
+    HttpPlano,
+    HttpTls(Arc<ServerConfig>),
+    Tls(Arc<ServerConfig>),
+    Ws,
+}
+
+pub struct ServidorEnrutadorExtraido {
+    pub listener: TcpListener,
+    pub origen: OrigenServidorEnrutador,
+    pub filtro: Option<crate::firewall::FiltroFirewall>,
+}
+
 pub struct ServidorHttpExtraido {
     pub listener: TcpListener,
     pub tls_config: Option<Arc<ServerConfig>>,
@@ -305,6 +324,89 @@ impl GestorRed {
 
     pub fn tiene_filtro(&self, srv_id: i64) -> bool {
         self.filtros_red.contains_key(&srv_id)
+    }
+
+    pub fn extraer_servidor_enrutador(
+        &mut self,
+        srv_id: i64,
+    ) -> Result<ServidorEnrutadorExtraido, String> {
+        let filtro = self.filtros_red.remove(&srv_id);
+        if let Some(listener) = self.servidores_tcp.remove(&srv_id) {
+            return Ok(ServidorEnrutadorExtraido {
+                listener,
+                origen: OrigenServidorEnrutador::Tcp,
+                filtro,
+            });
+        }
+        if let Some(srv) = self.servidores_http.remove(&srv_id) {
+            let (listener, origen) = match srv {
+                ServidorHttp::Plano(l) => (l, OrigenServidorEnrutador::HttpPlano),
+                ServidorHttp::Tls(t) => (t.listener, OrigenServidorEnrutador::HttpTls(t.config)),
+            };
+            return Ok(ServidorEnrutadorExtraido {
+                listener,
+                origen,
+                filtro,
+            });
+        }
+        if let Some(t) = self.servidores_tls.remove(&srv_id) {
+            return Ok(ServidorEnrutadorExtraido {
+                listener: t.listener,
+                origen: OrigenServidorEnrutador::Tls(t.config),
+                filtro,
+            });
+        }
+        if let Some(listener) = self.servidores.remove(&srv_id) {
+            return Ok(ServidorEnrutadorExtraido {
+                listener,
+                origen: OrigenServidorEnrutador::Ws,
+                filtro,
+            });
+        }
+        if let Some(f) = filtro {
+            self.filtros_red.insert(srv_id, f);
+        }
+        Err(format!("servidor {} no existe para red_enrutar_con()", srv_id))
+    }
+
+    pub fn restaurar_servidor_enrutador(
+        &mut self,
+        srv_id: i64,
+        extraido: ServidorEnrutadorExtraido,
+    ) {
+        match extraido.origen {
+            OrigenServidorEnrutador::Tcp => {
+                self.servidores_tcp.insert(srv_id, extraido.listener);
+            }
+            OrigenServidorEnrutador::HttpPlano => {
+                self.servidores_http
+                    .insert(srv_id, ServidorHttp::Plano(extraido.listener));
+            }
+            OrigenServidorEnrutador::HttpTls(config) => {
+                self.servidores_http.insert(
+                    srv_id,
+                    ServidorHttp::Tls(ServidorTls {
+                        listener: extraido.listener,
+                        config,
+                    }),
+                );
+            }
+            OrigenServidorEnrutador::Tls(config) => {
+                self.servidores_tls.insert(
+                    srv_id,
+                    ServidorTls {
+                        listener: extraido.listener,
+                        config,
+                    },
+                );
+            }
+            OrigenServidorEnrutador::Ws => {
+                self.servidores.insert(srv_id, extraido.listener);
+            }
+        }
+        if let Some(f) = extraido.filtro {
+            self.filtros_red.insert(srv_id, f);
+        }
     }
 
     pub fn extraer_servidor_http(&mut self, srv_id: i64) -> Result<ServidorHttpExtraido, String> {
@@ -1482,7 +1584,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/2.7\r\n");
+                req.push_str("User-Agent: Lux/2.8\r\n");
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");

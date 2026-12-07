@@ -1,0 +1,57 @@
+// Lux v2.8.0 — Proxy Inverso / Edge Router Programable en Bytecode WASM
+// Combina Firewall v2.6 (eBPF-Light) + Enrutamiento L4/L7 + Balanceo Round-Robin + SNI Passthrough
+//
+// Compilar y ejecutar:
+//   cargo build
+//   ./target/debug/lux ejecutar ejemplos/v28_enrutador.lux
+
+pide consola
+pide red "127.0.0.1:8080"
+pide red "127.0.0.1:3001"
+pide red "127.0.0.1:3002"
+pide red "127.0.0.1:4000"
+funcion firewall_borde(ip: texto, payload: texto) -> booleano {
+    si firewall_contar(ip, 1000) > 120 {
+        firewall_banear(ip, 30000)
+        retorna falso
+    }
+    si contiene_texto(payload, "../") o contiene_texto(a_mayusculas(payload), "UNION SELECT") {
+        retorna falso
+    }
+    retorna verdadero
+}
+
+funcion enrutar_trafico(ip: texto, payload: texto) -> texto {
+    // 1. Apagado limpio local (útil para pruebas)
+    si empieza_con(payload, "GET /_detener") {
+        enrutador_detener()
+        retorna ""
+    }
+
+    // 2. TLS Passthrough por SNI sin descifrar certificados
+    sea sni = enrutador_sni()
+    si sni == "ws.miapp.local" {
+        retorna "127.0.0.1:4000"
+    }
+
+    // 3. Balanceo Round-Robin L7 con Circuit Breaker automático para /api/
+    si empieza_con(payload, "GET /api/") o empieza_con(payload, "POST /api/") {
+        retorna enrutador_balancear("api", "127.0.0.1:3001,127.0.0.1:3002")
+    }
+
+    // 4. WebSockets dedicados a su backend
+    si contiene_texto(payload, "Upgrade: websocket") {
+        retorna "127.0.0.1:4000"
+    }
+
+    retorna ""
+}
+
+sea srv = tcp_escuchar("127.0.0.1:8080")
+red_filtrar_con(srv, firewall_borde)
+muestra "Lux v2.8.0 Edge Router escuchando en 127.0.0.1:${tcp_puerto(srv)} (máx. 256 túneles)"
+red_enrutar_con(srv, enrutar_trafico, 256)
+
+sea stats = red_enrutador_estadisticas(srv)
+muestra "Métricas finales del Edge Router: ${mapa_a_json(stats)}"
+tcp_cerrar(srv)

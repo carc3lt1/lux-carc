@@ -211,6 +211,15 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Entero],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        ("enrutador_balancear", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        ("enrutador_sni", vec![], Tipo::Texto),
+        ("enrutador_sano", vec![Tipo::Texto], Tipo::Booleano),
+        ("enrutador_detener", vec![], Tipo::Vacio),
+        (
+            "red_enrutador_estadisticas",
+            vec![Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         (
             "http_enviar",
             vec![
@@ -448,6 +457,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         | "afirmar_igual"
                         | "red_filtrar_con"
                         | "http_servir_con"
+                        | "red_enrutar_con"
                 ) || v.funciones.contains_key(nombre)
                 {
                     return Err(format!(
@@ -1463,6 +1473,59 @@ impl Verificador {
                             linea, t
                         ));
                     }
+                    "red_enrutar_con" => {
+                        if !self.capacidades.red {
+                            return Err(format!(
+                                "Línea {}: 'red_enrutar_con()' requiere permiso de red (agrega 'pide red' al inicio)",
+                                linea
+                            ));
+                        }
+                        if argumentos.len() != 3 {
+                            return Err(format!(
+                                "Línea {}: 'red_enrutar_con' espera 3 argumentos (servidor, funcion_enrutadora, max_conexiones)",
+                                linea
+                            ));
+                        }
+                        let t_srv = self.verificar_expr(&argumentos[0])?;
+                        if t_srv != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el primer argumento de 'red_enrutar_con' debe ser 'entero' (ID de servidor), se recibió '{}'",
+                                linea, t_srv
+                            ));
+                        }
+                        let fn_nombre = match &argumentos[1] {
+                            Expr::Variable(n, _) => n.as_str(),
+                            Expr::Texto(n, _) => n.as_str(),
+                            _ => {
+                                return Err(format!(
+                                    "Línea {}: el segundo argumento de 'red_enrutar_con' debe ser el nombre de una función enrutadora (ej: red_enrutar_con(srv, enrutar, 256))",
+                                    linea
+                                ));
+                            }
+                        };
+                        let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
+                            format!(
+                                "Línea {}: la función enrutadora '{}' no está definida",
+                                linea, fn_nombre
+                            )
+                        })?;
+                        if firma.parametros != vec![Tipo::Texto, Tipo::Texto]
+                            || firma.retorno != Tipo::Texto
+                        {
+                            return Err(format!(
+                                "Línea {}: la función enrutadora '{}' debe tener firma '(texto, texto) -> texto'",
+                                linea, fn_nombre
+                            ));
+                        }
+                        let t_max = self.verificar_expr(&argumentos[2])?;
+                        if t_max != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el tercer argumento de 'red_enrutar_con' (max_conexiones) debe ser 'entero', se recibió '{}'",
+                                linea, t_max
+                            ));
+                        }
+                        return Ok(Tipo::Vacio);
+                    }
                     "http_servir_con" => {
                         if !self.capacidades.red {
                             return Err(format!(
@@ -1761,7 +1824,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas"
+                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(
