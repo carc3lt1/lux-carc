@@ -1,0 +1,62 @@
+// Lux v2.6.0 — Firewall de Red Programable en Bytecode WASM (eBPF-Light)
+// Compilar y ejecutar:
+//   cargo build
+//   ./target/debug/lux ejecutar ejemplos/v26_firewall.lux
+// Probar en otra terminal:
+//   curl -i "http://127.0.0.1:8080/salud"
+//   curl -i --path-as-is "http://127.0.0.1:8080/../../etc/passwd"
+//   curl -i "http://127.0.0.1:8080/stats"
+
+pide consola
+pide red "127.0.0.1:8080"
+
+// Esta función corre en una mini-instancia WASM aislada (tope 250k pasos)
+// directamente sobre TcpStream::peek antes de que el servidor parsee HTTP.
+funcion firewall_seguridad(ip: texto, payload: texto) -> booleano {
+    // 1. Rate-limit global con ventana deslizante O(1): máx. 30 req/seg por IP
+    si firewall_contar(ip, 1000) > 30 {
+        firewall_banear(ip, 30000)
+        muestra "[FIREWALL] Flood detectado desde ${ip} -> baneado 30s (Fast-Path)"
+        retorna falso
+    }
+
+    // 2. Rate-limit granular por endpoint: máx. 5 POST /login por minuto
+    si empieza_con(payload, "POST /login") {
+        si firewall_contar("${ip}:login", 60000) > 5 {
+            muestra "[FIREWALL] Rate-limit en /login para ${ip}"
+            retorna falso
+        }
+    }
+
+    // 3. WAF a nivel de socket (Path Traversal, SQLi, XSS)
+    sea p_may = a_mayusculas(payload)
+    si contiene_texto(payload, "../") o contiene_texto(p_may, "UNION SELECT") o contiene_texto(p_may, "<SCRIPT>") {
+        muestra "[FIREWALL] Ataque bloqueado a nivel de socket desde ${ip}"
+        retorna falso
+    }
+
+    retorna verdadero
+}
+
+sea srv = http_escuchar("127.0.0.1:8080")
+red_filtrar_con(srv, firewall_seguridad)
+muestra "Servidor Lux v2.6.0 con Firewall WASM (eBPF-Light) en http://127.0.0.1:${http_puerto(srv)}"
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea req = http_aceptar(srv)
+        sea id = req["id"]
+        coincidir req["ruta"] {
+            "/salud" => http_responder(id, 200, {"Content-Type": "application/json"}, "{\"estado\":\"ok\",\"firewall\":\"activo\"}")
+            "/stats" => {
+                sea stats = red_filtro_estadisticas(srv)
+                http_responder(id, 200, {"Content-Type": "application/json"}, mapa_a_json(stats))
+            }
+            _ => http_responder(id, 404, {}, "Ruta no encontrada")
+        }
+    } capturar err {
+        muestra "Error controlado: ${err}"
+    }
+    memoria_restaurar(marca)
+}
