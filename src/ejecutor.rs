@@ -815,7 +815,7 @@ pub(crate) fn construir_linker(
                             return ADDR_EMPTY_STR;
                         }
                     };
-                    match fs::read_to_string(&ruta_segura) {
+                    match leer_archivo_sin_symlink(&ruta_segura) {
                         Ok(contenido) => escribir_texto_wasm(&mut caller, &contenido),
                         Err(e) => {
                             lanzar_error_host(
@@ -844,7 +844,7 @@ pub(crate) fn construir_linker(
                             return 0;
                         }
                     };
-                    if fs::write(&ruta_segura, cont).is_ok() {
+                    if escribir_archivo_sin_symlink(&ruta_segura, cont.as_bytes()).is_ok() {
                         1
                     } else {
                         0
@@ -1006,7 +1006,7 @@ pub(crate) fn construir_linker(
                             return ADDR_EMPTY_STR;
                         }
                     };
-                    match fs::read(&ruta_segura) {
+                    match leer_bytes_sin_symlink(&ruta_segura) {
                         Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
                         Err(e) => {
                             lanzar_error_host(
@@ -1035,7 +1035,7 @@ pub(crate) fn construir_linker(
                             return 0;
                         }
                     };
-                    if fs::write(&ruta_segura, datos).is_ok() {
+                    if escribir_archivo_sin_symlink(&ruta_segura, &datos).is_ok() {
                         1
                     } else {
                         0
@@ -1178,6 +1178,19 @@ pub(crate) fn construir_linker(
                     let nombre = leer_texto_wasm(&caller, nombre_ptr);
                     let nombre_fn = leer_texto_wasm(&caller, fn_ptr);
                     if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return 0;
+                    }
+                    let cron_lleno = caller
+                        .data()
+                        .tareas_cron
+                        .lock()
+                        .map(|m| m.len() >= MAX_TAREAS_CRON)
+                        .unwrap_or(false);
+                    if cron_lleno {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!("límite de seguridad alcanzado: máximo {} tareas Cron simultáneas", MAX_TAREAS_CRON),
+                        );
                         return 0;
                     }
                     let memoria_estatica: Vec<u8> = caller
@@ -1502,17 +1515,30 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "cola_crear",
-                |caller: Caller<'_, EstadoHost>, nombre_ptr: i32, max_msg: i64, max_ret: i64| {
+                |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32, max_msg: i64, max_ret: i64| {
                     let nombre = leer_texto_wasm(&caller, nombre_ptr);
                     if nombre.is_empty() {
                         return;
                     }
                     let cap = max_msg.max(1) as usize;
                     let ret = max_ret.max(0) as u32;
-                    if let Ok(mut mapa) = caller.data().colas.lock() {
-                        mapa.insert(
-                            nombre,
-                            std::sync::Arc::new(crate::colas::ColaInterna::nueva(cap, ret)),
+                    let excedido = if let Ok(mut mapa) = caller.data().colas.lock() {
+                        if !mapa.contains_key(&nombre) && mapa.len() >= MAX_COLAS {
+                            true
+                        } else {
+                            mapa.insert(
+                                nombre,
+                                std::sync::Arc::new(crate::colas::ColaInterna::nueva(cap, ret)),
+                            );
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if excedido {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!("límite de seguridad alcanzado: máximo {} colas simultáneas", MAX_COLAS),
                         );
                     }
                 },
@@ -4106,4 +4132,83 @@ fn escribir_mapa_textos_wasm(
         let _ = map_set.call(&mut *caller, (hdr, k_ptr, (v_ptr as u32) as i64));
     }
     hdr
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
+const MAX_COLAS: usize = 64;
+const MAX_TAREAS_CRON: usize = 32;
+
+const LUX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const LUX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const LUX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+const LUX_O_NOFOLLOW: i32 = 0;
+
+fn aplicar_no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if LUX_O_NOFOLLOW != 0 {
+            opts.custom_flags(LUX_O_NOFOLLOW);
+        }
+    }
+    opts
+}
+
+fn leer_bytes_sin_symlink(ruta: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    aplicar_no_follow(&mut opts);
+    let mut f = opts.open(ruta)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn leer_archivo_sin_symlink(ruta: &std::path::Path) -> std::io::Result<String> {
+    let bytes = leer_bytes_sin_symlink(ruta)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn escribir_archivo_sin_symlink(ruta: &std::path::Path, datos: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    aplicar_no_follow(&mut opts);
+    let mut f = opts.open(ruta)?;
+    f.write_all(datos)
+}
+
+#[cfg(all(test, unix))]
+mod tests_v31_seguridad {
+    use super::*;
+
+    #[test]
+    fn test_v31_o_nofollow_bloquea_symlink_toctou() {
+        let dir = std::env::temp_dir().join(format!("lux_v31_sym_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let real = dir.join("objetivo.txt");
+        let link = dir.join("enlace.txt");
+        fs::write(&real, "secreto").unwrap();
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(leer_archivo_sin_symlink(&link).is_err());
+        assert!(escribir_archivo_sin_symlink(&link, b"pwn").is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "secreto");
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&real);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_v31_limites_concurrencia_definidos() {
+        assert_eq!(MAX_COLAS, 64);
+        assert_eq!(MAX_TAREAS_CRON, 32);
+    }
 }
