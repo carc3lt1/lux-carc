@@ -40,7 +40,14 @@ cargo build --release
 
 ---
 
-## Características principales (v2.5.0)
+## Características principales (v3.0.0)
+
+* **Plataforma Edge Autónoma (`v2.6 – v3.0`, 0 dependencias externas nuevas):**
+  * **Firewall WASM / eBPF-Light (`v2.6`):** filtrado de conexiones TCP/HTTP en instancias WASM aisladas antes del bucle de aplicación, con baneo temporal automático por IP y métricas en vivo (`ejemplos/v26_firewall.lux`).
+  * **Workers HTTP Multi-Núcleo (`v2.7`):** pool concurrente de workers WASM aislados (`http_servir_con`, `http_servir_detener`) con memoria independiente por hilo y drenado limpio (`ejemplos/v27_workers.lux`).
+  * **Edge Router L7 con SNI Passthrough y Circuit Breaker (`v2.8`):** enrutamiento programable en WASM, inspección de TLS ClientHello SNI sin descifrar y disyuntor automático ante fallos de *upstream* (`ejemplos/v28_enrutador.lux`).
+  * **Edge KV Atómico y Caché HTTP Zero-WASM (`v2.9`):** almacén clave-valor *thread-safe* compartido entre workers con TTL, evicción LRU y operaciones atómicas (`kv_incrementar`, `kv_cas`), más caché HTTP en RAM que responde `GET`/`HEAD` vigentes (`X-Lux-Cache: HIT`) sin despertar `wasmi` (`ejemplos/v29_cache_edge.lux`).
+  * **Colas Asíncronas (DLQ), Tareas Cron WASM y Observabilidad (`v3.0`):** colas acotadas con *backpressure*, reintentos exponenciales y *Dead Letter Queue* inspeccionable en JSON (`cola_crear`, `cola_enviar`, `cola_consumir_con`, `cola_dlq_leer`), cron aislado con presupuesto de combustible (`tarea_cada`, `tarea_detener`), exportación nativa **Prometheus** (`metricas_prometheus`, formato `lux_*`) y envío de trazas **OTLP/HTTP JSON** (`traza_otlp_enviar`) (`ejemplos/v30_plataforma_edge.lux`).
 
 * **Seguridad por capacidades (`pide`) y sandbox granular:**
   * `pide consola`, `pide teclado`, `pide tiempo`, `pide cripto`, `pide estado`
@@ -249,6 +256,27 @@ Exports (4):
 
 ---
 
+### 8. Plataforma Edge Autónoma y Observabilidad (`ejemplos/v30_plataforma_edge.lux`)
+
+Combina workers multi-núcleo, caché HTTP Zero-WASM, colas asíncronas con DLQ, tareas Cron y métricas Prometheus en un único archivo:
+
+```bash
+lux ejecutar ejemplos/v30_plataforma_edge.lux
+curl -X POST -d '{"evento":"compra","monto":45}' http://127.0.0.1:8080/evento
+curl http://127.0.0.1:8080/metrics
+```
+
+**Rendimiento medido (`--release`, 4 workers, 12 clientes concurrentes sin *Keep-Alive* en ARM64):**
+
+| Escenario | Rendimiento | Latencia p50 | Latencia p95 |
+| :--- | :---: | :---: | :---: |
+| WASM + Edge KV (`GET /miss`) | 654 req/s | 17.39 ms | 24.83 ms |
+| Caché HTTP Zero-WASM (`GET /hit`) | 847 req/s (**1.30x**) | 13.02 ms | 23.18 ms |
+| Encolado HTTP → Cola (`POST /cola`) | 1,111 req/s | 10.31 ms | 14.83 ms |
+| Drenado 400 mensajes (4 consumidores WASM) | ~1,096 msg/s | — | 365 ms total |
+
+---
+
 ## Comandos del CLI
 
 | Comando | Descripción |
@@ -272,7 +300,7 @@ Exports (4):
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **79 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, comunicación WebSocket/WSS, terminación TLS, cliente HTTP/HTTPS con protección anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp` y `lux probar`:
+El compilador incluye **107 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`) y Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`):
 
 ```bash
 cargo test
@@ -287,6 +315,7 @@ cargo test
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
 * **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://` y HTTP/HTTPS (`src/ejecutor.rs`, `src/red.rs`, `src/bd.rs`).
 * **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanador.rs`, `src/enjambre.rs`).
+* **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
 * **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`).
 
 ## Licencia

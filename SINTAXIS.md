@@ -503,51 +503,131 @@ lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fal
 
 ---
 
-## 12. Ejemplo integrador v2.5.0
+## 12. Plataforma Edge Autónoma (`v2.6 – v3.0`)
 
-API HTTP en caliente con `coincidir`, interpolación, JWT HS256, SQLite embebido y estado persistente listo para `lux vigilar --auto-sanar`, `lux grabar` o `lux probar`:
+### Firewall WASM / eBPF-Light (`v2.6`, `pide red`)
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `red_filtrar_con(srv: entero, filtro: fn(texto, texto) -> booleano)` | Vincula un filtro de firewall en bytecode WASM aislado (eBPF-Light) a un servidor HTTP/HTTPS/WS/TCP/TLS. |
+
+### Workers HTTP Multi-Núcleo (`v2.7`, `pide red`)
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `http_servir_con(srv: entero, manejador: fn(mapa<texto>) -> vacio, workers: entero)` | Arranca un pool multi-núcleo de N instancias WASM aisladas para atender peticiones HTTP/HTTPS en paralelo real, protegido por el firewall v2.6. |
+| `http_servir_detener(srv: entero)` | Detiene ordenadamente un pool activo de workers HTTP/HTTPS tras drenar las peticiones en vuelo. |
+| `http_workers_estadisticas(srv: entero) -> mapa<texto>` | Devuelve métricas en tiempo real del pool multi-núcleo: activo, workers, procesadas, en_vuelo, errores y cola_rechazadas. |
+
+### Edge Router L7, SNI Passthrough y Circuit Breaker (`v2.8`, `pide red`)
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `red_enrutar_con(srv: entero, enrutador: fn(texto, texto) -> texto, max_conexiones: entero)` | Arranca un Proxy Inverso / Edge Router L4/L7 en bytecode WASM aislado con balanceo Round-Robin, SNI passthrough, circuit breaker pasivo y protección SSRF. |
+| `enrutador_balancear(grupo: texto, backends_csv: texto) -> texto` | Selecciona el siguiente backend sano en Round-Robin O(1) dentro de red_enrutar_con(), omitiendo destinos con circuito abierto. |
+| `enrutador_sni() -> texto` | Extrae el hostname SNI de un paquete TLS ClientHello sin descifrar el tráfico dentro de red_enrutar_con(). |
+| `enrutador_sano(destino: texto) -> booleano` | Consulta en O(1) si un backend está sano o en enfriamiento del circuit breaker. |
+| `enrutador_detener()` | Detiene ordenadamente el Edge Router actual drenando los túneles activos. |
+
+### Edge KV Atómico y Caché HTTP Zero-WASM (`v2.9`, `pide estado` / `pide red`)
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `kv_poner(clave: texto, valor: texto, ttl_ms: entero)` | Guarda una clave en el Edge KV compartido con TTL opcional (0 = sin expiración) y evicción LRU acotada. |
+| `kv_obtener(clave: texto) -> texto` | Lee una clave del Edge KV compartido en O(1); devuelve vacío si no existe o expiró. |
+| `kv_incrementar(clave: texto, delta: entero, ttl_ms: entero) -> entero` | Incremento o decremento atómico thread-safe entre workers WASM sin condiciones de carrera. |
+| `kv_cas(clave: texto, esperado: texto, nuevo: texto, ttl_ms: entero) -> booleano` | Compare-And-Swap atómico para locks distribuidos e idempotencia entre workers. |
+| `kv_borrar(clave: texto) -> booleano` | Elimina una clave del Edge KV y libera su memoria. |
+| `kv_estadisticas() -> mapa<texto>` | Devuelve métricas del Edge KV: entradas, bytes_usados, hits, misses, expiradas y evicciones. |
+| `http_cache_activar(srv: entero, max_entradas: entero, max_mb: entero)` | Activa la caché HTTP de borde Zero-WASM acotada por entradas y MiB (LRU) sobre un servidor HTTP/HTTPS. |
+| `http_responder_cache(srv: entero, id: texto, estado: entero, cabeceras: mapa<texto>, cuerpo: texto, ttl_ms: entero)` | Responde con X-Lux-Cache: MISS y almacena los bytes HTTP en RAM para servir futuros GET/HEAD en Zero-WASM (HIT). |
+| `cache_invalidar(srv: entero, ruta: texto) -> entero` | Invalida una ruta exacta en la caché HTTP de borde. |
+| `cache_invalidar_prefijo(srv: entero, prefijo: texto) -> entero` | Invalida en bloque todas las rutas cacheadas que empiecen por el prefijo indicado. |
+| `http_cache_estadisticas(srv: entero) -> mapa<texto>` | Devuelve métricas de la caché HTTP: activo, entradas, bytes_usados, hits, misses, evicciones e invalidaciones. |
+
+### Colas Asíncronas (DLQ), Tareas Cron WASM y Observabilidad (`v3.0`, `pide estado` / `pide tiempo` / `pide red`)
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `cola_crear(nombre: texto, max_mensajes: entero, max_reintentos: entero)` | Crea una cola asíncrona acotada en RAM con reintentos exponenciales y Dead Letter Queue automática. |
+| `cola_enviar(nombre: texto, carga: texto) -> booleano` | Encola un mensaje en O(1) con backpressure; devuelve falso si la cola está llena. |
+| `cola_consumir_con(nombre: texto, manejador: fn(mapa<texto>) -> vacio, workers: entero)` | Inicia N consumidores WASM en segundo plano con reintentos automáticos y DLQ. |
+| `cola_dlq_leer(nombre: texto, limite: entero) -> texto` | Devuelve en JSON los mensajes fallidos retenidos en la Dead Letter Queue. |
+| `cola_estadisticas(nombre: texto) -> mapa<texto>` | Devuelve métricas de la cola: pendientes, procesados, reintentos, dlq, rechazados y workers. |
+| `tarea_cada(nombre: texto, intervalo_ms: entero, fn: fn() -> vacio) -> entero` | Programa una tarea periódica en instancia WASM aislada y devuelve su ID. |
+| `tarea_detener(id: entero)` | Detiene una tarea periódica por su ID. |
+| `metricas_prometheus(srv: entero) -> texto` | Exporta métricas unificadas en formato Prometheus (text/plain; version=0.0.4) con prefijo lux_*. |
+| `traza_otlp_enviar(url: texto, servicio: texto, operacion: texto, duracion_ms: entero, attrs: mapa<texto>) -> booleano` | Envía un span en formato OTLP/HTTP JSON al endpoint indicado. |
+
+---
+
+## 13. Ejemplo integrador v3.0.0
+
+Plataforma Edge completa con workers multi-núcleo, caché HTTP Zero-WASM, colas asíncronas con DLQ, tarea Cron periódica y endpoint `/metrics` en formato Prometheus:
 
 ```lux
+// Lux v3.0.0 — Plataforma Edge Autónoma:
+// Firewall v2.6 + Workers Multi-Núcleo v2.7 + Edge Router v2.8 + Edge KV/Caché v2.9
+// + Colas Asíncronas (DLQ) + Tareas Cron + Prometheus & OTLP v3.0
+
 pide consola
 pide red "127.0.0.1:8080"
-pide cripto
-pide base_datos ":memory:"
 pide estado
+pide tiempo
 
-sea db = db_abrir(":memory:")
-db_ejecutar(db, "CREATE TABLE IF NOT EXISTS eventos (id INTEGER PRIMARY KEY AUTOINCREMENT, req_id TEXT, ruta TEXT)", [])
+funcion procesar_webhook(msg: mapa<texto>) -> vacio {
+    kv_incrementar("webhooks_procesados", 1, 0)
+    sea cola = msg["cola"]
+    sea mid = msg["id"]
+    sea intento = msg["intento"]
+    sea carga = msg["carga"]
+    muestra "[COLA ${cola}] id=${mid} intento=${intento} carga=${carga}"
+}
+
+funcion latido_borde() -> vacio {
+    kv_poner("ultimo_latido_ms", a_texto(ahora_ms()), 30000)
+}
+
+funcion manejar(req: mapa<texto>) -> vacio {
+    sea id = req["id"]
+    sea srv = a_entero(estado_leer("srv_id"))
+
+    coincidir req["ruta"] {
+        "/evento" => {
+            si cola_enviar("webhooks", req["cuerpo"]) {
+                http_responder(id, 202, {}, "Evento encolado")
+            } sino {
+                http_responder(id, 503, {}, "Cola de webhooks llena")
+            }
+        }
+        "/dlq" => {
+            sea dlq = cola_dlq_leer("webhooks", 20)
+            http_responder(id, 200, {"Content-Type": "application/json"}, dlq)
+        }
+        "/metrics" => {
+            sea prom = metricas_prometheus(srv)
+            http_responder(id, 200, {"Content-Type": "text/plain; version=0.0.4"}, prom)
+        }
+        "/detener" => {
+            http_responder(id, 200, {}, "Apagando Lux v3.0.0...")
+            http_servir_detener(srv)
+        }
+        _ => http_responder(id, 404, {}, "Ruta no encontrada")
+    }
+}
+
+cola_crear("webhooks", 512, 3)
+cola_consumir_con("webhooks", procesar_webhook, 2)
+sea cron_id = tarea_cada("latido", 5000, latido_borde)
 
 sea srv = http_escuchar("127.0.0.1:8080")
-muestra "Lux v2.5.0 escuchando en http://127.0.0.1:${http_puerto(srv)}"
+estado_guardar("srv_id", a_texto(srv))
+http_cache_activar(srv, 512, 16)
 
-si no estado_existe("visitas") {
-    estado_guardar("visitas", "0")
-}
+muestra "Lux v3.0.0 escuchando en http://127.0.0.1:${http_puerto(srv)} (4 workers + 2 consumidores de cola + cron)"
+http_servir_con(srv, manejar, 4)
 
-mientras no recarga_pendiente() {
-    sea marca = memoria_marca()
-    intentar {
-        sea req = http_aceptar(srv)
-        sea id = req["id"]
-        sea req_id = uuid_v4()
-        sea n = a_entero(estado_leer("visitas")) + 1
-        estado_guardar("visitas", "${n}")
-        db_ejecutar(db, "INSERT INTO eventos (req_id, ruta) VALUES (?, ?)", [req_id, req["ruta"]])
-
-        coincidir req["ruta"] {
-            "/salud" => {
-                sea resp: mapa<texto> = {
-                    "ok": "verdadero",
-                    "req_id": req_id,
-                    "visitas": "${n}"
-                }
-                http_responder(id, 200, {"Content-Type": "application/json"}, mapa_a_json(resp))
-            }
-            _ => http_responder(id, 404, {}, "No encontrado")
-        }
-    } capturar err {
-        muestra "Error controlado: ${err}"
-    }
-    memoria_restaurar(marca)
-}
+tarea_detener(cron_id)
+http_cerrar(srv)
+muestra "Lux v3.0.0 detenido limpiamente."
 ```

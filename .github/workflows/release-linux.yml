@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag del release (ej. v1.7.0)"
+        description: "Tag del release (ej. v3.0.0)"
         required: true
-        default: "v1.7.0"
+        default: "v3.0.0"
   push:
     tags:
       - "v*"
@@ -16,32 +16,40 @@ permissions:
 
 jobs:
   build:
-    name: Compilar ${{ matrix.asset }}
+    name: Compilar ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - label: lux-linux-x86_64
+            os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             asset: lux-linux-x86_64
             ext: ""
-          - os: ubuntu-24.04-arm
+            extra_target: ""
+            extra_asset: ""
+          - label: lux-linux-aarch64
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             asset: lux-linux-aarch64
             ext: ""
-          - os: windows-latest
+            extra_target: ""
+            extra_asset: ""
+          - label: lux-windows-x86_64.exe
+            os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: lux-windows-x86_64.exe
             ext: ".exe"
-          - os: macos-latest
+            extra_target: ""
+            extra_asset: ""
+          - label: lux-macos (aarch64 + x86_64)
+            os: macos-latest
             target: aarch64-apple-darwin
             asset: lux-macos-aarch64
             ext: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: lux-macos-x86_64
-            ext: ""
+            extra_target: x86_64-apple-darwin
+            extra_asset: lux-macos-x86_64
 
     steps:
       - name: Checkout código
@@ -56,29 +64,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - name: Agregar target Rust
+      - name: Agregar targets Rust
         shell: bash
-        run: rustup target add ${{ matrix.target }}
+        run: |
+          rustup target add ${{ matrix.target }}
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            rustup target add ${{ matrix.extra_target }}
+          fi
 
-      - name: Compilar binario release
+      - name: Compilar binario(s) release
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            cargo build --release --target ${{ matrix.extra_target }}
+          fi
 
-      - name: Empaquetar artefacto
+      - name: Empaquetar artefacto(s)
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/lux${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            cp "target/${{ matrix.extra_target }}/release/lux${{ matrix.ext }}" "dist/${{ matrix.extra_asset }}"
+          fi
 
       - name: Subir artefacto temporal
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/*
 
   release:
     name: Publicar GitHub Release
