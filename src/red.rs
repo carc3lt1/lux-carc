@@ -50,7 +50,7 @@ impl Drop for GuardiaPuente {
     }
 }
 
-enum Flujo {
+pub(crate) enum Flujo {
     Plano(TcpStream),
     TlsCliente(Box<StreamOwned<ClientConnection, TcpStream>>),
     TlsServidor(Box<StreamOwned<ServerConnection, TcpStream>>),
@@ -142,6 +142,87 @@ struct ServidorTls {
     config: Arc<ServerConfig>,
 }
 
+pub struct ServidorHttpExtraido {
+    pub listener: TcpListener,
+    pub tls_config: Option<Arc<ServerConfig>>,
+    pub filtro: Option<crate::firewall::FiltroFirewall>,
+}
+
+pub(crate) fn preparar_peticion_http_entrante(
+    stream: TcpStream,
+    peer_ip: String,
+    tls_cfg: Option<Arc<ServerConfig>>,
+    filtro: Option<&Arc<std::sync::Mutex<crate::firewall::FiltroFirewall>>>,
+) -> Result<Option<(Flujo, PeticionHttp)>, String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let es_tls = tls_cfg.is_some();
+    let mut flujo = if let Some(config) = tls_cfg {
+        let conn = ServerConnection::new(config)
+            .map_err(|e| format!("error creando sesión HTTPS: {}", e))?;
+        let mut tls = StreamOwned::new(conn, stream);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|e| format!("error en handshake HTTPS: {}", e))?;
+        }
+        Flujo::TlsServidor(Box::new(tls))
+    } else {
+        Flujo::Plano(stream)
+    };
+
+    let (metodo, ruta, consulta, cabeceras, cuerpo_bytes) =
+        leer_peticion_http_entrante(&mut flujo)?;
+
+    if es_tls {
+        if let Some(f_arc) = filtro {
+            let mut vista = format!("{} {}", metodo, ruta);
+            if !consulta.is_empty() {
+                vista.push('?');
+                vista.push_str(&consulta);
+            }
+            vista.push_str(" HTTP/1.1\r\n");
+            for (k, v) in &cabeceras {
+                if vista.len() >= 1536 {
+                    break;
+                }
+                vista.push_str(k);
+                vista.push_str(": ");
+                vista.push_str(v);
+                vista.push_str("\r\n");
+            }
+            vista.push_str("\r\n");
+            let resto = 2048usize.saturating_sub(vista.len());
+            if resto > 0 && !cuerpo_bytes.is_empty() {
+                let corte = cuerpo_bytes.len().min(resto);
+                vista.push_str(&String::from_utf8_lossy(&cuerpo_bytes[..corte]));
+            }
+            let permitido = if let Ok(mut f) = f_arc.lock() {
+                f.evaluar(&peer_ip, &vista)
+            } else {
+                false
+            };
+            if !permitido {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some((
+        flujo,
+        PeticionHttp {
+            id: String::new(),
+            metodo,
+            ruta,
+            consulta,
+            cabeceras_json: serializar_mapa_json_http(&cabeceras),
+            cuerpo: String::from_utf8_lossy(&cuerpo_bytes).into_owned(),
+            ip: peer_ip,
+        },
+    )))
+}
+
 enum ServidorHttp {
     Plano(TcpListener),
     Tls(ServidorTls),
@@ -220,6 +301,55 @@ impl GestorRed {
         }
         self.filtros_red.insert(srv_id, filtro);
         Ok(())
+    }
+
+    pub fn tiene_filtro(&self, srv_id: i64) -> bool {
+        self.filtros_red.contains_key(&srv_id)
+    }
+
+    pub fn extraer_servidor_http(&mut self, srv_id: i64) -> Result<ServidorHttpExtraido, String> {
+        let srv = self
+            .servidores_http
+            .remove(&srv_id)
+            .ok_or_else(|| format!("servidor HTTP/HTTPS {} no existe", srv_id))?;
+        let filtro = self.filtros_red.remove(&srv_id);
+        let (listener, tls_config) = match srv {
+            ServidorHttp::Plano(l) => (l, None),
+            ServidorHttp::Tls(t) => (t.listener, Some(t.config)),
+        };
+        Ok(ServidorHttpExtraido {
+            listener,
+            tls_config,
+            filtro,
+        })
+    }
+
+    pub fn restaurar_servidor_http(&mut self, srv_id: i64, extraido: ServidorHttpExtraido) {
+        let srv = match extraido.tls_config {
+            Some(config) => ServidorHttp::Tls(ServidorTls {
+                listener: extraido.listener,
+                config,
+            }),
+            None => ServidorHttp::Plano(extraido.listener),
+        };
+        self.servidores_http.insert(srv_id, srv);
+        if let Some(f) = extraido.filtro {
+            self.filtros_red.insert(srv_id, f);
+        }
+    }
+
+    pub(crate) fn registrar_conexion_http(&mut self, flujo: Flujo) -> i64 {
+        let id = self.nuevo_id();
+        self.conexiones_http.insert(id, flujo);
+        id
+    }
+
+    pub fn tiene_conexion_http(&self, id: i64) -> bool {
+        self.conexiones_http.contains_key(&id)
+    }
+
+    pub fn descartar_conexion_http(&mut self, id: i64) {
+        let _ = self.conexiones_http.remove(&id);
     }
 
     pub fn filtro_estadisticas(&self, srv_id: i64) -> Vec<(String, String)> {
@@ -1352,7 +1482,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/2.6\r\n");
+                req.push_str("User-Agent: Lux/2.7\r\n");
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");
