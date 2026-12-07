@@ -167,6 +167,13 @@ pub struct ServidorHttpExtraido {
     pub filtro: Option<crate::firewall::FiltroFirewall>,
 }
 
+pub(crate) fn escribir_flujo_crudo(flujo: &mut Flujo, datos: &[u8]) -> Result<(), String> {
+    flujo
+        .write_all(datos)
+        .and_then(|_| flujo.flush())
+        .map_err(|e| format!("error escribiendo respuesta cacheada: {}", e))
+}
+
 pub(crate) fn preparar_peticion_http_entrante(
     stream: TcpStream,
     peer_ip: String,
@@ -293,6 +300,7 @@ pub struct GestorRed {
     servidores_http: HashMap<i64, ServidorHttp>,
     servidores_http_dir: HashMap<String, i64>,
     conexiones_http: HashMap<i64, Flujo>,
+    claves_cache_http: HashMap<i64, String>,
     puentes_activos: Arc<AtomicUsize>,
     senal_recarga: Option<Arc<std::sync::atomic::AtomicBool>>,
     filtros_red: HashMap<i64, crate::firewall::FiltroFirewall>,
@@ -450,8 +458,18 @@ impl GestorRed {
         self.conexiones_http.contains_key(&id)
     }
 
+    pub(crate) fn registrar_clave_cache_http(&mut self, id: i64, clave: String) {
+        self.claves_cache_http.insert(id, clave);
+    }
+
+    pub(crate) fn tomar_clave_cache_http(&mut self, id_str: &str) -> Option<String> {
+        let id = id_str.trim().parse::<i64>().ok()?;
+        self.claves_cache_http.remove(&id)
+    }
+
     pub fn descartar_conexion_http(&mut self, id: i64) {
         let _ = self.conexiones_http.remove(&id);
+        let _ = self.claves_cache_http.remove(&id);
     }
 
     pub fn filtro_estadisticas(&self, srv_id: i64) -> Vec<(String, String)> {
@@ -1584,7 +1602,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/2.8\r\n");
+                req.push_str("User-Agent: Lux/2.9\r\n");
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");

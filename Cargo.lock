@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "lux-compiler"
-version = "2.8.0"
+version = "2.9.0"
 dependencies = [
  "pest",
  "pest_derive",

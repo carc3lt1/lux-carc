@@ -1,5 +1,5 @@
 use crate::ast::Capacidades;
-use crate::ejecutor::{construir_linker, crear_estado_worker, LimitesEjecucion, PoolsWorkers};
+use crate::ejecutor::{construir_linker, crear_estado_worker, CachesHttp, KvCompartido, LimitesEjecucion, PoolsWorkers};
 use crate::firewall::FiltroFirewall;
 use crate::red::{preparar_peticion_http_entrante, ServidorHttpExtraido};
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_BASE, ADDR_HEAP_PTR};
@@ -94,6 +94,8 @@ pub struct ConfigPoolWorkers {
     pub caps: Capacidades,
     pub args: Vec<String>,
     pub estado_persistente: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    pub kv: KvCompartido,
+    pub caches_http: CachesHttp,
     pub pools_workers: PoolsWorkers,
     pub senal_recarga: Option<Arc<AtomicBool>>,
     pub limites: LimitesEjecucion,
@@ -192,6 +194,11 @@ pub fn ejecutar_pool_http(
     };
 
     let filtro_compartido = extraido.filtro.take().map(|f| Arc::new(Mutex::new(f)));
+    let cache_http_srv = cfg
+        .caches_http
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&cfg.srv_id).cloned());
     let control = Arc::new(ControlPoolWorkers::nuevo(
         num_workers,
         filtro_compartido.clone(),
@@ -232,6 +239,9 @@ pub fn ejecutar_pool_http(
         let args_w = cfg.args.clone();
         let wasm_w = cfg.wasm_bytes.clone();
         let estado_pers_w = Arc::clone(&cfg.estado_persistente);
+        let kv_w = Arc::clone(&cfg.kv);
+        let caches_w = Arc::clone(&cfg.caches_http);
+        let cache_srv_w = cache_http_srv.clone();
         let pools_w = Arc::clone(&cfg.pools_workers);
         let senal_w = cfg.senal_recarga.clone();
         let limites_w = cfg.limites;
@@ -244,6 +254,8 @@ pub fn ejecutar_pool_http(
                 args_w,
                 wasm_w,
                 estado_pers_w,
+                kv_w,
+                caches_w,
                 pools_w,
                 senal_w,
                 limites_w,
@@ -350,8 +362,35 @@ pub fn ejecutar_pool_http(
                 );
 
                 match preparada {
-                    Ok(Some((flujo, peticion))) => {
+                    Ok(Some((mut flujo, peticion))) => {
+                        let clave_cache = crate::cache::clave_cache_http(
+                            &peticion.metodo,
+                            &peticion.ruta,
+                            &peticion.consulta,
+                        );
+                        let hit_bytes = match (&cache_srv_w, &clave_cache) {
+                            (Some(cache_arc), Some(clave)) => {
+                                cache_arc.lock().ok().and_then(|mut c| c.obtener(clave))
+                            }
+                            _ => None,
+                        };
+                        if let Some(bytes_hit) = hit_bytes {
+                            if crate::red::escribir_flujo_crudo(&mut flujo, &bytes_hit).is_ok() {
+                                control_w.procesadas.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                control_w.errores.fetch_add(1, Ordering::Relaxed);
+                            }
+                            control_w.en_vuelo.fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
+
                         let conn_id = store.data_mut().red.registrar_conexion_http(flujo);
+                        if let Some(clave) = clave_cache {
+                            store
+                                .data_mut()
+                                .red
+                                .registrar_clave_cache_http(conn_id, clave);
+                        }
                         let id_str = conn_id.to_string();
 
                         reiniciar_arena_worker(&mut store, &memory, heap_base);
