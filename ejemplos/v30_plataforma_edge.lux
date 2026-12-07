@@ -1,0 +1,64 @@
+// Lux v3.0.0 — Plataforma Edge Autónoma:
+// Firewall v2.6 + Workers Multi-Núcleo v2.7 + Edge Router v2.8 + Edge KV/Caché v2.9
+// + Colas Asíncronas (DLQ) + Tareas Cron + Prometheus & OTLP v3.0
+
+pide consola
+pide red "127.0.0.1:8080"
+pide estado
+pide tiempo
+
+funcion procesar_webhook(msg: mapa<texto>) -> vacio {
+    kv_incrementar("webhooks_procesados", 1, 0)
+    sea cola = msg["cola"]
+    sea mid = msg["id"]
+    sea intento = msg["intento"]
+    sea carga = msg["carga"]
+    muestra "[COLA ${cola}] id=${mid} intento=${intento} carga=${carga}"
+}
+
+funcion latido_borde() -> vacio {
+    kv_poner("ultimo_latido_ms", a_texto(ahora_ms()), 30000)
+}
+
+funcion manejar(req: mapa<texto>) -> vacio {
+    sea id = req["id"]
+    sea srv = a_entero(estado_leer("srv_id"))
+
+    coincidir req["ruta"] {
+        "/evento" => {
+            si cola_enviar("webhooks", req["cuerpo"]) {
+                http_responder(id, 202, {}, "Evento encolado")
+            } sino {
+                http_responder(id, 503, {}, "Cola de webhooks llena")
+            }
+        }
+        "/dlq" => {
+            sea dlq = cola_dlq_leer("webhooks", 20)
+            http_responder(id, 200, {"Content-Type": "application/json"}, dlq)
+        }
+        "/metrics" => {
+            sea prom = metricas_prometheus(srv)
+            http_responder(id, 200, {"Content-Type": "text/plain; version=0.0.4"}, prom)
+        }
+        "/detener" => {
+            http_responder(id, 200, {}, "Apagando Lux v3.0.0...")
+            http_servir_detener(srv)
+        }
+        _ => http_responder(id, 404, {}, "Ruta no encontrada")
+    }
+}
+
+cola_crear("webhooks", 512, 3)
+cola_consumir_con("webhooks", procesar_webhook, 2)
+sea cron_id = tarea_cada("latido", 5000, latido_borde)
+
+sea srv = http_escuchar("127.0.0.1:8080")
+estado_guardar("srv_id", a_texto(srv))
+http_cache_activar(srv, 512, 16)
+
+muestra "Lux v3.0.0 escuchando en http://127.0.0.1:${http_puerto(srv)} (4 workers + 2 consumidores de cola + cron)"
+http_servir_con(srv, manejar, 4)
+
+tarea_detener(cron_id)
+http_cerrar(srv)
+muestra "Lux v3.0.0 detenido limpiamente."

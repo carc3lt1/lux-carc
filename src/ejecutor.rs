@@ -70,6 +70,16 @@ pub(crate) type CachesHttp = std::sync::Arc<
     >,
 >;
 
+pub(crate) type ColasMapa = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<crate::colas::ColaInterna>>>,
+>;
+
+pub(crate) type TareasCronMapa = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<i64, std::sync::Arc<std::sync::Mutex<crate::colas::ControlCron>>>,
+    >,
+>;
+
 pub(crate) struct EstadoHost {
     pub(crate) caps: Capacidades,
     args: Vec<String>,
@@ -86,6 +96,10 @@ pub(crate) struct EstadoHost {
     enrutadores: EnrutadoresRed,
     kv: KvCompartido,
     caches_http: CachesHttp,
+    colas: ColasMapa,
+    tareas_cron: TareasCronMapa,
+    siguiente_tarea_id: i64,
+    fondo_activos: Vec<crate::colas::ManejadorSegundoPlano>,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     detenido_por_recarga: bool,
     wasm_actual: Vec<u8>,
@@ -104,7 +118,10 @@ pub(crate) fn crear_estado_worker(
     estado_persistente: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     kv: KvCompartido,
     caches_http: CachesHttp,
+    colas: ColasMapa,
+    tareas_cron: TareasCronMapa,
     pools_workers: PoolsWorkers,
+    enrutadores: EnrutadoresRed,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     limites: LimitesEjecucion,
 ) -> EstadoHost {
@@ -121,9 +138,13 @@ pub(crate) fn crear_estado_worker(
         bd: crate::bd::GestorBd::default(),
         estado_persistente,
         pools_workers,
-        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores,
         kv,
         caches_http,
+        colas,
+        tareas_cron,
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
         senal_recarga,
         detenido_por_recarga: false,
         wasm_actual,
@@ -168,6 +189,10 @@ pub fn ejecutar_wasm_con_limites(
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -216,6 +241,10 @@ pub fn ejecutar_wasm_capturado_con_limites(
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -281,6 +310,10 @@ impl SesionHotSwap {
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
             senal_recarga: Some(std::sync::Arc::clone(&senal)),
             detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -428,6 +461,10 @@ pub fn ejecutar_wasm_desde_paquete(
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -473,6 +510,10 @@ pub fn ejecutar_wasm_grabando(
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -513,6 +554,10 @@ pub fn rebobinar_wasm(
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        siguiente_tarea_id: 1,
+        fondo_activos: Vec::new(),
         senal_recarga: None,
         detenido_por_recarga: false,
         wasm_actual: Vec::new(),
@@ -1118,6 +1163,102 @@ pub(crate) fn construir_linker(
 
     // ---- LUX HOST: tiempo ----
     if caps.tiempo {
+
+        linker
+            .func_wrap(
+                "lux",
+                "tarea_cada",
+                |mut caller: Caller<'_, EstadoHost>,
+                 nombre_ptr: i32,
+                 intervalo_ms: i64,
+                 fn_ptr: i32|
+                 -> i64 {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    let nombre_fn = leer_texto_wasm(&caller, fn_ptr);
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return 0;
+                    }
+                    let memoria_estatica: Vec<u8> = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .map(|mem| {
+                            let data = mem.data(&caller);
+                            let off = ADDR_HEAP_BASE as usize;
+                            let hb = if off + 4 <= data.len() {
+                                u32::from_le_bytes([
+                                    data[off],
+                                    data[off + 1],
+                                    data[off + 2],
+                                    data[off + 3],
+                                ]) as usize
+                            } else {
+                                0
+                            };
+                            data[..hb.min(data.len())].to_vec()
+                        })
+                        .unwrap_or_default();
+
+                    let res = {
+                        let d = caller.data();
+                        crate::colas::arrancar_tarea_cron(
+                            nombre,
+                            intervalo_ms,
+                            nombre_fn,
+                            d.wasm_actual.clone(),
+                            memoria_estatica,
+                            d.caps.clone(),
+                            d.args.clone(),
+                            std::sync::Arc::clone(&d.estado_persistente),
+                            std::sync::Arc::clone(&d.kv),
+                            std::sync::Arc::clone(&d.caches_http),
+                            std::sync::Arc::clone(&d.colas),
+                            std::sync::Arc::clone(&d.pools_workers),
+                            std::sync::Arc::clone(&d.enrutadores),
+                            std::sync::Arc::clone(&d.tareas_cron),
+                            LimitesEjecucion {
+                                max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
+                                max_combustible: d.max_combustible,
+                            },
+                        )
+                    };
+
+                    match res {
+                        Ok(ctrl) => {
+                            let id = caller.data().siguiente_tarea_id;
+                            caller.data_mut().siguiente_tarea_id = id.saturating_add(1);
+                            if let Ok(mut mapa) = caller.data().tareas_cron.lock() {
+                                mapa.insert(id, ctrl);
+                            }
+                            id
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tarea_cada: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tarea_detener",
+                |caller: Caller<'_, EstadoHost>, id: i64| {
+                    let ctrl_opt = caller
+                        .data()
+                        .tareas_cron
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| m.remove(&id));
+                    if let Some(ctrl_arc) = ctrl_opt {
+                        if let Ok(mut ctrl) = ctrl_arc.lock() {
+                            ctrl.detener_y_esperar();
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando tarea_detener: {}", e))?;
         linker
             .func_wrap(
                 "lux",
@@ -1354,6 +1495,209 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando kv_estadisticas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cola_crear",
+                |caller: Caller<'_, EstadoHost>, nombre_ptr: i32, max_msg: i64, max_ret: i64| {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    if nombre.is_empty() {
+                        return;
+                    }
+                    let cap = max_msg.max(1) as usize;
+                    let ret = max_ret.max(0) as u32;
+                    if let Ok(mut mapa) = caller.data().colas.lock() {
+                        mapa.insert(
+                            nombre,
+                            std::sync::Arc::new(crate::colas::ColaInterna::nueva(cap, ret)),
+                        );
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando cola_crear: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cola_enviar",
+                |caller: Caller<'_, EstadoHost>, nombre_ptr: i32, carga_ptr: i32| -> i32 {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    let cola_opt = caller
+                        .data()
+                        .colas
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&nombre).cloned());
+                    if let Some(c) = cola_opt {
+                        if c.enviar(carga) {
+                            return 1;
+                        }
+                    }
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando cola_enviar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cola_consumir_con",
+                |mut caller: Caller<'_, EstadoHost>,
+                 nombre_ptr: i32,
+                 fn_ptr: i32,
+                 num_workers: i64| {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    let nombre_fn = leer_texto_wasm(&caller, fn_ptr);
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
+                    let cola_opt = caller
+                        .data()
+                        .colas
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&nombre).cloned());
+                    let Some(cola) = cola_opt else {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!("cola_consumir_con(): la cola '{}' no existe", nombre),
+                        );
+                        return;
+                    };
+                    let memoria_estatica: Vec<u8> = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .map(|mem| {
+                            let data = mem.data(&caller);
+                            let off = ADDR_HEAP_BASE as usize;
+                            let hb = if off + 4 <= data.len() {
+                                u32::from_le_bytes([
+                                    data[off],
+                                    data[off + 1],
+                                    data[off + 2],
+                                    data[off + 3],
+                                ]) as usize
+                            } else {
+                                0
+                            };
+                            data[..hb.min(data.len())].to_vec()
+                        })
+                        .unwrap_or_default();
+
+                    let res = {
+                        let d = caller.data();
+                        crate::colas::arrancar_consumidores_cola(
+                            cola,
+                            std::sync::Arc::clone(&d.colas),
+                            nombre,
+                            nombre_fn,
+                            num_workers,
+                            d.wasm_actual.clone(),
+                            memoria_estatica,
+                            d.caps.clone(),
+                            d.args.clone(),
+                            std::sync::Arc::clone(&d.estado_persistente),
+                            std::sync::Arc::clone(&d.kv),
+                            std::sync::Arc::clone(&d.caches_http),
+                            std::sync::Arc::clone(&d.pools_workers),
+                            std::sync::Arc::clone(&d.enrutadores),
+                            std::sync::Arc::clone(&d.tareas_cron),
+                            LimitesEjecucion {
+                                max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
+                                max_combustible: d.max_combustible,
+                            },
+                        )
+                    };
+
+                    match res {
+                        Ok(manejador) => caller.data_mut().fondo_activos.push(manejador),
+                        Err(e) => lanzar_error_host(&mut caller, &e),
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando cola_consumir_con: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cola_dlq_leer",
+                |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32, limite: i64| -> i32 {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    let lim = limite.max(0) as usize;
+                    let json = caller
+                        .data()
+                        .colas
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&nombre).cloned())
+                        .map(|c| c.dlq_json(lim))
+                        .unwrap_or_else(|| "[]".to_string());
+                    escribir_texto_wasm(&mut caller, &json)
+                },
+            )
+            .map_err(|e| format!("Error enlazando cola_dlq_leer: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cola_estadisticas",
+                |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32| -> i32 {
+                    let nombre = leer_texto_wasm(&caller, nombre_ptr);
+                    let pares = caller
+                        .data()
+                        .colas
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&nombre).cloned())
+                        .map(|c| c.estadisticas())
+                        .unwrap_or_else(|| {
+                            vec![
+                                ("pendientes".to_string(), "0".to_string()),
+                                ("procesados".to_string(), "0".to_string()),
+                                ("reintentos".to_string(), "0".to_string()),
+                                ("dlq".to_string(), "0".to_string()),
+                                ("rechazados".to_string(), "0".to_string()),
+                                ("workers".to_string(), "0".to_string()),
+                            ]
+                        });
+                    let refs: Vec<(&str, &str)> =
+                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    escribir_mapa_textos_wasm(&mut caller, &refs)
+                },
+            )
+            .map_err(|e| format!("Error enlazando cola_estadisticas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "metricas_prometheus",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    let texto = {
+                        let d = caller.data();
+                        let workers_pares = d
+                            .pools_workers
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&srv_id).cloned())
+                            .map(|ctrl| ctrl.estadisticas());
+                        let fw_pares = Some(d.red.filtro_estadisticas(srv_id));
+                        crate::observabilidad::generar_prometheus(
+                            srv_id,
+                            &d.kv,
+                            &d.caches_http,
+                            workers_pares,
+                            fw_pares,
+                            &d.enrutadores,
+                            &d.colas,
+                            &d.tareas_cron,
+                        )
+                    };
+                    escribir_texto_wasm(&mut caller, &texto)
+                },
+            )
+            .map_err(|e| format!("Error enlazando metricas_prometheus: {}", e))?;
 
         linker
             .func_wrap(
@@ -2846,7 +3190,10 @@ pub(crate) fn construir_linker(
                             estado_persistente: std::sync::Arc::clone(&d.estado_persistente),
                             kv: std::sync::Arc::clone(&d.kv),
                             caches_http: std::sync::Arc::clone(&d.caches_http),
+                            colas: std::sync::Arc::clone(&d.colas),
+                            tareas_cron: std::sync::Arc::clone(&d.tareas_cron),
                             pools_workers: std::sync::Arc::clone(&d.pools_workers),
+                            enrutadores: std::sync::Arc::clone(&d.enrutadores),
                             senal_recarga: d.senal_recarga.clone(),
                             limites: LimitesEjecucion {
                                 max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
@@ -3231,6 +3578,39 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando http_cache_estadisticas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "traza_otlp_enviar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 url_ptr: i32,
+                 srv_ptr: i32,
+                 op_ptr: i32,
+                 dur_ms: i64,
+                 attrs_ptr: i32|
+                 -> i32 {
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let servicio = leer_texto_wasm(&caller, srv_ptr);
+                    let operacion = leer_texto_wasm(&caller, op_ptr);
+                    let attrs = leer_mapa_textos_wasm(&caller, attrs_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    let payload = crate::observabilidad::construir_payload_otlp_json(
+                        &servicio,
+                        &operacion,
+                        dur_ms,
+                        &attrs,
+                    );
+                    let cabeceras = vec![("Content-Type".to_string(), "application/json".to_string())];
+                    let ok = caller
+                        .data_mut()
+                        .red
+                        .http_enviar("POST", &url, &cabeceras, &payload, &permitidos)
+                        .is_ok();
+                    if ok { 1 } else { 0 }
+                },
+            )
+            .map_err(|e| format!("Error enlazando traza_otlp_enviar: {}", e))?;
 
         if caps.archivos {
             linker

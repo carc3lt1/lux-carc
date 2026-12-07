@@ -1,5 +1,5 @@
 use crate::ast::Capacidades;
-use crate::ejecutor::{construir_linker, crear_estado_worker, CachesHttp, KvCompartido, LimitesEjecucion, PoolsWorkers};
+use crate::ejecutor::{construir_linker, crear_estado_worker, CachesHttp, ColasMapa, EnrutadoresRed, KvCompartido, LimitesEjecucion, PoolsWorkers, TareasCronMapa};
 use crate::firewall::FiltroFirewall;
 use crate::red::{preparar_peticion_http_entrante, ServidorHttpExtraido};
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_BASE, ADDR_HEAP_PTR};
@@ -96,7 +96,10 @@ pub struct ConfigPoolWorkers {
     pub estado_persistente: Arc<Mutex<std::collections::HashMap<String, String>>>,
     pub kv: KvCompartido,
     pub caches_http: CachesHttp,
+    pub colas: ColasMapa,
+    pub tareas_cron: TareasCronMapa,
     pub pools_workers: PoolsWorkers,
+    pub enrutadores: EnrutadoresRed,
     pub senal_recarga: Option<Arc<AtomicBool>>,
     pub limites: LimitesEjecucion,
 }
@@ -242,7 +245,10 @@ pub fn ejecutar_pool_http(
         let kv_w = Arc::clone(&cfg.kv);
         let caches_w = Arc::clone(&cfg.caches_http);
         let cache_srv_w = cache_http_srv.clone();
+        let colas_w = Arc::clone(&cfg.colas);
+        let crons_w = Arc::clone(&cfg.tareas_cron);
         let pools_w = Arc::clone(&cfg.pools_workers);
+        let enr_w = Arc::clone(&cfg.enrutadores);
         let senal_w = cfg.senal_recarga.clone();
         let limites_w = cfg.limites;
         let tx_init_w = tx_init.clone();
@@ -256,7 +262,10 @@ pub fn ejecutar_pool_http(
                 estado_pers_w,
                 kv_w,
                 caches_w,
+                colas_w,
+                crons_w,
                 pools_w,
+                enr_w,
                 senal_w,
                 limites_w,
             );
