@@ -115,6 +115,30 @@ impl PaqueteMigracion {
         let programa = c.r_str()?;
         let origen = c.r_str()?;
         let timestamp_ms = c.r_u64()?;
+        const VENTANA_REPLAY_MS: u64 = 60_000;
+        let ahora_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if ahora_ms.abs_diff(timestamp_ms) > VENTANA_REPLAY_MS {
+            return Err("paquete de migración expirado o fuera de ventana de tiempo (±60s)".to_string());
+        }
+        {
+            static NONCES_VISTOS: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+            > = std::sync::OnceLock::new();
+            let cache = NONCES_VISTOS.get_or_init(|| {
+                std::sync::Mutex::new(std::collections::HashMap::new())
+            });
+            let mut mapa = cache.lock().unwrap_or_else(|p| p.into_inner());
+            mapa.retain(|_, ts| ahora_ms.abs_diff(*ts) <= VENTANA_REPLAY_MS);
+            let mut firma_arr = [0u8; 32];
+            firma_arr.copy_from_slice(tag);
+            if mapa.contains_key(&firma_arr) {
+                return Err("ataque de repetición (replay) detectado en migración Enjambre".to_string());
+            }
+            mapa.insert(firma_arr, timestamp_ms);
+        }
         let wasm_bytes = c.r_bytes()?;
         let permisos = c.r_str()?;
         let args = c.r_vec_str()?;
@@ -381,5 +405,22 @@ mod tests {
             PaqueteMigracion::deserializar_verificado(&alterado, "secreto-cluster-2026")
                 .unwrap_err();
         assert!(err_tamper.contains("HMAC-SHA256"), "err={}", err_tamper);
+    }
+
+    #[test]
+    fn test_v31_enjambre_rechaza_replay_y_expirado() {
+        let caps = Capacidades { consola: true, ..Default::default() };
+        let mut p = PaqueteMigracion::nuevo("app.lux", "nodo-a", vec![0, 97, 115, 109], &caps, vec![], vec![], None);
+        let firmado = p.serializar_firmado("clave-secreta-31").expect("firmar");
+        assert!(PaqueteMigracion::deserializar_verificado(&firmado, "clave-secreta-31").is_ok());
+        // Segundo intento con el mismo paquete debe ser bloqueado como replay
+        let err_rep = PaqueteMigracion::deserializar_verificado(&firmado, "clave-secreta-31").unwrap_err();
+        assert!(err_rep.contains("replay"), "err={}", err_rep);
+
+        // Paquete con timestamp viejo (> 60s) debe ser rechazado
+        p.timestamp_ms = p.timestamp_ms.saturating_sub(120_000);
+        let viejo = p.serializar_firmado("clave-secreta-31").expect("firmar viejo");
+        let err_exp = PaqueteMigracion::deserializar_verificado(&viejo, "clave-secreta-31").unwrap_err();
+        assert!(err_exp.contains("expirado"), "err={}", err_exp);
     }
 }

@@ -2154,6 +2154,44 @@ fn crear_config_tls_cliente() -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
+fn es_ip_interna_restringida(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn validar_ip_resuelta_anti_rebinding(
+    host: &str,
+    ip: std::net::IpAddr,
+) -> Result<(), String> {
+    let limpio = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if limpio.eq_ignore_ascii_case("localhost") || limpio.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if es_ip_interna_restringida(ip) {
+        return Err(format!(
+            "bloqueo anti-DNS-rebinding/SSRF: '{}' resolvió a IP interna {}",
+            host, ip
+        ));
+    }
+    Ok(())
+}
+
 fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
     let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
@@ -2161,6 +2199,9 @@ fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<Tcp
         .collect();
     if addrs.is_empty() {
         return Err(format!("no se resolvió ninguna dirección para '{}'", etiqueta));
+    }
+    for addr in &addrs {
+        validar_ip_resuelta_anti_rebinding(host, addr.ip())?;
     }
 
     let mut ultimo_err = None;
@@ -2798,5 +2839,22 @@ mod tests {
             calcular_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn test_v31_anti_dns_rebinding_y_ssrf() {
+        use std::net::IpAddr;
+        let ip_meta: IpAddr = "169.254.169.254".parse().unwrap();
+        let ip_local: IpAddr = "127.0.0.1".parse().unwrap();
+        let ip_priv: IpAddr = "10.0.0.5".parse().unwrap();
+        let ip_pub: IpAddr = "93.184.216.34".parse().unwrap();
+
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_meta).is_err());
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_local).is_err());
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_priv).is_err());
+        assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_pub).is_ok());
+        // IP literal y localhost autorizados explícitamente por pide red siguen permitidos
+        assert!(validar_ip_resuelta_anti_rebinding("127.0.0.1", ip_local).is_ok());
+        assert!(validar_ip_resuelta_anti_rebinding("localhost", ip_local).is_ok());
     }
 }

@@ -1,6 +1,7 @@
-* **Edge KV Atómico (`kv_poner`, `kv_obtener`, `kv_incrementar`, `kv_cas`, `kv_borrar`, `kv_estadisticas`):** almacén clave-valor *thread-safe* compartido entre workers WASM con TTL automático, evicción LRU acotada y operaciones atómicas (sin *race conditions*).
-* **Caché HTTP de Borde Zero-WASM (`http_cache_activar`, `http_responder_cache`, `cache_invalidar`, `cache_invalidar_prefijo`, `http_cache_estadisticas`):** sirve `GET`/`HEAD` vigentes directo desde RAM al socket (`X-Lux-Cache: HIT`) sin despertar `wasmi`, respetando el firewall `v2.6`.
-* **Colas Asíncronas con DLQ (`cola_crear`, `cola_enviar`, `cola_consumir_con`, `cola_dlq_leer`, `cola_estadisticas`):** colas acotadas con *backpressure*, reintentos con *backoff* exponencial y *Dead Letter Queue* en JSON.
-* **Tareas Cron WASM (`tarea_cada`, `tarea_detener`):** ejecución periódica aislada con presupuesto de combustible propio y apagado ordenado.
-* **Observabilidad Nativa Unificada (`metricas_prometheus`, `traza_otlp_enviar`):** exportación Prometheus (`lux_*`) unificando todos los subsistemas Edge más envío de trazas OTLP/HTTP JSON.
-* **107 pruebas automáticas en verde** (0 warnings, 0 dependencias externas nuevas).
+### Endurecimiento de Seguridad (*Security Hardening*)
+
+* **Protección Anti-DNS-Rebinding y SSRF (`src/red.rs`):** validación de todas las IPs resueltas antes de abrir el socket TCP, bloqueando rangos internos (*loopback*, RFC 1918, *link-local* `169.254.169.254`, CGNAT y ULA IPv6) cuando un dominio externo intenta apuntar a la red interna.
+* **Protección Anti-TOCTOU en archivos (`src/ejecutor.rs`):** apertura de archivos con `O_NOFOLLOW` en Linux, Android y macOS para impedir sustitución por enlaces simbólicos entre la validación y la operación de E/S.
+* **Protección Anti-Replay en Enjambre (`src/enjambre.rs`):** ventana de frescura de ±60 s sobre `timestamp_ms` y caché de firmas HMAC-SHA256 consumidas para bloquear ataques de repetición.
+* **Límites de concurrencia (`src/ejecutor.rs`):** topes explícitos de `MAX_COLAS = 64` y `MAX_TAREAS_CRON = 32` para prevenir agotamiento de hilos del sistema operativo.
+* **111 pruebas automáticas en verde** (incluyendo 4 pruebas adversariales de seguridad y 0 warnings en `cargo clippy --all-targets -- -D warnings`).
