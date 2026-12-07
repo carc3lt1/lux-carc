@@ -243,6 +243,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_responder", 28, Tipo::Vacio);
         add_host("http_cerrar", 7, Tipo::Vacio);
+        add_host("red_filtrar_con", 22, Tipo::Vacio);
+        add_host(
+            "red_filtro_estadisticas",
+            5,
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        );
+        add_host("firewall_contar", 13, Tipo::Entero);
+        add_host("firewall_banear", 12, Tipo::Vacio);
         if caps.archivos {
             add_host("tls_escuchar", 26, Tipo::Entero);
             add_host("https_escuchar", 26, Tipo::Entero);
@@ -1057,7 +1065,7 @@ impl Generador {
                     Tipo::Booleano
                 }
                 "claves" | "dividir" => Tipo::Lista(Box::new(Tipo::Texto)),
-                "agregar" | "afirmar" | "afirmar_igual" => Tipo::Vacio,
+                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" => Tipo::Vacio,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
                     _ => Tipo::Entero,
@@ -2089,6 +2097,29 @@ impl Generador {
                         Tipo::Entero => ctx.instrs.push(Instruction::F64ConvertI64S),
                         _ => {}
                     }
+                }
+                "red_filtrar_con" => {
+                    let info = self.funciones.get("red_filtrar_con").unwrap().clone();
+                    self.emitir_expr(&argumentos[0], ctx);
+                    match &argumentos[1] {
+                        Expr::Variable(fn_nombre, _) => {
+                            self.emitir_expr(&Expr::Texto(fn_nombre.clone(), 0), ctx);
+                        }
+                        Expr::Texto(fn_nombre, _) => {
+                            self.emitir_expr(&Expr::Texto(fn_nombre.clone(), 0), ctx);
+                        }
+                        otro => {
+                            self.emitir_expr(otro, ctx);
+                        }
+                    }
+                    ctx.instrs.push(Instruction::Call(info.fn_idx));
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Load(mem(2)));
+                    ctx.instrs.push(Instruction::If(BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
                 }
                 "afirmar" => {
                     self.emitir_expr(&argumentos[0], ctx);

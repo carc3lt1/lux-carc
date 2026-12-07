@@ -4,7 +4,7 @@ use crate::caja_negra::{
     GrabacionCajaNegra, ModoCajaNegra, ReproductorCajaNegra, ResultadoEvento,
     SENAL_DETENER_REBOBINADO,
 };
-use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_PTR};
+use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_BASE, ADDR_HEAP_PTR};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -2471,6 +2471,111 @@ fn ejecutar_interno_con_estado(
                 },
             )
             .map_err(|e| format!("Error enlazando http_cerrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "red_filtrar_con",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64, fn_ptr: i32| {
+                    let nombre_fn = leer_texto_wasm(&caller, fn_ptr);
+                    if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
+                        return;
+                    }
+                    let wasm_bytes = caller.data().wasm_actual.clone();
+                    let memoria_estatica: Vec<u8> = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .map(|mem| {
+                            let data = mem.data(&caller);
+                            let off = ADDR_HEAP_BASE as usize;
+                            let heap_base = if off + 4 <= data.len() {
+                                u32::from_le_bytes([
+                                    data[off],
+                                    data[off + 1],
+                                    data[off + 2],
+                                    data[off + 3],
+                                ]) as usize
+                            } else {
+                                0
+                            };
+                            let limite = heap_base.min(data.len());
+                            data[..limite].to_vec()
+                        })
+                        .unwrap_or_default();
+                    let res = crate::firewall::FiltroFirewall::nuevo(
+                        &wasm_bytes,
+                        &nombre_fn,
+                        &memoria_estatica,
+                    )
+                    .and_then(|filtro| caller.data_mut().red.registrar_filtro(srv_id, filtro));
+                    if let Err(e) = res {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando red_filtrar_con: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "red_filtro_estadisticas",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
+                    match intentar_reproducir(&mut caller, "red_filtro_estadisticas") {
+                        PasoReplay::Valor(ResultadoEvento::Mapa(pares)) => {
+                            let refs: Vec<(&str, &str)> =
+                                pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            return escribir_mapa_textos_wasm(&mut caller, &refs);
+                        }
+                        PasoReplay::Valor(ResultadoEvento::Error(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return escribir_mapa_textos_wasm(&mut caller, &[]);
+                        }
+                        PasoReplay::Detenido | PasoReplay::Valor(_) => {
+                            return escribir_mapa_textos_wasm(&mut caller, &[]);
+                        }
+                        PasoReplay::NoActivo => {}
+                    }
+                    let pares = caller.data().red.filtro_estadisticas(srv_id);
+                    registrar_evento_wasm(
+                        &mut caller,
+                        "red_filtro_estadisticas",
+                        srv_id.to_string(),
+                        ResultadoEvento::Mapa(pares.clone()),
+                        false,
+                    );
+                    let refs: Vec<(&str, &str)> =
+                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    escribir_mapa_textos_wasm(&mut caller, &refs)
+                },
+            )
+            .map_err(|e| format!("Error enlazando red_filtro_estadisticas: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "firewall_contar",
+                |mut caller: Caller<'_, EstadoHost>, _clave_ptr: i32, _ventana_ms: i64| -> i64 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "firewall_contar() solo puede usarse dentro de una función registrada con red_filtrar_con()",
+                    );
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando firewall_contar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "firewall_banear",
+                |mut caller: Caller<'_, EstadoHost>, _ip_ptr: i32, _duracion_ms: i64| {
+                    lanzar_error_host(
+                        &mut caller,
+                        "firewall_banear() solo puede usarse dentro de una función registrada con red_filtrar_con()",
+                    );
+                },
+            )
+            .map_err(|e| format!("Error enlazando firewall_banear: {}", e))?;
 
         if caps.archivos {
             linker

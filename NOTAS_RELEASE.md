@@ -1,4 +1,5 @@
-* **Ejecutor de pruebas nativo (`lux probar`):** descubre automáticamente archivos `*_prueba.lux`, `*_test.lux` o archivos con `funcion prueba_*()` y ejecuta cada prueba en una instancia WASM completamente aislada con reporte de tiempos.
-* **Aserciones nativas en el lenguaje:** `afirmar(cond[, msg])` y `afirmar_igual(actual, esperado[, msg])` para `entero`, `decimal`, `booleano` y `texto`, integradas con `intentar/capturar` y documentadas en `lux lsp`.
-* **Integración con Caja Negra (`--grabar-fallos`) y filtrado (`--filtro`):** ante un fallo, guarda el `.luxrec` exacto para depurar con `lux rebobinar` o parchear con `lux sanar`.
-* **79 pruebas automáticas en verde** (0 warnings, 0 dependencias nuevas).
+* **Firewall de Red Programable en Bytecode WASM (`red_filtrar_con`):** vincula una función Lux `(ip: texto, payload: texto) -> booleano` directamente al socket de servidores HTTP, HTTPS, WebSocket, TCP y TLS.
+* **Rate-Limiting $O(1)$ y Fast-Path de Baneos (`firewall_contar`, `firewall_banear`):** contador de ventana deslizante acotado en Rust y lista negra Nivel 0 con TTL que descarta floods antes de `TcpStream::peek` y sin despertar `wasmi`.
+* **Aislamiento eBPF-Light en `wasmi`:** cada servidor ejecuta su filtro en una mini-instancia WASM precalentada con tope estricto de 250,000 pasos por paquete, 8 MiB de memoria, reciclaje de arena $O(1)$, bloqueo de imports peligrosos del host y política *fail-closed*.
+* **Métricas en tiempo real (`red_filtro_estadisticas`):** reporta `permitidas`, `bloqueadas`, `bloqueadas_ban`, `ips_baneadas`, `claves_tasa`, `errores`, `ultimo_us` y `promedio_us`, con soporte en `lux lsp` y recarga en vivo con `lux vigilar`.
+* **85 pruebas automáticas en verde** (0 warnings, 0 dependencias nuevas).

@@ -195,6 +195,7 @@ pub struct GestorRed {
     conexiones_http: HashMap<i64, Flujo>,
     puentes_activos: Arc<AtomicUsize>,
     senal_recarga: Option<Arc<std::sync::atomic::AtomicBool>>,
+    filtros_red: HashMap<i64, crate::firewall::FiltroFirewall>,
 }
 
 impl GestorRed {
@@ -203,6 +204,71 @@ impl GestorRed {
         senal: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) {
         self.senal_recarga = senal;
+    }
+
+    pub fn registrar_filtro(
+        &mut self,
+        srv_id: i64,
+        filtro: crate::firewall::FiltroFirewall,
+    ) -> Result<(), String> {
+        let existe = self.servidores_http.contains_key(&srv_id)
+            || self.servidores_tcp.contains_key(&srv_id)
+            || self.servidores.contains_key(&srv_id)
+            || self.servidores_tls.contains_key(&srv_id);
+        if !existe {
+            return Err(format!("servidor de red {} no existe", srv_id));
+        }
+        self.filtros_red.insert(srv_id, filtro);
+        Ok(())
+    }
+
+    pub fn filtro_estadisticas(&self, srv_id: i64) -> Vec<(String, String)> {
+        if let Some(f) = self.filtros_red.get(&srv_id) {
+            f.estadisticas()
+        } else {
+            vec![
+                ("activo".to_string(), "falso".to_string()),
+                ("funcion".to_string(), String::new()),
+                ("permitidas".to_string(), "0".to_string()),
+                ("bloqueadas".to_string(), "0".to_string()),
+                ("bloqueadas_ban".to_string(), "0".to_string()),
+                ("ips_baneadas".to_string(), "0".to_string()),
+                ("claves_tasa".to_string(), "0".to_string()),
+                ("errores".to_string(), "0".to_string()),
+                ("ultimo_us".to_string(), "0".to_string()),
+                ("promedio_us".to_string(), "0".to_string()),
+            ]
+        }
+    }
+
+    fn evaluar_filtro_stream(&mut self, srv_id: i64, stream: &TcpStream, peer_ip: &str) -> bool {
+        if let Some(filtro) = self.filtros_red.get_mut(&srv_id) {
+            if filtro.esta_baneada(peer_ip) {
+                return false;
+            }
+        } else {
+            return true;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 2048];
+        let n = stream.peek(&mut buf).unwrap_or(0);
+        let payload = String::from_utf8_lossy(&buf[..n]);
+        match self.filtros_red.get_mut(&srv_id) {
+            Some(filtro) => filtro.evaluar(peer_ip, &payload),
+            None => true,
+        }
+    }
+
+    fn evaluar_filtro_texto(&mut self, srv_id: i64, peer_ip: &str, payload: &str) -> bool {
+        match self.filtros_red.get_mut(&srv_id) {
+            Some(filtro) => {
+                if filtro.esta_baneada(peer_ip) {
+                    return false;
+                }
+                filtro.evaluar(peer_ip, payload)
+            }
+            None => true,
+        }
     }
 
     fn nuevo_id(&mut self) -> i64 {
@@ -301,14 +367,22 @@ impl GestorRed {
 
     pub fn aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
         let senal = self.senal_recarga.clone();
-        let (mut stream, _) = {
-            let listener = self
-                .servidores
-                .get(&srv_id)
-                .ok_or_else(|| format!("servidor WebSocket {} no existe", srv_id))?;
-            aceptar_tcp_con_recarga(listener, senal.as_ref(), "WebSocket")?
+        let mut stream = loop {
+            let (s, addr) = {
+                let listener = self
+                    .servidores
+                    .get(&srv_id)
+                    .ok_or_else(|| format!("servidor WebSocket {} no existe", srv_id))?;
+                aceptar_tcp_con_recarga(listener, senal.as_ref(), "WebSocket")?
+            };
+            let _ = s.set_nodelay(true);
+            let peer_ip = addr.ip().to_string();
+            if !self.evaluar_filtro_stream(srv_id, &s, &peer_ip) {
+                drop(s);
+                continue;
+            }
+            break s;
         };
-        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -450,16 +524,24 @@ impl GestorRed {
     }
 
     pub fn tcp_aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
-        let (stream, _) = {
-            let listener = self
-                .servidores_tcp
-                .get(&srv_id)
-                .ok_or_else(|| format!("servidor TCP {} no existe", srv_id))?;
-            listener
-                .accept()
-                .map_err(|e| format!("error aceptando conexión TCP: {}", e))?
+        let stream = loop {
+            let (s, addr) = {
+                let listener = self
+                    .servidores_tcp
+                    .get(&srv_id)
+                    .ok_or_else(|| format!("servidor TCP {} no existe", srv_id))?;
+                listener
+                    .accept()
+                    .map_err(|e| format!("error aceptando conexión TCP: {}", e))?
+            };
+            let _ = s.set_nodelay(true);
+            let peer_ip = addr.ip().to_string();
+            if !self.evaluar_filtro_stream(srv_id, &s, &peer_ip) {
+                drop(s);
+                continue;
+            }
+            break s;
         };
-        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -548,16 +630,24 @@ impl GestorRed {
     }
 
     pub fn tls_aceptar(&mut self, srv_id: i64) -> Result<i64, String> {
-        let (stream, config) = {
-            let srv = self
-                .servidores_tls
-                .get(&srv_id)
-                .ok_or_else(|| format!("servidor TLS {} no existe", srv_id))?;
-            let (s, _) = srv
-                .listener
-                .accept()
-                .map_err(|e| format!("error aceptando conexión TLS: {}", e))?;
-            (s, Arc::clone(&srv.config))
+        let (stream, config) = loop {
+            let (s, addr, cfg) = {
+                let srv = self
+                    .servidores_tls
+                    .get(&srv_id)
+                    .ok_or_else(|| format!("servidor TLS {} no existe", srv_id))?;
+                let (s, addr) = srv
+                    .listener
+                    .accept()
+                    .map_err(|e| format!("error aceptando conexión TLS: {}", e))?;
+                (s, addr, Arc::clone(&srv.config))
+            };
+            let peer_ip = addr.ip().to_string();
+            if !self.evaluar_filtro_texto(srv_id, &peer_ip, "") {
+                drop(s);
+                continue;
+            }
+            break (s, cfg);
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -1005,6 +1095,7 @@ impl GestorRed {
         let _ = self.servidores_http.remove(&id);
         self.servidores_http_dir.retain(|_, v| *v != id);
         let _ = self.conexiones_http.remove(&id);
+        let _ = self.filtros_red.remove(&id);
     }
 
     pub fn http_aceptar(&mut self, srv_id: i64) -> Result<PeticionHttp, String> {
@@ -1015,56 +1106,95 @@ impl GestorRed {
             ));
         }
         let senal = self.senal_recarga.clone();
-        let (stream, peer_ip, tls_cfg) = {
-            let srv = self
-                .servidores_http
-                .get(&srv_id)
-                .ok_or_else(|| format!("servidor HTTP/HTTPS {} no existe", srv_id))?;
-            match srv {
-                ServidorHttp::Plano(listener) => {
-                    let (s, addr) = aceptar_tcp_con_recarga(listener, senal.as_ref(), "HTTP")?;
-                    (s, addr.ip().to_string(), None)
+        loop {
+            let (stream, peer_ip, tls_cfg) = {
+                let srv = self
+                    .servidores_http
+                    .get(&srv_id)
+                    .ok_or_else(|| format!("servidor HTTP/HTTPS {} no existe", srv_id))?;
+                match srv {
+                    ServidorHttp::Plano(listener) => {
+                        let (s, addr) = aceptar_tcp_con_recarga(listener, senal.as_ref(), "HTTP")?;
+                        (s, addr.ip().to_string(), None)
+                    }
+                    ServidorHttp::Tls(tsrv) => {
+                        let (s, addr) =
+                            aceptar_tcp_con_recarga(&tsrv.listener, senal.as_ref(), "HTTPS")?;
+                        (s, addr.ip().to_string(), Some(Arc::clone(&tsrv.config)))
+                    }
                 }
-                ServidorHttp::Tls(tsrv) => {
-                    let (s, addr) = aceptar_tcp_con_recarga(&tsrv.listener, senal.as_ref(), "HTTPS")?;
-                    (s, addr.ip().to_string(), Some(Arc::clone(&tsrv.config)))
+            };
+
+            let _ = stream.set_nodelay(true);
+
+            // HTTP plano: inspección no destructiva (TcpStream::peek) a nivel de socket antes de parsear
+            if tls_cfg.is_none() && !self.evaluar_filtro_stream(srv_id, &stream, &peer_ip) {
+                drop(stream);
+                continue;
+            }
+
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+            let es_tls = tls_cfg.is_some();
+            let mut flujo = if let Some(config) = tls_cfg {
+                let conn = ServerConnection::new(config)
+                    .map_err(|e| format!("error creando sesión HTTPS: {}", e))?;
+                let mut tls = StreamOwned::new(conn, stream);
+                while tls.conn.is_handshaking() {
+                    tls.conn
+                        .complete_io(&mut tls.sock)
+                        .map_err(|e| format!("error en handshake HTTPS: {}", e))?;
+                }
+                Flujo::TlsServidor(Box::new(tls))
+            } else {
+                Flujo::Plano(stream)
+            };
+
+            let (metodo, ruta, consulta, cabeceras, cuerpo_bytes) =
+                leer_peticion_http_entrante(&mut flujo)?;
+
+            if es_tls && self.filtros_red.contains_key(&srv_id) {
+                let mut vista = format!("{} {}", metodo, ruta);
+                if !consulta.is_empty() {
+                    vista.push('?');
+                    vista.push_str(&consulta);
+                }
+                vista.push_str(" HTTP/1.1\r\n");
+                for (k, v) in &cabeceras {
+                    if vista.len() >= 1536 {
+                        break;
+                    }
+                    vista.push_str(k);
+                    vista.push_str(": ");
+                    vista.push_str(v);
+                    vista.push_str("\r\n");
+                }
+                vista.push_str("\r\n");
+                let resto = 2048usize.saturating_sub(vista.len());
+                if resto > 0 && !cuerpo_bytes.is_empty() {
+                    let corte = cuerpo_bytes.len().min(resto);
+                    vista.push_str(&String::from_utf8_lossy(&cuerpo_bytes[..corte]));
+                }
+                if !self.evaluar_filtro_texto(srv_id, &peer_ip, &vista) {
+                    drop(flujo);
+                    continue;
                 }
             }
-        };
 
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            let conn_id = self.nuevo_id();
+            self.conexiones_http.insert(conn_id, flujo);
 
-        let mut flujo = if let Some(config) = tls_cfg {
-            let conn = ServerConnection::new(config)
-                .map_err(|e| format!("error creando sesión HTTPS: {}", e))?;
-            let mut tls = StreamOwned::new(conn, stream);
-            while tls.conn.is_handshaking() {
-                tls.conn
-                    .complete_io(&mut tls.sock)
-                    .map_err(|e| format!("error en handshake HTTPS: {}", e))?;
-            }
-            Flujo::TlsServidor(Box::new(tls))
-        } else {
-            Flujo::Plano(stream)
-        };
-
-        let (metodo, ruta, consulta, cabeceras, cuerpo_bytes) =
-            leer_peticion_http_entrante(&mut flujo)?;
-
-        let conn_id = self.nuevo_id();
-        self.conexiones_http.insert(conn_id, flujo);
-
-        Ok(PeticionHttp {
-            id: conn_id.to_string(),
-            metodo,
-            ruta,
-            consulta,
-            cabeceras_json: serializar_mapa_json_http(&cabeceras),
-            cuerpo: String::from_utf8_lossy(&cuerpo_bytes).into_owned(),
-            ip: peer_ip,
-        })
+            return Ok(PeticionHttp {
+                id: conn_id.to_string(),
+                metodo,
+                ruta,
+                consulta,
+                cabeceras_json: serializar_mapa_json_http(&cabeceras),
+                cuerpo: String::from_utf8_lossy(&cuerpo_bytes).into_owned(),
+                ip: peer_ip,
+            });
+        }
     }
 
     pub fn http_responder(
@@ -1222,7 +1352,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/2.5\r\n");
+                req.push_str("User-Agent: Lux/2.6\r\n");
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");

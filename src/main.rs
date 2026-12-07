@@ -5,6 +5,7 @@ mod cargador;
 mod codegen;
 mod cripto;
 mod ejecutor;
+mod firewall;
 mod enjambre;
 mod formateador;
 mod lsp;
