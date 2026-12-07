@@ -4134,10 +4134,10 @@ fn escribir_mapa_textos_wasm(
     hdr
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
 const MAX_COLAS: usize = 64;
 const MAX_TAREAS_CRON: usize = 32;
 
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
 const LUX_O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "aarch64", target_arch = "arm"))))]
 const LUX_O_NOFOLLOW: i32 = 0o400000;
