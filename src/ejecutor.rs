@@ -1177,19 +1177,13 @@ pub(crate) fn construir_linker(
                     if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
                         return 0;
                     }
-                    let cron_lleno = caller
-                        .data()
-                        .tareas_cron
-                        .lock()
-                        .map(|m| m.len() >= MAX_TAREAS_CRON)
-                        .unwrap_or(false);
-                    if cron_lleno {
-                        lanzar_error_host(
-                            &mut caller,
-                            &format!("límite de seguridad alcanzado: máximo {} tareas Cron simultáneas", MAX_TAREAS_CRON),
-                        );
-                        return 0;
-                    }
+                    let guardia_cron = match reservar_cupo_cron(&caller.data().tareas_cron) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     let memoria_estatica: Vec<u8> = caller
                         .get_export("memory")
                         .and_then(|e| e.into_memory())
@@ -1240,10 +1234,12 @@ pub(crate) fn construir_linker(
                             caller.data_mut().siguiente_tarea_id = id.saturating_add(1);
                             if let Ok(mut mapa) = caller.data().tareas_cron.lock() {
                                 mapa.insert(id, ctrl);
+                                drop(guardia_cron);
                             }
                             id
                         }
                         Err(e) => {
+                            drop(guardia_cron);
                             lanzar_error_host(&mut caller, &e);
                             0
                         }
@@ -4180,6 +4176,51 @@ fn escribir_archivo_sin_symlink(ruta: &std::path::Path, datos: &[u8]) -> std::io
     f.write_all(datos)
 }
 
+
+fn reservas_cron_mapa() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static RESERVAS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+    > = std::sync::OnceLock::new();
+    RESERVAS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct GuardiaReservaCron {
+    clave: usize,
+}
+
+impl Drop for GuardiaReservaCron {
+    fn drop(&mut self) {
+        if let Ok(mut reservas) = reservas_cron_mapa().lock() {
+            if let Some(n) = reservas.get_mut(&self.clave) {
+                if *n <= 1 {
+                    reservas.remove(&self.clave);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn reservar_cupo_cron(tareas_cron: &TareasCronMapa) -> Result<GuardiaReservaCron, String> {
+    let clave = std::sync::Arc::as_ptr(tareas_cron) as usize;
+    let mapa = tareas_cron
+        .lock()
+        .map_err(|_| "error interno accediendo al registro de tareas Cron".to_string())?;
+    let mut reservas = reservas_cron_mapa()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let en_vuelo = *reservas.get(&clave).unwrap_or(&0);
+    if mapa.len().saturating_add(en_vuelo) >= MAX_TAREAS_CRON {
+        return Err(format!(
+            "límite de seguridad alcanzado: máximo {} tareas Cron simultáneas",
+            MAX_TAREAS_CRON
+        ));
+    }
+    *reservas.entry(clave).or_insert(0) += 1;
+    Ok(GuardiaReservaCron { clave })
+}
+
 #[cfg(all(test, unix))]
 mod tests_v31_seguridad {
     use super::*;
@@ -4207,5 +4248,37 @@ mod tests_v31_seguridad {
     fn test_v31_limites_concurrencia_definidos() {
         assert_eq!(MAX_COLAS, 64);
         assert_eq!(MAX_TAREAS_CRON, 32);
+    }
+
+    #[test]
+    fn test_v32_reserva_atomica_cron_sin_condicion_carrera() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let tareas: TareasCronMapa = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let inicio = Arc::new(Barrier::new(64));
+        let fin_intentos = Arc::new(Barrier::new(64));
+        let exitos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut hilos = Vec::new();
+        for _ in 0..64 {
+            let t = Arc::clone(&tareas);
+            let b_ini = Arc::clone(&inicio);
+            let b_fin = Arc::clone(&fin_intentos);
+            let ex = Arc::clone(&exitos);
+            hilos.push(std::thread::spawn(move || {
+                b_ini.wait();
+                let res = reservar_cupo_cron(&t);
+                if res.is_ok() {
+                    ex.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                b_fin.wait();
+                drop(res);
+            }));
+        }
+        for h in hilos {
+            h.join().unwrap();
+        }
+        assert_eq!(exitos.load(std::sync::atomic::Ordering::SeqCst), MAX_TAREAS_CRON);
+        // Al soltar todas las guardias, el cupo vuelve a estar completamente disponible
+        assert!(reservar_cupo_cron(&tareas).is_ok());
     }
 }

@@ -1,7 +1,7 @@
-### Endurecimiento de Seguridad (*Security Hardening*)
+### Enjambre Cifrado & Hardening Total (*Security Hardening v3.2*)
 
-* **Protección Anti-DNS-Rebinding y SSRF (`src/red.rs`):** validación de todas las IPs resueltas antes de abrir el socket TCP, bloqueando rangos internos (*loopback*, RFC 1918, *link-local* `169.254.169.254`, CGNAT y ULA IPv6) cuando un dominio externo intenta apuntar a la red interna.
-* **Protección Anti-TOCTOU en archivos (`src/ejecutor.rs`):** apertura de archivos con `O_NOFOLLOW` en Linux, Android y macOS para impedir sustitución por enlaces simbólicos entre la validación y la operación de E/S.
-* **Protección Anti-Replay en Enjambre (`src/enjambre.rs`):** ventana de frescura de ±60 s sobre `timestamp_ms` y caché de firmas HMAC-SHA256 consumidas para bloquear ataques de repetición.
-* **Límites de concurrencia (`src/ejecutor.rs`):** topes explícitos de `MAX_COLAS = 64` y `MAX_TAREAS_CRON = 32` para prevenir agotamiento de hilos del sistema operativo.
-* **111 pruebas automáticas en verde** (incluyendo 4 pruebas adversariales de seguridad y 0 warnings en `cargo clippy --all-targets -- -D warnings`).
+* **Enjambre cifrado con AEAD (`src/enjambre.rs`):** migración al protocolo `LUXSWARM02` con cifrado autenticado `ChaCha20-Poly1305` (vía `ring`, sin dependencias nuevas), *nonce* aleatorio de 96 bits e identificador único de migración de 128 bits para proteger confidencialidad, integridad y autenticidad del bytecode, argumentos y snapshots en tránsito.
+* **Anti-replay persistente en disco (`src/enjambre.rs`):** registro en disco de huellas consumidas con purga automática fuera de la ventana de ±60 s, bloqueando ataques de repetición incluso tras reiniciar el nodo.
+* **Reserva atómica de tareas Cron (`src/ejecutor.rs`):** guardia RAII (`GuardiaReservaCron`) que contabiliza tareas activas y en vuelo bajo un orden estricto de bloqueos para eliminar condiciones de carrera sobre `MAX_TAREAS_CRON = 32` (verificado con 64 hilos concurrentes).
+* **Anti-SSRF estricto bajo comodín `*` (`src/red.rs`):** `pide red("*")` bloquea direcciones internas literales (`127.0.0.1`, `169.254.169.254`, RFC 1918, `::ffff:...`) y `localhost` salvo que el destino se autorice explícitamente en `pide red`.
+* **114 pruebas automáticas en verde** (0 warnings en `cargo clippy --all-targets -- -D warnings`).

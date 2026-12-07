@@ -2,12 +2,15 @@
 
 use crate::ast::Capacidades;
 use crate::caja_negra::SnapshotMemoria;
-use ring::hmac;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAGIA_SWARM: &[u8; 10] = b"LUXSWARM01";
+const MAGIA_SWARM: &[u8; 10] = b"LUXSWARM02";
+const VENTANA_REPLAY_MS: u64 = 60_000;
 const MAX_TAMANO_PAQUETE: usize = 32 * 1024 * 1024; // 32 MiB
 
 #[derive(Debug, Clone)]
@@ -52,12 +55,31 @@ impl PaqueteMigracion {
         Capacidades::desde_permisos(Some(&self.permisos))
     }
 
-    pub fn serializar_firmado(&self, clave: &str) -> Result<Vec<u8>, String> {
+    fn derivar_clave_aead(clave: &str) -> Result<LessSafeKey, String> {
         if clave.is_empty() {
             return Err("la clave de autenticación del enjambre no puede estar vacía".to_string());
         }
+        let mut material = Vec::with_capacity(13 + clave.len());
+        material.extend_from_slice(b"lux-swarm-v2:");
+        material.extend_from_slice(clave.as_bytes());
+        let hash = digest::digest(&digest::SHA256, &material);
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, hash.as_ref())
+            .map_err(|_| "error inicializando clave AEAD ChaCha20-Poly1305".to_string())?;
+        Ok(LessSafeKey::new(unbound))
+    }
+
+    pub fn serializar_firmado(&self, clave: &str) -> Result<Vec<u8>, String> {
+        let key = Self::derivar_clave_aead(clave)?;
+        let rng = SystemRandom::new();
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rng.fill(&mut nonce_bytes)
+            .map_err(|_| "error generando nonce criptográfico".to_string())?;
+        let mut id_migracion = [0u8; 16];
+        rng.fill(&mut id_migracion)
+            .map_err(|_| "error generando identificador único de migración".to_string())?;
+
         let mut payload = Vec::new();
-        payload.extend_from_slice(MAGIA_SWARM);
+        payload.extend_from_slice(&id_migracion);
         w_str(&mut payload, &self.programa);
         w_str(&mut payload, &self.origen);
         payload.extend_from_slice(&self.timestamp_ms.to_le_bytes());
@@ -83,39 +105,66 @@ impl PaqueteMigracion {
             }
         }
 
-        let key = hmac::Key::new(hmac::HMAC_SHA256, clave.as_bytes());
-        let tag = hmac::sign(&key, &payload);
-        payload.extend_from_slice(tag.as_ref());
-        Ok(payload)
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        key.seal_in_place_append_tag(nonce, Aad::from(MAGIA_SWARM), &mut payload)
+            .map_err(|_| "error cifrando paquete Enjambre con AEAD ChaCha20-Poly1305".to_string())?;
+
+        let mut salida = Vec::with_capacity(MAGIA_SWARM.len() + NONCE_LEN + payload.len());
+        salida.extend_from_slice(MAGIA_SWARM);
+        salida.extend_from_slice(&nonce_bytes);
+        salida.extend_from_slice(&payload);
+        Ok(salida)
     }
 
     pub fn deserializar_verificado(datos: &[u8], clave: &str) -> Result<Self, String> {
-        if clave.is_empty() {
-            return Err("la clave de autenticación del enjambre no puede estar vacía".to_string());
-        }
-        if datos.len() < MAGIA_SWARM.len() + 32 {
+        let ruta_default = std::env::temp_dir().join("lux_enjambre_nonces_v32.log");
+        Self::deserializar_verificado_con_almacen(datos, clave, Some(&ruta_default), true)
+    }
+
+    pub(crate) fn deserializar_verificado_con_almacen(
+        datos: &[u8],
+        clave: &str,
+        ruta_almacen: Option<&std::path::Path>,
+        usar_cache_memoria: bool,
+    ) -> Result<Self, String> {
+        let key = Self::derivar_clave_aead(clave)?;
+        let min_len = MAGIA_SWARM.len() + NONCE_LEN + CHACHA20_POLY1305.tag_len();
+        if datos.len() < min_len {
             return Err("paquete de migración demasiado corto".to_string());
         }
-        let split = datos.len() - 32;
-        let (payload, tag) = datos.split_at(split);
-
-        let key = hmac::Key::new(hmac::HMAC_SHA256, clave.as_bytes());
-        hmac::verify(&key, payload, tag).map_err(|_| {
-            "firma HMAC-SHA256 inválida: clave incorrecta o paquete manipulado".to_string()
-        })?;
-
-        if &payload[..MAGIA_SWARM.len()] != MAGIA_SWARM {
+        if &datos[..MAGIA_SWARM.len()] != MAGIA_SWARM {
             return Err("cabecera de protocolo Enjambre inválida".to_string());
         }
 
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        nonce_bytes.copy_from_slice(&datos[MAGIA_SWARM.len()..MAGIA_SWARM.len() + NONCE_LEN]);
+        let mut cuerpo = datos[MAGIA_SWARM.len() + NONCE_LEN..].to_vec();
+
+        let huella_digest = digest::digest(&digest::SHA256, &datos[MAGIA_SWARM.len()..]);
+        let mut huella = [0u8; 32];
+        huella.copy_from_slice(huella_digest.as_ref());
+
+        let plaintext = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(MAGIA_SWARM),
+                &mut cuerpo,
+            )
+            .map_err(|_| {
+                "autenticación AEAD ChaCha20-Poly1305 inválida: clave incorrecta o paquete manipulado"
+                    .to_string()
+            })?;
+
+        if plaintext.len() < 16 {
+            return Err("paquete Enjambre truncado (falta identificador de migración)".to_string());
+        }
         let mut c = Cursor {
-            data: payload,
-            pos: MAGIA_SWARM.len(),
+            data: plaintext,
+            pos: 16,
         };
         let programa = c.r_str()?;
         let origen = c.r_str()?;
         let timestamp_ms = c.r_u64()?;
-        const VENTANA_REPLAY_MS: u64 = 60_000;
         let ahora_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -123,22 +172,9 @@ impl PaqueteMigracion {
         if ahora_ms.abs_diff(timestamp_ms) > VENTANA_REPLAY_MS {
             return Err("paquete de migración expirado o fuera de ventana de tiempo (±60s)".to_string());
         }
-        {
-            static NONCES_VISTOS: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
-            > = std::sync::OnceLock::new();
-            let cache = NONCES_VISTOS.get_or_init(|| {
-                std::sync::Mutex::new(std::collections::HashMap::new())
-            });
-            let mut mapa = cache.lock().unwrap_or_else(|p| p.into_inner());
-            mapa.retain(|_, ts| ahora_ms.abs_diff(*ts) <= VENTANA_REPLAY_MS);
-            let mut firma_arr = [0u8; 32];
-            firma_arr.copy_from_slice(tag);
-            if mapa.contains_key(&firma_arr) {
-                return Err("ataque de repetición (replay) detectado en migración Enjambre".to_string());
-            }
-            mapa.insert(firma_arr, timestamp_ms);
-        }
+
+        registrar_y_verificar_replay(huella, timestamp_ms, ahora_ms, ruta_almacen, usar_cache_memoria)?;
+
         let wasm_bytes = c.r_bytes()?;
         let permisos = c.r_str()?;
         let args = c.r_vec_str()?;
@@ -186,6 +222,67 @@ impl PaqueteMigracion {
             snapshot_memoria,
         })
     }
+}
+
+fn huella_a_hex(h: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in h {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn registrar_y_verificar_replay(
+    huella: [u8; 32],
+    timestamp_ms: u64,
+    ahora_ms: u64,
+    ruta_almacen: Option<&std::path::Path>,
+    usar_cache_memoria: bool,
+) -> Result<(), String> {
+    static REPLAY_LOCK: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    > = std::sync::OnceLock::new();
+    let mutex = REPLAY_LOCK.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut mapa_mem = mutex.lock().unwrap_or_else(|p| p.into_inner());
+    mapa_mem.retain(|_, ts| ahora_ms.abs_diff(*ts) <= VENTANA_REPLAY_MS);
+
+    let huella_hex = huella_a_hex(&huella);
+
+    if usar_cache_memoria && mapa_mem.contains_key(&huella) {
+        return Err("ataque de repetición (replay) detectado en migración Enjambre".to_string());
+    }
+
+    if let Some(ruta) = ruta_almacen {
+        let mut entradas_disco: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        if let Ok(contenido) = std::fs::read_to_string(ruta) {
+            for linea in contenido.lines() {
+                let mut partes = linea.split_whitespace();
+                if let (Some(h), Some(ts_s)) = (partes.next(), partes.next()) {
+                    if let Ok(ts) = ts_s.parse::<u64>() {
+                        if ahora_ms.abs_diff(ts) <= VENTANA_REPLAY_MS {
+                            entradas_disco.insert(h.to_string(), ts);
+                        }
+                    }
+                }
+            }
+        }
+        if entradas_disco.contains_key(&huella_hex) {
+            return Err("ataque de repetición (replay) detectado en almacén persistente Enjambre".to_string());
+        }
+        entradas_disco.insert(huella_hex, timestamp_ms);
+        let mut out = String::new();
+        for (h, ts) in &entradas_disco {
+            out.push_str(&format!("{} {}
+", h, ts));
+        }
+        let _ = std::fs::write(ruta, out);
+    }
+
+    if usar_cache_memoria {
+        mapa_mem.insert(huella, timestamp_ms);
+    }
+    Ok(())
 }
 
 pub fn enviar_migracion(
@@ -396,7 +493,7 @@ mod tests {
         // Rechazo con clave incorrecta
         let err_clave = PaqueteMigracion::deserializar_verificado(&firmado, "otra-clave")
             .unwrap_err();
-        assert!(err_clave.contains("HMAC-SHA256"), "err={}", err_clave);
+        assert!(err_clave.contains("AEAD"), "err={}", err_clave);
 
         // Rechazo si se altera un solo byte del payload
         let mut alterado = firmado.clone();
@@ -404,7 +501,7 @@ mod tests {
         let err_tamper =
             PaqueteMigracion::deserializar_verificado(&alterado, "secreto-cluster-2026")
                 .unwrap_err();
-        assert!(err_tamper.contains("HMAC-SHA256"), "err={}", err_tamper);
+        assert!(err_tamper.contains("AEAD"), "err={}", err_tamper);
     }
 
     #[test]
@@ -422,5 +519,49 @@ mod tests {
         let viejo = p.serializar_firmado("clave-secreta-31").expect("firmar viejo");
         let err_exp = PaqueteMigracion::deserializar_verificado(&viejo, "clave-secreta-31").unwrap_err();
         assert!(err_exp.contains("expirado"), "err={}", err_exp);
+    }
+
+    #[test]
+    fn test_v32_enjambre_cifrado_confidencialidad_y_replay_persistente() {
+        let caps = Capacidades { consola: true, estado: true, ..Default::default() };
+        let secreto_estado = "TOKEN_SECRETO_CONFIDENCIAL_V32";
+        let paq = PaqueteMigracion::nuevo(
+            "servicio_pagos.lux",
+            "nodo-edge-1",
+            vec![0, 97, 115, 109, 1, 0, 0, 0],
+            &caps,
+            vec!["--secret=xyz".to_string()],
+            vec![("api_key".to_string(), secreto_estado.to_string())],
+            None,
+        );
+        let cifrado = paq.serializar_firmado("clave-maestra-v32").expect("cifrar");
+
+        // Confidencialidad: ningún secreto en claro puede aparecer en el paquete en tránsito
+        assert!(!cifrado.windows(secreto_estado.len()).any(|w| w == secreto_estado.as_bytes()));
+        assert!(!cifrado.windows(b"servicio_pagos.lux".len()).any(|w| w == b"servicio_pagos.lux"));
+
+        // Persistencia anti-replay simulando reinicio del proceso (sin caché en memoria)
+        let almacen = std::env::temp_dir().join(format!("lux_v32_replay_{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&almacen);
+
+        let rec = PaqueteMigracion::deserializar_verificado_con_almacen(
+            &cifrado,
+            "clave-maestra-v32",
+            Some(&almacen),
+            false,
+        )
+        .expect("primera verificación");
+        assert_eq!(rec.estado_persistente[0].1, secreto_estado);
+
+        let err_replay_disco = PaqueteMigracion::deserializar_verificado_con_almacen(
+            &cifrado,
+            "clave-maestra-v32",
+            Some(&almacen),
+            false,
+        )
+        .unwrap_err();
+        assert!(err_replay_disco.contains("replay"), "err={}", err_replay_disco);
+
+        let _ = std::fs::remove_file(&almacen);
     }
 }
