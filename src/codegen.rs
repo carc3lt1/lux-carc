@@ -177,6 +177,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     if caps.tiempo {
         add_host("ahora_ms", 16, Tipo::Entero);
         add_host("dormir", 7, Tipo::Vacio);
+        add_host("tarea_cada", 40, Tipo::Entero);
+        add_host("tarea_detener", 7, Tipo::Vacio);
     }
     if caps.estado {
         add_host("estado_guardar", 31, Tipo::Vacio);
@@ -189,6 +191,12 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("kv_cas", 35, Tipo::Booleano);
         add_host("kv_borrar", 32, Tipo::Booleano);
         add_host("kv_estadisticas", 9, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("cola_crear", 38, Tipo::Vacio);
+        add_host("cola_enviar", 6, Tipo::Booleano);
+        add_host("cola_consumir_con", 17, Tipo::Vacio);
+        add_host("cola_dlq_leer", 39, Tipo::Texto);
+        add_host("cola_estadisticas", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("metricas_prometheus", 5, Tipo::Texto);
         add_host("recarga_pendiente", 9, Tipo::Booleano);
         if caps.red {
             add_host("enjambre_migrar", 6, Tipo::Texto);
@@ -283,6 +291,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             5,
             Tipo::Mapa(Box::new(Tipo::Texto)),
         );
+        add_host("traza_otlp_enviar", 41, Tipo::Booleano);
         if caps.archivos {
             add_host("tls_escuchar", 26, Tipo::Entero);
             add_host("https_escuchar", 26, Tipo::Entero);
@@ -655,6 +664,21 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             [ValType::I64, ValType::I32, ValType::I64, ValType::I32, ValType::I32, ValType::I64],
             [],
         ); // 37: http_responder_cache
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64, ValType::I64], []); // 38: cola_crear
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64], [ValType::I32]); // 39: cola_dlq_leer
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64, ValType::I32], [ValType::I64]); // 40: tarea_cada
+    types
+        .ty()
+        .function(
+            [ValType::I32, ValType::I32, ValType::I32, ValType::I64, ValType::I32],
+            [ValType::I32],
+        ); // 41: traza_otlp_enviar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
@@ -1115,7 +1139,8 @@ impl Generador {
                     Tipo::Booleano
                 }
                 "claves" | "dividir" => Tipo::Lista(Box::new(Tipo::Texto)),
-                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" | "http_servir_con" | "red_enrutar_con" => Tipo::Vacio,
+                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" | "http_servir_con" | "red_enrutar_con" | "cola_consumir_con" => Tipo::Vacio,
+                    "tarea_cada" => Tipo::Entero,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
                     _ => Tipo::Entero,
@@ -2163,6 +2188,44 @@ impl Generador {
                         }
                     }
                     self.emitir_expr(&argumentos[2], ctx);
+                    ctx.instrs.push(Instruction::Call(info.fn_idx));
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Load(mem(2)));
+                    ctx.instrs.push(Instruction::If(BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
+                }
+                "cola_consumir_con" => {
+                    let info = self.funciones.get("cola_consumir_con").unwrap().clone();
+                    self.emitir_expr(&argumentos[0], ctx);
+                    match &argumentos[1] {
+                        Expr::Variable(fn_nombre, _) | Expr::Texto(fn_nombre, _) => {
+                            self.emitir_expr(&Expr::Texto(fn_nombre.clone(), 0), ctx);
+                        }
+                        otro => self.emitir_expr(otro, ctx),
+                    }
+                    self.emitir_expr(&argumentos[2], ctx);
+                    ctx.instrs.push(Instruction::Call(info.fn_idx));
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Load(mem(2)));
+                    ctx.instrs.push(Instruction::If(BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
+                }
+                "tarea_cada" => {
+                    let info = self.funciones.get("tarea_cada").unwrap().clone();
+                    self.emitir_expr(&argumentos[0], ctx);
+                    self.emitir_expr(&argumentos[1], ctx);
+                    match &argumentos[2] {
+                        Expr::Variable(fn_nombre, _) | Expr::Texto(fn_nombre, _) => {
+                            self.emitir_expr(&Expr::Texto(fn_nombre.clone(), 0), ctx);
+                        }
+                        otro => self.emitir_expr(otro, ctx),
+                    }
                     ctx.instrs.push(Instruction::Call(info.fn_idx));
                     ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
                     ctx.instrs.push(Instruction::I32Load(mem(2)));

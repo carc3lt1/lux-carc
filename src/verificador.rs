@@ -179,6 +179,12 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("kv_cas", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Booleano),
         ("kv_borrar", vec![Tipo::Texto], Tipo::Booleano),
         ("kv_estadisticas", vec![], Tipo::Mapa(Box::new(Tipo::Texto))),
+        ("cola_crear", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        ("cola_enviar", vec![Tipo::Texto, Tipo::Texto], Tipo::Booleano),
+        ("cola_dlq_leer", vec![Tipo::Texto, Tipo::Entero], Tipo::Texto),
+        ("cola_estadisticas", vec![Tipo::Texto], Tipo::Mapa(Box::new(Tipo::Texto))),
+        ("tarea_detener", vec![Tipo::Entero], Tipo::Vacio),
+        ("metricas_prometheus", vec![Tipo::Entero], Tipo::Texto),
         ("recarga_pendiente", vec![], Tipo::Booleano),
         ("enjambre_migrar", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
@@ -245,6 +251,17 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             "http_cache_estadisticas",
             vec![Tipo::Entero],
             Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "traza_otlp_enviar",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Entero,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+            ],
+            Tipo::Booleano,
         ),
         (
             "http_enviar",
@@ -484,6 +501,8 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         | "red_filtrar_con"
                         | "http_servir_con"
                         | "red_enrutar_con"
+                        | "cola_consumir_con"
+                        | "tarea_cada"
                 ) || v.funciones.contains_key(nombre)
                 {
                     return Err(format!(
@@ -1552,6 +1571,110 @@ impl Verificador {
                         }
                         return Ok(Tipo::Vacio);
                     }
+                    "cola_consumir_con" => {
+                        if !self.capacidades.estado {
+                            return Err(format!(
+                                "Línea {}: 'cola_consumir_con()' requiere permiso de estado (agrega 'pide estado' al inicio)",
+                                linea
+                            ));
+                        }
+                        if argumentos.len() != 3 {
+                            return Err(format!(
+                                "Línea {}: 'cola_consumir_con' espera 3 argumentos (nombre_cola, manejador, num_workers)",
+                                linea
+                            ));
+                        }
+                        let t_col = self.verificar_expr(&argumentos[0])?;
+                        if t_col != Tipo::Texto {
+                            return Err(format!(
+                                "Línea {}: el primer argumento de 'cola_consumir_con' debe ser 'texto', se recibió '{}'",
+                                linea, t_col
+                            ));
+                        }
+                        let fn_nombre = match &argumentos[1] {
+                            Expr::Variable(n, _) => n.as_str(),
+                            Expr::Texto(n, _) => n.as_str(),
+                            _ => {
+                                return Err(format!(
+                                    "Línea {}: el segundo argumento de 'cola_consumir_con' debe ser una función manejadora",
+                                    linea
+                                ));
+                            }
+                        };
+                        let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
+                            format!(
+                                "Línea {}: la función manejadora '{}' no está definida",
+                                linea, fn_nombre
+                            )
+                        })?;
+                        if firma.parametros != vec![Tipo::Mapa(Box::new(Tipo::Texto))]
+                            || firma.retorno != Tipo::Vacio
+                        {
+                            return Err(format!(
+                                "Línea {}: la función manejadora '{}' debe tener firma '(mapa<texto>) -> vacio'",
+                                linea, fn_nombre
+                            ));
+                        }
+                        let t_wk = self.verificar_expr(&argumentos[2])?;
+                        if t_wk != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el tercer argumento de 'cola_consumir_con' debe ser 'entero', se recibió '{}'",
+                                linea, t_wk
+                            ));
+                        }
+                        return Ok(Tipo::Vacio);
+                    }
+                    "tarea_cada" => {
+                        if !self.capacidades.tiempo {
+                            return Err(format!(
+                                "Línea {}: 'tarea_cada()' requiere permiso de tiempo (agrega 'pide tiempo' al inicio)",
+                                linea
+                            ));
+                        }
+                        if argumentos.len() != 3 {
+                            return Err(format!(
+                                "Línea {}: 'tarea_cada' espera 3 argumentos (nombre, intervalo_ms, funcion)",
+                                linea
+                            ));
+                        }
+                        let t_nom = self.verificar_expr(&argumentos[0])?;
+                        if t_nom != Tipo::Texto {
+                            return Err(format!(
+                                "Línea {}: el primer argumento de 'tarea_cada' debe ser 'texto', se recibió '{}'",
+                                linea, t_nom
+                            ));
+                        }
+                        let t_int = self.verificar_expr(&argumentos[1])?;
+                        if t_int != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el segundo argumento de 'tarea_cada' debe ser 'entero', se recibió '{}'",
+                                linea, t_int
+                            ));
+                        }
+                        let fn_nombre = match &argumentos[2] {
+                            Expr::Variable(n, _) => n.as_str(),
+                            Expr::Texto(n, _) => n.as_str(),
+                            _ => {
+                                return Err(format!(
+                                    "Línea {}: el tercer argumento de 'tarea_cada' debe ser una función",
+                                    linea
+                                ));
+                            }
+                        };
+                        let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
+                            format!(
+                                "Línea {}: la función cron '{}' no está definida",
+                                linea, fn_nombre
+                            )
+                        })?;
+                        if !firma.parametros.is_empty() || firma.retorno != Tipo::Vacio {
+                            return Err(format!(
+                                "Línea {}: la función cron '{}' debe tener firma '() -> vacio'",
+                                linea, fn_nombre
+                            ));
+                        }
+                        return Ok(Tipo::Entero);
+                    }
                     "http_servir_con" => {
                         if !self.capacidades.red {
                             return Err(format!(
@@ -1758,6 +1881,7 @@ impl Verificador {
                     "estado_guardar" | "estado_leer" | "estado_existe" | "estado_borrar"
                     | "kv_poner" | "kv_obtener" | "kv_incrementar" | "kv_cas"
                     | "kv_borrar" | "kv_estadisticas"
+                    | "cola_crear" | "cola_enviar" | "cola_dlq_leer" | "cola_estadisticas" | "metricas_prometheus"
                     | "recarga_pendiente"
                         if !self.capacidades.estado =>
                     {
@@ -1835,7 +1959,7 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "ahora_ms" | "dormir" if !self.capacidades.tiempo => {
+                    "ahora_ms" | "dormir" | "tarea_detener" if !self.capacidades.tiempo => {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de tiempo (agrega 'pide tiempo' al inicio)",
                             linea, nombre
@@ -1852,7 +1976,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas"
+                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

@@ -7,6 +7,8 @@ mod cripto;
 mod ejecutor;
 mod firewall;
 mod cache;
+mod colas;
+mod observabilidad;
 mod enrutador;
 mod workers;
 mod enjambre;
