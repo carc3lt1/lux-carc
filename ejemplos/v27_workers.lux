@@ -1,0 +1,57 @@
+// Lux v2.7.0 — Workers WASM Multi-Núcleo (estilo Cloudflare Workers) + Firewall v2.6
+// Compilar y ejecutar:
+//   cargo build
+//   ./target/debug/lux ejecutar ejemplos/v27_workers.lux
+// Probar en otra terminal:
+//   curl -i "http://127.0.0.1:8080/salud"
+//   curl -i --path-as-is "http://127.0.0.1:8080/../../etc/passwd"
+//   curl -i "http://127.0.0.1:8080/metricas"
+
+pide consola
+pide red "127.0.0.1:8080"
+pide estado
+
+// Nivel 0/1: Firewall WASM aislado (eBPF-Light) antes de encolar al pool
+funcion firewall_borde(ip: texto, payload: texto) -> booleano {
+    si firewall_contar(ip, 1000) > 60 {
+        firewall_banear(ip, 30000)
+        retorna falso
+    }
+    si contiene_texto(payload, "../") o contiene_texto(a_mayusculas(payload), "UNION SELECT") {
+        retorna falso
+    }
+    retorna verdadero
+}
+
+// Cada worker ejecuta esta función en su propia instancia WASM aislada (en paralelo real)
+funcion manejar_peticion(req: mapa<texto>) -> vacio {
+    sea id = req["id"]
+    sea srv = a_entero(estado_leer("srv_id"))
+
+    coincidir req["ruta"] {
+        "/salud" => {
+            sea cuerpo = "{\"estado\":\"ok\",\"worker\":\"" + req["worker"] + "\"}"
+            http_responder(id, 200, {"Content-Type": "application/json"}, cuerpo)
+        }
+        "/metricas" => {
+            sea w = http_workers_estadisticas(srv)
+            sea f = red_filtro_estadisticas(srv)
+            sea json = "{\"workers\":" + mapa_a_json(w) + ",\"firewall\":" + mapa_a_json(f) + "}"
+            http_responder(id, 200, {"Content-Type": "application/json"}, json)
+        }
+        "/detener" => {
+            http_responder(id, 200, {}, "Apagando pool ordenadamente...")
+            http_servir_detener(srv)
+        }
+        _ => http_responder(id, 404, {}, "Ruta no encontrada")
+    }
+}
+
+sea srv = http_escuchar("127.0.0.1:8080")
+estado_guardar("srv_id", a_texto(srv))
+red_filtrar_con(srv, firewall_borde)
+
+muestra "Lux v2.7.0 escuchando en http://127.0.0.1:${http_puerto(srv)} con 4 workers WASM en paralelo"
+http_servir_con(srv, manejar_peticion, 4)
+http_cerrar(srv)
+muestra "Servidor detenido limpiamente."

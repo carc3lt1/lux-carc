@@ -205,6 +205,12 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ),
         ("firewall_contar", vec![Tipo::Texto, Tipo::Entero], Tipo::Entero),
         ("firewall_banear", vec![Tipo::Texto, Tipo::Entero], Tipo::Vacio),
+        ("http_servir_detener", vec![Tipo::Entero], Tipo::Vacio),
+        (
+            "http_workers_estadisticas",
+            vec![Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         (
             "http_enviar",
             vec![
@@ -441,6 +447,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         | "afirmar"
                         | "afirmar_igual"
                         | "red_filtrar_con"
+                        | "http_servir_con"
                 ) || v.funciones.contains_key(nombre)
                 {
                     return Err(format!(
@@ -1456,6 +1463,59 @@ impl Verificador {
                             linea, t
                         ));
                     }
+                    "http_servir_con" => {
+                        if !self.capacidades.red {
+                            return Err(format!(
+                                "Línea {}: 'http_servir_con()' requiere permiso de red (agrega 'pide red' al inicio)",
+                                linea
+                            ));
+                        }
+                        if argumentos.len() != 3 {
+                            return Err(format!(
+                                "Línea {}: 'http_servir_con' espera 3 argumentos (servidor, manejador, num_workers)",
+                                linea
+                            ));
+                        }
+                        let t_srv = self.verificar_expr(&argumentos[0])?;
+                        if t_srv != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el primer argumento de 'http_servir_con' debe ser 'entero' (ID de servidor), se recibió '{}'",
+                                linea, t_srv
+                            ));
+                        }
+                        let fn_nombre = match &argumentos[1] {
+                            Expr::Variable(n, _) => n.as_str(),
+                            Expr::Texto(n, _) => n.as_str(),
+                            _ => {
+                                return Err(format!(
+                                    "Línea {}: el segundo argumento de 'http_servir_con' debe ser el nombre de una función manejadora (ej: http_servir_con(srv, manejar, 4))",
+                                    linea
+                                ));
+                            }
+                        };
+                        let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
+                            format!(
+                                "Línea {}: la función manejadora '{}' no está definida",
+                                linea, fn_nombre
+                            )
+                        })?;
+                        if firma.parametros != vec![Tipo::Mapa(Box::new(Tipo::Texto))]
+                            || firma.retorno != Tipo::Vacio
+                        {
+                            return Err(format!(
+                                "Línea {}: la función manejadora '{}' debe tener firma '(mapa<texto>) -> vacio'",
+                                linea, fn_nombre
+                            ));
+                        }
+                        let t_workers = self.verificar_expr(&argumentos[2])?;
+                        if t_workers != Tipo::Entero {
+                            return Err(format!(
+                                "Línea {}: el tercer argumento de 'http_servir_con' (workers) debe ser 'entero', se recibió '{}'",
+                                linea, t_workers
+                            ));
+                        }
+                        return Ok(Tipo::Vacio);
+                    }
                     "red_filtrar_con" => {
                         if !self.capacidades.red {
                             return Err(format!(
@@ -1701,7 +1761,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear"
+                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(

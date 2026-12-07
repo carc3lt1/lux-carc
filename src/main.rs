@@ -6,6 +6,7 @@ mod codegen;
 mod cripto;
 mod ejecutor;
 mod firewall;
+mod workers;
 mod enjambre;
 mod formateador;
 mod lsp;

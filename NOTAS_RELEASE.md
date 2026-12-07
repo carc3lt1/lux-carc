@@ -1,5 +1,5 @@
-* **Firewall de Red Programable en Bytecode WASM (`red_filtrar_con`):** vincula una función Lux `(ip: texto, payload: texto) -> booleano` directamente al socket de servidores HTTP, HTTPS, WebSocket, TCP y TLS.
-* **Rate-Limiting $O(1)$ y Fast-Path de Baneos (`firewall_contar`, `firewall_banear`):** contador de ventana deslizante acotado en Rust y lista negra Nivel 0 con TTL que descarta floods antes de `TcpStream::peek` y sin despertar `wasmi`.
-* **Aislamiento eBPF-Light en `wasmi`:** cada servidor ejecuta su filtro en una mini-instancia WASM precalentada con tope estricto de 250,000 pasos por paquete, 8 MiB de memoria, reciclaje de arena $O(1)$, bloqueo de imports peligrosos del host y política *fail-closed*.
-* **Métricas en tiempo real (`red_filtro_estadisticas`):** reporta `permitidas`, `bloqueadas`, `bloqueadas_ban`, `ips_baneadas`, `claves_tasa`, `errores`, `ultimo_us` y `promedio_us`, con soporte en `lux lsp` y recarga en vivo con `lux vigilar`.
-* **85 pruebas automáticas en verde** (0 warnings, 0 dependencias nuevas).
+* **Motor de Workers WASM Multi-Núcleo (`http_servir_con`):** ejecuta peticiones HTTP/HTTPS en paralelo real sobre $N$ hilos del sistema operativo, cada uno con su propia instancia `wasmi` precalentada, memoria lineal aislada y reciclaje de arena $O(1)$.
+* **Aislamiento de fallos por petición (estilo Cloudflare Workers):** errores no capturados o bucles infinitos dentro de un handler devuelven `500 Internal Server Error` automáticamente sin tumbar el servidor ni afectar al resto del pool.
+* **Protección anti-saturación e integración con Firewall v2.6:** el aceptador aplica *Fast-Path* de baneos y `TcpStream::peek` antes de encolar en un canal acotado (responde `503` si se satura).
+* **Control y observabilidad en vivo (`http_servir_detener`, `http_workers_estadisticas`):** apagado ordenado drenando peticiones en vuelo, estado compartido *thread-safe* (`estado_*`) y métricas atómicas (`workers`, `procesadas`, `en_vuelo`, `errores`, `cola_rechazadas`).
+* **89 pruebas automáticas en verde** (0 warnings, 0 dependencias nuevas).
