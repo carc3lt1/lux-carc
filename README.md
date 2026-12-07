@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-111%20en%20verde-brightgreen.svg" alt="107 pruebas en verde" /></a>
+  <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-114%20en%20verde-brightgreen.svg" alt="107 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -41,7 +41,7 @@ cargo build --release
 
 ---
 
-## Características principales (v3.1.0)
+## Características principales (v3.2.0)
 
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`, 0 dependencias externas nuevas):**
   * **Firewall WASM / eBPF-Light (`v2.6`):** filtrado de conexiones TCP/HTTP en instancias WASM aisladas antes del bucle de aplicación, con baneo temporal automático por IP y métricas en vivo (`ejemplos/v26_firewall.lux`).
@@ -301,7 +301,7 @@ curl http://127.0.0.1:8080/metrics
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **111 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`) y Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`):
+El compilador incluye **114 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`) y Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`):
 
 ```bash
 cargo test

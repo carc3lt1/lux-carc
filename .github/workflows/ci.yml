@@ -1,4 +1,4 @@
-name: Lux CI (v3.1.0)
+name: Lux CI (v3.2.0)
 
 on:
   push:
@@ -93,7 +93,7 @@ jobs:
             test -s "$out"
           done
 
-      - name: Smoke test E2E en vivo (Lux v3.0.0)
+      - name: Smoke test E2E en vivo (Lux v3.2.0)
         run: |
           set -euo pipefail
           ./target/release/lux ejecutar ejemplos/v30_plataforma_edge.lux &

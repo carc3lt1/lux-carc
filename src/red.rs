@@ -2477,11 +2477,23 @@ pub fn validar_destino_cadena(destino: &str, permitidos: &[String]) -> Result<()
     validar_destino_red(&host, port, permitidos)
 }
 
+fn es_host_interno_literal(host_norm: &str) -> bool {
+    if host_norm == "localhost" || host_norm.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host_norm.parse::<std::net::IpAddr>() {
+        return es_ip_interna_restringida(ip);
+    }
+    false
+}
+
 fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(), String> {
     if permitidos.is_empty() {
         return Ok(());
     }
     let host_norm = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let mut comodin_coincidio = false;
+
     for regla in permitidos {
         let r = regla.trim();
         let sin_esq = r
@@ -2503,18 +2515,31 @@ fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(
             (autoridad.to_ascii_lowercase(), None)
         };
 
-        if r_host != host_norm && r_host != "*" {
+        let puerto_ok = match r_port {
+            None | Some("*") | Some("0") => true,
+            Some(ps) => ps.parse::<u16>().ok() == Some(port),
+        };
+        if !puerto_ok {
             continue;
         }
-        match r_port {
-            None | Some("*") | Some("0") => return Ok(()),
-            Some(ps) => {
-                if ps.parse::<u16>().ok() == Some(port) {
-                    return Ok(());
-                }
-            }
+        if r_host == host_norm {
+            return Ok(());
+        }
+        if r_host == "*" {
+            comodin_coincidio = true;
         }
     }
+
+    if comodin_coincidio {
+        if es_host_interno_literal(&host_norm) {
+            return Err(format!(
+                "bloqueo anti-SSRF: el comodín '*' no autoriza destinos internos ('{}'); decláralo explícitamente en 'pide red'",
+                host
+            ));
+        }
+        return Ok(());
+    }
+
     Err(format!(
         "permiso denegado: '{}:{}' no está autorizado por 'pide red' ({})",
         host,
@@ -2865,5 +2890,21 @@ mod tests {
         assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_v4_mapped_local).is_err());
         assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_v4_mapped_meta).is_err());
         assert!(validar_ip_resuelta_anti_rebinding("api.externa.com", ip_ula).is_err());
+    }
+
+    #[test]
+    fn test_v32_ssrf_comodin_bloquea_destinos_internos() {
+        let solo_comodin = vec!["*".to_string()];
+        assert!(validar_destino_red("169.254.169.254", 80, &solo_comodin).is_err());
+        assert!(validar_destino_red("127.0.0.1", 8080, &solo_comodin).is_err());
+        assert!(validar_destino_red("localhost", 8080, &solo_comodin).is_err());
+        assert!(validar_destino_red("::ffff:169.254.169.254", 80, &solo_comodin).is_err());
+        assert!(validar_destino_red("10.0.0.5", 443, &solo_comodin).is_err());
+        assert!(validar_destino_red("api.github.com", 443, &solo_comodin).is_ok());
+
+        // Si se autoriza explícitamente además del comodín, el permiso explícito prevalece
+        let explicito = vec!["*".to_string(), "127.0.0.1:8080".to_string()];
+        assert!(validar_destino_red("127.0.0.1", 8080, &explicito).is_ok());
+        assert!(validar_destino_red("169.254.169.254", 80, &explicito).is_err());
     }
 }

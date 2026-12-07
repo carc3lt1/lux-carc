@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v3.1.0
+# Diccionario de Sintaxis — Lux v3.2.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -561,12 +561,12 @@ lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fal
 
 ---
 
-## 13. Ejemplo integrador v3.1.0
+## 13. Ejemplo integrador v3.2.0
 
 Plataforma Edge completa con workers multi-núcleo, caché HTTP Zero-WASM, colas asíncronas con DLQ, tarea Cron periódica y endpoint `/metrics` en formato Prometheus:
 
 ```lux
-// Lux v3.1.0 — Plataforma Edge Autónoma:
+// Lux v3.2.0 — Plataforma Edge Autónoma:
 // Firewall v2.6 + Workers Multi-Núcleo v2.7 + Edge Router v2.8 + Edge KV/Caché v2.9
 // + Colas Asíncronas (DLQ) + Tareas Cron + Prometheus & OTLP v3.0
 
@@ -609,7 +609,7 @@ funcion manejar(req: mapa<texto>) -> vacio {
             http_responder(id, 200, {"Content-Type": "text/plain; version=0.0.4"}, prom)
         }
         "/detener" => {
-            http_responder(id, 200, {}, "Apagando Lux v3.1.0...")
+            http_responder(id, 200, {}, "Apagando Lux v3.2.0...")
             http_servir_detener(srv)
         }
         _ => http_responder(id, 404, {}, "Ruta no encontrada")
@@ -624,10 +624,10 @@ sea srv = http_escuchar("127.0.0.1:8080")
 estado_guardar("srv_id", a_texto(srv))
 http_cache_activar(srv, 512, 16)
 
-muestra "Lux v3.1.0 escuchando en http://127.0.0.1:${http_puerto(srv)} (4 workers + 2 consumidores de cola + cron)"
+muestra "Lux v3.2.0 escuchando en http://127.0.0.1:${http_puerto(srv)} (4 workers + 2 consumidores de cola + cron)"
 http_servir_con(srv, manejar, 4)
 
 tarea_detener(cron_id)
 http_cerrar(srv)
-muestra "Lux v3.1.0 detenido limpiamente."
+muestra "Lux v3.2.0 detenido limpiamente."
 ```
