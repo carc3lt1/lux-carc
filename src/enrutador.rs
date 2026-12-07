@@ -239,11 +239,7 @@ impl ControlEnrutador {
 
     pub fn estadisticas(&self) -> Vec<(String, String)> {
         let evals = self.evaluaciones.load(Ordering::Relaxed);
-        let promedio_us = if evals > 0 {
-            self.total_us.load(Ordering::Relaxed) / evals
-        } else {
-            0
-        };
+        let promedio_us = self.total_us.load(Ordering::Relaxed).checked_div(evals).unwrap_or(0);
         vec![
             (
                 "activo".to_string(),
@@ -674,7 +670,7 @@ impl EnrutadorWasm {
             let actual = memory.data(&store).len();
             if memoria_estatica.len() > actual {
                 let faltan = memoria_estatica.len() - actual;
-                let paginas = (faltan + 65535) / 65536;
+                let paginas = faltan.div_ceil(65536);
                 memory
                     .grow(&mut store, paginas as u64)
                     .map_err(|e| format!("Error reservando memoria estática del enrutador: {}", e))?;

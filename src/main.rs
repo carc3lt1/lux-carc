@@ -1105,7 +1105,8 @@ fn vigilar_archivo(
     let mut sesion = ejecutor::SesionHotSwap::nueva(&caps_actual, prog_args, limites, false);
     let senal = sesion.senal_recarga();
     let terminar = Arc::new(AtomicBool::new(false));
-    let pendiente: Arc<Mutex<Option<(Vec<u8>, ast::Capacidades)>>> = Arc::new(Mutex::new(None));
+    type BytecodePendiente = Arc<Mutex<Option<(Vec<u8>, ast::Capacidades)>>>;
+    let pendiente: BytecodePendiente = Arc::new(Mutex::new(None));
 
     let ruta_watch = entrada.to_string();
     let senal_watch = Arc::clone(&senal);

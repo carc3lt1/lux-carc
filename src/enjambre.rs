@@ -339,9 +339,7 @@ mod tests {
 
     #[test]
     fn roundtrip_paquete_enjambre_y_rechazo_hmac() {
-        let mut caps = Capacidades::default();
-        caps.consola = true;
-        caps.estado = true;
+        let mut caps = Capacidades { consola: true, estado: true, ..Default::default() };
         caps.agregar_red(Some("127.0.0.1:9000"));
 
         let mem = vec![0xABu8; 65536];

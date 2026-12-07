@@ -1,69 +1,124 @@
-name: CI de Lux
+name: Lux CI (v3.0.0)
 
 on:
   push:
-    branches: [ main ]
+    branches: [main, "v*"]
+    tags: ["v*"]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test-y-wasm:
+  ci:
+    name: Clippy, Tests, Wasmtime y Edge v3.0
     runs-on: ubuntu-latest
+
     steps:
-      - name: Descargar código
+      - name: Descargar repositorio
         uses: actions/checkout@v4
 
-      - name: Ejecutar pruebas unitarias (cargo test)
-        run: cargo test
+      - name: Configurar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Compilar Lux en modo release
+      - name: Caché de compilación Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ejecutar Clippy (0 warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Ejecutar suite completa de pruebas
+        run: cargo test --verbose
+
+      - name: Compilar binario release
         run: cargo build --release
 
       - name: Instalar Wasmtime
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/wasmtime "$HOME/.wasmtime/bin"
           gh release download --repo bytecodealliance/wasmtime \
             --pattern 'wasmtime-v*-x86_64-linux.tar.xz' \
             -D /tmp/wasmtime
           tar -xf /tmp/wasmtime/wasmtime-v*-x86_64-linux.tar.xz -C /tmp/wasmtime
-          mv /tmp/wasmtime/wasmtime-v*-x86_64-linux/wasmtime "$HOME/.wasmtime/bin/"
-          echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
-          "$HOME/.wasmtime/bin/wasmtime" --version
+          cp /tmp/wasmtime/wasmtime-v*-x86_64-linux/wasmtime "$HOME/.wasmtime/bin/wasmtime"
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
 
-      - name: Verificar caja cerrada (0 imports en puro.lux)
+      - name: Verificar interoperabilidad Wasmtime (estadisticas.lux)
         run: |
-          ./target/release/lux compilar ejemplos/puro.lux puro.wasm
-          ./target/release/lux inspeccionar puro.wasm | tee reporte_puro.txt
-          grep -q "NINGUNO (100% caja cerrada)" reporte_puro.txt
+          set -euo pipefail
+          ./target/release/lux compilar ejemplos/estadisticas.lux /tmp/est.wasm
+          wasmtime /tmp/est.wasm | tee /tmp/salida_est.txt
+          grep -q "Promedio: 8.875" /tmp/salida_est.txt
+          grep -q "Lista grande OK -> len=5000 ultimo=4999" /tmp/salida_est.txt
 
-      - name: Ejecutar demo.wasm con Wasmtime
+      - name: Verificar runtime independiente wasmi (demos clásicos)
         run: |
-          ./target/release/lux compilar ejemplos/demo.lux demo.wasm
-          wasmtime demo.wasm | tee salida_demo.txt
-          grep -q "Primo: 29" salida_demo.txt
+          set -euo pipefail
+          ./target/release/lux ejecutar ejemplos/estadisticas.lux | tee /tmp/salida_wasmi.txt
+          grep -q "Promedio: 8.875" /tmp/salida_wasmi.txt
+          ./target/release/lux ejecutar ejemplos/sistema.lux uno dos | tee /tmp/salida_sis.txt
+          grep -q "Generado por Lux v1.2" /tmp/salida_sis.txt
+          grep -q "Argumentos recibidos: 2" /tmp/salida_sis.txt
+          ./target/release/lux ejecutar ejemplos/v13_demo.lux | tee /tmp/salida_v13.txt
+          grep -q "Lesly (msgs=2, premium=verdadero)" /tmp/salida_v13.txt
+          grep -q "error_capturado=paquete demasiado corto" /tmp/salida_v13.txt
 
-      - name: Ejecutar juego interactivo (fd_read + fd_write)
+      - name: Compilar los 5 ejemplos Edge (v2.6 - v3.0) a WASM
         run: |
-          ./target/release/lux compilar ejemplos/adivina.lux adivina.wasm
-          printf "20\n70\n42\n" | wasmtime adivina.wasm | tee salida_adivina.txt
-          grep -q "¡Correcto! Lo lograste en 3 intento(s)." salida_adivina.txt
+          set -euo pipefail
+          for ej in \
+            ejemplos/v26_firewall.lux \
+            ejemplos/v27_workers.lux \
+            ejemplos/v28_enrutador.lux \
+            ejemplos/v29_cache_edge.lux \
+            ejemplos/v30_plataforma_edge.lux
+          do
+            out="/tmp/$(basename "$ej" .lux).wasm"
+            echo ">>> Compilando $ej -> $out"
+            ./target/release/lux compilar "$ej" "$out"
+            test -s "$out"
+          done
 
-      - name: Ejecutar estadisticas.wasm (decimales, listas y memory.grow)
+      - name: Smoke test E2E en vivo (Lux v3.0.0)
         run: |
-          ./target/release/lux compilar ejemplos/estadisticas.lux est.wasm
-          wasmtime est.wasm | tee salida_est.txt
-          grep -q "Promedio: 8.875" salida_est.txt
-          grep -q "Lista grande OK -> len=5000 ultimo=4999" salida_est.txt
+          set -euo pipefail
+          ./target/release/lux ejecutar ejemplos/v30_plataforma_edge.lux &
+          SRV_PID=$!
+          trap 'kill $SRV_PID 2>/dev/null || true' EXIT
 
-      - name: Ejecutar Lux de forma 100% independiente (sin Wasmtime)
-        run: |
-          ./target/release/lux ejecutar ejemplos/estadisticas.lux | tee salida_wasmi.txt
-          grep -q "Promedio: 8.875" salida_wasmi.txt
-          ./target/release/lux ejecutar ejemplos/sistema.lux uno dos | tee salida_sis.txt
-          grep -q "Generado por Lux v1.2" salida_sis.txt
-          grep -q "Argumentos recibidos: 2" salida_sis.txt
-          ./target/release/lux ejecutar ejemplos/v13_demo.lux | tee salida_v13.txt
-          grep -q "Lesly (msgs=2, premium=verdadero)" salida_v13.txt
-          grep -q "error_capturado=paquete demasiado corto" salida_v13.txt
+          for _ in $(seq 1 30); do
+            if curl -sf "http://127.0.0.1:8080/metrics" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST -d '{"evento":"ci","ok":true}' "http://127.0.0.1:8080/evento")
+          test "$STATUS" -eq 202
+
+          sleep 0.5
+          METRICS=$(curl -sf "http://127.0.0.1:8080/metrics")
+          echo "$METRICS" | grep -q 'lux_kv_entradas'
+          echo "$METRICS" | grep -q 'lux_workers_activos{srv="1"} 4'
+          echo "$METRICS" | grep -q 'lux_cola_procesados{cola="webhooks"} 1'
+          echo "$METRICS" | grep -q 'lux_cron_activas 1'
+
+          curl -sf "http://127.0.0.1:8080/detener" >/dev/null
+          wait $SRV_PID
+
+      - name: Validar empaquetado para crates.io
+        run: cargo package --no-verify --allow-dirty

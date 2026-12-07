@@ -690,14 +690,12 @@ mod tests {
 
     #[test]
     fn test_invariancia_capacidades_bloquea_escalada() {
-        let mut base = Capacidades::default();
-        base.consola = true;
+        let mut base = Capacidades { consola: true, ..Default::default() };
         base.agregar_red(Some("127.0.0.1:8085"));
         base.agregar_base_datos(Some(":memory:"));
 
         // Subconjunto estricto: válido
-        let mut menor = Capacidades::default();
-        menor.consola = true;
+        let mut menor = Capacidades { consola: true, ..Default::default() };
         menor.agregar_red(Some("127.0.0.1:8085"));
         assert!(menor.es_subconjunto_de(&base).is_ok());
 

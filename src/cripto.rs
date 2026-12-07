@@ -32,11 +32,11 @@ pub fn hex_codificar(datos: &[u8]) -> String {
 
 pub fn hex_decodificar(texto: &str) -> Result<Vec<u8>, String> {
     let s = texto.trim().as_bytes();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("hex_decodificar: longitud impar".to_string());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for par in s.chunks_exact(2) {
+    for par in s.as_chunks::<2>().0 {
         let hi = nibble_hex(par[0])?;
         let lo = nibble_hex(par[1])?;
         out.push((hi << 4) | lo);
@@ -73,7 +73,7 @@ pub fn base64url_decodificar(texto: &str) -> Result<Vec<u8>, String> {
 }
 
 fn codificar_b64(datos: &[u8], tabla: &[u8; 64], con_padding: bool) -> String {
-    let mut out = String::with_capacity(((datos.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(datos.len().div_ceil(3) * 4);
     for bloque in datos.chunks(3) {
         match bloque {
             [b0, b1, b2] => {
@@ -108,7 +108,7 @@ fn decodificar_b64(texto: &str, url_safe: bool) -> Result<Vec<u8>, String> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    if s.ends_with('=') && s.len() % 4 != 0 {
+    if s.ends_with('=') && !s.len().is_multiple_of(4) {
         return Err("base64 inválido: relleno '=' inconsistente".to_string());
     }
     let sin_pad = s

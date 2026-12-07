@@ -375,6 +375,7 @@ impl ReproductorCajaNegra {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ModoCajaNegra {
     Inactivo,
     Grabar(GrabacionCajaNegra),
@@ -546,9 +547,7 @@ mod tests {
 
     #[test]
     fn roundtrip_luxrec_y_verificacion_sha256() {
-        let mut caps = Capacidades::default();
-        caps.consola = true;
-        caps.cripto = true;
+        let mut caps = Capacidades { consola: true, cripto: true, ..Default::default() };
         caps.agregar_base_datos(Some(":memory:"));
 
         let mut rec = GrabacionCajaNegra::nueva(

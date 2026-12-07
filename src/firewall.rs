@@ -364,7 +364,7 @@ impl FiltroFirewall {
             let actual = memory.data(&store).len();
             if memoria_estatica.len() > actual {
                 let faltan = memoria_estatica.len() - actual;
-                let paginas = (faltan + 65535) / 65536;
+                let paginas = faltan.div_ceil(65536);
                 memory
                     .grow(&mut store, paginas as u64)
                     .map_err(|e| format!("Error reservando memoria estática del firewall: {}", e))?;
@@ -514,11 +514,7 @@ impl FiltroFirewall {
         let evals_wasm = self
             .permitidas
             .saturating_add(self.bloqueadas.saturating_sub(self.bloqueadas_ban));
-        let promedio_us = if evals_wasm > 0 {
-            self.total_us / evals_wasm
-        } else {
-            0
-        };
+        let promedio_us = self.total_us.checked_div(evals_wasm).unwrap_or(0);
         let ahora = Instant::now();
         let st = self.store.data();
         let ips_baneadas = st.baneos.values().filter(|exp| **exp > ahora).count();

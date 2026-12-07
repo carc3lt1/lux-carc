@@ -300,7 +300,7 @@ pub fn ejecutar_pool_http(
                 let actual = memory.data(&store).len();
                 if mem_estatica_w.len() > actual {
                     let faltan = mem_estatica_w.len() - actual;
-                    let paginas = (faltan + 65535) / 65536;
+                    let paginas = faltan.div_ceil(65536);
                     if let Err(e) = memory.grow(&mut store, paginas as u64) {
                         let _ = tx_init_w.send(Err(format!(
                             "Error memoria estática worker {}: {}",
@@ -425,10 +425,7 @@ pub fn ejecutar_pool_http(
                             &pares,
                         ) {
                             Ok(req_ptr) => {
-                                match func_manejador.call(&mut store, req_ptr) {
-                                    Ok(()) if !hubo_error_lux_worker(&store, &memory) => false,
-                                    _ => true,
-                                }
+                                !matches!(func_manejador.call(&mut store, req_ptr), Ok(()) if !hubo_error_lux_worker(&store, &memory))
                             }
                             Err(_) => true,
                         };

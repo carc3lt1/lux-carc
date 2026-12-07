@@ -438,7 +438,7 @@ pub fn arrancar_consumidores_cola(
                 let actual = memory.data(&store).len();
                 if mem_est_w.len() > actual {
                     let faltan = mem_est_w.len() - actual;
-                    let paginas = (faltan + 65535) / 65536;
+                    let paginas = faltan.div_ceil(65536);
                     if let Err(e) = memory.grow(&mut store, paginas as u64) {
                         let _ = tx_init_w.send(Err(format!("Error memoria cola: {}", e)));
                         return;
@@ -676,7 +676,7 @@ pub fn arrancar_tarea_cron(
             let actual = memory.data(&store).len();
             if memoria_estatica.len() > actual {
                 let faltan = memoria_estatica.len() - actual;
-                let paginas = (faltan + 65535) / 65536;
+                let paginas = faltan.div_ceil(65536);
                 if let Err(e) = memory.grow(&mut store, paginas as u64) {
                     let _ = tx_init.send(Err(format!("Error memoria cron: {}", e)));
                     return;

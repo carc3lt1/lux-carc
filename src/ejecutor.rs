@@ -111,6 +111,7 @@ pub(crate) struct EstadoHost {
     max_combustible: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn crear_estado_worker(
     caps: &Capacidades,
     args: Vec<String>,
@@ -268,6 +269,7 @@ pub struct ResultadoRebobinado {
     pub error_final: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ResultadoCicloHotSwap {
     RecargaSolicitada,
     Terminado,
@@ -664,7 +666,7 @@ pub(crate) fn construir_linker(
     engine: &Engine,
     caps: &Capacidades,
 ) -> Result<Linker<EstadoHost>, String> {
-    let mut linker = <Linker<EstadoHost>>::new(&engine);
+    let mut linker = <Linker<EstadoHost>>::new(engine);
 
     // ---- WASI: consola (fd_write) ----
     if caps.consola {

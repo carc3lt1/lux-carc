@@ -4,21 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct ConfigProbar {
     pub filtro: Option<String>,
     pub grabar_fallos: bool,
     pub limites: ejecutor::LimitesEjecucion,
 }
 
-impl Default for ConfigProbar {
-    fn default() -> Self {
-        Self {
-            filtro: None,
-            grabar_fallos: false,
-            limites: ejecutor::LimitesEjecucion::default(),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct ResultadoPrueba {
