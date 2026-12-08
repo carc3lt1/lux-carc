@@ -1383,13 +1383,11 @@ fn resolver_un_salto(tabla: &HashMap<String, String>, actual: &str) -> Option<St
     for (alias, destino) in tabla {
         if actual.starts_with(alias.as_str())
             && actual.as_bytes().get(alias.len()) == Some(&b'/')
-        {
-            if mejor_prefijo
+            && mejor_prefijo
                 .map(|(p, _)| alias.len() > p.len())
                 .unwrap_or(true)
-            {
-                mejor_prefijo = Some((alias.as_str(), destino.as_str()));
-            }
+        {
+            mejor_prefijo = Some((alias.as_str(), destino.as_str()));
         }
     }
     let (prefijo, destino) = mejor_prefijo?;
@@ -1480,10 +1478,12 @@ mod tests {
     #[test]
     fn test_v35_atenuacion_capacidades_y_pid_monotonico() {
         let k = NucleoLux::por_defecto();
-        let mut caps_padre = Capacidades::default();
-        caps_padre.consola = true;
-        caps_padre.archivos = true;
-        caps_padre.rutas_archivos = vec!["./datos".to_string()];
+        let caps_padre = Capacidades {
+            consola: true,
+            archivos: true,
+            rutas_archivos: vec!["./datos".to_string()],
+            ..Default::default()
+        };
 
         let pid_padre = k
             .registrar_proceso(None, "lux://proc/padre", caps_padre, 50_000, PoliticaReinicio::Nunca)
@@ -1491,17 +1491,21 @@ mod tests {
         k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando).unwrap();
 
         // Hijo con subconjunto válido (solo consola) -> permitido
-        let mut caps_hijo_ok = Capacidades::default();
-        caps_hijo_ok.consola = true;
+        let caps_hijo_ok = Capacidades {
+            consola: true,
+            ..Default::default()
+        };
         let pid_hijo = k
             .registrar_proceso(Some(pid_padre), "lux://proc/hijo_ok", caps_hijo_ok, 10_000, PoliticaReinicio::SiFalla)
             .unwrap();
         assert!(pid_hijo > pid_padre);
 
         // Hijo intentando escalar a 'red' -> rechazado por atenuación
-        let mut caps_escalado = Capacidades::default();
-        caps_escalado.consola = true;
-        caps_escalado.red = true;
+        let caps_escalado = Capacidades {
+            consola: true,
+            red: true,
+            ..Default::default()
+        };
         let err = k
             .registrar_proceso(Some(pid_padre), "lux://proc/malicioso", caps_escalado, 10_000, PoliticaReinicio::Nunca)
             .unwrap_err();
@@ -1517,8 +1521,10 @@ mod tests {
 
     #[test]
     fn test_v35_ipc_backpressure_y_rpc_concurrente() {
-        let mut cfg = ConfigKernel::default();
-        cfg.capacidad_buzon = 2;
+        let cfg = ConfigKernel {
+            capacidad_buzon: 2,
+            ..Default::default()
+        };
         let k = NucleoLux::nuevo(cfg);
 
         let pid_cli = k
@@ -1586,8 +1592,10 @@ mod tests {
 
     #[test]
     fn test_v35_memoria_compartida_permisos_cuota_y_reclamo() {
-        let mut cfg = ConfigKernel::default();
-        cfg.cuota_memoria_total_bytes = 128;
+        let cfg = ConfigKernel {
+            cuota_memoria_total_bytes: 128,
+            ..Default::default()
+        };
         let k = NucleoLux::nuevo(cfg);
 
         let pid_a = k
@@ -1623,8 +1631,10 @@ mod tests {
 
     #[test]
     fn test_v35_supervisor_crash_loop_y_proc_virtual() {
-        let mut cfg = ConfigKernel::default();
-        cfg.max_reinicios_ventana = 2;
+        let cfg = ConfigKernel {
+            max_reinicios_ventana: 2,
+            ..Default::default()
+        };
         let k = NucleoLux::nuevo(cfg);
 
         let pid_padre = k

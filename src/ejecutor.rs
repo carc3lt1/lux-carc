@@ -4467,15 +4467,12 @@ fn lanzar_hilo_proceso_kernel(
                 max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
                 max_combustible: max_fuel,
             };
-            loop {
+            while let Some(proc) = nucleo.obtener_proceso(pid) {
                 // Si el proceso fue detenido externamente antes de arrancar, salir sin reiniciar
-                if let Some(proc) = nucleo.obtener_proceso(pid) {
-                    if !proc.estado().esta_activo() {
-                        break;
-                    }
-                } else {
+                if !proc.estado().esta_activo() {
                     break;
                 }
+                drop(proc);
 
                 let _ = nucleo.actualizar_estado(pid, crate::kernel::EstadoProceso::Ejecutando);
 

@@ -1,4 +1,4 @@
-name: Lux CI (v3.2.0)
+name: Lux CI (v3.5.0)
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime y Edge v3.0
+    name: Clippy, Tests, Wasmtime, Edge y Microkernel v3.5
     runs-on: ubuntu-latest
 
     steps:
@@ -119,6 +119,14 @@ jobs:
 
           curl -sf "http://127.0.0.1:8080/detener" >/dev/null
           wait $SRV_PID
+
+      - name: Smoke test Microkernel lux:// (v3.5.0)
+        run: |
+          set -euo pipefail
+          ./target/release/lux auditar ejemplos/v35_microkernel.lux | tee /tmp/auditoria_v35.txt
+          grep -q "kernel    : LIBRE" /tmp/auditoria_v35.txt
+          ./target/release/lux ejecutar ejemplos/v35_microkernel.lux | tee /tmp/salida_v35.txt
+          grep -q "Respuesta RPC: LUX-MK-3.5 -> Hola Microkernel (@2)" /tmp/salida_v35.txt
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty
