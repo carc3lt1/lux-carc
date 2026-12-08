@@ -3,6 +3,7 @@ mod kernel;
 mod luxnet;
 mod lxp;
 mod relay;
+mod vnc;
 mod capsula;
 mod bd;
 mod caja_negra;
@@ -757,6 +758,19 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("publicar") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_publicar(&cli_args[2..])
+        }
+        Some("vnc") => {
+            let destino = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            if destino.is_empty() || destino == "--ayuda" || destino == "-h" {
+                println!("Uso: lux vnc <destino>");
+                println!("  Ejemplos:");
+                println!("    lux vnc 127.0.0.1:9443");
+                println!("    lux vnc lux://carc3lt.lux/");
+                println!("    lux vnc relay://host:9555/@id_hex");
+                println!("  Controles: flechas/teclado/ratón SGR; Ctrl+Q o Ctrl+C para salir.");
+                return Ok(());
+            }
+            vnc::ejecutar_visor_vnc(destino).map_err(|e| format!("Error en visor LVNC/1: {}", e))
         }
         Some("navegar") => {
             let cli_args: Vec<String> = std::env::args().collect();
