@@ -416,6 +416,7 @@ pub enum Sentencia {
         nombre: String,
         tipo: Option<Tipo>,
         valor: Expr,
+        inmutable: bool,
         linea: usize,
     },
     Asignacion {

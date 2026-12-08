@@ -13,6 +13,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         funciones: HashMap::new(),
         estructuras: HashMap::new(),
         ambitos: vec![HashMap::new()],
+        inmutables: vec![std::collections::HashSet::new()],
         retorno_actual: None,
         profundidad_bucle: 0,
     };
@@ -575,6 +576,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 ambito_fn.insert(p.nombre.clone(), p.tipo.clone());
             }
             v.ambitos.push(ambito_fn);
+            v.inmutables.push(std::collections::HashSet::new());
             v.retorno_actual = Some(tipo_retorno.clone().unwrap_or(Tipo::Vacio));
 
             for instr in cuerpo {
@@ -583,6 +585,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
 
             v.retorno_actual = None;
             v.ambitos.pop();
+            v.inmutables.pop();
         }
     }
 
@@ -594,6 +597,7 @@ struct Verificador {
     funciones: HashMap<String, FirmaFuncion>,
     estructuras: HashMap<String, Vec<(String, Tipo)>>,
     ambitos: Vec<HashMap<String, Tipo>>,
+    inmutables: Vec<std::collections::HashSet<String>>,
     retorno_actual: Option<Tipo>,
     profundidad_bucle: usize,
 }
@@ -633,6 +637,15 @@ impl Verificador {
             })
     }
 
+    fn es_inmutable(&self, nombre: &str) -> bool {
+        for (ambito, inmuts) in self.ambitos.iter().zip(self.inmutables.iter()).rev() {
+            if ambito.contains_key(nombre) {
+                return inmuts.contains(nombre);
+            }
+        }
+        false
+    }
+
     fn buscar_var(&self, nombre: &str) -> Option<Tipo> {
         for ambito in self.ambitos.iter().rev() {
             if let Some(t) = ambito.get(nombre) {
@@ -644,10 +657,12 @@ impl Verificador {
 
     fn verificar_bloque(&mut self, bloque: &[Sentencia]) -> Result<(), String> {
         self.ambitos.push(HashMap::new());
+        self.inmutables.push(std::collections::HashSet::new());
         for s in bloque {
             self.verificar_sentencia(s)?;
         }
         self.ambitos.pop();
+        self.inmutables.pop();
         Ok(())
     }
 
@@ -669,8 +684,15 @@ impl Verificador {
                 nombre,
                 tipo,
                 valor,
+                inmutable,
                 linea,
             } => {
+                if self.inmutables.last().unwrap().contains(nombre) {
+                    return Err(format!(
+                        "Línea {}: no se puede redeclarar '{}' porque ya fue declarada con 'fijo' en este ámbito",
+                        linea, nombre
+                    ));
+                }
                 if let Some(esperado) = tipo {
                     self.validar_tipo(esperado, *linea)?;
                 }
@@ -693,6 +715,11 @@ impl Verificador {
                     .last_mut()
                     .unwrap()
                     .insert(nombre.clone(), tipo_val);
+                if *inmutable {
+                    self.inmutables.last_mut().unwrap().insert(nombre.clone());
+                } else {
+                    self.inmutables.last_mut().unwrap().remove(nombre);
+                }
                 Ok(())
             }
             Sentencia::Asignacion {
@@ -706,6 +733,12 @@ impl Verificador {
                         linea, nombre
                     )
                 })?;
+                if self.es_inmutable(nombre) {
+                    return Err(format!(
+                        "Línea {}: no se puede reasignar '{}' porque fue declarada con 'fijo'",
+                        linea, nombre
+                    ));
+                }
                 let tipo_val = self.verificar_expr_con_esperado(valor, Some(&esperado))?;
                 if esperado != tipo_val {
                     return Err(format!(
@@ -724,6 +757,12 @@ impl Verificador {
                 let mut tipo_actual = self.buscar_var(nombre).ok_or_else(|| {
                     format!("Línea {}: la variable '{}' no existe", linea, nombre)
                 })?;
+                if self.es_inmutable(nombre) {
+                    return Err(format!(
+                        "Línea {}: no se puede modificar '{}' porque fue declarada con 'fijo'",
+                        linea, nombre
+                    ));
+                }
                 for acc in accesos {
                     match acc {
                         Acceso::Indice(idx, l) => {
@@ -918,6 +957,7 @@ impl Verificador {
                 let mut ambito = HashMap::new();
                 ambito.insert(variable.clone(), Tipo::Entero);
                 self.ambitos.push(ambito);
+                self.inmutables.push(std::collections::HashSet::new());
                 self.profundidad_bucle += 1;
                 let mut res = Ok(());
                 for instr in cuerpo {
@@ -928,6 +968,7 @@ impl Verificador {
                 }
                 self.profundidad_bucle -= 1;
                 self.ambitos.pop();
+                self.inmutables.pop();
                 res
             }
             Sentencia::ParaLista {
@@ -951,6 +992,7 @@ impl Verificador {
                 let mut ambito = HashMap::new();
                 ambito.insert(variable.clone(), tipo_elem);
                 self.ambitos.push(ambito);
+                self.inmutables.push(std::collections::HashSet::new());
                 self.profundidad_bucle += 1;
                 let mut res = Ok(());
                 for instr in cuerpo {
@@ -961,6 +1003,7 @@ impl Verificador {
                 }
                 self.profundidad_bucle -= 1;
                 self.ambitos.pop();
+                self.inmutables.pop();
                 res
             }
             Sentencia::Funcion { linea, .. } => Err(format!(
@@ -1015,6 +1058,7 @@ impl Verificador {
                 let mut ambito_err = HashMap::new();
                 ambito_err.insert(variable_error.clone(), Tipo::Texto);
                 self.ambitos.push(ambito_err);
+                self.inmutables.push(std::collections::HashSet::new());
                 let mut res = Ok(());
                 for instr in capturar {
                     if let Err(e) = self.verificar_sentencia(instr) {
@@ -1023,6 +1067,7 @@ impl Verificador {
                     }
                 }
                 self.ambitos.pop();
+                self.inmutables.pop();
                 res
             }
             Sentencia::Lanzar { mensaje, linea } => {
