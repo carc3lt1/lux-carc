@@ -742,11 +742,11 @@ fn ejecutar_cli() -> Result<(), String> {
         }
         Some("identidad") => {
             let cli_args: Vec<String> = std::env::args().collect();
-            return ejecutar_cli_identidad(&cli_args[2..]);
+            ejecutar_cli_identidad(&cli_args[2..])
         }
         Some("libreta") => {
             let cli_args: Vec<String> = std::env::args().collect();
-            return ejecutar_cli_libreta(&cli_args[2..]);
+            ejecutar_cli_libreta(&cli_args[2..])
         }
         Some("ayuda" | "--help" | "-h") => {
             mostrar_ayuda();
