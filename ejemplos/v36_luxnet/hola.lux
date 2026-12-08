@@ -1,0 +1,5 @@
+pide consola
+
+sea protocolo = "LXP/1"
+sea version = "v3.6.0"
+muestra "Hola desde una cápsula WASM soberana (${protocolo} / Lux ${version})"

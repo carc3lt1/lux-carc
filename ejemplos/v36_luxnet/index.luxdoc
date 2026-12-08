@@ -1,0 +1,6 @@
+# Portal Soberano LuxNet v3.6.0
+
+Nodo servido sobre LXP/1 con cifrado extremo a extremo (Ed25519 + X25519 + ChaCha20-Poly1305).
+
+=> /hola Ejecutar cápsula WASM auditada
+=> /_indice Ver índice completo del nodo
