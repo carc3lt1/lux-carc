@@ -1,0 +1,1576 @@
+use crate::ast::Capacidades;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_SALTOS_MONTAJE: usize = 8;
+const MAX_EVENTOS_KERNEL: usize = 256;
+
+/// Espacios reservados del direccionamiento lógico `lux://<espacio>/<ruta>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EspacioKernel {
+    Sistema,
+    Proc,
+    Mem,
+    Servicio,
+    Red,
+}
+
+impl EspacioKernel {
+    pub fn desde_str(s: &str) -> Option<Self> {
+        match s {
+            "sistema" => Some(Self::Sistema),
+            "proc" => Some(Self::Proc),
+            "mem" => Some(Self::Mem),
+            "servicio" => Some(Self::Servicio),
+            "red" => Some(Self::Red),
+            _ => None,
+        }
+    }
+
+    pub fn como_str(&self) -> &'static str {
+        match self {
+            Self::Sistema => "sistema",
+            Self::Proc => "proc",
+            Self::Mem => "mem",
+            Self::Servicio => "servicio",
+            Self::Red => "red",
+        }
+    }
+}
+
+/// Dirección validada del microkernel: PID directo (`@1`) o URI lógica (`lux://proc/auth`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DireccionKernel {
+    Pid(u64),
+    Logica {
+        espacio: EspacioKernel,
+        ruta: String,
+    },
+}
+
+impl DireccionKernel {
+    pub fn parsear(entrada: &str) -> Result<Self, String> {
+        let limpia = entrada.trim();
+        if limpia.is_empty() {
+            return Err("La dirección del kernel no puede estar vacía".to_string());
+        }
+        if limpia.contains('\0') || limpia.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!(
+                "Dirección de kernel inválida (contiene caracteres de control o espacios): '{}'",
+                entrada
+            ));
+        }
+
+        if let Some(pid_str) = limpia.strip_prefix('@') {
+            let pid: u64 = pid_str
+                .parse()
+                .map_err(|_| format!("PID inválido en dirección '{}'", entrada))?;
+            if pid == 0 {
+                return Err("El PID @0 está reservado exclusivamente al núcleo".to_string());
+            }
+            return Ok(Self::Pid(pid));
+        }
+
+        let resto = limpia.strip_prefix("lux://").ok_or_else(|| {
+            format!(
+                "Dirección inválida '{}': debe iniciar con 'lux://' o '@<pid>'",
+                entrada
+            )
+        })?;
+
+        let mut partes = resto.splitn(2, '/');
+        let espacio_str = partes.next().unwrap_or("");
+        let espacio = EspacioKernel::desde_str(espacio_str).ok_or_else(|| {
+            format!(
+                "Espacio de kernel desconocido '{}' en '{}' (válidos: sistema, proc, mem, servicio, red)",
+                espacio_str, entrada
+            )
+        })?;
+
+        let ruta_cruda = partes.next().unwrap_or("").trim_end_matches('/');
+        if ruta_cruda.is_empty() {
+            return Err(format!(
+                "La dirección '{}' debe especificar una ruta después de 'lux://{}/'",
+                entrada, espacio_str
+            ));
+        }
+
+        let mut segmentos = Vec::new();
+        for seg in ruta_cruda.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!(
+                    "Segmento de ruta prohibido '{}' en dirección '{}'",
+                    seg, entrada
+                ));
+            }
+            if !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(format!(
+                    "Caracteres no permitidos en segmento '{}' de dirección '{}'",
+                    seg, entrada
+                ));
+            }
+            segmentos.push(seg);
+        }
+
+        Ok(Self::Logica {
+            espacio,
+            ruta: segmentos.join("/"),
+        })
+    }
+
+    pub fn canonica(&self) -> String {
+        match self {
+            Self::Pid(pid) => format!("@{}", pid),
+            Self::Logica { espacio, ruta } => format!("lux://{}/{}", espacio.como_str(), ruta),
+        }
+    }
+}
+
+impl fmt::Display for DireccionKernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.canonica())
+    }
+}
+
+/// Evalúa si una dirección destino está autorizada por una lista de prefijos/comodines
+/// (ej. `"lux://proc/*"`, `"lux://mem/audio"`, `"*"`).
+pub fn direccion_autorizada(destino: &str, patrones: &[String], acceso_libre: bool) -> bool {
+    if acceso_libre {
+        return true;
+    }
+    let Ok(dest) = DireccionKernel::parsear(destino) else {
+        return false;
+    };
+    let canon = dest.canonica();
+    for patron in patrones {
+        let p = patron.trim();
+        if p == "*" || p == "lux://*" || p == canon {
+            return true;
+        }
+        if let Some(prefijo) = p.strip_suffix('*') {
+            if canon.starts_with(prefijo) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Política de supervisión cuando un proceso termina o falla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoliticaReinicio {
+    Nunca,
+    SiFalla,
+    Siempre,
+}
+
+impl PoliticaReinicio {
+    pub fn desde_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nunca" => Ok(Self::Nunca),
+            "si_falla" => Ok(Self::SiFalla),
+            "siempre" => Ok(Self::Siempre),
+            otro => Err(format!(
+                "Política de reinicio desconocida '{}': usa 'nunca', 'si_falla' o 'siempre'",
+                otro
+            )),
+        }
+    }
+
+    pub fn como_str(&self) -> &'static str {
+        match self {
+            Self::Nunca => "nunca",
+            Self::SiFalla => "si_falla",
+            Self::Siempre => "siempre",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EstadoProceso {
+    Iniciando,
+    Ejecutando,
+    EsperandoIpc,
+    Detenido,
+    Fallido(String),
+    Terminado,
+}
+
+impl EstadoProceso {
+    pub fn esta_activo(&self) -> bool {
+        matches!(self, Self::Iniciando | Self::Ejecutando | Self::EsperandoIpc)
+    }
+
+    pub fn etiqueta(&self) -> &'static str {
+        match self {
+            Self::Iniciando => "iniciando",
+            Self::Ejecutando => "ejecutando",
+            Self::EsperandoIpc => "esperando_ipc",
+            Self::Detenido => "detenido",
+            Self::Fallido(_) => "fallido",
+            Self::Terminado => "terminado",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MensajeIpc {
+    pub id: u64,
+    pub corr_id: Option<u64>,
+    pub origen_pid: u64,
+    pub origen_uri: String,
+    pub destino: String,
+    pub asunto: String,
+    pub carga: String,
+    pub marca_ms: u64,
+}
+
+struct EstadoBuzon {
+    cola: VecDeque<MensajeIpc>,
+    cerrado: bool,
+    enviados: u64,
+    recibidos: u64,
+    rechazados: u64,
+}
+
+pub struct BuzonIpc {
+    capacidad: usize,
+    estado: Mutex<EstadoBuzon>,
+    cv: Condvar,
+}
+
+impl BuzonIpc {
+    pub fn nuevo(capacidad: usize) -> Self {
+        Self {
+            capacidad: capacidad.max(1),
+            estado: Mutex::new(EstadoBuzon {
+                cola: VecDeque::new(),
+                cerrado: false,
+                enviados: 0,
+                recibidos: 0,
+                rechazados: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Encola un mensaje en O(1). Devuelve `Ok(false)` si el buzón alcanzó su cuota (backpressure).
+    pub fn enviar(&self, msg: MensajeIpc) -> Result<bool, String> {
+        let mut st = self.estado.lock().unwrap();
+        if st.cerrado {
+            return Err("El buzón del proceso destino está cerrado".to_string());
+        }
+        if st.cola.len() >= self.capacidad {
+            st.rechazados += 1;
+            return Ok(false);
+        }
+        st.cola.push_back(msg);
+        st.enviados += 1;
+        self.cv.notify_one();
+        Ok(true)
+    }
+
+    /// Recibe el siguiente mensaje bloqueando hasta `timeout_ms` (0 = no bloqueante).
+    pub fn recibir(&self, timeout_ms: u64) -> Option<MensajeIpc> {
+        let mut st = self.estado.lock().unwrap();
+        if let Some(m) = st.cola.pop_front() {
+            st.recibidos += 1;
+            return Some(m);
+        }
+        if timeout_ms == 0 || st.cerrado {
+            return None;
+        }
+        let limite = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let Some(m) = st.cola.pop_front() {
+                st.recibidos += 1;
+                return Some(m);
+            }
+            if st.cerrado {
+                return None;
+            }
+            let ahora = Instant::now();
+            if ahora >= limite {
+                return None;
+            }
+            let (nuevo, _) = self.cv.wait_timeout(st, limite - ahora).unwrap();
+            st = nuevo;
+        }
+    }
+
+    pub fn cerrar(&self) {
+        let mut st = self.estado.lock().unwrap();
+        st.cerrado = true;
+        self.cv.notify_all();
+    }
+
+    pub fn metricas(&self) -> (usize, u64, u64, u64) {
+        let st = self.estado.lock().unwrap();
+        (st.cola.len(), st.enviados, st.recibidos, st.rechazados)
+    }
+}
+
+struct EstadoRpc {
+    destino_pid: u64,
+    resultado: Mutex<Option<Result<String, String>>>,
+    cv: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermisoMem {
+    Lectura,
+    LecturaEscritura,
+}
+
+impl PermisoMem {
+    pub fn puede_escribir(self) -> bool {
+        matches!(self, Self::LecturaEscritura)
+    }
+}
+
+struct SegmentoMemoria {
+    propietario_pid: u64,
+    datos: Vec<u8>,
+    permisos: HashMap<u64, PermisoMem>,
+    version: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventoKernel {
+    pub seq: u64,
+    pub marca_ms: u64,
+    pub tipo: String,
+    pub pid: u64,
+    pub direccion: String,
+    pub detalle: String,
+}
+
+struct MetaProceso {
+    estado: EstadoProceso,
+    fuel_consumido: u64,
+    reinicios_recientes: Vec<Instant>,
+    total_reinicios: u64,
+}
+
+pub struct RegistroProceso {
+    pub pid: u64,
+    pub padre_pid: Option<u64>,
+    pub direccion: String,
+    pub capacidades: Capacidades,
+    pub max_fuel: u64,
+    pub politica: PoliticaReinicio,
+    pub buzon: BuzonIpc,
+    meta: Mutex<MetaProceso>,
+}
+
+impl RegistroProceso {
+    pub fn estado(&self) -> EstadoProceso {
+        self.meta.lock().unwrap().estado.clone()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigKernel {
+    pub max_procesos: usize,
+    pub capacidad_buzon: usize,
+    pub max_segmento_bytes: usize,
+    pub cuota_memoria_total_bytes: usize,
+    pub max_reinicios_ventana: usize,
+    pub ventana_reinicios_ms: u64,
+}
+
+impl Default for ConfigKernel {
+    fn default() -> Self {
+        Self {
+            max_procesos: 256,
+            capacidad_buzon: 128,
+            max_segmento_bytes: 16 * 1024 * 1024,        // 16 MiB por segmento
+            cuota_memoria_total_bytes: 64 * 1024 * 1024, // 64 MiB globales
+            max_reinicios_ventana: 5,
+            ventana_reinicios_ms: 60_000,
+        }
+    }
+}
+
+/// Núcleo de direccionamiento, procesos, IPC y memoria compartida de Lux.
+pub struct NucleoLux {
+    config: ConfigKernel,
+    siguiente_pid: AtomicU64,
+    siguiente_msg_id: AtomicU64,
+    siguiente_evento: AtomicU64,
+    procesos: RwLock<HashMap<u64, Arc<RegistroProceso>>>,
+    rutas_proc: RwLock<HashMap<String, u64>>,
+    montajes: RwLock<HashMap<String, String>>,
+    segmentos: RwLock<HashMap<String, SegmentoMemoria>>,
+    mem_usada_bytes: Mutex<usize>,
+    rpcs: Mutex<HashMap<u64, Arc<EstadoRpc>>>,
+    eventos: Mutex<VecDeque<EventoKernel>>,
+}
+
+impl NucleoLux {
+    pub fn nuevo(config: ConfigKernel) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            siguiente_pid: AtomicU64::new(1),
+            siguiente_msg_id: AtomicU64::new(1),
+            siguiente_evento: AtomicU64::new(1),
+            procesos: RwLock::new(HashMap::new()),
+            rutas_proc: RwLock::new(HashMap::new()),
+            montajes: RwLock::new(HashMap::new()),
+            segmentos: RwLock::new(HashMap::new()),
+            mem_usada_bytes: Mutex::new(0),
+            rpcs: Mutex::new(HashMap::new()),
+            eventos: Mutex::new(VecDeque::with_capacity(MAX_EVENTOS_KERNEL)),
+        })
+    }
+
+    pub fn por_defecto() -> Arc<Self> {
+        Self::nuevo(ConfigKernel::default())
+    }
+
+    // ==================== 1. TABLA DE MONTAJES Y RESOLUCIÓN ====================
+
+    /// Monta un alias o prefijo lógico hacia otro destino (detecta ciclos y protege `lux://sistema/*`).
+    pub fn montar(&self, alias_str: &str, destino_str: &str) -> Result<(), String> {
+        let (espacio_alias, alias_c) = parsear_prefijo_montaje(alias_str, false)?;
+        let (_, destino_c) = parsear_prefijo_montaje(destino_str, true)?;
+
+        if espacio_alias == Some(EspacioKernel::Sistema) {
+            return Err("No se puede sobrescribir el espacio protegido 'lux://sistema/*'".to_string());
+        }
+        if alias_c == destino_c {
+            return Err(format!("Montaje circular directo prohibido: '{}'", alias_c));
+        }
+
+        let mut tabla = self.montajes.write().unwrap();
+
+        // Verificar que no se introduzca un ciclo
+        let mut cursor = destino_c.clone();
+        for _ in 0..MAX_SALTOS_MONTAJE {
+            if cursor == alias_c || cursor.starts_with(&format!("{}/", alias_c)) {
+                return Err(format!(
+                    "Ciclo de montaje detectado al montar '{}' -> '{}'",
+                    alias_c, destino_c
+                ));
+            }
+            if let Some(sig) = resolver_un_salto(&tabla, &cursor) {
+                cursor = sig;
+            } else {
+                break;
+            }
+        }
+
+        tabla.insert(alias_c.clone(), destino_c.clone());
+        drop(tabla);
+        self.registrar_evento(
+            "montar",
+            0,
+            &alias_c,
+            &format!("montado hacia {}", destino_c),
+        );
+        Ok(())
+    }
+
+    pub fn desmontar(&self, alias_str: &str) -> Result<bool, String> {
+        let (_, alias) = parsear_prefijo_montaje(alias_str, false)?;
+        let removido = self.montajes.write().unwrap().remove(&alias).is_some();
+        if removido {
+            self.registrar_evento("desmontar", 0, &alias, "alias removido");
+        }
+        Ok(removido)
+    }
+
+    /// Resuelve una dirección siguiendo la tabla de montajes (exacta o por prefijo) hasta su destino canónico.
+    pub fn resolver_direccion(&self, entrada: &str) -> Result<DireccionKernel, String> {
+        let inicial = DireccionKernel::parsear(entrada)?;
+        let tabla = self.montajes.read().unwrap();
+        let mut actual = inicial.canonica();
+        let mut visitados = HashSet::new();
+        visitados.insert(actual.clone());
+
+        for _ in 0..MAX_SALTOS_MONTAJE {
+            if let Some(siguiente) = resolver_un_salto(&tabla, &actual) {
+                if !visitados.insert(siguiente.clone()) {
+                    return Err(format!(
+                        "Ciclo de direccionamiento detectado al resolver '{}'",
+                        entrada
+                    ));
+                }
+                actual = siguiente;
+            } else {
+                return DireccionKernel::parsear(&actual);
+            }
+        }
+        Err(format!(
+            "Límite de {} saltos de montaje excedido al resolver '{}'",
+            MAX_SALTOS_MONTAJE, entrada
+        ))
+    }
+
+    /// Resuelve una dirección (alias, URI lógica o `@pid`) al PID real del proceso.
+    pub fn resolver_pid(&self, entrada: &str) -> Result<u64, String> {
+        match self.resolver_direccion(entrada)? {
+            DireccionKernel::Pid(pid) => Ok(pid),
+            DireccionKernel::Logica {
+                espacio: EspacioKernel::Proc,
+                ruta,
+            } => {
+                let canon = format!("lux://proc/{}", ruta);
+                self.rutas_proc
+                    .read()
+                    .unwrap()
+                    .get(&canon)
+                    .copied()
+                    .ok_or_else(|| format!("No existe ningún proceso activo en '{}'", canon))
+            }
+            otra => Err(format!(
+                "La dirección '{}' resolvió a '{}', que no apunta a un proceso",
+                entrada, otra
+            )),
+        }
+    }
+
+    // ==================== 2. REGISTRO DE PROCESOS Y ATENUACIÓN ====================
+
+    /// Registra un nuevo proceso en `lux://proc/<nombre>` aplicando atenuación estricta de capacidades.
+    pub fn registrar_proceso(
+        &self,
+        padre_pid: Option<u64>,
+        direccion_str: &str,
+        capacidades: Capacidades,
+        max_fuel: u64,
+        politica: PoliticaReinicio,
+    ) -> Result<u64, String> {
+        let dir = DireccionKernel::parsear(direccion_str)?;
+        if !matches!(
+            dir,
+            DireccionKernel::Logica {
+                espacio: EspacioKernel::Proc,
+                ..
+            }
+        ) {
+            return Err(format!(
+                "Los procesos deben registrarse bajo 'lux://proc/<nombre>', no '{}'",
+                dir
+            ));
+        }
+        let canon = dir.canonica();
+
+        // Validar atenuación de capacidades respecto al padre
+        if let Some(ppid) = padre_pid {
+            let padre = self
+                .obtener_proceso(ppid)
+                .ok_or_else(|| format!("El proceso padre @{} no existe", ppid))?;
+            if !padre.estado().esta_activo() {
+                return Err(format!(
+                    "El proceso padre @{} no está activo (estado: {})",
+                    ppid,
+                    padre.estado().etiqueta()
+                ));
+            }
+            if let Err(violaciones) = capacidades.es_subconjunto_de(&padre.capacidades) {
+                return Err(format!(
+                    "Atenuación de capacidades violada al lanzar '{}': {}",
+                    canon,
+                    violaciones.join("; ")
+                ));
+            }
+        }
+
+        // Verificar cuota de procesos activos (anti fork-bomb)
+        {
+            let procs = self.procesos.read().unwrap();
+            let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
+            if activos >= self.config.max_procesos {
+                return Err(format!(
+                    "Límite de procesos activos alcanzado ({})",
+                    self.config.max_procesos
+                ));
+            }
+        }
+
+        // Reservar ruta lógica en `rutas_proc`
+        let mut rutas = self.rutas_proc.write().unwrap();
+        if let Some(&pid_existente) = rutas.get(&canon) {
+            if let Some(p) = self.obtener_proceso(pid_existente) {
+                if p.estado().esta_activo() {
+                    return Err(format!(
+                        "La dirección '{}' ya está ocupada por el proceso activo @{}",
+                        canon, pid_existente
+                    ));
+                }
+            }
+        }
+
+        let pid = self.siguiente_pid.fetch_add(1, Ordering::Relaxed);
+        let reg = Arc::new(RegistroProceso {
+            pid,
+            padre_pid,
+            direccion: canon.clone(),
+            capacidades,
+            max_fuel,
+            politica,
+            buzon: BuzonIpc::nuevo(self.config.capacidad_buzon),
+            meta: Mutex::new(MetaProceso {
+                estado: EstadoProceso::Iniciando,
+                fuel_consumido: 0,
+                reinicios_recientes: Vec::new(),
+                total_reinicios: 0,
+            }),
+        });
+
+        self.procesos.write().unwrap().insert(pid, reg);
+        rutas.insert(canon.clone(), pid);
+        drop(rutas);
+
+        self.registrar_evento(
+            "proceso_creado",
+            pid,
+            &canon,
+            &format!("padre={:?}, max_fuel={}, politica={}", padre_pid, max_fuel, politica.como_str()),
+        );
+        Ok(pid)
+    }
+
+    pub fn obtener_proceso(&self, pid: u64) -> Option<Arc<RegistroProceso>> {
+        self.procesos.read().unwrap().get(&pid).cloned()
+    }
+
+    pub fn actualizar_estado(&self, pid: u64, nuevo: EstadoProceso) -> Result<(), String> {
+        let proc = self
+            .obtener_proceso(pid)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", pid))?;
+        proc.meta.lock().unwrap().estado = nuevo;
+        Ok(())
+    }
+
+    pub fn registrar_fuel(&self, pid: u64, consumido: u64) {
+        if let Some(proc) = self.obtener_proceso(pid) {
+            proc.meta.lock().unwrap().fuel_consumido = consumido;
+        }
+    }
+
+    /// Evalúa la política de supervisión y protege contra bucles de crasheo (*crash-loop breaker*).
+    pub fn evaluar_reinicio(&self, pid: u64, fue_fallo: bool) -> bool {
+        let Some(proc) = self.obtener_proceso(pid) else {
+            return false;
+        };
+        let aplica = match proc.politica {
+            PoliticaReinicio::Nunca => false,
+            PoliticaReinicio::SiFalla => fue_fallo,
+            PoliticaReinicio::Siempre => true,
+        };
+        if !aplica {
+            return false;
+        }
+        let ahora = Instant::now();
+        let ventana = Duration::from_millis(self.config.ventana_reinicios_ms);
+        let mut meta = proc.meta.lock().unwrap();
+        meta.reinicios_recientes
+            .retain(|&t| ahora.saturating_duration_since(t) <= ventana);
+        if meta.reinicios_recientes.len() >= self.config.max_reinicios_ventana {
+            return false;
+        }
+        meta.reinicios_recientes.push(ahora);
+        meta.total_reinicios += 1;
+        true
+    }
+
+    /// Termina un proceso, reclama sus segmentos `lux://mem/*`, desbloquea RPCs pendientes y notifica al padre.
+    pub fn finalizar_proceso(&self, pid: u64, estado_final: EstadoProceso) -> Result<(), String> {
+        let proc = self
+            .obtener_proceso(pid)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", pid))?;
+        let detalle = match &estado_final {
+            EstadoProceso::Fallido(e) => e.clone(),
+            otro => otro.etiqueta().to_string(),
+        };
+
+        proc.meta.lock().unwrap().estado = estado_final.clone();
+        proc.buzon.cerrar();
+
+        // Liberar ruta lógica si sigue apuntando a este PID
+        {
+            let mut rutas = self.rutas_proc.write().unwrap();
+            if rutas.get(&proc.direccion).copied() == Some(pid) {
+                rutas.remove(&proc.direccion);
+            }
+        }
+
+        // Reclamar automáticamente todos los segmentos de memoria propiedad de este PID
+        let liberados = self.reclamar_segmentos_de(pid);
+
+        // Desbloquear inmediatamente cualquier RPC síncrono esperando a este PID (anti-deadlock)
+        {
+            let mut rpcs = self.rpcs.lock().unwrap();
+            let huérfanos: Vec<u64> = rpcs
+                .iter()
+                .filter(|(_, e)| e.destino_pid == pid)
+                .map(|(&cid, _)| cid)
+                .collect();
+            for cid in huérfanos {
+                if let Some(est) = rpcs.remove(&cid) {
+                    *est.resultado.lock().unwrap() = Some(Err(format!(
+                        "Proceso destino @{} ('{}') terminó antes de responder ({})",
+                        pid, proc.direccion, detalle
+                    )));
+                    est.cv.notify_all();
+                }
+            }
+        }
+
+        // Notificar al proceso padre si está vivo
+        if let Some(ppid) = proc.padre_pid {
+            if let Some(padre) = self.obtener_proceso(ppid) {
+                if padre.estado().esta_activo() {
+                    let msg = MensajeIpc {
+                        id: self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed),
+                        corr_id: None,
+                        origen_pid: 0,
+                        origen_uri: "lux://sistema/eventos".to_string(),
+                        destino: padre.direccion.clone(),
+                        asunto: "proceso_finalizado".to_string(),
+                        carga: format!(
+                            "{{\"pid\":{},\"direccion\":{},\"estado\":{},\"detalle\":{},\"segmentos_reclamados\":{}}}",
+                            pid,
+                            json_esc(&proc.direccion),
+                            json_esc(estado_final.etiqueta()),
+                            json_esc(&detalle),
+                            liberados
+                        ),
+                        marca_ms: ahora_ms(),
+                    };
+                    let _ = padre.buzon.enviar(msg);
+                }
+            }
+        }
+
+        self.registrar_evento(
+            "proceso_finalizado",
+            pid,
+            &proc.direccion,
+            &format!("estado={}, segmentos_reclamados={}", detalle, liberados),
+        );
+        Ok(())
+    }
+
+    // ==================== 3. BUS IPC ASÍNCRONO Y RPC SÍNCRONO ====================
+
+    pub fn enviar(
+        &self,
+        origen_pid: u64,
+        destino_str: &str,
+        asunto: &str,
+        carga: &str,
+    ) -> Result<bool, String> {
+        let destino_pid = self.resolver_pid(destino_str)?;
+        let proc_dest = self
+            .obtener_proceso(destino_pid)
+            .ok_or_else(|| format!("Proceso destino @{} no encontrado", destino_pid))?;
+        let origen_uri = self
+            .obtener_proceso(origen_pid)
+            .map(|p| p.direccion.clone())
+            .unwrap_or_else(|| format!("@{}", origen_pid));
+
+        let msg = MensajeIpc {
+            id: self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed),
+            corr_id: None,
+            origen_pid,
+            origen_uri,
+            destino: proc_dest.direccion.clone(),
+            asunto: asunto.to_string(),
+            carga: carga.to_string(),
+            marca_ms: ahora_ms(),
+        };
+        proc_dest.buzon.enviar(msg)
+    }
+
+    pub fn recibir(&self, pid: u64, timeout_ms: u64) -> Result<Option<MensajeIpc>, String> {
+        let proc = self
+            .obtener_proceso(pid)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", pid))?;
+        let estado_prev = proc.estado();
+        if estado_prev == EstadoProceso::Ejecutando && timeout_ms > 0 {
+            proc.meta.lock().unwrap().estado = EstadoProceso::EsperandoIpc;
+        }
+        let msg = proc.buzon.recibir(timeout_ms);
+        if proc.estado() == EstadoProceso::EsperandoIpc {
+            proc.meta.lock().unwrap().estado = EstadoProceso::Ejecutando;
+        }
+        Ok(msg)
+    }
+
+    /// RPC síncrono correlacionado con timeout y protección anti-deadlock.
+    pub fn llamar(
+        &self,
+        origen_pid: u64,
+        destino_str: &str,
+        asunto: &str,
+        carga: &str,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
+        let destino_pid = self.resolver_pid(destino_str)?;
+        if destino_pid == origen_pid && origen_pid != 0 {
+            return Err("Auto-llamada RPC prohibida (provocaría deadlock)".to_string());
+        }
+        let proc_dest = self
+            .obtener_proceso(destino_pid)
+            .ok_or_else(|| format!("Proceso destino @{} no encontrado", destino_pid))?;
+        if !proc_dest.estado().esta_activo() {
+            return Err(format!(
+                "El proceso destino @{} no está activo ({})",
+                destino_pid,
+                proc_dest.estado().etiqueta()
+            ));
+        }
+
+        let origen_uri = self
+            .obtener_proceso(origen_pid)
+            .map(|p| p.direccion.clone())
+            .unwrap_or_else(|| format!("@{}", origen_pid));
+        let corr_id = self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed);
+        let estado_rpc = Arc::new(EstadoRpc {
+            destino_pid,
+            resultado: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+
+        self.rpcs
+            .lock()
+            .unwrap()
+            .insert(corr_id, Arc::clone(&estado_rpc));
+
+        let msg = MensajeIpc {
+            id: corr_id,
+            corr_id: Some(corr_id),
+            origen_pid,
+            origen_uri,
+            destino: proc_dest.direccion.clone(),
+            asunto: asunto.to_string(),
+            carga: carga.to_string(),
+            marca_ms: ahora_ms(),
+        };
+
+        match proc_dest.buzon.enviar(msg) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.rpcs.lock().unwrap().remove(&corr_id);
+                return Err(format!(
+                    "Buzón lleno en '{}' (@{}): backpressure activado",
+                    proc_dest.direccion, destino_pid
+                ));
+            }
+            Err(e) => {
+                self.rpcs.lock().unwrap().remove(&corr_id);
+                return Err(e);
+            }
+        }
+
+        let limite = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        let mut res = estado_rpc.resultado.lock().unwrap();
+        while res.is_none() {
+            let ahora = Instant::now();
+            if ahora >= limite {
+                drop(res);
+                self.rpcs.lock().unwrap().remove(&corr_id);
+                return Err(format!(
+                    "Timeout RPC ({} ms) esperando respuesta de '{}'",
+                    timeout_ms, proc_dest.direccion
+                ));
+            }
+            let (nuevo, _) = estado_rpc.cv.wait_timeout(res, limite - ahora).unwrap();
+            res = nuevo;
+        }
+
+        let respuesta = res.take().unwrap();
+        drop(res);
+        self.rpcs.lock().unwrap().remove(&corr_id);
+        respuesta
+    }
+
+    pub fn responder(&self, corr_id: u64, carga: &str) -> Result<bool, String> {
+        let Some(estado_rpc) = self.rpcs.lock().unwrap().remove(&corr_id) else {
+            return Ok(false);
+        };
+        *estado_rpc.resultado.lock().unwrap() = Some(Ok(carga.to_string()));
+        estado_rpc.cv.notify_all();
+        Ok(true)
+    }
+
+    // ==================== 4. SEGMENTOS DE MEMORIA `lux://mem/*` ====================
+
+    pub fn mem_crear(
+        &self,
+        propietario_pid: u64,
+        direccion_str: &str,
+        tamano: usize,
+    ) -> Result<(), String> {
+        let dir = self.resolver_direccion(direccion_str)?;
+        if !matches!(
+            dir,
+            DireccionKernel::Logica {
+                espacio: EspacioKernel::Mem,
+                ..
+            }
+        ) {
+            return Err(format!(
+                "Los segmentos de memoria deben vivir bajo 'lux://mem/<nombre>', no '{}'",
+                dir
+            ));
+        }
+        if tamano == 0 || tamano > self.config.max_segmento_bytes {
+            return Err(format!(
+                "Tamaño de segmento inválido ({} bytes; máximo permitido: {} bytes)",
+                tamano, self.config.max_segmento_bytes
+            ));
+        }
+        let canon = dir.canonica();
+
+        let mut segs = self.segmentos.write().unwrap();
+        if segs.contains_key(&canon) {
+            return Err(format!("El segmento '{}' ya existe", canon));
+        }
+
+        let mut usada = self.mem_usada_bytes.lock().unwrap();
+        if usada.saturating_add(tamano) > self.config.cuota_memoria_total_bytes {
+            return Err(format!(
+                "Cuota global de memoria compartida excedida ({} + {} > {} bytes)",
+                *usada, tamano, self.config.cuota_memoria_total_bytes
+            ));
+        }
+
+        let mut permisos = HashMap::new();
+        permisos.insert(propietario_pid, PermisoMem::LecturaEscritura);
+
+        segs.insert(
+            canon.clone(),
+            SegmentoMemoria {
+                propietario_pid,
+                datos: vec![0u8; tamano],
+                permisos,
+                version: 1,
+            },
+        );
+        *usada += tamano;
+        drop(usada);
+        drop(segs);
+
+        self.registrar_evento(
+            "mem_creada",
+            propietario_pid,
+            &canon,
+            &format!("{} bytes", tamano),
+        );
+        Ok(())
+    }
+
+    pub fn mem_otorgar(
+        &self,
+        solicitante_pid: u64,
+        direccion_str: &str,
+        destino_pid: u64,
+        permiso: PermisoMem,
+    ) -> Result<(), String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let mut segs = self.segmentos.write().unwrap();
+        let seg = segs
+            .get_mut(&canon)
+            .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+        if solicitante_pid != 0 && seg.propietario_pid != solicitante_pid {
+            return Err(format!(
+                "Solo el propietario (@{}) puede otorgar permisos sobre '{}'",
+                seg.propietario_pid, canon
+            ));
+        }
+        seg.permisos.insert(destino_pid, permiso);
+        Ok(())
+    }
+
+    pub fn mem_escribir(
+        &self,
+        pid: u64,
+        direccion_str: &str,
+        offset: usize,
+        datos: &[u8],
+    ) -> Result<u64, String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let mut segs = self.segmentos.write().unwrap();
+        let seg = segs
+            .get_mut(&canon)
+            .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+
+        let autorizado = pid == 0
+            || seg.propietario_pid == pid
+            || seg
+                .permisos
+                .get(&pid)
+                .map(|p| p.puede_escribir())
+                .unwrap_or(false);
+        if !autorizado {
+            return Err(format!(
+                "Permiso denegado: @{} no tiene escritura sobre '{}'",
+                pid, canon
+            ));
+        }
+
+        let fin = offset
+            .checked_add(datos.len())
+            .ok_or_else(|| "Desbordamiento de offset en segmento de memoria".to_string())?;
+        if fin > seg.datos.len() {
+            return Err(format!(
+                "Escritura fuera de límites en '{}' ({}..{} > {})",
+                canon,
+                offset,
+                fin,
+                seg.datos.len()
+            ));
+        }
+        seg.datos[offset..fin].copy_from_slice(datos);
+        seg.version += 1;
+        Ok(seg.version)
+    }
+
+    pub fn mem_leer(
+        &self,
+        pid: u64,
+        direccion_str: &str,
+        offset: usize,
+        longitud: usize,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let segs = self.segmentos.read().unwrap();
+        let seg = segs
+            .get(&canon)
+            .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+
+        let autorizado =
+            pid == 0 || seg.propietario_pid == pid || seg.permisos.contains_key(&pid);
+        if !autorizado {
+            return Err(format!(
+                "Permiso denegado: @{} no tiene lectura sobre '{}'",
+                pid, canon
+            ));
+        }
+
+        let fin = offset
+            .checked_add(longitud)
+            .ok_or_else(|| "Desbordamiento de offset en segmento de memoria".to_string())?;
+        if fin > seg.datos.len() {
+            return Err(format!(
+                "Lectura fuera de límites en '{}' ({}..{} > {})",
+                canon,
+                offset,
+                fin,
+                seg.datos.len()
+            ));
+        }
+        Ok((seg.datos[offset..fin].to_vec(), seg.version))
+    }
+
+    pub fn mem_liberar(&self, pid: u64, direccion_str: &str) -> Result<bool, String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let mut segs = self.segmentos.write().unwrap();
+        let Some(seg) = segs.get(&canon) else {
+            return Ok(false);
+        };
+        if pid != 0 && seg.propietario_pid != pid {
+            return Err(format!(
+                "Solo el propietario (@{}) puede liberar '{}'",
+                seg.propietario_pid, canon
+            ));
+        }
+        let tam = seg.datos.len();
+        segs.remove(&canon);
+        let mut usada = self.mem_usada_bytes.lock().unwrap();
+        *usada = usada.saturating_sub(tam);
+        Ok(true)
+    }
+
+    fn reclamar_segmentos_de(&self, pid: u64) -> usize {
+        let mut segs = self.segmentos.write().unwrap();
+        let mut a_borrar = Vec::new();
+        let mut bytes_liberados = 0usize;
+        for (clave, seg) in segs.iter() {
+            if seg.propietario_pid == pid {
+                a_borrar.push(clave.clone());
+                bytes_liberados += seg.datos.len();
+            }
+        }
+        for k in &a_borrar {
+            segs.remove(k);
+        }
+        if bytes_liberados > 0 {
+            let mut usada = self.mem_usada_bytes.lock().unwrap();
+            *usada = usada.saturating_sub(bytes_liberados);
+        }
+        a_borrar.len()
+    }
+
+    // ==================== 5. /proc VIRTUAL (`lux://sistema/*`) ====================
+
+    /// Introspección en JSON sobre el espacio virtual `lux://sistema/*`.
+    pub fn inspeccionar(&self, direccion_str: &str) -> Result<String, String> {
+        let dir = DireccionKernel::parsear(direccion_str)?;
+        let DireccionKernel::Logica {
+            espacio: EspacioKernel::Sistema,
+            ruta,
+        } = dir
+        else {
+            return Err(format!(
+                "La introspección requiere una dirección 'lux://sistema/*', no '{}'",
+                dir
+            ));
+        };
+
+        match ruta.as_str() {
+            "procesos" => {
+                let procs = self.procesos.read().unwrap();
+                let mut lista: Vec<&Arc<RegistroProceso>> = procs.values().collect();
+                lista.sort_by_key(|p| p.pid);
+                let items: Vec<String> = lista
+                    .into_iter()
+                    .map(|p| {
+                        let meta = p.meta.lock().unwrap();
+                        let (pend, env, rec, rech) = p.buzon.metricas();
+                        format!(
+                            "{{\"pid\":{},\"padre\":{},\"direccion\":{},\"estado\":{},\"politica\":{},\"max_fuel\":{},\"fuel_consumido\":{},\"reinicios\":{},\"buzon\":{{\"pendientes\":{},\"enviados\":{},\"recibidos\":{},\"rechazados\":{}}}}}",
+                            p.pid,
+                            p.padre_pid
+                                .map(|x| x.to_string())
+                                .unwrap_or_else(|| "null".to_string()),
+                            json_esc(&p.direccion),
+                            json_esc(meta.estado.etiqueta()),
+                            json_esc(p.politica.como_str()),
+                            p.max_fuel,
+                            meta.fuel_consumido,
+                            meta.total_reinicios,
+                            pend,
+                            env,
+                            rec,
+                            rech
+                        )
+                    })
+                    .collect();
+                Ok(format!("[{}]", items.join(",")))
+            }
+            "montajes" => {
+                let tabla = self.montajes.read().unwrap();
+                let mut pares: Vec<(&String, &String)> = tabla.iter().collect();
+                pares.sort_by(|a, b| a.0.cmp(b.0));
+                let items: Vec<String> = pares
+                    .into_iter()
+                    .map(|(k, v)| format!("{{\"alias\":{},\"destino\":{}}}", json_esc(k), json_esc(v)))
+                    .collect();
+                Ok(format!("[{}]", items.join(",")))
+            }
+            "memoria" => {
+                let segs = self.segmentos.read().unwrap();
+                let usada = *self.mem_usada_bytes.lock().unwrap();
+                let mut nombres: Vec<&String> = segs.keys().collect();
+                nombres.sort();
+                let items: Vec<String> = nombres
+                    .into_iter()
+                    .map(|k| {
+                        let s = &segs[k];
+                        format!(
+                            "{{\"direccion\":{},\"propietario_pid\":{},\"bytes\":{},\"version\":{},\"clientes\":{}}}",
+                            json_esc(k),
+                            s.propietario_pid,
+                            s.datos.len(),
+                            s.version,
+                            s.permisos.len()
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{\"usada_bytes\":{},\"cuota_bytes\":{},\"segmentos\":[{}]}}",
+                    usada,
+                    self.config.cuota_memoria_total_bytes,
+                    items.join(",")
+                ))
+            }
+            "eventos" => {
+                let evs = self.eventos.lock().unwrap();
+                let items: Vec<String> = evs
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{{\"seq\":{},\"marca_ms\":{},\"tipo\":{},\"pid\":{},\"direccion\":{},\"detalle\":{}}}",
+                            e.seq,
+                            e.marca_ms,
+                            json_esc(&e.tipo),
+                            e.pid,
+                            json_esc(&e.direccion),
+                            json_esc(&e.detalle)
+                        )
+                    })
+                    .collect();
+                Ok(format!("[{}]", items.join(",")))
+            }
+            "resumen" => {
+                let procs = self.procesos.read().unwrap();
+                let total_procs = procs.len();
+                let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
+                let montajes = self.montajes.read().unwrap().len();
+                let segmentos = self.segmentos.read().unwrap().len();
+                let usada = *self.mem_usada_bytes.lock().unwrap();
+                let rpcs_activos = self.rpcs.lock().unwrap().len();
+                Ok(format!(
+                    "{{\"procesos_totales\":{},\"procesos_activos\":{},\"montajes\":{},\"segmentos_mem\":{},\"memoria_usada_bytes\":{},\"cuota_memoria_bytes\":{},\"rpcs_en_vuelo\":{}}}",
+                    total_procs,
+                    activos,
+                    montajes,
+                    segmentos,
+                    usada,
+                    self.config.cuota_memoria_total_bytes,
+                    rpcs_activos
+                ))
+            }
+            otro => Err(format!(
+                "Recurso virtual desconocido 'lux://sistema/{}' (disponibles: procesos, montajes, memoria, eventos, resumen)",
+                otro
+            )),
+        }
+    }
+
+    fn registrar_evento(&self, tipo: &str, pid: u64, direccion: &str, detalle: &str) {
+        let mut evs = self.eventos.lock().unwrap();
+        if evs.len() >= MAX_EVENTOS_KERNEL {
+            evs.pop_front();
+        }
+        evs.push_back(EventoKernel {
+            seq: self.siguiente_evento.fetch_add(1, Ordering::Relaxed),
+            marca_ms: ahora_ms(),
+            tipo: tipo.to_string(),
+            pid,
+            direccion: direccion.to_string(),
+            detalle: detalle.to_string(),
+        });
+    }
+}
+
+fn parsear_prefijo_montaje(
+    entrada: &str,
+    permitir_pid: bool,
+) -> Result<(Option<EspacioKernel>, String), String> {
+    let limpia = entrada.trim().trim_end_matches('/');
+    if limpia.is_empty() {
+        return Err("La dirección del montaje no puede estar vacía".to_string());
+    }
+    if limpia.starts_with('@') {
+        if !permitir_pid {
+            return Err("No se puede montar un alias sobre un PID físico '@<pid>'".to_string());
+        }
+        let dir = DireccionKernel::parsear(limpia)?;
+        return Ok((None, dir.canonica()));
+    }
+    if let Some(resto) = limpia.strip_prefix("lux://") {
+        if !resto.contains('/') {
+            let espacio = EspacioKernel::desde_str(resto).ok_or_else(|| {
+                format!(
+                    "Espacio de kernel desconocido '{}' en '{}' (válidos: sistema, proc, mem, servicio, red)",
+                    resto, entrada
+                )
+            })?;
+            return Ok((Some(espacio), format!("lux://{}", espacio.como_str())));
+        }
+    }
+    let dir = DireccionKernel::parsear(limpia)?;
+    let espacio = match &dir {
+        DireccionKernel::Logica { espacio, .. } => Some(*espacio),
+        DireccionKernel::Pid(_) => None,
+    };
+    Ok((espacio, dir.canonica()))
+}
+
+fn resolver_un_salto(tabla: &HashMap<String, String>, actual: &str) -> Option<String> {
+    if let Some(exacto) = tabla.get(actual) {
+        return Some(exacto.clone());
+    }
+    // Resolución por prefijo más largo (estilo Plan 9):
+    // ej. montaje "lux://servicio" -> "lux://proc" traduce "lux://servicio/auth" -> "lux://proc/auth"
+    let mut mejor_prefijo: Option<(&str, &str)> = None;
+    for (alias, destino) in tabla {
+        if actual.starts_with(alias.as_str())
+            && actual.as_bytes().get(alias.len()) == Some(&b'/')
+        {
+            if mejor_prefijo
+                .map(|(p, _)| alias.len() > p.len())
+                .unwrap_or(true)
+            {
+                mejor_prefijo = Some((alias.as_str(), destino.as_str()));
+            }
+        }
+    }
+    let (prefijo, destino) = mejor_prefijo?;
+    let sufijo = &actual[prefijo.len()..]; // incluye '/' inicial
+    Some(format!("{}{}", destino, sufijo))
+}
+
+fn ahora_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn test_v35_direcciones_canonicas_y_validacion_estricta() {
+        assert_eq!(
+            DireccionKernel::parsear("@42").unwrap().canonica(),
+            "@42"
+        );
+        assert_eq!(
+            DireccionKernel::parsear("lux://proc/auth/worker_1/").unwrap().canonica(),
+            "lux://proc/auth/worker_1"
+        );
+        assert!(DireccionKernel::parsear("@0").is_err());
+        assert!(DireccionKernel::parsear("lux://proc/../secreto").is_err());
+        assert!(DireccionKernel::parsear("lux://proc/a\0b").is_err());
+        assert!(DireccionKernel::parsear("lux://desconocido/x").is_err());
+        assert!(DireccionKernel::parsear("http://ejemplo.com").is_err());
+
+        let patrones = vec!["lux://proc/*".to_string(), "lux://mem/audio".to_string()];
+        assert!(direccion_autorizada("lux://proc/auth", &patrones, false));
+        assert!(direccion_autorizada("lux://mem/audio", &patrones, false));
+        assert!(!direccion_autorizada("lux://mem/otro", &patrones, false));
+        assert!(direccion_autorizada("lux://sistema/procesos", &[], true));
+    }
+
+    #[test]
+    fn test_v35_tabla_montajes_prefijos_hotswap_y_anticiclos() {
+        let k = NucleoLux::por_defecto();
+        let pid1 = k
+            .registrar_proceso(None, "lux://proc/auth_v1", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid2 = k
+            .registrar_proceso(None, "lux://proc/auth_v2", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .unwrap();
+
+        // Montaje directo y Hot-Swap sin tocar al cliente
+        k.montar("lux://servicio/auth", "lux://proc/auth_v1").unwrap();
+        assert_eq!(k.resolver_pid("lux://servicio/auth").unwrap(), pid1);
+
+        k.montar("lux://servicio/auth", "lux://proc/auth_v2").unwrap();
+        assert_eq!(k.resolver_pid("lux://servicio/auth").unwrap(), pid2);
+
+        // Montaje por prefijo estilo Plan 9
+        k.montar("lux://servicio/prod", "lux://proc").unwrap();
+        assert_eq!(k.resolver_pid("lux://servicio/prod/auth_v2").unwrap(), pid2);
+
+        // Protección contra ciclos y espacio lux://sistema/*
+        k.montar("lux://servicio/a", "lux://servicio/b").unwrap();
+        assert!(k.montar("lux://servicio/b", "lux://servicio/a").is_err());
+        assert!(k.montar("lux://sistema/procesos", "lux://proc/auth_v1").is_err());
+    }
+
+    #[test]
+    fn test_v35_atenuacion_capacidades_y_pid_monotonico() {
+        let k = NucleoLux::por_defecto();
+        let mut caps_padre = Capacidades::default();
+        caps_padre.consola = true;
+        caps_padre.archivos = true;
+        caps_padre.rutas_archivos = vec!["./datos".to_string()];
+
+        let pid_padre = k
+            .registrar_proceso(None, "lux://proc/padre", caps_padre, 50_000, PoliticaReinicio::Nunca)
+            .unwrap();
+        k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando).unwrap();
+
+        // Hijo con subconjunto válido (solo consola) -> permitido
+        let mut caps_hijo_ok = Capacidades::default();
+        caps_hijo_ok.consola = true;
+        let pid_hijo = k
+            .registrar_proceso(Some(pid_padre), "lux://proc/hijo_ok", caps_hijo_ok, 10_000, PoliticaReinicio::SiFalla)
+            .unwrap();
+        assert!(pid_hijo > pid_padre);
+
+        // Hijo intentando escalar a 'red' -> rechazado por atenuación
+        let mut caps_escalado = Capacidades::default();
+        caps_escalado.consola = true;
+        caps_escalado.red = true;
+        let err = k
+            .registrar_proceso(Some(pid_padre), "lux://proc/malicioso", caps_escalado, 10_000, PoliticaReinicio::Nunca)
+            .unwrap_err();
+        assert!(err.contains("Atenuación de capacidades violada"), "err: {}", err);
+
+        // PID monotónico: tras finalizar hijo_ok, el nuevo proceso en la misma ruta recibe un PID nuevo
+        k.finalizar_proceso(pid_hijo, EstadoProceso::Terminado).unwrap();
+        let pid_reemplazo = k
+            .registrar_proceso(Some(pid_padre), "lux://proc/hijo_ok", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .unwrap();
+        assert!(pid_reemplazo > pid_hijo);
+    }
+
+    #[test]
+    fn test_v35_ipc_backpressure_y_rpc_concurrente() {
+        let mut cfg = ConfigKernel::default();
+        cfg.capacidad_buzon = 2;
+        let k = NucleoLux::nuevo(cfg);
+
+        let pid_cli = k
+            .registrar_proceso(None, "lux://proc/cliente", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_srv = k
+            .registrar_proceso(None, "lux://proc/eco", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .unwrap();
+        k.actualizar_estado(pid_cli, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_srv, EstadoProceso::Ejecutando).unwrap();
+        k.montar("lux://servicio/eco", "lux://proc/eco").unwrap();
+
+        // 1. Backpressure en buzón acotado (capacidad 2)
+        assert!(k.enviar(pid_cli, "lux://servicio/eco", "ping", "1").unwrap());
+        assert!(k.enviar(pid_cli, "lux://servicio/eco", "ping", "2").unwrap());
+        assert!(!k.enviar(pid_cli, "lux://servicio/eco", "ping", "3").unwrap());
+        assert_eq!(k.recibir(pid_srv, 0).unwrap().unwrap().carga, "1");
+        assert_eq!(k.recibir(pid_srv, 0).unwrap().unwrap().carga, "2");
+
+        // 2. RPC síncrono correlacionado entre hilos
+        let k_srv = Arc::clone(&k);
+        let hilo = thread::spawn(move || {
+            let req = k_srv.recibir(pid_srv, 2000).unwrap().expect("debe recibir RPC");
+            assert_eq!(req.asunto, "doblar");
+            let cid = req.corr_id.expect("RPC requiere corr_id");
+            k_srv.responder(cid, &format!("ok:{}", req.carga)).unwrap();
+        });
+
+        let resp = k
+            .llamar(pid_cli, "lux://servicio/eco", "doblar", "hola_kernel", 2000)
+            .expect("RPC debe responder");
+        assert_eq!(resp, "ok:hola_kernel");
+        hilo.join().unwrap();
+    }
+
+    #[test]
+    fn test_v35_rpc_antideadlock_al_morir_destino() {
+        let k = NucleoLux::por_defecto();
+        let pid_cli = k
+            .registrar_proceso(None, "lux://proc/cli", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_srv = k
+            .registrar_proceso(None, "lux://proc/fragil", Capacidades::default(), 10_000, PoliticaReinicio::SiFalla)
+            .unwrap();
+        k.actualizar_estado(pid_cli, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_srv, EstadoProceso::Ejecutando).unwrap();
+
+        let k_kill = Arc::clone(&k);
+        let killer = thread::spawn(move || {
+            // Esperar a que el RPC esté en buzón y simular fallo fatal del destino
+            let _ = k_kill.recibir(pid_srv, 1000);
+            k_kill
+                .finalizar_proceso(pid_srv, EstadoProceso::Fallido("fuel agotado".to_string()))
+                .unwrap();
+        });
+
+        let inicio = Instant::now();
+        let err = k
+            .llamar(pid_cli, "lux://proc/fragil", "trabajo", "x", 5000)
+            .unwrap_err();
+        assert!(err.contains("terminó antes de responder"), "err: {}", err);
+        assert!(inicio.elapsed() < Duration::from_millis(1500), "no debe esperar al timeout completo");
+        killer.join().unwrap();
+    }
+
+    #[test]
+    fn test_v35_memoria_compartida_permisos_cuota_y_reclamo() {
+        let mut cfg = ConfigKernel::default();
+        cfg.cuota_memoria_total_bytes = 128;
+        let k = NucleoLux::nuevo(cfg);
+
+        let pid_a = k
+            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_b = k
+            .registrar_proceso(None, "lux://proc/b", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .unwrap();
+
+        k.mem_crear(pid_a, "lux://mem/audio", 64).unwrap();
+        // Exceder cuota global -> bloqueado
+        assert!(k.mem_crear(pid_a, "lux://mem/grande", 100).is_err());
+
+        // B sin permiso -> bloqueado
+        assert!(k.mem_leer(pid_b, "lux://mem/audio", 0, 4).is_err());
+
+        // A escribe y otorga solo lectura a B
+        let ver = k.mem_escribir(pid_a, "lux://mem/audio", 0, b"LUX!").unwrap();
+        assert_eq!(ver, 2);
+        k.mem_otorgar(pid_a, "lux://mem/audio", pid_b, PermisoMem::Lectura).unwrap();
+
+        let (datos, ver_leida) = k.mem_leer(pid_b, "lux://mem/audio", 0, 4).unwrap();
+        assert_eq!(datos, b"LUX!");
+        assert_eq!(ver_leida, 2);
+        // B intenta escribir con permiso solo lectura -> bloqueado
+        assert!(k.mem_escribir(pid_b, "lux://mem/audio", 0, b"XXXX").is_err());
+
+        // Al finalizar A, el kernel reclama automáticamente su segmento
+        k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
+        assert!(k.mem_leer(pid_b, "lux://mem/audio", 0, 4).is_err());
+        assert!(k.inspeccionar("lux://sistema/memoria").unwrap().contains("\"usada_bytes\":0"));
+    }
+
+    #[test]
+    fn test_v35_supervisor_crash_loop_y_proc_virtual() {
+        let mut cfg = ConfigKernel::default();
+        cfg.max_reinicios_ventana = 2;
+        let k = NucleoLux::nuevo(cfg);
+
+        let pid_padre = k
+            .registrar_proceso(None, "lux://proc/init", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .unwrap();
+        k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando).unwrap();
+
+        let pid_w = k
+            .registrar_proceso(Some(pid_padre), "lux://proc/worker", Capacidades::default(), 5_000, PoliticaReinicio::SiFalla)
+            .unwrap();
+        k.actualizar_estado(pid_w, EstadoProceso::Ejecutando).unwrap();
+
+        // Política SiFalla: reinicia solo en fallos hasta el tope (2)
+        assert!(!k.evaluar_reinicio(pid_w, false));
+        assert!(k.evaluar_reinicio(pid_w, true));
+        assert!(k.evaluar_reinicio(pid_w, true));
+        assert!(!k.evaluar_reinicio(pid_w, true), "debe frenar crash-loop al superar el tope");
+
+        // Al morir worker, el padre recibe notificación automática en su buzón
+        k.finalizar_proceso(pid_w, EstadoProceso::Fallido("panic".to_string())).unwrap();
+        let aviso = k.recibir(pid_padre, 0).unwrap().expect("padre debe recibir evento");
+        assert_eq!(aviso.asunto, "proceso_finalizado");
+        assert!(aviso.carga.contains("lux://proc/worker"));
+
+        // Introspección /proc virtual en JSON
+        let procs = k.inspeccionar("lux://sistema/procesos").unwrap();
+        assert!(procs.contains("lux://proc/init") && procs.contains("\"reinicios\":2"));
+        let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
+        assert!(resumen.contains("\"procesos_totales\":2") && resumen.contains("\"procesos_activos\":1"));
+        let eventos = k.inspeccionar("lux://sistema/eventos").unwrap();
+        assert!(eventos.contains("proceso_finalizado"));
+    }
+}

@@ -1,4 +1,6 @@
 mod ast;
+#[allow(dead_code)]
+mod kernel;
 mod bd;
 mod caja_negra;
 mod cargador;
