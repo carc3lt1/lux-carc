@@ -278,7 +278,7 @@ impl ModoRawTerminal {
         }
 
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h");
+        let _ = stdout.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         let _ = stdout.flush();
 
         Ok(Self { fd, original })
@@ -289,7 +289,7 @@ impl ModoRawTerminal {
 impl Drop for ModoRawTerminal {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
+        let _ = stdout.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
         let _ = stdout.flush();
         unsafe {
             let _ = libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
