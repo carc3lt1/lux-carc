@@ -3,6 +3,7 @@ mod kernel;
 mod luxnet;
 mod lxp;
 mod relay;
+mod capsula;
 mod bd;
 mod caja_negra;
 mod cargador;
@@ -752,6 +753,14 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("relay") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_relay(&cli_args[2..])
+        }
+        Some("publicar") => {
+            let cli_args: Vec<String> = std::env::args().collect();
+            ejecutar_cli_publicar(&cli_args[2..])
+        }
+        Some("navegar") => {
+            let cli_args: Vec<String> = std::env::args().collect();
+            ejecutar_cli_navegar(&cli_args[2..])
         }
         Some("ayuda" | "--help" | "-h") => {
             mostrar_ayuda();
@@ -1693,15 +1702,15 @@ fn compilar_archivo(entrada: &str, salida: &str, modo_web: bool) -> Result<(), S
 // ======================== AUDITOR DE BINARIOS WASM ========================
 
 #[derive(Debug)]
-struct WasmReporte {
-    tamano: usize,
-    permisos_lux: Option<String>,
-    firma_lux: Option<String>,
-    imports: Vec<String>,
-    exports: Vec<String>,
+pub(crate) struct WasmReporte {
+    pub(crate) tamano: usize,
+    pub(crate) permisos_lux: Option<String>,
+    pub(crate) firma_lux: Option<String>,
+    pub(crate) imports: Vec<String>,
+    pub(crate) exports: Vec<String>,
 }
 
-fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
+pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
     if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
         return Err("El archivo no es un módulo WebAssembly válido".to_string());
     }
@@ -2188,6 +2197,264 @@ fn ejecutar_cli_relay(args: &[String]) -> Result<(), String> {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
     }
+}
+
+
+fn cargar_o_crear_identidad_cli(ruta_explicita: Option<String>) -> Result<luxnet::IdentidadLux, String> {
+    if let Some(ruta) = ruta_explicita {
+        return luxnet::IdentidadLux::cargar_de_archivo(std::path::Path::new(&ruta));
+    }
+    let por_defecto = ruta_base_luxnet().join("identidad.key");
+    if por_defecto.exists() {
+        luxnet::IdentidadLux::cargar_de_archivo(&por_defecto)
+    } else {
+        let id = luxnet::IdentidadLux::generar()?;
+        id.guardar_en_archivo(&por_defecto)?;
+        eprintln!(
+            "Identidad LuxNet generada automáticamente en: {} ({})",
+            por_defecto.display(),
+            id.id_corto()
+        );
+        Ok(id)
+    }
+}
+
+fn ejecutar_cli_publicar(args: &[String]) -> Result<(), String> {
+    let pos = posicionales_sin_flags(
+        args,
+        &[
+            "--escuchar",
+            "--relay",
+            "--ranuras",
+            "--nombre",
+            "--identidad",
+            "--libreta",
+        ],
+    );
+    let ruta_str = pos.first().map(|s| s.as_str()).unwrap_or(".");
+    let ruta_id_flag = extraer_flag_valor(args, "--identidad")?;
+    let identidad = std::sync::Arc::new(cargar_o_crear_identidad_cli(ruta_id_flag)?);
+    let relay_opt = extraer_flag_valor(args, "--relay")?;
+    let nombre_opt = extraer_flag_valor(args, "--nombre")?;
+    let ruta_libreta = extraer_flag_valor(args, "--libreta")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ruta_base_luxnet().join("libreta.luxdns"));
+
+    let (srv, endpoint_publico) = if let Some(relay_addr) = relay_opt {
+        let ranuras: usize = extraer_flag_valor(args, "--ranuras")?
+            .map(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| format!("--ranuras inválido: '{}'", s))
+            })
+            .transpose()?
+            .unwrap_or(4);
+        let srv = capsula::ServidorCapsulas::iniciar_por_relay(
+            &relay_addr,
+            std::sync::Arc::clone(&identidad),
+            std::path::Path::new(ruta_str),
+            ranuras,
+        )?;
+        (srv, format!("relay://{}", relay_addr))
+    } else {
+        let bind = extraer_flag_valor(args, "--escuchar")?
+            .unwrap_or_else(|| "127.0.0.1:9443".to_string());
+        let srv = capsula::ServidorCapsulas::iniciar_directo(
+            &bind,
+            std::sync::Arc::clone(&identidad),
+            std::path::Path::new(ruta_str),
+        )?;
+        let ep = srv
+            .direccion_local()
+            .map(|a| a.to_string())
+            .unwrap_or(bind);
+        (srv, ep)
+    };
+
+    println!("=== Nodo LuxNet v3.6 publicando ===");
+    println!("Identidad : {}", identidad.id());
+    println!("Endpoint  : {}", endpoint_publico);
+    println!("Recursos  : {} rutas activas", srv.rutas().len());
+    for r in srv.rutas() {
+        println!("  - {}", r);
+    }
+
+    if let Some(nombre) = nombre_opt {
+        let reg = identidad.firmar_registro(&nombre, &endpoint_publico, 0)?;
+        let mut libreta = if ruta_libreta.exists() {
+            luxnet::LibretaLux::cargar_de_archivo(&ruta_libreta)?
+        } else {
+            luxnet::LibretaLux::nueva()
+        };
+        libreta.forzar_registrar(reg.clone())?;
+        libreta.guardar_en_archivo(&ruta_libreta)?;
+        println!("Dirección : lux://{}/", reg.nombre);
+        println!("Registro  : {}", reg.serializar_linea());
+    } else {
+        println!("Dirección : lux://{}/", identidad.id());
+    }
+    println!("Presiona Ctrl+C para detener.");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+fn ejecutar_cli_navegar(args: &[String]) -> Result<(), String> {
+    let pos = posicionales_sin_flags(
+        args,
+        &["--endpoint", "--identidad", "--libreta", "--guardar", "--timeout"],
+    );
+    let uri = pos.first().ok_or_else(|| {
+        "Uso: lux navegar <lux://...> [--endpoint host:puerto|relay://...] [--confiar] [--solo-auditar] [--guardar ruta]"
+            .to_string()
+    })?;
+
+    let ruta_id_flag = extraer_flag_valor(args, "--identidad")?;
+    let identidad = cargar_o_crear_identidad_cli(ruta_id_flag)?;
+    let ruta_libreta = extraer_flag_valor(args, "--libreta")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ruta_base_luxnet().join("libreta.luxdns"));
+    let libreta = if ruta_libreta.exists() {
+        luxnet::LibretaLux::cargar_de_archivo(&ruta_libreta)?
+    } else {
+        luxnet::LibretaLux::nueva()
+    };
+
+    let endpoint_override = extraer_flag_valor(args, "--endpoint")?;
+    let guardar_opt = extraer_flag_valor(args, "--guardar")?;
+    let timeout_seg: u64 = extraer_flag_valor(args, "--timeout")?
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|_| format!("--timeout inválido: '{}'", s))
+        })
+        .transpose()?
+        .unwrap_or(10);
+
+    let solo_auditar = tiene_flag(args, "--solo-auditar");
+    let confiar = tiene_flag(args, "--confiar");
+    let politica = if solo_auditar {
+        capsula::PoliticaCapsula::SoloAuditar
+    } else if confiar {
+        capsula::PoliticaCapsula::PermitirTodo
+    } else {
+        capsula::PoliticaCapsula::SoloSeguras
+    };
+
+    let res = capsula::navegar_luxnet(
+        uri,
+        &identidad,
+        &libreta,
+        endpoint_override.as_deref(),
+        politica,
+        std::time::Duration::from_secs(timeout_seg),
+    )?;
+
+    if res.estado != lxp::EstadoLxp::Ok {
+        if let capsula::ContenidoNavegado::Texto { cuerpo, .. } = res.contenido {
+            return Err(format!("LXP {:?}: {}", res.estado, cuerpo));
+        }
+        return Err(format!("LXP error {:?}", res.estado));
+    }
+
+    match res.contenido {
+        capsula::ContenidoNavegado::Texto { cuerpo, .. } => {
+            if let Some(dest) = guardar_opt {
+                std::fs::write(&dest, cuerpo.as_bytes())
+                    .map_err(|e| format!("Error guardando '{}': {}", dest, e))?;
+                println!("Guardado en '{}' ({} bytes).", dest, cuerpo.len());
+            } else {
+                print!("{}", cuerpo);
+                if !cuerpo.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
+        capsula::ContenidoNavegado::Binario {
+            tipo_contenido,
+            bytes,
+        } => {
+            if let Some(dest) = guardar_opt {
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| format!("Error guardando '{}': {}", dest, e))?;
+                println!(
+                    "Archivo binario guardado en '{}' ({} bytes, {}).",
+                    dest,
+                    bytes.len(),
+                    tipo_contenido
+                );
+            } else {
+                println!(
+                    "Recurso binario recibido ({} bytes, {}). Usa --guardar <ruta> para descargarlo.",
+                    bytes.len(),
+                    tipo_contenido
+                );
+            }
+        }
+        capsula::ContenidoNavegado::CapsulaWasm {
+            auditoria,
+            wasm_bytes,
+            ejecutada,
+            requiere_aprobacion,
+            salida,
+        } => {
+            println!("=== Auditoría de Cápsula WASM ({}) ===", res.ruta);
+            println!("Nodo     : {}", res.par_remoto_id);
+            println!("Tamaño   : {} bytes", auditoria.tamano_bytes);
+            println!(
+                "Firma    : {}",
+                auditoria.firma_lux.as_deref().unwrap_or("(sin firma Lux)")
+            );
+            println!(
+                "Permisos : {}",
+                auditoria
+                    .permisos_texto
+                    .as_deref()
+                    .unwrap_or("ninguno (caja cerrada pura)")
+            );
+            println!("Riesgo   : {}", auditoria.riesgo.etiqueta());
+
+            if let Some(dest) = guardar_opt {
+                std::fs::write(&dest, &wasm_bytes)
+                    .map_err(|e| format!("Error guardando cápsula '{}': {}", dest, e))?;
+                println!("Cápsula guardada en '{}'.", dest);
+            }
+
+            if solo_auditar {
+                return Ok(());
+            }
+
+            if ejecutada {
+                if let Some(out) = salida {
+                    print!("{}", out);
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        println!();
+                    }
+                }
+            } else if requiere_aprobacion {
+                eprint!(
+                    "Permisos sensibles detectados ({}). ¿Ejecutar en sandbox? [s/N]: ",
+                    auditoria.permisos_sensibles.join(", ")
+                );
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                let mut linea = String::new();
+                std::io::stdin()
+                    .read_line(&mut linea)
+                    .map_err(|e| format!("Error leyendo confirmación: {}", e))?;
+                let resp = linea.trim().to_ascii_lowercase();
+                if matches!(resp.as_str(), "s" | "si" | "sí" | "y" | "yes") {
+                    let out =
+                        capsula::ejecutar_capsula_auditada(&wasm_bytes, &auditoria, Vec::new())?;
+                    print!("{}", out);
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        println!();
+                    }
+                } else {
+                    println!("Ejecución cancelada por el usuario.");
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
