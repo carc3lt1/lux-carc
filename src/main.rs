@@ -5,6 +5,7 @@ mod cargador;
 mod codegen;
 mod cripto;
 mod ejecutor;
+mod sandbox_fs;
 mod firewall;
 mod cache;
 mod colas;
@@ -2471,6 +2472,81 @@ mod tests {
         assert!(salida.contains("bloqueo_rel=permiso denegado:"));
         assert!(salida.contains("bloqueo_abs=permiso denegado:"));
         assert!(!salida.contains("ESCAPE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v33_wasm_zero_toctou_end_to_end() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let raiz_raw = std::env::temp_dir().join(format!("lux_v33_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz_raw);
+        std::fs::create_dir_all(&raiz_raw).unwrap();
+        let raiz = std::fs::canonicalize(&raiz_raw).unwrap();
+
+        let caja = raiz.join("caja");
+        let caja_secreta = raiz.join("caja_secreta");
+        std::fs::create_dir_all(&caja).unwrap();
+        std::fs::create_dir_all(&caja_secreta).unwrap();
+        std::fs::write(caja_secreta.join("secreto.txt"), "NO_LEER").unwrap();
+
+        // Trampa 1: symlink en subcarpeta intermedia hacia carpeta externa
+        symlink(&caja_secreta, caja.join("puente")).unwrap();
+
+        // Trampa 2: named pipe (FIFO) para provocar cuelgue DoS
+        let fifo = caja.join("trampa.pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+
+        let caja_s = caja.to_string_lossy();
+        let secreta_s = caja_secreta.to_string_lossy();
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide archivos "{caja}/"
+
+            escribir_archivo("{caja}/ok.txt", "zero-toctou")
+            muestra "ok=" + leer_archivo("{caja}/ok.txt")
+
+            intentar {{
+                sea _ = leer_archivo("{secreta}/secreto.txt")
+                muestra "ESCAPE_PREFIJO"
+            }} capturar err {{
+                muestra "bloqueo_prefijo=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/puente/secreto.txt")
+                muestra "ESCAPE_SYMLINK"
+            }} capturar err {{
+                muestra "bloqueo_symlink=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/trampa.pipe")
+                muestra "ESCAPE_FIFO"
+            }} capturar err {{
+                muestra "bloqueo_fifo=" + err
+            }}
+            "#,
+            caja = caja_s,
+            secreta = secreta_s
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("debería compilar prueba v3.3 E2E");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debería ejecutar prueba v3.3 E2E sin colgarse");
+
+        assert!(salida.contains("ok=zero-toctou\n"), "salida: {}", salida);
+        assert!(salida.contains("bloqueo_prefijo=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloqueo_symlink=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloqueo_fifo=permiso denegado:"), "salida: {}", salida);
+        assert!(!salida.contains("ESCAPE_"), "salida: {}", salida);
+
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     #[test]

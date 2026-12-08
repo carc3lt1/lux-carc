@@ -192,6 +192,7 @@ dependencies = [
 name = "lux-compiler"
 version = "3.2.0"
 dependencies = [
+ "libc",
  "pest",
  "pest_derive",
  "ring",

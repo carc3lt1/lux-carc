@@ -6,7 +6,7 @@ use crate::caja_negra::{
 };
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_BASE, ADDR_HEAP_PTR};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -808,16 +808,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            lanzar_error_host(&mut caller, &e);
-                            return ADDR_EMPTY_STR;
-                        }
-                    };
-                    match leer_archivo_sin_symlink(&ruta_segura) {
+                    match crate::sandbox_fs::leer_texto(&ruta, &permitidas) {
                         Ok(contenido) => escribir_texto_wasm(&mut caller, &contenido),
-                        Err(e) => {
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
                             lanzar_error_host(
                                 &mut caller,
                                 &format!("error al leer archivo '{}': {}", ruta, e),
@@ -837,17 +834,13 @@ pub(crate) fn construir_linker(
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::escribir_bytes(&ruta, cont.as_bytes(), &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    if escribir_archivo_sin_symlink(&ruta_segura, cont.as_bytes()).is_ok() {
-                        1
-                    } else {
-                        0
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
                     }
                 },
             )
@@ -861,20 +854,13 @@ pub(crate) fn construir_linker(
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::agregar_bytes(&ruta, cont.as_bytes(), &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    let ok = aplicar_no_follow(OpenOptions::new().create(true).append(true)).open(&ruta_segura)
-                        .and_then(|mut f| f.write_all(cont.as_bytes()))
-                        .is_ok();
-                    if ok {
-                        1
-                    } else {
-                        0
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
                     }
                 },
             )
@@ -887,17 +873,14 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::existe(&ruta, &permitidas) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    if ruta_segura.exists() {
-                        1
-                    } else {
-                        0
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
                     }
                 },
             )
@@ -910,22 +893,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::borrar(&ruta, &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    let ok = if ruta_segura.is_dir() {
-                        fs::remove_dir_all(&ruta_segura).is_ok()
-                    } else {
-                        fs::remove_file(&ruta_segura).is_ok()
-                    };
-                    if ok {
-                        1
-                    } else {
-                        0
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
                     }
                 },
             )
@@ -938,17 +912,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::crear_carpeta(&ruta, &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    if fs::create_dir_all(&ruta_segura).is_ok() {
-                        1
-                    } else {
-                        0
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
                     }
                 },
             )
@@ -961,23 +931,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::listar_carpeta(&ruta, &permitidas) {
+                        Ok(nombres) => escribir_lista_textos_wasm(&mut caller, &nombres),
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    match fs::read_dir(&ruta_segura) {
-                        Ok(entradas) => {
-                            let mut nombres = Vec::new();
-                            for e in entradas.flatten() {
-                                nombres.push(e.file_name().to_string_lossy().to_string());
-                            }
-                            nombres.sort();
-                            escribir_lista_textos_wasm(&mut caller, &nombres)
-                        }
-                        Err(e) => {
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
                             lanzar_error_host(
                                 &mut caller,
                                 &format!("error al listar carpeta '{}': {}", ruta, e),
@@ -996,16 +956,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            lanzar_error_host(&mut caller, &e);
-                            return ADDR_EMPTY_STR;
-                        }
-                    };
-                    match leer_bytes_sin_symlink(&ruta_segura) {
+                    match crate::sandbox_fs::leer_bytes(&ruta, &permitidas) {
                         Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
-                        Err(e) => {
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
                             lanzar_error_host(
                                 &mut caller,
                                 &format!("error al leer bytes de '{}': {}", ruta, e),
@@ -1025,17 +982,13 @@ pub(crate) fn construir_linker(
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let datos = leer_bytes_wasm(&caller, datos_ptr);
                     let permitidas = caller.data().rutas_archivos.clone();
-                    let ruta_segura = match validar_ruta_archivo(&ruta, &permitidas) {
-                        Ok(p) => p,
-                        Err(e) => {
+                    match crate::sandbox_fs::escribir_bytes(&ruta, &datos, &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
                             lanzar_error_host(&mut caller, &e);
-                            return 0;
+                            0
                         }
-                    };
-                    if escribir_archivo_sin_symlink(&ruta_segura, &datos).is_ok() {
-                        1
-                    } else {
-                        0
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
                     }
                 },
             )
@@ -4130,53 +4083,6 @@ fn escribir_mapa_textos_wasm(
 const MAX_COLAS: usize = 64;
 const MAX_TAREAS_CRON: usize = 32;
 
-#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
-const LUX_O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "aarch64", target_arch = "arm"))))]
-const LUX_O_NOFOLLOW: i32 = 0o400000;
-#[cfg(target_os = "macos")]
-const LUX_O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
-const LUX_O_NOFOLLOW: i32 = 0;
-
-fn aplicar_no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if LUX_O_NOFOLLOW != 0 {
-            opts.custom_flags(LUX_O_NOFOLLOW);
-        }
-    }
-    opts
-}
-
-fn leer_bytes_sin_symlink(ruta: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    aplicar_no_follow(&mut opts);
-    let mut f = opts.open(ruta)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-fn leer_archivo_sin_symlink(ruta: &std::path::Path) -> std::io::Result<String> {
-    let bytes = leer_bytes_sin_symlink(ruta)?;
-    String::from_utf8(bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-}
-
-fn escribir_archivo_sin_symlink(ruta: &std::path::Path, datos: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    aplicar_no_follow(&mut opts);
-    let mut f = opts.open(ruta)?;
-    f.write_all(datos)
-}
-
-
 fn reservas_cron_mapa() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
     static RESERVAS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<usize, usize>>,
@@ -4235,8 +4141,8 @@ mod tests_v31_seguridad {
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        assert!(leer_archivo_sin_symlink(&link).is_err());
-        assert!(escribir_archivo_sin_symlink(&link, b"pwn").is_err());
+        assert!(crate::sandbox_fs::leer_texto(&link.to_string_lossy(), &[]).is_err());
+        assert!(crate::sandbox_fs::escribir_bytes(&link.to_string_lossy(), b"pwn", &[]).is_err());
         assert_eq!(fs::read_to_string(&real).unwrap(), "secreto");
 
         let _ = fs::remove_file(&link);
