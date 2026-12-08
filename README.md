@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-139%20en%20verde-brightgreen.svg" alt="139 pruebas en verde" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-155%20en%20verde-brightgreen.svg" alt="155 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -41,8 +41,13 @@ cargo build --release
 
 ---
 
-## Características principales (v3.5.0)
+## Características principales (v3.6.0)
 
+* **Ecosistema LuxNet soberano (`v3.6`, protocolo `LXP/1`, 0 dependencias nuevas):**
+  * **Identidad Ed25519 y DNS soberano local (`lux identidad` / `lux libreta`):** cada nodo genera su par de claves Ed25519 (`@<clave_hex>`, PKCS#8 `0600`), negocia sesiones con *Perfect Forward Secrecy* (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` anti-*replay*) y resuelve nombres firmados `*.lux` (`.luxdns`) con protección anti-suplantación y anti-*rollback*.
+  * **Protocolo binario `LXP/1` (`src/lxp.rs`):** transporte binario multiplexado por `id_flujo` sobre sesión cifrada con verbos nativos `OBTENER`, `ENVIAR`, `SUSCRIBIR` (eventos en vivo) e `INVOCAR` (RPC).
+  * **Relay ciego E2E para atravesar NAT (`lux relay`, `LUXRLY01`):** empareja nodos detrás de NAT (como Termux) mediante desafío firmado Ed25519 y reenvío ciego de bytes sin acceso a claves de sesión, soportando endpoints transparentes `relay://host:puerto`.
+  * **Sitios `text/lux` y Cápsulas WASM auditadas (`lux publicar` / `lux navegar`):** compila archivos `.lux` al vuelo y antes de ejecutar cualquier `.wasm` remoto audita `lux.permisos` y `lux.firma`, bloqueando capacidades sensibles hasta aprobación explícita (`[s/N]` o `--confiar`).
 * **Microkernel Incrustado con direccionamiento propio (`v3.5`, `lux://`):**
   * **Direccionamiento lógico estilo Plan 9 (`lux://` y `@pid`):** espacios canónicos `lux://proc/*`, `lux://mem/*`, `lux://servicio/*`, `lux://sistema/*` y `lux://red/*`, con tabla de montajes/alias para *hot-swap* transparente y protección anti-ciclos (`kernel_montar`, `kernel_desmontar`).
   * **Procesos WASM hijos y Supervisor automático (`wasmi`):** aislamiento real por proceso con cuota independiente de combustible (*fuel*), atenuación estricta de capacidades (ningún hijo puede escalar permisos del padre) y políticas de reinicio (`nunca`, `si_falla`, `siempre`) con *crash-loop breaker* (`kernel_mi_pid`, `kernel_lanzar`, `kernel_detener`).
@@ -333,6 +338,23 @@ Para enrutamiento entre nodos (`lux://red/<host:puerto>/<ruta>`), el programa de
 
 ---
 
+### 10. Ecosistema LuxNet soberano y cápsulas WASM (`ejemplos/v36_luxnet/`)
+
+Publica un sitio y cápsulas `.lux` compiladas al vuelo incluso detrás de NAT usando tu propio *relay* ciego:
+
+```bash
+# 1. Inicia un relay ciego (por ejemplo en un VPS o en local)
+lux relay --escuchar 127.0.0.1:9555
+
+# 2. Publica el sitio de ejemplo detrás de NAT con nombre soberano firmado
+lux publicar ejemplos/v36_luxnet --relay 127.0.0.1:9555 --nombre demo.lux
+
+# 3. Navega la página text/lux y ejecuta la cápsula WASM tras auditar lux.permisos
+lux navegar lux://demo.lux/
+lux navegar lux://demo.lux/hola
+```
+
+---
 ## Comandos del CLI
 
 | Comando | Descripción |
@@ -356,7 +378,7 @@ Para enrutamiento entre nodos (`lux://red/<host:puerto>/<ruta>`), el programa de
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **139 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`):
+El compilador incluye **155 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas:
 
 ```bash
 cargo test
@@ -371,6 +393,7 @@ cargo test
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
 * **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://` y HTTP/HTTPS (`src/ejecutor.rs`, `src/red.rs`, `src/bd.rs`).
 * **Microkernel incrustado (`v3.5`):** direccionamiento lógico `lux://`, tabla de montajes, bus IPC/RPC, memoria compartida acotada y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
+* **Ecosistema LuxNet soberano (`v3.6`):** identidad Ed25519, handshake X25519 PFS y libreta `.luxdns` (`src/luxnet.rs`), protocolo binario multiplexado `LXP/1` (`src/lxp.rs`), *relay* ciego `LUXRLY01` y agente NAT (`src/relay.rs`), y publicador/navegador de cápsulas WASM auditadas (`src/capsula.rs`).
 * **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanar.rs`, `src/enjambre.rs`).
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
 * **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`).

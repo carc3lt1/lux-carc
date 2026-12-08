@@ -877,6 +877,13 @@ fn mostrar_ayuda() {
            lux ayuda                                  Muestra esta ayuda",
         env!("CARGO_PKG_VERSION")
     );
+    println!();
+    println!("LuxNet v3.6.0 (protocolo soberano LXP/1 + relay ciego):");
+    println!("  lux identidad <crear|mostrar|firmar>                    Gestiona identidad Ed25519 soberana");
+    println!("  lux libreta <registrar|importar|listar|resolver|borrar> DNS soberano local (.luxdns)");
+    println!("  lux relay [--escuchar host:puerto]                      Inicia un relay ciego E2E (LUXRLY01)");
+    println!("  lux publicar <ruta> [--escuchar|--relay] [--nombre ...] Publica sitio y cápsulas WASM por LXP/1");
+    println!("  lux navegar <lux://...> [--solo-auditar|--confiar]      Audita y abre sitios/cápsulas LuxNet");
 }
 
 fn formatear_ruta(

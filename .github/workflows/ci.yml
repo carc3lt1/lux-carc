@@ -1,4 +1,4 @@
-name: Lux CI (v3.5.0)
+name: Lux CI (v3.6.0)
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime, Edge y Microkernel v3.5
+    name: Clippy, Tests, Wasmtime, Edge, Microkernel y LuxNet v3.6
     runs-on: ubuntu-latest
 
     steps:
@@ -127,6 +127,31 @@ jobs:
           grep -q "kernel    : LIBRE" /tmp/auditoria_v35.txt
           ./target/release/lux ejecutar ejemplos/v35_microkernel.lux | tee /tmp/salida_v35.txt
           grep -q "Respuesta RPC: LUX-MK-3.5 -> Hola Microkernel (@2)" /tmp/salida_v35.txt
+
+      - name: Smoke test LuxNet v3.6.0 (relay + publicar + navegar)
+        run: |
+          set -euo pipefail
+          TMP_LUX=$(mktemp -d)
+          RELAY_PID=""
+          PUB_PID=""
+          trap 'kill $PUB_PID $RELAY_PID 2>/dev/null || true; rm -rf "$TMP_LUX"' EXIT
+
+          ./target/release/lux relay --escuchar 127.0.0.1:19555 &
+          RELAY_PID=$!
+          sleep 0.3
+
+          LUX_HOME="$TMP_LUX" ./target/release/lux publicar ejemplos/v36_luxnet --relay 127.0.0.1:19555 --nombre demo.lux &
+          PUB_PID=$!
+
+          for _ in $(seq 1 30); do
+            [ -f "$TMP_LUX/libreta.luxdns" ] && break
+            sleep 0.2
+          done
+
+          LUX_HOME="$TMP_LUX" ./target/release/lux navegar lux://demo.lux/ | tee /tmp/luxnet_idx.txt
+          grep -q "Portal Soberano LuxNet v3.6.0" /tmp/luxnet_idx.txt
+          LUX_HOME="$TMP_LUX" ./target/release/lux navegar lux://demo.lux/hola | tee /tmp/luxnet_wasm.txt
+          grep -q "Hola desde una cápsula WASM soberana (LXP/1 / Lux v3.6.0)" /tmp/luxnet_wasm.txt
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty

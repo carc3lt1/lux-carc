@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v3.5.0
+# Diccionario de Sintaxis — Lux v3.6.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -620,7 +620,50 @@ Al ejecutar un programa con `pide kernel`, el runtime lo registra automáticamen
 
 ---
 
-## 14. Ejemplos integradores
+## 14. Ecosistema LuxNet soberano (`LXP/1`, `v3.6.0`)
+
+LuxNet añade identidad criptográfica propia, transporte binario cifrado de extremo a extremo, atravesamiento de NAT mediante *relay* ciego y ejecución auditada de cápsulas WASM sin autoridades certificadoras ni DNS externo.
+
+### Direccionamiento y registros soberanos (`.luxdns`)
+
+| Formato | Significado |
+| :--- | :--- |
+| `lux://@<clave_ed25519_hex>/ruta` | Dirección directa anclada a la clave pública Ed25519 del nodo |
+| `lux://<nombre>.lux/ruta` | Nombre soberano resuelto desde `~/.lux/libreta.luxdns` (firma verificada, anti-suplantación y anti-*rollback*) |
+| `host:puerto` / `relay://host:puerto` | Transporte directo TCP o túnel ciego a través de un *relay* `LUXRLY01` |
+
+### Verbos y códigos del protocolo binario `LXP/1`
+
+Cada sesión negocia claves efímeras **X25519** autenticadas con **Ed25519**, deriva claves bidireccionales con **HKDF-SHA256** y cifra cada trama con **ChaCha20-Poly1305** y secuencia monotónica anti-*replay*.
+
+| Verbo | Código | Uso |
+| :--- | :---: | :--- |
+| `OBTENER` | `1` | Solicita páginas `text/lux`, archivos o cápsulas `application/vnd.lux.wasm` |
+| `ENVIAR` | `2` | Envía datos cifrados a una ruta del nodo |
+| `SUSCRIBIR` | `3` | Abre un flujo multiplexado de eventos (`Evento=21` hasta `FinFlujo=22`) |
+| `INVOCAR` | `4` | Llamada RPC binaria hacia un servicio o proceso del nodo |
+
+### Política de auditoría de cápsulas WASM (`lux navegar`)
+
+| Nivel de riesgo | Condición | Acción por defecto |
+| :--- | :--- | :--- |
+| **PURO** | 0 imports del SO (caja cerrada) | Ejecuta en sandbox sin aviso |
+| **SEGURO** | Solo `consola`, `tiempo` y/o `cripto` en `lux.permisos` | Muestra auditoría y ejecuta en sandbox |
+| **SENSIBLE** | Solicita `archivos`, `red`, `sistema`, `entorno`, `base_datos`, `estado`, `kernel`, `teclado` o carece de metadatos Lux | Bloquea y exige confirmación `[s/N]` (o `--confiar`) |
+
+### Comandos CLI de LuxNet
+
+```bash
+lux identidad crear | mostrar | firmar <nombre.lux> <endpoint> [--ttl-horas N]
+lux libreta registrar <nombre.lux> <endpoint> | importar <linea> | listar | resolver <lux://...> | borrar <nombre.lux>
+lux relay [--escuchar 0.0.0.0:9555]
+lux publicar <directorio_o_archivo> [--escuchar host:puerto | --relay host:puerto] [--nombre sitio.lux]
+lux navegar <lux://...> [--endpoint host:puerto|relay://...] [--solo-auditar] [--confiar] [--guardar ruta]
+```
+
+---
+
+## 15. Ejemplos integradores
 
 ### A. Microkernel incrustado (`v3.5.0`, `ejemplos/v35_microkernel.lux`)
 
