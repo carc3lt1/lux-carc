@@ -1,4 +1,5 @@
 mod ast;
+mod kernel;
 mod bd;
 mod caja_negra;
 mod cargador;
@@ -37,8 +38,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
-fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
+pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
     let programa = cargador::cargar_desde_codigo(codigo, None)?;
     let caps = verificador::verificar(&programa)?;
     let wasm_bytes = codegen::compilar(&programa, &caps)?;
@@ -1304,9 +1304,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.base_datos_libre {
         advertencias.push("'pide base_datos' sin ruta restringida permite acceder a cualquier base de datos SQLite del usuario".to_string());
     }
+    if caps.kernel_libre {
+        advertencias.push("'pide kernel' sin dirección restringida permite controlar cualquier proceso y segmento del microkernel".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel {
         "MEDIO"
     } else {
         "BAJO"
@@ -1356,7 +1359,8 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
             "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}},\n",
-            "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}}\n",
+            "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
+            "    \"kernel\": {{\"activo\": {}, \"libre\": {}, \"direcciones\": {}}}\n",
             "  }},\n",
             "  \"advertencias\": {}\n",
             "}}"
@@ -1384,6 +1388,9 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.base_datos,
         caps.base_datos_libre,
         lista_json(&caps.rutas_base_datos),
+        caps.kernel,
+        caps.kernel_libre,
+        lista_json(&caps.rutas_kernel),
         lista_json(&advertencias),
     )
 }
@@ -1580,6 +1587,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
         }
     );
     println!("  estado    : {}", if caps.estado { "sí" } else { "no" });
+    println!(
+        "  kernel    : {}",
+        if !caps.kernel {
+            "no".to_string()
+        } else if caps.kernel_libre {
+            "LIBRE (control total del microkernel)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.rutas_kernel)
+        }
+    );
     println!(
         "  sistema : {}",
         if !caps.sistema {
@@ -2682,6 +2699,276 @@ cfg["host"] = "b"
 
         // 5. 'fijo' reservado como palabra clave
         assert!(compilar_fuente("sea fijo = 1\n").is_err());
+    }
+
+    #[test]
+    fn test_v35_pide_kernel_compilacion_permisos_y_atenuacion() {
+        // 1. Sin 'pide kernel' debe fallar en verificación
+        let err = compilar_fuente("sea p = kernel_mi_pid()\n").unwrap_err();
+        assert!(err.contains("pide kernel"), "err: {}", err);
+
+        // 2. Dirección malformada en 'pide kernel' debe rechazarse en compilación
+        assert!(compilar_fuente("pide kernel \"http://malo\"\n").is_err());
+
+        // 3. Compila las 15 nativas kernel_* a WASM válido con permisos granulares embebidos
+        let codigo = r#"
+            pide kernel "lux://proc/*"
+            pide kernel "lux://mem/audio"
+            sea pid = kernel_mi_pid()
+            sea hijo = kernel_lanzar("lux://proc/worker", "sea x = 1", 50000, "si_falla")
+            kernel_montar("lux://servicio/activo", "lux://proc/worker")
+            sea ok_env = kernel_enviar("lux://servicio/activo", "ping", "hola")
+            sea msg = kernel_recibir(10)
+            sea resp = kernel_llamar("lux://servicio/activo", "eco", "123", 500)
+            sea ok_resp = kernel_responder(1, "listo")
+            kernel_mem_crear("lux://mem/audio", 64)
+            kernel_mem_otorgar("lux://mem/audio", hijo, falso)
+            sea buf = kernel_mem_leer("lux://mem/audio", 0, 3)
+            sea ver = kernel_mem_escribir("lux://mem/audio", 0, buf)
+            sea lib = kernel_mem_liberar("lux://mem/audio")
+            sea desm = kernel_desmontar("lux://servicio/activo")
+            sea det = kernel_detener("lux://proc/worker")
+            sea ps = kernel_inspeccionar("lux://sistema/procesos")
+        "#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa kernel_* debe compilar");
+        assert!(caps.kernel && !caps.kernel_libre);
+        assert_eq!(caps.rutas_kernel, vec!["lux://proc/*", "lux://mem/audio"]);
+        assert!(caps.serializar_permisos().contains("kernel(lux://proc/*)"));
+        assert!(caps.serializar_permisos().contains("kernel(lux://mem/audio)"));
+
+        // Validar módulo WASM resultante con Wasmtime (firmas e imports exactos)
+        let engine = wasmi::Engine::default();
+        wasmi::Module::new(&engine, &wasm[..]).expect("el módulo WASM con nativas kernel_* debe validar");
+
+        // 4. Atenuación con comodines en Capacidades::es_subconjunto_de
+        let mut hijo_ok = ast::Capacidades::default();
+        hijo_ok.agregar_kernel(Some("lux://proc/worker"));
+        assert!(hijo_ok.es_subconjunto_de(&caps).is_ok());
+
+        let mut hijo_mal = ast::Capacidades::default();
+        hijo_mal.agregar_kernel(Some("lux://mem/otro"));
+        assert!(hijo_mal.es_subconjunto_de(&caps).is_err());
+
+        // 5. Roundtrip de permisos desde sección lux.permisos y auditoría JSON
+        let serial = caps.serializar_permisos();
+        let rec = ast::Capacidades::desde_permisos(Some(&serial));
+        assert_eq!(rec.rutas_kernel, caps.rutas_kernel);
+        assert!(rec.kernel && !rec.kernel_libre);
+
+        let json = formatear_auditoria_json("kernel_test.lux", &caps, wasm.len());
+        assert!(json.contains("\"kernel\": {\"activo\": true, \"libre\": false"), "json: {}", json);
+    }
+
+    #[test]
+    fn test_v35_microkernel_multiproceso_rpc_montaje_y_mem() {
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            // 1. Crear segmento compartido lux://mem/buf y escribir payload binario
+            kernel_mem_crear("lux://mem/buf", 16)
+            sea ver = kernel_mem_escribir("lux://mem/buf", 0, a_bytes("LUX!"))
+
+            // 2. Lanzar proceso hijo WASM aislado que responde RPC y lee la memoria compartida
+            fijo CODIGO_HIJO = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea datos = kernel_mem_leer(\"lux://mem/buf\", 0, 4)\n    sea texto_mem = a_texto(datos)\n    kernel_responder(a_entero(req[\"corr_id\"]), texto_mem + \":\" + req[\"carga\"] + \":@\" + a_texto(kernel_mi_pid()))\n}\n"
+            fijo PID_HIJO = kernel_lanzar("lux://proc/worker", CODIGO_HIJO, 5000000, "nunca")
+
+            // 3. Otorgar solo lectura al hijo sobre lux://mem/buf y montar alias lógico
+            kernel_mem_otorgar("lux://mem/buf", PID_HIJO, falso)
+            kernel_montar("lux://servicio/eco", "lux://proc/worker")
+
+            // 4. Llamada RPC síncrona por alias lógico
+            sea resp = kernel_llamar("lux://servicio/eco", "saludo", "hola", 3000)
+            muestra "init_pid=" + a_texto(kernel_mi_pid())
+            muestra "hijo_pid=" + a_texto(PID_HIJO)
+            muestra "ver=" + a_texto(ver)
+            muestra "resp=" + resp
+            muestra "ps=" + kernel_inspeccionar("lux://sistema/procesos")
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa multiproceso debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa multiproceso debe ejecutarse");
+        assert!(salida.contains("init_pid=1\n"), "salida: {}", salida);
+        assert!(salida.contains("hijo_pid=2\n"), "salida: {}", salida);
+        assert!(salida.contains("ver=2\n"), "salida: {}", salida);
+        assert!(salida.contains("resp=LUX!:hola:@2\n"), "salida: {}", salida);
+        assert!(salida.contains("lux://proc/worker"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v35_supervisor_reinicio_automatico_si_falla_y_atenuacion() {
+        // 1. Verificar supervisor: el hijo crashea en el 1er intento, el kernel lo reinicia y responde al 2do RPC
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            kernel_mem_crear("lux://mem/estado", 4)
+            fijo CODIGO_RESILIENTE = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea b = kernel_mem_leer(\"lux://mem/estado\", 0, 1)\n    si b[0] == 0 {\n        kernel_mem_escribir(\"lux://mem/estado\", 0, a_bytes(\"1\"))\n        lanzar \"FALLO_SIMULADO\"\n    }\n    kernel_responder(a_entero(req[\"corr_id\"]), \"recuperado:\" + req[\"carga\"])\n}\n"
+
+            fijo PID = kernel_lanzar("lux://proc/resiliente", CODIGO_RESILIENTE, 5000000, "si_falla")
+            kernel_mem_otorgar("lux://mem/estado", PID, verdadero)
+
+            // Primer RPC debe disparar el crash del hijo y desbloquearse sin deadlock
+            sea fallo_capturado = "no"
+            intentar {
+                sea _r1 = kernel_llamar("lux://proc/resiliente", "trabajo", "uno", 3000)
+            } capturar err {
+                fallo_capturado = "si"
+            }
+
+            // Segundo RPC es atendido por el proceso reiniciado automáticamente
+            sea r2 = kernel_llamar("lux://proc/resiliente", "trabajo", "dos", 3000)
+            sea ps = kernel_inspeccionar("lux://sistema/procesos")
+            muestra "fallo=" + fallo_capturado
+            muestra "r2=" + r2
+            muestra "ps=" + ps
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa supervisor debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa supervisor debe ejecutarse");
+        assert!(salida.contains("fallo=si\n"), "salida: {}", salida);
+        assert!(salida.contains("r2=recuperado:dos\n"), "salida: {}", salida);
+        assert!(salida.contains("\"reinicios\":1"), "salida: {}", salida);
+
+        // 2. Atenuación real en runtime: padre SIN 'pide red' no puede lanzar hijo CON 'pide red'
+        let codigo_escalado = r#"
+            pide consola
+            pide kernel
+            sea bloqueado = "no"
+            intentar {
+                sea _p = kernel_lanzar("lux://proc/malicioso", "pide red\nsea x = 1\n", 100000, "nunca")
+            } capturar err {
+                bloqueado = err
+            }
+            muestra bloqueado
+        "#;
+        let (wasm2, caps2) = compilar_fuente(codigo_escalado).unwrap();
+        let salida2 = ejecutor::ejecutar_wasm_capturado(&wasm2, &caps2, vec![], "").unwrap();
+        assert!(
+            salida2.contains("Atenuación de capacidades violada"),
+            "salida2: {}",
+            salida2
+        );
+    }
+
+    #[test]
+    fn test_v35_puente_remoto_lux_red_cifrado_y_montaje() {
+        let clave = "clave-secreta-microkernel-v35";
+        std::env::set_var("LUX_KERNEL_CLAVE", clave);
+
+        // 1. Crear un segundo núcleo remoto con un proceso receptor activo
+        let nucleo_remoto = kernel::NucleoLux::por_defecto();
+        let pid_remoto = nucleo_remoto
+            .registrar_proceso(
+                None,
+                "lux://proc/eco_remoto",
+                ast::Capacidades::default(),
+                100_000,
+                kernel::PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        nucleo_remoto
+            .actualizar_estado(pid_remoto, kernel::EstadoProceso::Ejecutando)
+            .unwrap();
+
+        let (addr, detener) = enjambre::iniciar_puente_kernel_remoto(
+            "127.0.0.1:0",
+            clave.to_string(),
+            std::sync::Arc::clone(&nucleo_remoto),
+        )
+        .expect("puente remoto debe arrancar");
+
+        let n_srv = std::sync::Arc::clone(&nucleo_remoto);
+        let hilo_remoto = std::thread::spawn(move || {
+            // 1er mensaje: asíncrono (kernel_enviar)
+            let m1 = n_srv.recibir(pid_remoto, 4000).unwrap().expect("debe llegar aviso remoto");
+            assert_eq!(m1.asunto, "aviso");
+            assert_eq!(m1.carga, "hola_async");
+            // 2do mensaje: RPC síncrono (kernel_llamar)
+            let m2 = n_srv.recibir(pid_remoto, 4000).unwrap().expect("debe llegar RPC remoto");
+            assert_eq!(m2.asunto, "eco");
+            let cid = m2.corr_id.expect("RPC remoto requiere corr_id");
+            n_srv
+                .responder(cid, &format!("remoto_ok:{}", m2.carga))
+                .unwrap();
+        });
+
+        // 2. Programa Lux local que monta un alias hacia lux://red/<host:puerto>/proc/eco_remoto
+        let codigo = format!(
+            r#"
+            pide consola
+            pide kernel
+            pide red "{addr}"
+
+            kernel_montar("lux://servicio/nube", "lux://red/{addr}/proc/eco_remoto")
+            sea ok = kernel_enviar("lux://servicio/nube", "aviso", "hola_async")
+            sea resp = kernel_llamar("lux://servicio/nube", "eco", "paquete_cifrado", 4000)
+            muestra "env=" + a_texto(ok)
+            muestra "resp=" + resp
+        "#,
+            addr = addr
+        );
+
+        let (wasm, caps) = compilar_fuente(&codigo).expect("programa remoto debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("llamada remota cifrada debe ejecutarse");
+        assert!(salida.contains("env=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("resp=remoto_ok:paquete_cifrado\n"), "salida: {}", salida);
+
+        // 3. Una clave incorrecta debe ser rechazada por autenticación AEAD ChaCha20-Poly1305
+        let err_aead = enjambre::enviar_ipc_remoto(
+            &addr.to_string(),
+            "clave-incorrecta",
+            "lux://proc/init",
+            "lux://proc/eco_remoto",
+            "ping",
+            "x",
+            true,
+            1500,
+        )
+        .unwrap_err();
+        assert!(err_aead.contains("AEAD"), "err_aead: {}", err_aead);
+
+        hilo_remoto.join().unwrap();
+        detener.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_v35_puente_remoto_exige_pide_red_y_destino_autorizado() {
+        // 1. Sin 'pide red' debe bloquearse antes de tocar la red
+        let sin_red = r#"
+            pide consola
+            pide kernel
+            sea res = "ok"
+            intentar {
+                sea _r = kernel_llamar("lux://red/127.0.0.1:9999/proc/x", "ping", "1", 500)
+            } capturar err {
+                res = err
+            }
+            muestra res
+        "#;
+        let (w1, c1) = compilar_fuente(sin_red).unwrap();
+        let s1 = ejecutor::ejecutar_wasm_capturado(&w1, &c1, vec![], "").unwrap();
+        assert!(s1.contains("pide red"), "s1: {}", s1);
+
+        // 2. Con 'pide red' restringido a otro puerto debe rechazar el destino
+        let puerto_mal = r#"
+            pide consola
+            pide kernel
+            pide red "127.0.0.1:1111"
+            sea res = "ok"
+            intentar {
+                sea _r = kernel_llamar("lux://red/127.0.0.1:2222/proc/x", "ping", "1", 500)
+            } capturar err {
+                res = err
+            }
+            muestra res
+        "#;
+        let (w2, c2) = compilar_fuente(puerto_mal).unwrap();
+        let s2 = ejecutor::ejecutar_wasm_capturado(&w2, &c2, vec![], "").unwrap();
+        assert!(s2.contains("Permiso de red denegado"), "s2: {}", s2);
     }
 
     #[test]

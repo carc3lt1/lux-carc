@@ -189,6 +189,21 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("metricas_prometheus", vec![Tipo::Entero], Tipo::Texto),
         ("recarga_pendiente", vec![], Tipo::Booleano),
         ("enjambre_migrar", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        ("kernel_mi_pid", vec![], Tipo::Entero),
+        ("kernel_lanzar", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero, Tipo::Texto], Tipo::Entero),
+        ("kernel_detener", vec![Tipo::Texto], Tipo::Booleano),
+        ("kernel_montar", vec![Tipo::Texto, Tipo::Texto], Tipo::Vacio),
+        ("kernel_desmontar", vec![Tipo::Texto], Tipo::Booleano),
+        ("kernel_enviar", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto], Tipo::Booleano),
+        ("kernel_recibir", vec![Tipo::Entero], Tipo::Mapa(Box::new(Tipo::Texto))),
+        ("kernel_llamar", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Texto),
+        ("kernel_responder", vec![Tipo::Entero, Tipo::Texto], Tipo::Booleano),
+        ("kernel_mem_crear", vec![Tipo::Texto, Tipo::Entero], Tipo::Vacio),
+        ("kernel_mem_otorgar", vec![Tipo::Texto, Tipo::Entero, Tipo::Booleano], Tipo::Vacio),
+        ("kernel_mem_escribir", vec![Tipo::Texto, Tipo::Entero, Tipo::Bytes], Tipo::Entero),
+        ("kernel_mem_leer", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Bytes),
+        ("kernel_mem_liberar", vec![Tipo::Texto], Tipo::Booleano),
+        ("kernel_inspeccionar", vec![Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
             "https_escuchar",
@@ -354,6 +369,25 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         ));
                     }
                     v.capacidades.estado = true;
+                }
+                "kernel" => {
+                    if let Some(r) = recurso {
+                        let rt = r.trim();
+                        if rt.is_empty()
+                            || rt.contains(',')
+                            || rt.contains(')')
+                            || rt.contains(char::is_whitespace)
+                            || !(rt == "*" || rt.starts_with("lux://") || rt.starts_with('@'))
+                        {
+                            return Err(format!(
+                                "Línea {}: dirección inválida en 'pide kernel \"{}\"' (usa 'lux://...', '@pid' o '*')",
+                                linea, r
+                            ));
+                        }
+                        v.capacidades.agregar_kernel(Some(rt));
+                    } else {
+                        v.capacidades.agregar_kernel(None);
+                    }
                 }
                 "base_datos" => {
                     if let Some(r) = recurso {
@@ -1933,6 +1967,28 @@ impl Verificador {
                     {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de estado (agrega 'pide estado' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "kernel_mi_pid"
+                    | "kernel_lanzar"
+                    | "kernel_detener"
+                    | "kernel_montar"
+                    | "kernel_desmontar"
+                    | "kernel_enviar"
+                    | "kernel_recibir"
+                    | "kernel_llamar"
+                    | "kernel_responder"
+                    | "kernel_mem_crear"
+                    | "kernel_mem_otorgar"
+                    | "kernel_mem_escribir"
+                    | "kernel_mem_leer"
+                    | "kernel_mem_liberar"
+                    | "kernel_inspeccionar"
+                        if !self.capacidades.kernel =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de kernel (agrega 'pide kernel' al inicio)",
                             linea, nombre
                         ));
                     }

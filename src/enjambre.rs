@@ -454,6 +454,300 @@ impl<'a> Cursor<'a> {
     }
 }
 
+
+// ==================== PUENTE IPC REMOTO DEL MICROKERNEL (lux://red/*) ====================
+
+const MAGIA_KIPC: &[u8; 9] = b"LUXKIPC01";
+const AAD_KIPC_REQ: &[u8] = b"LUXKIPC01:REQ";
+const AAD_KIPC_RESP: &[u8] = b"LUXKIPC01:RESP";
+const MAX_TAMANO_KIPC: usize = 4 * 1024 * 1024; // 4 MiB
+
+fn kipc_derivar_clave(clave: &str) -> Result<LessSafeKey, String> {
+    if clave.trim().is_empty() {
+        return Err("La clave del puente remoto del kernel no puede estar vacía".to_string());
+    }
+    let mut material = Vec::with_capacity(18 + clave.len());
+    material.extend_from_slice(b"lux-kernel-ipc-v1:");
+    material.extend_from_slice(clave.as_bytes());
+    let hash = digest::digest(&digest::SHA256, &material);
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, hash.as_ref())
+        .map_err(|_| "Error inicializando clave AEAD del puente kernel".to_string())?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+fn kipc_cifrar_marco(clave: &str, aad: &[u8], plano: &[u8]) -> Result<Vec<u8>, String> {
+    let key = kipc_derivar_clave(clave)?;
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| "Error generando nonce aleatorio para IPC remoto".to_string())?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut cifrado = plano.to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut cifrado)
+        .map_err(|_| "Error cifrando paquete IPC remoto".to_string())?;
+
+    let mut marco = Vec::with_capacity(MAGIA_KIPC.len() + NONCE_LEN + cifrado.len());
+    marco.extend_from_slice(MAGIA_KIPC);
+    marco.extend_from_slice(&nonce_bytes);
+    marco.extend_from_slice(&cifrado);
+    Ok(marco)
+}
+
+fn kipc_descifrar_marco(clave: &str, aad: &[u8], marco: &[u8]) -> Result<(Vec<u8>, [u8; NONCE_LEN]), String> {
+    let min_len = MAGIA_KIPC.len() + NONCE_LEN + 16;
+    if marco.len() < min_len || &marco[..MAGIA_KIPC.len()] != MAGIA_KIPC {
+        return Err("Cabecera de paquete IPC remoto inválida".to_string());
+    }
+    let key = kipc_derivar_clave(clave)?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&marco[MAGIA_KIPC.len()..MAGIA_KIPC.len() + NONCE_LEN]);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut buf = marco[MAGIA_KIPC.len() + NONCE_LEN..].to_vec();
+    let plano = key
+        .open_in_place(nonce, Aad::from(aad), &mut buf)
+        .map_err(|_| "Autenticación AEAD fallida en puente IPC remoto (clave incorrecta o paquete alterado)".to_string())?;
+    Ok((plano.to_vec(), nonce_bytes))
+}
+
+fn kipc_verificar_replay(timestamp_ms: u64, nonce: &[u8; NONCE_LEN]) -> Result<(), String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u8; NONCE_LEN], u64>>> =
+        std::sync::OnceLock::new();
+    let ahora = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if ahora.abs_diff(timestamp_ms) > VENTANA_REPLAY_MS {
+        return Err("Paquete IPC remoto fuera de la ventana anti-replay".to_string());
+    }
+    let mapa = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = mapa.lock().unwrap();
+    guard.retain(|_, ts| ahora.saturating_sub(*ts) <= VENTANA_REPLAY_MS);
+    if guard.contains_key(nonce) {
+        return Err("Ataque de repetición (replay) detectado en puente IPC remoto".to_string());
+    }
+    guard.insert(*nonce, timestamp_ms);
+    Ok(())
+}
+
+fn kipc_leer_u8(buf: &[u8], pos: &mut usize) -> Result<u8, String> {
+    if *pos >= buf.len() {
+        return Err("Paquete IPC truncado (u8)".to_string());
+    }
+    let v = buf[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn kipc_leer_u64(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+    if *pos + 8 > buf.len() {
+        return Err("Paquete IPC truncado (u64)".to_string());
+    }
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&buf[*pos..*pos + 8]);
+    *pos += 8;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn kipc_leer_str(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+    if *pos + 4 > buf.len() {
+        return Err("Paquete IPC truncado (longitud str)".to_string());
+    }
+    let mut len_arr = [0u8; 4];
+    len_arr.copy_from_slice(&buf[*pos..*pos + 4]);
+    *pos += 4;
+    let len = u32::from_le_bytes(len_arr) as usize;
+    if *pos + len > buf.len() {
+        return Err("Paquete IPC truncado (cuerpo str)".to_string());
+    }
+    let s = String::from_utf8(buf[*pos..*pos + len].to_vec())
+        .map_err(|_| "Cadena UTF-8 inválida en paquete IPC remoto".to_string())?;
+    *pos += len;
+    Ok(s)
+}
+
+fn kipc_escribir_paquete(stream: &mut TcpStream, marco: &[u8]) -> Result<(), String> {
+    if marco.len() > MAX_TAMANO_KIPC {
+        return Err(format!("Paquete IPC excede el límite ({} bytes)", marco.len()));
+    }
+    let len = (marco.len() as u32).to_le_bytes();
+    stream
+        .write_all(&len)
+        .and_then(|_| stream.write_all(marco))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("Error enviando paquete IPC remoto: {}", e))
+}
+
+fn kipc_leer_paquete(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("Error leyendo longitud IPC remoto: {}", e))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_TAMANO_KIPC {
+        return Err(format!("Tamaño de paquete IPC remoto inválido: {} bytes", len));
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .map_err(|e| format!("Error leyendo cuerpo IPC remoto: {}", e))?;
+    Ok(buf)
+}
+
+/// Envía un mensaje asíncrono o RPC síncrono cifrado (ChaCha20-Poly1305) hacia un nodo Lux remoto.
+#[allow(clippy::too_many_arguments)]
+pub fn enviar_ipc_remoto(
+    nodo: &str,
+    clave: &str,
+    origen_uri: &str,
+    destino_remoto: &str,
+    asunto: &str,
+    carga: &str,
+    es_rpc: bool,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut plano = Vec::new();
+    plano.push(if es_rpc { 1 } else { 0 });
+    plano.extend_from_slice(&ts_ms.to_le_bytes());
+    plano.extend_from_slice(&timeout_ms.to_le_bytes());
+    w_str(&mut plano, origen_uri);
+    w_str(&mut plano, destino_remoto);
+    w_str(&mut plano, asunto);
+    w_str(&mut plano, carga);
+
+    let marco = kipc_cifrar_marco(clave, AAD_KIPC_REQ, &plano)?;
+
+    let addr = nodo
+        .to_socket_addrs()
+        .map_err(|e| format!("No se pudo resolver nodo remoto '{}': {}", nodo, e))?
+        .next()
+        .ok_or_else(|| format!("Nodo remoto '{}' sin direcciones resolubles", nodo))?;
+
+    let io_timeout = Duration::from_millis(timeout_ms.max(1000).saturating_add(1500));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("Error conectando al nodo remoto '{}': {}", nodo, e))?;
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+
+    kipc_escribir_paquete(&mut stream, &marco)?;
+    let resp_marco = kipc_leer_paquete(&mut stream)?;
+    let (resp_plano, _) = kipc_descifrar_marco(clave, AAD_KIPC_RESP, &resp_marco)?;
+
+    let mut pos = 0usize;
+    let ok = kipc_leer_u8(&resp_plano, &mut pos)?;
+    let cuerpo = kipc_leer_str(&resp_plano, &mut pos)?;
+    if ok == 1 {
+        Ok(cuerpo)
+    } else {
+        Err(cuerpo)
+    }
+}
+
+/// Atiende una conexión entrante cifrada LUXKIPC01 y la despacha al NucleoLux local.
+pub fn atender_conexion_ipc_remoto(
+    stream: &mut TcpStream,
+    clave: &str,
+    nucleo: &crate::kernel::NucleoLux,
+) -> Result<(), String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let req_marco = kipc_leer_paquete(stream)?;
+    let resultado = (|| -> Result<String, String> {
+        let (plano, nonce) = kipc_descifrar_marco(clave, AAD_KIPC_REQ, &req_marco)?;
+        let mut pos = 0usize;
+        let modo = kipc_leer_u8(&plano, &mut pos)?;
+        let ts_ms = kipc_leer_u64(&plano, &mut pos)?;
+        let timeout_ms = kipc_leer_u64(&plano, &mut pos)?;
+        let _origen_uri = kipc_leer_str(&plano, &mut pos)?;
+        let destino_remoto = kipc_leer_str(&plano, &mut pos)?;
+        let asunto = kipc_leer_str(&plano, &mut pos)?;
+        let carga = kipc_leer_str(&plano, &mut pos)?;
+
+        kipc_verificar_replay(ts_ms, &nonce)?;
+
+        let dir = crate::kernel::DireccionKernel::parsear(&destino_remoto)?;
+        if matches!(
+            dir,
+            crate::kernel::DireccionKernel::Logica {
+                espacio: crate::kernel::EspacioKernel::Red,
+                ..
+            }
+        ) {
+            return Err("El puente remoto rechaza reenvíos hacia 'lux://red/*'".to_string());
+        }
+
+        if modo == 1 {
+            nucleo.llamar(0, &destino_remoto, &asunto, &carga, timeout_ms.max(1))
+        } else {
+            let aceptado = nucleo.enviar(0, &destino_remoto, &asunto, &carga)?;
+            Ok(if aceptado { "1" } else { "0" }.to_string())
+        }
+    })();
+
+    let mut resp_plano = Vec::new();
+    match &resultado {
+        Ok(cuerpo) => {
+            resp_plano.push(1);
+            w_str(&mut resp_plano, cuerpo);
+        }
+        Err(err) => {
+            resp_plano.push(0);
+            w_str(&mut resp_plano, err);
+        }
+    }
+    if let Ok(resp_marco) = kipc_cifrar_marco(clave, AAD_KIPC_RESP, &resp_plano) {
+        let _ = kipc_escribir_paquete(stream, &resp_marco);
+    }
+    resultado.map(|_| ())
+}
+
+/// Inicia un receptor TCP en segundo plano que expone un NucleoLux bajo direcciones lux://red/<host:puerto>/*.
+pub fn iniciar_puente_kernel_remoto(
+    bind_addr: &str,
+    clave: String,
+    nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
+) -> Result<(std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>), String> {
+    let listener = std::net::TcpListener::bind(bind_addr)
+        .map_err(|e| format!("No se pudo abrir puente kernel en '{}': {}", bind_addr, e))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("Error obteniendo dirección local del puente: {}", e))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Error configurando listener no bloqueante: {}", e))?;
+
+    let detener = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let detener_hilo = std::sync::Arc::clone(&detener);
+
+    let _ = std::thread::Builder::new()
+        .name("lux-kernel-bridge".to_string())
+        .spawn(move || {
+            while !detener_hilo.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let clave_c = clave.clone();
+                        let nucleo_c = std::sync::Arc::clone(&nucleo);
+                        let _ = std::thread::spawn(move || {
+                            let _ = atender_conexion_ipc_remoto(&mut stream, &clave_c, &nucleo_c);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+    Ok((local_addr, detener))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
