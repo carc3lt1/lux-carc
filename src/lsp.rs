@@ -776,9 +776,7 @@ fn linea_insercion_pide(codigo: &str) -> u32 {
     let mut destino: u32 = 0;
     for (idx, linea) in codigo.lines().enumerate() {
         let t = linea.trim();
-        if t.starts_with("//") || t.starts_with("pide ") {
-            destino = (idx + 1) as u32;
-        } else if t.is_empty() && destino == idx as u32 {
+        if t.starts_with("//") || t.starts_with("pide ") || (t.is_empty() && destino == idx as u32) {
             destino = (idx + 1) as u32;
         } else {
             break;
