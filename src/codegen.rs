@@ -203,6 +203,23 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             add_host("enjambre_migrar", 6, Tipo::Texto);
         }
     }
+    if caps.kernel {
+        add_host("kernel_mi_pid", 16, Tipo::Entero);
+        add_host("kernel_lanzar", 42, Tipo::Entero);
+        add_host("kernel_detener", 2, Tipo::Booleano);
+        add_host("kernel_montar", 31, Tipo::Vacio);
+        add_host("kernel_desmontar", 2, Tipo::Booleano);
+        add_host("kernel_enviar", 20, Tipo::Booleano);
+        add_host("kernel_recibir", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("kernel_llamar", 35, Tipo::Texto);
+        add_host("kernel_responder", 43, Tipo::Booleano);
+        add_host("kernel_mem_crear", 12, Tipo::Vacio);
+        add_host("kernel_mem_otorgar", 44, Tipo::Vacio);
+        add_host("kernel_mem_escribir", 40, Tipo::Entero);
+        add_host("kernel_mem_leer", 19, Tipo::Bytes);
+        add_host("kernel_mem_liberar", 2, Tipo::Booleano);
+        add_host("kernel_inspeccionar", 2, Tipo::Texto);
+    }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);
         add_host("db_ejecutar", 29, Tipo::Entero);
@@ -691,6 +708,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             [ValType::I32, ValType::I32, ValType::I32, ValType::I64, ValType::I32],
             [ValType::I32],
         ); // 41: traza_otlp_enviar
+    types.ty().function(
+        [ValType::I32, ValType::I32, ValType::I64, ValType::I32],
+        [ValType::I64],
+    ); // 42: kernel_lanzar
+    types
+        .ty()
+        .function([ValType::I64, ValType::I32], [ValType::I32]); // 43: kernel_responder
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64, ValType::I32], []); // 44: kernel_mem_otorgar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();

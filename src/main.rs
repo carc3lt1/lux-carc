@@ -1306,9 +1306,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.base_datos_libre {
         advertencias.push("'pide base_datos' sin ruta restringida permite acceder a cualquier base de datos SQLite del usuario".to_string());
     }
+    if caps.kernel_libre {
+        advertencias.push("'pide kernel' sin dirección restringida permite controlar cualquier proceso y segmento del microkernel".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel {
         "MEDIO"
     } else {
         "BAJO"
@@ -1358,7 +1361,8 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"sistema\": {{\"activo\": {}, \"libre\": {}, \"comandos\": {}}},\n",
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
             "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}},\n",
-            "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}}\n",
+            "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
+            "    \"kernel\": {{\"activo\": {}, \"libre\": {}, \"direcciones\": {}}}\n",
             "  }},\n",
             "  \"advertencias\": {}\n",
             "}}"
@@ -1386,6 +1390,9 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.base_datos,
         caps.base_datos_libre,
         lista_json(&caps.rutas_base_datos),
+        caps.kernel,
+        caps.kernel_libre,
+        lista_json(&caps.rutas_kernel),
         lista_json(&advertencias),
     )
 }
@@ -1582,6 +1589,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
         }
     );
     println!("  estado    : {}", if caps.estado { "sí" } else { "no" });
+    println!(
+        "  kernel    : {}",
+        if !caps.kernel {
+            "no".to_string()
+        } else if caps.kernel_libre {
+            "LIBRE (control total del microkernel)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.rutas_kernel)
+        }
+    );
     println!(
         "  sistema : {}",
         if !caps.sistema {
@@ -2684,6 +2701,64 @@ cfg["host"] = "b"
 
         // 5. 'fijo' reservado como palabra clave
         assert!(compilar_fuente("sea fijo = 1\n").is_err());
+    }
+
+    #[test]
+    fn test_v35_pide_kernel_compilacion_permisos_y_atenuacion() {
+        // 1. Sin 'pide kernel' debe fallar en verificación
+        let err = compilar_fuente("sea p = kernel_mi_pid()\n").unwrap_err();
+        assert!(err.contains("pide kernel"), "err: {}", err);
+
+        // 2. Dirección malformada en 'pide kernel' debe rechazarse en compilación
+        assert!(compilar_fuente("pide kernel \"http://malo\"\n").is_err());
+
+        // 3. Compila las 15 nativas kernel_* a WASM válido con permisos granulares embebidos
+        let codigo = r#"
+            pide kernel "lux://proc/*"
+            pide kernel "lux://mem/audio"
+            sea pid = kernel_mi_pid()
+            sea hijo = kernel_lanzar("lux://proc/worker", "sea x = 1", 50000, "si_falla")
+            kernel_montar("lux://servicio/activo", "lux://proc/worker")
+            sea ok_env = kernel_enviar("lux://servicio/activo", "ping", "hola")
+            sea msg = kernel_recibir(10)
+            sea resp = kernel_llamar("lux://servicio/activo", "eco", "123", 500)
+            sea ok_resp = kernel_responder(1, "listo")
+            kernel_mem_crear("lux://mem/audio", 64)
+            kernel_mem_otorgar("lux://mem/audio", hijo, falso)
+            sea buf = kernel_mem_leer("lux://mem/audio", 0, 3)
+            sea ver = kernel_mem_escribir("lux://mem/audio", 0, buf)
+            sea lib = kernel_mem_liberar("lux://mem/audio")
+            sea desm = kernel_desmontar("lux://servicio/activo")
+            sea det = kernel_detener("lux://proc/worker")
+            sea ps = kernel_inspeccionar("lux://sistema/procesos")
+        "#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa kernel_* debe compilar");
+        assert!(caps.kernel && !caps.kernel_libre);
+        assert_eq!(caps.rutas_kernel, vec!["lux://proc/*", "lux://mem/audio"]);
+        assert!(caps.serializar_permisos().contains("kernel(lux://proc/*)"));
+        assert!(caps.serializar_permisos().contains("kernel(lux://mem/audio)"));
+
+        // Validar módulo WASM resultante con Wasmtime (firmas e imports exactos)
+        let engine = wasmi::Engine::default();
+        wasmi::Module::new(&engine, &wasm[..]).expect("el módulo WASM con nativas kernel_* debe validar");
+
+        // 4. Atenuación con comodines en Capacidades::es_subconjunto_de
+        let mut hijo_ok = ast::Capacidades::default();
+        hijo_ok.agregar_kernel(Some("lux://proc/worker"));
+        assert!(hijo_ok.es_subconjunto_de(&caps).is_ok());
+
+        let mut hijo_mal = ast::Capacidades::default();
+        hijo_mal.agregar_kernel(Some("lux://mem/otro"));
+        assert!(hijo_mal.es_subconjunto_de(&caps).is_err());
+
+        // 5. Roundtrip de permisos desde sección lux.permisos y auditoría JSON
+        let serial = caps.serializar_permisos();
+        let rec = ast::Capacidades::desde_permisos(Some(&serial));
+        assert_eq!(rec.rutas_kernel, caps.rutas_kernel);
+        assert!(rec.kernel && !rec.kernel_libre);
+
+        let json = formatear_auditoria_json("kernel_test.lux", &caps, wasm.len());
+        assert!(json.contains("\"kernel\": {\"activo\": true, \"libre\": false"), "json: {}", json);
     }
 
     #[test]

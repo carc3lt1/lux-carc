@@ -20,6 +20,9 @@ pub struct Capacidades {
     pub base_datos_libre: bool,
     pub rutas_base_datos: Vec<String>,
     pub estado: bool,
+    pub kernel: bool,
+    pub kernel_libre: bool,
+    pub rutas_kernel: Vec<String>,
 }
 
 impl Capacidades {
@@ -140,6 +143,38 @@ impl Capacidades {
             &mut violaciones,
         );
 
+        if self.kernel {
+            if !limite.kernel {
+                violaciones.push("intento de escalar permiso 'pide kernel'".to_string());
+            } else if !limite.kernel_libre {
+                if self.kernel_libre {
+                    violaciones.push(
+                        "intento de ampliar 'pide kernel' a acceso sin restricciones".to_string(),
+                    );
+                } else {
+                    for r in &self.rutas_kernel {
+                        let rn = r.trim();
+                        let autorizado = limite.rutas_kernel.iter().any(|o| {
+                            let on = o.trim();
+                            if on == "*" || on == "lux://*" || on == rn {
+                                true
+                            } else if let Some(pref) = on.strip_suffix('*') {
+                                rn.starts_with(pref)
+                            } else {
+                                false
+                            }
+                        });
+                        if !autorizado {
+                            violaciones.push(format!(
+                                "recurso no autorizado en 'pide kernel': '{}'",
+                                r
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if violaciones.is_empty() {
             Ok(())
         } else {
@@ -148,7 +183,22 @@ impl Capacidades {
     }
 
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel
+    }
+
+    pub fn agregar_kernel(&mut self, recurso: Option<&str>) {
+        self.kernel = true;
+        match recurso {
+            None => {
+                self.kernel_libre = true;
+                self.rutas_kernel.clear();
+            }
+            Some(ruta) => {
+                if !self.kernel_libre && !self.rutas_kernel.iter().any(|r| r == ruta) {
+                    self.rutas_kernel.push(ruta.to_string());
+                }
+            }
+        }
     }
 
     pub fn agregar_base_datos(&mut self, recurso: Option<&str>) {
@@ -273,6 +323,15 @@ impl Capacidades {
         if self.estado {
             lista.push("estado".to_string());
         }
+        if self.kernel {
+            if self.rutas_kernel.is_empty() {
+                lista.push("kernel".to_string());
+            } else {
+                for r in &self.rutas_kernel {
+                    lista.push(format!("kernel({})", r));
+                }
+            }
+        }
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
@@ -343,6 +402,13 @@ impl Capacidades {
                     c.agregar_base_datos(Some(ruta));
                 } else if it == "estado" {
                     c.estado = true;
+                } else if it == "kernel" {
+                    c.agregar_kernel(None);
+                } else if let Some(ruta) = it
+                    .strip_prefix("kernel(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_kernel(Some(ruta));
                 }
             }
         }
