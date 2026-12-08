@@ -99,17 +99,23 @@ impl DireccionKernel {
         }
 
         let mut segmentos = Vec::new();
-        for seg in ruta_cruda.split('/') {
+        for (idx, seg) in ruta_cruda.split('/').enumerate() {
             if seg.is_empty() || seg == "." || seg == ".." {
                 return Err(format!(
                     "Segmento de ruta prohibido '{}' en dirección '{}'",
                     seg, entrada
                 ));
             }
-            if !seg
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            {
+            let permitido = if espacio == EspacioKernel::Red && idx == 0 {
+                seg.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+                    && !seg.starts_with(':')
+                    && !seg.ends_with(':')
+            } else {
+                seg.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            };
+            if !permitido {
                 return Err(format!(
                     "Caracteres no permitidos en segmento '{}' de dirección '{}'",
                     seg, entrada
@@ -122,6 +128,46 @@ impl DireccionKernel {
             espacio,
             ruta: segmentos.join("/"),
         })
+    }
+
+    /// Extrae (host:puerto, destino_remoto_canonico) si la dirección pertenece a lux://red/*.
+    pub fn extraer_destino_remoto(&self) -> Result<Option<(String, String)>, String> {
+        let Self::Logica {
+            espacio: EspacioKernel::Red,
+            ruta,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut partes = ruta.splitn(2, '/');
+        let nodo = partes.next().unwrap_or("");
+        let resto = partes.next().unwrap_or("");
+        if nodo.is_empty() || !nodo.contains(':') {
+            return Err(format!(
+                "Nodo remoto inválido '{}' en '{}': usa formato 'host:puerto'",
+                nodo,
+                self.canonica()
+            ));
+        }
+        if resto.is_empty() {
+            return Err(format!(
+                "Falta la ruta destino remota después del nodo en '{}'",
+                self.canonica()
+            ));
+        }
+        let destino_remoto = Self::parsear(&format!("lux://{}", resto))?;
+        if matches!(
+            destino_remoto,
+            Self::Logica {
+                espacio: EspacioKernel::Red,
+                ..
+            }
+        ) {
+            return Err(
+                "No se permite encadenar saltos 'lux://red/*' dentro de 'lux://red/*'".to_string(),
+            );
+        }
+        Ok(Some((nodo.to_string(), destino_remoto.canonica())))
     }
 
     pub fn canonica(&self) -> String {

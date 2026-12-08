@@ -1,5 +1,4 @@
 mod ast;
-#[allow(dead_code)]
 mod kernel;
 mod bd;
 mod caja_negra;
@@ -2852,6 +2851,124 @@ cfg["host"] = "b"
             "salida2: {}",
             salida2
         );
+    }
+
+    #[test]
+    fn test_v35_puente_remoto_lux_red_cifrado_y_montaje() {
+        let clave = "clave-secreta-microkernel-v35";
+        std::env::set_var("LUX_KERNEL_CLAVE", clave);
+
+        // 1. Crear un segundo núcleo remoto con un proceso receptor activo
+        let nucleo_remoto = kernel::NucleoLux::por_defecto();
+        let pid_remoto = nucleo_remoto
+            .registrar_proceso(
+                None,
+                "lux://proc/eco_remoto",
+                ast::Capacidades::default(),
+                100_000,
+                kernel::PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        nucleo_remoto
+            .actualizar_estado(pid_remoto, kernel::EstadoProceso::Ejecutando)
+            .unwrap();
+
+        let (addr, detener) = enjambre::iniciar_puente_kernel_remoto(
+            "127.0.0.1:0",
+            clave.to_string(),
+            std::sync::Arc::clone(&nucleo_remoto),
+        )
+        .expect("puente remoto debe arrancar");
+
+        let n_srv = std::sync::Arc::clone(&nucleo_remoto);
+        let hilo_remoto = std::thread::spawn(move || {
+            // 1er mensaje: asíncrono (kernel_enviar)
+            let m1 = n_srv.recibir(pid_remoto, 4000).unwrap().expect("debe llegar aviso remoto");
+            assert_eq!(m1.asunto, "aviso");
+            assert_eq!(m1.carga, "hola_async");
+            // 2do mensaje: RPC síncrono (kernel_llamar)
+            let m2 = n_srv.recibir(pid_remoto, 4000).unwrap().expect("debe llegar RPC remoto");
+            assert_eq!(m2.asunto, "eco");
+            let cid = m2.corr_id.expect("RPC remoto requiere corr_id");
+            n_srv
+                .responder(cid, &format!("remoto_ok:{}", m2.carga))
+                .unwrap();
+        });
+
+        // 2. Programa Lux local que monta un alias hacia lux://red/<host:puerto>/proc/eco_remoto
+        let codigo = format!(
+            r#"
+            pide consola
+            pide kernel
+            pide red "{addr}"
+
+            kernel_montar("lux://servicio/nube", "lux://red/{addr}/proc/eco_remoto")
+            sea ok = kernel_enviar("lux://servicio/nube", "aviso", "hola_async")
+            sea resp = kernel_llamar("lux://servicio/nube", "eco", "paquete_cifrado", 4000)
+            muestra "env=" + a_texto(ok)
+            muestra "resp=" + resp
+        "#,
+            addr = addr
+        );
+
+        let (wasm, caps) = compilar_fuente(&codigo).expect("programa remoto debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("llamada remota cifrada debe ejecutarse");
+        assert!(salida.contains("env=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("resp=remoto_ok:paquete_cifrado\n"), "salida: {}", salida);
+
+        // 3. Una clave incorrecta debe ser rechazada por autenticación AEAD ChaCha20-Poly1305
+        let err_aead = enjambre::enviar_ipc_remoto(
+            &addr.to_string(),
+            "clave-incorrecta",
+            "lux://proc/init",
+            "lux://proc/eco_remoto",
+            "ping",
+            "x",
+            true,
+            1500,
+        )
+        .unwrap_err();
+        assert!(err_aead.contains("AEAD"), "err_aead: {}", err_aead);
+
+        hilo_remoto.join().unwrap();
+        detener.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_v35_puente_remoto_exige_pide_red_y_destino_autorizado() {
+        // 1. Sin 'pide red' debe bloquearse antes de tocar la red
+        let sin_red = r#"
+            pide consola
+            pide kernel
+            sea res = "ok"
+            intentar {
+                sea _r = kernel_llamar("lux://red/127.0.0.1:9999/proc/x", "ping", "1", 500)
+            } capturar err {
+                res = err
+            }
+            muestra res
+        "#;
+        let (w1, c1) = compilar_fuente(sin_red).unwrap();
+        let s1 = ejecutor::ejecutar_wasm_capturado(&w1, &c1, vec![], "").unwrap();
+        assert!(s1.contains("pide red"), "s1: {}", s1);
+
+        // 2. Con 'pide red' restringido a otro puerto debe rechazar el destino
+        let puerto_mal = r#"
+            pide consola
+            pide kernel
+            pide red "127.0.0.1:1111"
+            sea res = "ok"
+            intentar {
+                sea _r = kernel_llamar("lux://red/127.0.0.1:2222/proc/x", "ping", "1", 500)
+            } capturar err {
+                res = err
+            }
+            muestra res
+        "#;
+        let (w2, c2) = compilar_fuente(puerto_mal).unwrap();
+        let s2 = ejecutor::ejecutar_wasm_capturado(&w2, &c2, vec![], "").unwrap();
+        assert!(s2.contains("Permiso de red denegado"), "s2: {}", s2);
     }
 
     #[test]

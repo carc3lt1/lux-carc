@@ -1981,9 +1981,52 @@ pub(crate) fn construir_linker(
                         return 0;
                     }
                     let pid = caller.data().kernel_pid;
-                    match caller.data().nucleo.enviar(pid, &dest, &asunto, &carga) {
-                        Ok(true) => 1,
-                        Ok(false) => 0,
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    match nucleo
+                        .resolver_direccion(&dest)
+                        .and_then(|d| d.extraer_destino_remoto())
+                    {
+                        Ok(Some((nodo, destino_remoto))) => {
+                            if let Err(e) = verificar_acceso_red_kernel(&caller, &nodo) {
+                                lanzar_error_host(&mut caller, &e);
+                                return 0;
+                            }
+                            let clave = match obtener_clave_puente_kernel() {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    return 0;
+                                }
+                            };
+                            let origen_uri = nucleo
+                                .obtener_proceso(pid)
+                                .map(|p| p.direccion.clone())
+                                .unwrap_or_else(|| format!("@{}", pid));
+                            match crate::enjambre::enviar_ipc_remoto(
+                                &nodo,
+                                &clave,
+                                &origen_uri,
+                                &destino_remoto,
+                                &asunto,
+                                &carga,
+                                false,
+                                5000,
+                            ) {
+                                Ok(resp) => if resp == "1" { 1 } else { 0 },
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    0
+                                }
+                            }
+                        }
+                        Ok(None) => match nucleo.enviar(pid, &dest, &asunto, &carga) {
+                            Ok(true) => 1,
+                            Ok(false) => 0,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                0
+                            }
+                        },
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             0
@@ -2051,8 +2094,51 @@ pub(crate) fn construir_linker(
                     }
                     let pid = caller.data().kernel_pid;
                     let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
-                    match nucleo.llamar(pid, &dest, &asunto, &carga, timeout_ms.max(1) as u64) {
-                        Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                    let t_ms = timeout_ms.max(1) as u64;
+                    match nucleo
+                        .resolver_direccion(&dest)
+                        .and_then(|d| d.extraer_destino_remoto())
+                    {
+                        Ok(Some((nodo, destino_remoto))) => {
+                            if let Err(e) = verificar_acceso_red_kernel(&caller, &nodo) {
+                                lanzar_error_host(&mut caller, &e);
+                                return ADDR_EMPTY_STR;
+                            }
+                            let clave = match obtener_clave_puente_kernel() {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    return ADDR_EMPTY_STR;
+                                }
+                            };
+                            let origen_uri = nucleo
+                                .obtener_proceso(pid)
+                                .map(|p| p.direccion.clone())
+                                .unwrap_or_else(|| format!("@{}", pid));
+                            match crate::enjambre::enviar_ipc_remoto(
+                                &nodo,
+                                &clave,
+                                &origen_uri,
+                                &destino_remoto,
+                                &asunto,
+                                &carga,
+                                true,
+                                t_ms,
+                            ) {
+                                Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    ADDR_EMPTY_STR
+                                }
+                            }
+                        }
+                        Ok(None) => match nucleo.llamar(pid, &dest, &asunto, &carga, t_ms) {
+                            Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                ADDR_EMPTY_STR
+                            }
+                        },
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             ADDR_EMPTY_STR
@@ -4328,6 +4414,43 @@ fn verificar_acceso_kernel(caller: &Caller<'_, EstadoHost>, direccion: &str) -> 
         "Permiso de kernel denegado para '{}' (autorizado: {:?})",
         direccion, d.caps.rutas_kernel
     ))
+}
+
+fn verificar_acceso_red_kernel(caller: &Caller<'_, EstadoHost>, nodo: &str) -> Result<(), String> {
+    let d = caller.data();
+    if !d.caps.red {
+        return Err(format!(
+            "Acceder al nodo remoto '{}' vía 'lux://red/*' requiere permiso 'pide red'",
+            nodo
+        ));
+    }
+    if d.caps.red_libre {
+        return Ok(());
+    }
+    let nodo_norm = nodo.trim().to_ascii_lowercase();
+    let host_solo = nodo_norm.split(':').next().unwrap_or("");
+    let autorizado = d.destinos_red.iter().any(|p| {
+        let pn = p.trim().to_ascii_lowercase();
+        pn == "*" || pn == nodo_norm || pn == host_solo
+    });
+    if autorizado {
+        Ok(())
+    } else {
+        Err(format!(
+            "Permiso de red denegado para nodo remoto '{}' (autorizado en 'pide red': {:?})",
+            nodo, d.destinos_red
+        ))
+    }
+}
+
+fn obtener_clave_puente_kernel() -> Result<String, String> {
+    std::env::var("LUX_KERNEL_CLAVE")
+        .or_else(|_| std::env::var("LUX_ENJAMBRE_CLAVE"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "Falta clave del puente remoto del kernel (define LUX_KERNEL_CLAVE o LUX_ENJAMBRE_CLAVE)".to_string()
+        })
 }
 
 fn lanzar_hilo_proceso_kernel(

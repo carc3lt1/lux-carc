@@ -1,0 +1,23 @@
+// Lux v3.5.0 — Microkernel incrustado con direccionamiento propio (lux://)
+pide consola
+pide kernel
+
+// 1. Segmento de memoria compartida acotado en lux://mem/*
+kernel_mem_crear("lux://mem/config", 32)
+fijo VERSION_MEM = kernel_mem_escribir("lux://mem/config", 0, a_bytes("LUX-MK-3.5"))
+
+// 2. Lanzar un proceso hijo WASM aislado con cuota de fuel y supervisión 'si_falla'
+fijo CODIGO_WORKER = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea banner = a_texto(kernel_mem_leer(\"lux://mem/config\", 0, 10))\n    kernel_responder(a_entero(req[\"corr_id\"]), banner + \" -> \" + req[\"carga\"] + \" (@\" + a_texto(kernel_mi_pid()) + \")\")\n}\n"
+fijo PID_WORKER = kernel_lanzar("lux://proc/worker", CODIGO_WORKER, 5000000, "si_falla")
+
+// 3. Otorgar solo lectura sobre lux://mem/config y montar alias lógico estilo Plan 9
+kernel_mem_otorgar("lux://mem/config", PID_WORKER, falso)
+kernel_montar("lux://servicio/activo", "lux://proc/worker")
+
+// 4. RPC síncrono sobre el alias lógico + introspección /proc virtual
+sea respuesta = kernel_llamar("lux://servicio/activo", "saludar", "Hola Microkernel", 3000)
+muestra "PID raíz     : @" + a_texto(kernel_mi_pid())
+muestra "PID worker   : @" + a_texto(PID_WORKER)
+muestra "Mem versión  : " + a_texto(VERSION_MEM)
+muestra "Respuesta RPC: " + respuesta
+muestra "Resumen /proc: " + kernel_inspeccionar("lux://sistema/resumen")
