@@ -224,6 +224,20 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("kernel_mem_delta", 39, Tipo::Bytes);
         add_host("kernel_inspeccionar", 2, Tipo::Texto);
     }
+    if caps.luxnet {
+        add_host("luxnet_mi_id", 46, Tipo::Texto);
+        add_host("luxnet_escuchar", 45, Tipo::Entero);
+        add_host("luxnet_puerto", 21, Tipo::Entero);
+        add_host("luxnet_aceptar", 47, Tipo::Entero);
+        add_host("luxnet_conectar", 45, Tipo::Entero);
+        add_host("luxnet_enviar", 48, Tipo::Booleano);
+        add_host("luxnet_recibir", 49, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("luxnet_responder", 50, Tipo::Booleano);
+        add_host("luxnet_emitir", 51, Tipo::Booleano);
+        add_host("luxnet_recibir_respuesta", 49, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("luxnet_cuerpo_bytes", 5, Tipo::Bytes);
+        add_host("luxnet_cerrar", 5, Tipo::Booleano);
+    }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);
         add_host("db_ejecutar", 29, Tipo::Entero);
@@ -725,6 +739,38 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I32], [ValType::I64]); // 45: kernel_mem_presentar
+    types.ty().function([], [ValType::I32]); // 46: luxnet_mi_id
+    types
+        .ty()
+        .function([ValType::I64, ValType::I64], [ValType::I64]); // 47: luxnet_aceptar
+    types.ty().function(
+        [
+            ValType::I64,
+            ValType::I32,
+            ValType::I64,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        [ValType::I32],
+    ); // 48: luxnet_enviar
+    types
+        .ty()
+        .function([ValType::I64, ValType::I64], [ValType::I32]); // 49: luxnet_recibir / recibir_respuesta
+    types.ty().function(
+        [
+            ValType::I64,
+            ValType::I64,
+            ValType::I64,
+            ValType::I32,
+            ValType::I32,
+        ],
+        [ValType::I32],
+    ); // 50: luxnet_responder
+    types.ty().function(
+        [ValType::I64, ValType::I64, ValType::I32, ValType::I32],
+        [ValType::I32],
+    ); // 51: luxnet_emitir
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();

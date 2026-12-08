@@ -23,6 +23,9 @@ pub struct Capacidades {
     pub kernel: bool,
     pub kernel_libre: bool,
     pub rutas_kernel: Vec<String>,
+    pub luxnet: bool,
+    pub luxnet_libre: bool,
+    pub destinos_luxnet: Vec<String>,
 }
 
 impl Capacidades {
@@ -175,6 +178,38 @@ impl Capacidades {
             }
         }
 
+        if self.luxnet {
+            if !limite.luxnet {
+                violaciones.push("intento de escalar permiso 'pide luxnet'".to_string());
+            } else if !limite.luxnet_libre {
+                if self.luxnet_libre {
+                    violaciones.push(
+                        "intento de ampliar 'pide luxnet' a acceso sin restricciones".to_string(),
+                    );
+                } else {
+                    for r in &self.destinos_luxnet {
+                        let rn = r.trim().to_ascii_lowercase();
+                        let autorizado = limite.destinos_luxnet.iter().any(|o| {
+                            let on = o.trim().to_ascii_lowercase();
+                            if on == "*" || on == "lux://*" || on == rn {
+                                true
+                            } else if let Some(pref) = on.strip_suffix('*') {
+                                rn.starts_with(pref)
+                            } else {
+                                false
+                            }
+                        });
+                        if !autorizado {
+                            violaciones.push(format!(
+                                "destino no autorizado en 'pide luxnet': '{}'",
+                                r
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if violaciones.is_empty() {
             Ok(())
         } else {
@@ -183,7 +218,7 @@ impl Capacidades {
     }
 
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel || self.luxnet
     }
 
     pub fn agregar_kernel(&mut self, recurso: Option<&str>) {
@@ -196,6 +231,21 @@ impl Capacidades {
             Some(ruta) => {
                 if !self.kernel_libre && !self.rutas_kernel.iter().any(|r| r == ruta) {
                     self.rutas_kernel.push(ruta.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn agregar_luxnet(&mut self, recurso: Option<&str>) {
+        self.luxnet = true;
+        match recurso {
+            None => {
+                self.luxnet_libre = true;
+                self.destinos_luxnet.clear();
+            }
+            Some(dest) => {
+                if !self.luxnet_libre && !self.destinos_luxnet.iter().any(|d| d == dest) {
+                    self.destinos_luxnet.push(dest.to_string());
                 }
             }
         }
@@ -332,6 +382,15 @@ impl Capacidades {
                 }
             }
         }
+        if self.luxnet {
+            if self.destinos_luxnet.is_empty() {
+                lista.push("luxnet".to_string());
+            } else {
+                for d in &self.destinos_luxnet {
+                    lista.push(format!("luxnet({})", d));
+                }
+            }
+        }
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
@@ -409,6 +468,13 @@ impl Capacidades {
                     .and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_kernel(Some(ruta));
+                } else if it == "luxnet" {
+                    c.agregar_luxnet(None);
+                } else if let Some(dest) = it
+                    .strip_prefix("luxnet(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_luxnet(Some(dest));
                 }
             }
         }

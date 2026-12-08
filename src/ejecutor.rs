@@ -111,6 +111,36 @@ pub(crate) struct EstadoHost {
     max_combustible: u64,
     nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
     kernel_pid: u64,
+    luxnet: std::sync::Arc<crate::lxp::GestorLuxNet>,
+}
+
+fn verificar_acceso_luxnet(caller: &Caller<'_, EstadoHost>, destino: &str) -> Result<(), String> {
+    let caps = &caller.data().caps;
+    if !caps.luxnet {
+        return Err("Permiso 'pide luxnet' no concedido".to_string());
+    }
+    if caps.luxnet_libre {
+        return Ok(());
+    }
+    let dn = destino.trim().to_ascii_lowercase();
+    let ok = caps.destinos_luxnet.iter().any(|p| {
+        let pn = p.trim().to_ascii_lowercase();
+        if pn == "*" || pn == "lux://*" || pn == dn {
+            true
+        } else if let Some(pref) = pn.strip_suffix('*') {
+            dn.starts_with(pref)
+        } else {
+            false
+        }
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "Destino LuxNet '{}' no autorizado por los permisos 'pide luxnet'",
+            destino
+        ))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -159,6 +189,7 @@ pub(crate) fn crear_estado_worker(
         max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
     }
 }
 
@@ -209,6 +240,7 @@ pub fn ejecutar_wasm_con_limites(
         max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
     };
     let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(())
@@ -263,6 +295,7 @@ pub fn ejecutar_wasm_capturado_con_limites(
         max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
     };
     let out = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -335,6 +368,7 @@ impl SesionHotSwap {
             max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         };
         Self {
             estado: Some(estado),
@@ -488,6 +522,7 @@ pub fn ejecutar_wasm_desde_paquete(
         max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
     };
     let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -539,6 +574,7 @@ pub fn ejecutar_wasm_grabando(
         max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
     };
     let (estado_final, _res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
     match estado_final.caja_negra {
@@ -588,6 +624,7 @@ pub fn rebobinar_wasm(
         max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
     };
     let (estado_final, res) =
         ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
@@ -2427,6 +2464,292 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando kernel_inspeccionar: {}", e))?;
+    }
+
+    // ---- LUX HOST: luxnet (LXP/1 full-duplex cifrado + relay NAT) ----
+    if caps.luxnet {
+        linker
+            .func_wrap("lux", "luxnet_mi_id", |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                let id = caller.data().luxnet.mi_id();
+                escribir_texto_wasm(&mut caller, &id)
+            })
+            .map_err(|e| format!("Error enlazando luxnet_mi_id: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_escuchar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_luxnet(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+                    match caller.data().luxnet.escuchar(&dir) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_escuchar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_puerto",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i64 {
+                    match caller.data().luxnet.puerto(srv_id) {
+                        Ok(p) => p as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_puerto: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_aceptar",
+                |mut caller: Caller<'_, EstadoHost>, srv_id: i64, timeout_ms: i64| -> i64 {
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.aceptar(srv_id, timeout_ms.max(0) as u64) {
+                        Ok(conn_id) => conn_id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_aceptar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_conectar",
+                |mut caller: Caller<'_, EstadoHost>, dest_ptr: i32| -> i64 {
+                    let dest = leer_texto_wasm(&caller, dest_ptr);
+                    if let Err(e) = verificar_acceso_luxnet(&caller, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.conectar(&dest, 10_000) {
+                        Ok(conn_id) => conn_id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_conectar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_enviar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 conn_id: i64,
+                 verbo_ptr: i32,
+                 id_flujo: i64,
+                 ruta_ptr: i32,
+                 tipo_ptr: i32,
+                 datos_ptr: i32|
+                 -> i32 {
+                    let verbo = leer_texto_wasm(&caller, verbo_ptr);
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let tipo = leer_texto_wasm(&caller, tipo_ptr);
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.enviar_peticion(
+                        conn_id,
+                        &verbo,
+                        id_flujo.max(0) as u32,
+                        &ruta,
+                        &tipo,
+                        datos,
+                    ) {
+                        Ok(()) => 1,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_enviar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_recibir",
+                |mut caller: Caller<'_, EstadoHost>, conn_id: i64, timeout_ms: i64| -> i32 {
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.recibir_peticion(conn_id, timeout_ms.max(0) as u64) {
+                        Ok(Some((par, pet))) => {
+                            let flujo_s = pet.id_flujo.to_string();
+                            let bytes_s = pet.cuerpo.len().to_string();
+                            let cuerpo_s = String::from_utf8_lossy(&pet.cuerpo).to_string();
+                            let pares: Vec<(&str, &str)> = vec![
+                                ("ok", "verdadero"),
+                                ("verbo", pet.verbo.nombre()),
+                                ("id_flujo", flujo_s.as_str()),
+                                ("ruta", pet.ruta.as_str()),
+                                ("tipo", pet.tipo_contenido.as_str()),
+                                ("par", par.as_str()),
+                                ("cuerpo", cuerpo_s.as_str()),
+                                ("bytes", bytes_s.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Ok(None) => escribir_mapa_textos_wasm(&mut caller, &[]),
+                        Err(e) => {
+                            let pares = vec![
+                                ("ok", "falso"),
+                                ("cerrado", "verdadero"),
+                                ("error", e.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_recibir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_responder",
+                |mut caller: Caller<'_, EstadoHost>,
+                 conn_id: i64,
+                 id_flujo: i64,
+                 codigo: i64,
+                 tipo_ptr: i32,
+                 datos_ptr: i32|
+                 -> i32 {
+                    let tipo = leer_texto_wasm(&caller, tipo_ptr);
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.responder(
+                        conn_id,
+                        id_flujo.max(0) as u32,
+                        codigo.clamp(0, 255) as u8,
+                        &tipo,
+                        datos,
+                    ) {
+                        Ok(()) => 1,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_responder: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_emitir",
+                |mut caller: Caller<'_, EstadoHost>,
+                 conn_id: i64,
+                 id_flujo: i64,
+                 tipo_ptr: i32,
+                 datos_ptr: i32|
+                 -> i32 {
+                    let tipo = leer_texto_wasm(&caller, tipo_ptr);
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.responder(
+                        conn_id,
+                        id_flujo.max(0) as u32,
+                        crate::lxp::EstadoLxp::Evento as u8,
+                        &tipo,
+                        datos,
+                    ) {
+                        Ok(()) => 1,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_emitir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_recibir_respuesta",
+                |mut caller: Caller<'_, EstadoHost>, conn_id: i64, timeout_ms: i64| -> i32 {
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.recibir_respuesta(conn_id, timeout_ms.max(0) as u64) {
+                        Ok(Some((par, resp))) => {
+                            let est_s = (resp.estado as u8).to_string();
+                            let flujo_s = resp.id_flujo.to_string();
+                            let bytes_s = resp.cuerpo.len().to_string();
+                            let cuerpo_s = String::from_utf8_lossy(&resp.cuerpo).to_string();
+                            let pares: Vec<(&str, &str)> = vec![
+                                ("ok", "verdadero"),
+                                ("estado", est_s.as_str()),
+                                ("id_flujo", flujo_s.as_str()),
+                                ("tipo", resp.tipo_contenido.as_str()),
+                                ("par", par.as_str()),
+                                ("cuerpo", cuerpo_s.as_str()),
+                                ("bytes", bytes_s.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Ok(None) => escribir_mapa_textos_wasm(&mut caller, &[]),
+                        Err(e) => {
+                            let pares = vec![
+                                ("ok", "falso"),
+                                ("cerrado", "verdadero"),
+                                ("error", e.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_recibir_respuesta: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_cuerpo_bytes",
+                |mut caller: Caller<'_, EstadoHost>, conn_id: i64| -> i32 {
+                    match caller.data().luxnet.ultimo_cuerpo_bytes(conn_id) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_cuerpo_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_cerrar",
+                |caller: Caller<'_, EstadoHost>, handle_id: i64| -> i32 {
+                    if caller.data().luxnet.cerrar(handle_id) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_cerrar: {}", e))?;
     }
 
     // ---- LUX HOST: base_datos (SQLite embebido) ----

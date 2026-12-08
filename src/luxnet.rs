@@ -654,6 +654,100 @@ impl SesionLuxNet {
         self.seq_recepcion = siguiente;
         Ok(plano.to_vec())
     }
+
+    pub fn dividir(self) -> (EmisorSesionLuxNet, ReceptorSesionLuxNet) {
+        (
+            EmisorSesionLuxNet {
+                par_remoto: self.par_remoto,
+                clave_envio: self.clave_envio,
+                seq_envio: self.seq_envio,
+            },
+            ReceptorSesionLuxNet {
+                par_remoto: self.par_remoto,
+                clave_recepcion: self.clave_recepcion,
+                seq_recepcion: self.seq_recepcion,
+            },
+        )
+    }
+}
+
+pub struct EmisorSesionLuxNet {
+    par_remoto: [u8; TAM_CLAVE_PUB],
+    clave_envio: LessSafeKey,
+    seq_envio: u64,
+}
+
+impl EmisorSesionLuxNet {
+    #[allow(dead_code)]
+    pub fn par_remoto_id(&self) -> String {
+        format!("@{}", a_hex(&self.par_remoto))
+    }
+
+    pub fn cifrar(&mut self, aad_extra: &[u8], plano: &[u8]) -> Result<Vec<u8>, String> {
+        if plano.len() > MAX_MENSAJE_SESION {
+            return Err(format!(
+                "Mensaje excede el límite de sesión ({} > {} bytes)",
+                plano.len(),
+                MAX_MENSAJE_SESION
+            ));
+        }
+        let seq = self.seq_envio;
+        let siguiente = seq
+            .checked_add(1)
+            .ok_or_else(|| "Contador de secuencia de envío agotado; renegocia sesión".to_string())?;
+        let nonce = construir_nonce_secuencia(seq);
+        let aad = construir_aad_trama(seq, aad_extra);
+        let mut cuerpo = plano.to_vec();
+        self.clave_envio
+            .seal_in_place_append_tag(nonce, Aad::from(aad.as_slice()), &mut cuerpo)
+            .map_err(|_| "Error cifrando trama ChaCha20-Poly1305".to_string())?;
+        self.seq_envio = siguiente;
+        let mut trama = Vec::with_capacity(8 + cuerpo.len());
+        trama.extend_from_slice(&seq.to_le_bytes());
+        trama.extend_from_slice(&cuerpo);
+        Ok(trama)
+    }
+}
+
+pub struct ReceptorSesionLuxNet {
+    par_remoto: [u8; TAM_CLAVE_PUB],
+    clave_recepcion: LessSafeKey,
+    seq_recepcion: u64,
+}
+
+impl ReceptorSesionLuxNet {
+    pub fn par_remoto_id(&self) -> String {
+        format!("@{}", a_hex(&self.par_remoto))
+    }
+
+    pub fn descifrar(&mut self, aad_extra: &[u8], trama: &[u8]) -> Result<Vec<u8>, String> {
+        if trama.len() < 8 + 16 {
+            return Err("Trama cifrada demasiado corta".to_string());
+        }
+        let mut seq_bytes = [0u8; 8];
+        seq_bytes.copy_from_slice(&trama[0..8]);
+        let seq = u64::from_le_bytes(seq_bytes);
+        if seq != self.seq_recepcion {
+            return Err(format!(
+                "Secuencia inválida (posible replay o desorden): esperado {}, recibido {}",
+                self.seq_recepcion, seq
+            ));
+        }
+        let siguiente = seq
+            .checked_add(1)
+            .ok_or_else(|| "Contador de secuencia de recepción agotado".to_string())?;
+        let nonce = construir_nonce_secuencia(seq);
+        let aad = construir_aad_trama(seq, aad_extra);
+        let mut buf = trama[8..].to_vec();
+        let plano = self
+            .clave_recepcion
+            .open_in_place(nonce, Aad::from(aad.as_slice()), &mut buf)
+            .map_err(|_| {
+                "Autenticación AEAD fallida (trama alterada o AAD distinto)".to_string()
+            })?;
+        self.seq_recepcion = siguiente;
+        Ok(plano.to_vec())
+    }
 }
 
 // ==================== 3. DNS SOBERANO LOCAL (LibretaLux) ====================
