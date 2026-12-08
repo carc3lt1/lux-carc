@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v3.2.0
+# Diccionario de Sintaxis — Lux v3.5.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -15,7 +15,7 @@ Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.p
 | Categoría | Palabras reservadas |
 | :--- | :--- |
 | **Capacidades y módulos** | `pide`, `importar` |
-| **Declaraciones** | `sea`, `funcion`, `estructura` |
+| **Declaraciones** | `sea`, `fijo`, `funcion`, `estructura` |
 | **Salida** | `muestra` |
 | **Control de flujo** | `si`, `sino`, `coincidir`, `mientras`, `para`, `en`, `retorna`, `romper`, `continuar` |
 | **Excepciones** | `intentar`, `capturar`, `lanzar` |
@@ -58,18 +58,22 @@ muestra "Servidor activo para ${usuario} en http://127.0.0.1:${puerto}"
 
 ---
 
-## 3. Variables y asignaciones
+## 3. Variables, constantes (`fijo`) y asignaciones
 
 ```lux
-// Declaración con inferencia de tipo
+// Declaración mutable con inferencia de tipo
 sea nombre = "Lux"
 sea contador = 0
 
-// Declaración con tipo explícito
-sea version: texto = "2.5.0"
+// Declaración mutable con tipo explícito
+sea version: texto = "3.5.0"
 sea activos: lista<booleano> = []
 
-// Reasignación simple
+// Declaración inmutable (v3.4.0): bloquea reasignación, mutación y redeclaración
+fijo PUERTO = 8080
+fijo FIRMA: texto = "CARC3LT"
+
+// Reasignación simple (solo variables declaradas con `sea`)
 contador = contador + 1
 
 // Asignación por índice o campo (también soporta accesos anidados)
@@ -208,7 +212,7 @@ importar "modelos.lux"
 
 ## 7. Manejo de errores (`intentar` / `capturar` / `lanzar`)
 
-Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) o fallos de `afirmar` / `afirmar_igual`, como errores del runtime (JSON, red, TLS, HTTP, criptografía, SQLite, archivos, sistema o Enjambre).
+Captura tanto errores lanzados por tu código con `lanzar` (siempre de tipo `texto`) o fallos de `afirmar` / `afirmar_igual`, como errores del runtime (JSON, red, TLS, HTTP, criptografía, SQLite, archivos, sistema, Enjambre o Microkernel `kernel_*`).
 
 ```lux
 funcion dividir_seguro(a: decimal, b: decimal) -> decimal {
@@ -236,9 +240,11 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | :--- | :--- | :--- |
 | `pide consola` | Consola estándar | Sentencia `muestra` |
 | `pide teclado` | Entrada estándar | `leer()` |
-| `pide tiempo` | Reloj y pausas | `ahora_ms()`, `dormir()` |
+| `pide tiempo` | Reloj y pausas | `ahora_ms()`, `dormir()`, `tarea_cada()`, `tarea_detener()` |
 | `pide cripto` | Criptografía (`ring`) | `sha256*`, `hmac_sha256*`, `hex_*`, `base64*`, `aleatorio_bytes`, `uuid_v4`, `comparar_constante` |
-| `pide estado` | Estado persistente en host | `estado_guardar`, `estado_leer`, `estado_existe`, `estado_borrar`, `recarga_pendiente` (y `enjambre_migrar` junto con `pide red`) |
+| `pide estado` | Estado persistente en host | `estado_*`, `kv_*`, `cola_*`, `metricas_prometheus`, `recarga_pendiente` (y `enjambre_migrar` junto con `pide red`) |
+| `pide kernel` | Microkernel completo (`v3.5.0`) | Todas las 15 primitivas `kernel_*` sobre cualquier dirección `lux://` o `@pid` |
+| `pide kernel "lux://proc/*"` | **Sandbox granular** (`v3.5.0`) | Restringe operaciones del microkernel a direcciones `lux://...`, `@pid` o comodines de prefijo; aplica atenuación estricta a procesos hijos |
 | `pide entorno` | Variables de entorno | `var_entorno` sin restricción |
 | `pide entorno "API_KEY"` | **Sandbox granular** | Restringe `var_entorno` a las variables declaradas |
 | `pide archivos` | Acceso general a archivos | Funciones de archivos, bytes en disco y lectura PEM en `tls_escuchar` / `https_escuchar` |
@@ -247,12 +253,14 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide base_datos "./app.db"` / `":memory:"` | **Sandbox granular** | Restringe `db_abrir` a las bases de datos declaradas |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
-| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, puentes y migración |
-| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP, puertos de escucha y nodos de `enjambre_migrar` a los `host:puerto` declarados |
+| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, puentes, migración y `lux://red/*` |
+| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP, puertos de escucha y nodos remotos de `enjambre_migrar` o `lux://red/*` a los `host:puerto` declarados |
 
 > **Doble candado:**
 > * `tls_escuchar` y `https_escuchar` requieren simultáneamente `pide red` y `pide archivos`.
 > * `enjambre_migrar` requiere simultáneamente `pide estado` y `pide red`.
+> * `kernel_lanzar` al cargar un archivo `.lux` desde disco requiere simultáneamente `pide kernel` y `pide archivos` (el código *inline* solo exige `pide kernel`).
+> * `kernel_enviar` y `kernel_llamar` hacia `lux://red/<host:puerto>/*` requieren simultáneamente `pide kernel` y `pide red` autorizado para ese nodo.
 
 ---
 
@@ -498,7 +506,7 @@ lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fal
 
 * **Formateo determinista (`lux formatear`):** sangría de 4 espacios por defecto (`--sangria N`), llave de apertura en la misma línea, preservación de comentarios e interpolaciones `${...}`, validación CI con `--verificar` y salida a consola con `--stdout`.
 * **Plantillas de proyecto (`lux nuevo`):** genera estructura lista en formato canónico (`--plantilla basico`, `api` o `enjambre`).
-* **Servidor de lenguaje (`lux lsp`):** JSON-RPC 2.0 sobre `stdin`/`stdout` con diagnósticos en tiempo real (`publishDiagnostics`), formateo (`formatting`), documentación (`hover`) y autocompletado (`completion`).
+* **Servidor de lenguaje (`lux lsp`):** JSON-RPC 2.0 sobre `stdin`/`stdout` con diagnósticos en tiempo real (`publishDiagnostics`), formateo (`formatting`), documentación (`hover`), *Quick Fixes* de capacidades y autocompletado (`completion`).
 * **Auto-curación e inmunidad (`lux sanar` / `lux vigilar --auto-sanar`):** valida parches con triple candado (tipado + auditoría de capacidades + replay determinista sobre `.luxrec`).
 
 ---
@@ -517,56 +525,137 @@ lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fal
 | :--- | :--- |
 | `http_servir_con(srv: entero, manejador: fn(mapa<texto>) -> vacio, workers: entero)` | Arranca un pool multi-núcleo de N instancias WASM aisladas para atender peticiones HTTP/HTTPS en paralelo real, protegido por el firewall v2.6. |
 | `http_servir_detener(srv: entero)` | Detiene ordenadamente un pool activo de workers HTTP/HTTPS tras drenar las peticiones en vuelo. |
-| `http_workers_estadisticas(srv: entero) -> mapa<texto>` | Devuelve métricas en tiempo real del pool multi-núcleo: activo, workers, procesadas, en_vuelo, errores y cola_rechazadas. |
+| `http_workers_estadisticas(srv: entero) -> mapa<texto>` | Devuelve métricas en tiempo real del pool multi-núcleo: `activo`, `workers`, `procesadas`, `en_vuelo`, `errores` y `cola_rechazadas`. |
 
 ### Edge Router L7, SNI Passthrough y Circuit Breaker (`v2.8`, `pide red`)
 
 | Primitiva | Descripción |
 | :--- | :--- |
 | `red_enrutar_con(srv: entero, enrutador: fn(texto, texto) -> texto, max_conexiones: entero)` | Arranca un Proxy Inverso / Edge Router L4/L7 en bytecode WASM aislado con balanceo Round-Robin, SNI passthrough, circuit breaker pasivo y protección SSRF. |
-| `enrutador_balancear(grupo: texto, backends_csv: texto) -> texto` | Selecciona el siguiente backend sano en Round-Robin O(1) dentro de red_enrutar_con(), omitiendo destinos con circuito abierto. |
-| `enrutador_sni() -> texto` | Extrae el hostname SNI de un paquete TLS ClientHello sin descifrar el tráfico dentro de red_enrutar_con(). |
-| `enrutador_sano(destino: texto) -> booleano` | Consulta en O(1) si un backend está sano o en enfriamiento del circuit breaker. |
+| `enrutador_balancear(grupo: texto, backends_csv: texto) -> texto` | Selecciona el siguiente backend sano en Round-Robin $O(1)$ dentro de `red_enrutar_con()`, omitiendo destinos con circuito abierto. |
+| `enrutador_sni() -> texto` | Extrae el hostname SNI de un paquete TLS ClientHello sin descifrar el tráfico dentro de `red_enrutar_con()`. |
+| `enrutador_sano(destino: texto) -> booleano` | Consulta en $O(1)$ si un backend está sano o en enfriamiento del circuit breaker. |
 | `enrutador_detener()` | Detiene ordenadamente el Edge Router actual drenando los túneles activos. |
 
 ### Edge KV Atómico y Caché HTTP Zero-WASM (`v2.9`, `pide estado` / `pide red`)
 
 | Primitiva | Descripción |
 | :--- | :--- |
-| `kv_poner(clave: texto, valor: texto, ttl_ms: entero)` | Guarda una clave en el Edge KV compartido con TTL opcional (0 = sin expiración) y evicción LRU acotada. |
-| `kv_obtener(clave: texto) -> texto` | Lee una clave del Edge KV compartido en O(1); devuelve vacío si no existe o expiró. |
-| `kv_incrementar(clave: texto, delta: entero, ttl_ms: entero) -> entero` | Incremento o decremento atómico thread-safe entre workers WASM sin condiciones de carrera. |
+| `kv_poner(clave: texto, valor: texto, ttl_ms: entero)` | Guarda una clave en el Edge KV compartido con TTL opcional (`0` = sin expiración) y evicción LRU acotada. |
+| `kv_obtener(clave: texto) -> texto` | Lee una clave del Edge KV compartido en $O(1)$; devuelve vacío si no existe o expiró. |
+| `kv_incrementar(clave: texto, delta: entero, ttl_ms: entero) -> entero` | Incremento o decremento atómico *thread-safe* entre workers WASM sin condiciones de carrera. |
 | `kv_cas(clave: texto, esperado: texto, nuevo: texto, ttl_ms: entero) -> booleano` | Compare-And-Swap atómico para locks distribuidos e idempotencia entre workers. |
 | `kv_borrar(clave: texto) -> booleano` | Elimina una clave del Edge KV y libera su memoria. |
-| `kv_estadisticas() -> mapa<texto>` | Devuelve métricas del Edge KV: entradas, bytes_usados, hits, misses, expiradas y evicciones. |
+| `kv_estadisticas() -> mapa<texto>` | Devuelve métricas del Edge KV: `entradas`, `bytes_usados`, `hits`, `misses`, `expiradas` y `evicciones`. |
 | `http_cache_activar(srv: entero, max_entradas: entero, max_mb: entero)` | Activa la caché HTTP de borde Zero-WASM acotada por entradas y MiB (LRU) sobre un servidor HTTP/HTTPS. |
-| `http_responder_cache(srv: entero, id: texto, estado: entero, cabeceras: mapa<texto>, cuerpo: texto, ttl_ms: entero)` | Responde con X-Lux-Cache: MISS y almacena los bytes HTTP en RAM para servir futuros GET/HEAD en Zero-WASM (HIT). |
+| `http_responder_cache(srv: entero, id: texto, estado: entero, cabeceras: mapa<texto>, cuerpo: texto, ttl_ms: entero)` | Responde con `X-Lux-Cache: MISS` y almacena los bytes HTTP en RAM para servir futuros `GET`/`HEAD` en Zero-WASM (`HIT`). |
 | `cache_invalidar(srv: entero, ruta: texto) -> entero` | Invalida una ruta exacta en la caché HTTP de borde. |
 | `cache_invalidar_prefijo(srv: entero, prefijo: texto) -> entero` | Invalida en bloque todas las rutas cacheadas que empiecen por el prefijo indicado. |
-| `http_cache_estadisticas(srv: entero) -> mapa<texto>` | Devuelve métricas de la caché HTTP: activo, entradas, bytes_usados, hits, misses, evicciones e invalidaciones. |
+| `http_cache_estadisticas(srv: entero) -> mapa<texto>` | Devuelve métricas de la caché HTTP: `activo`, `entradas`, `bytes_usados`, `hits`, `misses`, `evicciones` e `invalidaciones`. |
 
 ### Colas Asíncronas (DLQ), Tareas Cron WASM y Observabilidad (`v3.0`, `pide estado` / `pide tiempo` / `pide red`)
 
 | Primitiva | Descripción |
 | :--- | :--- |
 | `cola_crear(nombre: texto, max_mensajes: entero, max_reintentos: entero)` | Crea una cola asíncrona acotada en RAM con reintentos exponenciales y Dead Letter Queue automática. |
-| `cola_enviar(nombre: texto, carga: texto) -> booleano` | Encola un mensaje en O(1) con backpressure; devuelve falso si la cola está llena. |
+| `cola_enviar(nombre: texto, carga: texto) -> booleano` | Encola un mensaje en $O(1)$ con *backpressure*; devuelve `falso` si la cola está llena. |
 | `cola_consumir_con(nombre: texto, manejador: fn(mapa<texto>) -> vacio, workers: entero)` | Inicia N consumidores WASM en segundo plano con reintentos automáticos y DLQ. |
 | `cola_dlq_leer(nombre: texto, limite: entero) -> texto` | Devuelve en JSON los mensajes fallidos retenidos en la Dead Letter Queue. |
-| `cola_estadisticas(nombre: texto) -> mapa<texto>` | Devuelve métricas de la cola: pendientes, procesados, reintentos, dlq, rechazados y workers. |
+| `cola_estadisticas(nombre: texto) -> mapa<texto>` | Devuelve métricas de la cola: `pendientes`, `procesados`, `reintentos`, `dlq`, `rechazados` y `workers`. |
 | `tarea_cada(nombre: texto, intervalo_ms: entero, fn: fn() -> vacio) -> entero` | Programa una tarea periódica en instancia WASM aislada y devuelve su ID. |
 | `tarea_detener(id: entero)` | Detiene una tarea periódica por su ID. |
-| `metricas_prometheus(srv: entero) -> texto` | Exporta métricas unificadas en formato Prometheus (text/plain; version=0.0.4) con prefijo lux_*. |
+| `metricas_prometheus(srv: entero) -> texto` | Exporta métricas unificadas en formato Prometheus (`text/plain; version=0.0.4`) con prefijo `lux_*`. |
 | `traza_otlp_enviar(url: texto, servicio: texto, operacion: texto, duracion_ms: entero, attrs: mapa<texto>) -> booleano` | Envía un span en formato OTLP/HTTP JSON al endpoint indicado. |
 
 ---
 
-## 13. Ejemplo integrador v3.2.0
+## 13. Microkernel incrustado (`lux://`, `v3.5.0`, `pide kernel`)
+
+Al ejecutar un programa con `pide kernel`, el runtime lo registra automáticamente como proceso raíz `lux://proc/init` (`@1`), habilita el bus IPC/RPC, la tabla de montajes y la memoria compartida, y al terminar detiene limpiamente todos los procesos hijos activos.
+
+### Espacios de direccionamiento lógico
+
+| Esquema / Prefijo | Propósito | Ejemplo |
+| :--- | :--- | :--- |
+| `@<pid>` | Direccionamiento directo por PID monotónico | `@2` |
+| `lux://proc/<nombre>` | Procesos WASM aislados con cuota de *fuel* y buzón acotado | `lux://proc/worker` |
+| `lux://mem/<nombre>` | Segmentos de memoria compartida acotados con permisos por PID | `lux://mem/config` |
+| `lux://servicio/<alias>` | Alias lógicos y montajes por prefijo (soporta *hot-swap* anti-ciclos) | `lux://servicio/activo` |
+| `lux://sistema/<vista>` | `/proc` virtual de solo lectura en formato JSON | `lux://sistema/procesos` |
+| `lux://red/<host:puerto>/<ruta>` | Puente IPC/RPC remoto cifrado con **ChaCha20-Poly1305** | `lux://red/127.0.0.1:9090/proc/eco` |
+
+### Procesos, montajes y supervisión
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `kernel_mi_pid() -> entero` | Devuelve el PID monotónico propio (`1` para `lux://proc/init`). |
+| `kernel_lanzar(direccion: texto, codigo_o_ruta: texto, max_fuel: entero, politica: texto) -> entero` | Compila y ejecuta un proceso WASM hijo aislado bajo `lux://proc/*` con cuota de *fuel*, atenuación estricta de capacidades y política de supervisión (`"nunca"`, `"si_falla"`, `"siempre"` con *crash-loop breaker*). |
+| `kernel_detener(destino: texto) -> booleano` | Detiene un proceso por dirección lógica o `@pid`, desbloquea RPCs pendientes y reclama sus segmentos `lux://mem/*`. |
+| `kernel_montar(alias: texto, destino: texto)` | Monta un alias o prefijo estilo Plan 9 hacia otra dirección `lux://` local o remota (`lux://red/*`), con detección anti-ciclos. |
+| `kernel_desmontar(alias: texto) -> booleano` | Elimina un alias montado en la tabla de direccionamiento. |
+
+### Bus IPC asíncrono y RPC síncrono
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `kernel_enviar(destino: texto, asunto: texto, carga: texto) -> booleano` | Encola un mensaje asíncrono en el buzón del destino (devuelve `falso` por *backpressure* si está lleno). Soporta `lux://red/*` con `pide red`. |
+| `kernel_recibir(timeout_ms: entero) -> mapa<texto>` | Recibe el siguiente mensaje IPC del buzón propio hasta `timeout_ms` (devuelve mapa vacío si expira). |
+| `kernel_llamar(destino: texto, asunto: texto, carga: texto, timeout_ms: entero) -> texto` | Ejecuta una llamada RPC síncrona correlacionada con *timeout* y protección anti-deadlock al morir o reiniciarse el destino. Soporta `lux://red/*` con `pide red`. |
+| `kernel_responder(corr_id: entero, carga: texto) -> booleano` | Responde a una llamada `kernel_llamar` identificada por `corr_id`. |
+
+**Claves del `mapa<texto>` devuelto por `kernel_recibir` (cuando hay mensaje):** `"ok"`, `"id"`, `"corr_id"`, `"origen_pid"`, `"origen"`, `"destino"`, `"asunto"`, `"carga"` y `"marca_ms"`.
+
+### Memoria compartida acotada (`lux://mem/*`) e introspección (`/proc`)
+
+| Primitiva | Descripción |
+| :--- | :--- |
+| `kernel_mem_crear(direccion: texto, tamano: entero)` | Crea un segmento binario acotado propiedad del proceso actual en `lux://mem/<nombre>`. |
+| `kernel_mem_otorgar(direccion: texto, destino_pid: entero, escritura: booleano)` | Concede lectura (`falso`) o lectura/escritura (`verdadero`) sobre el segmento a otro PID. |
+| `kernel_mem_escribir(direccion: texto, offset: entero, datos: bytes) -> entero` | Escribe bytes en un segmento autorizado y devuelve su nueva versión atómica. |
+| `kernel_mem_leer(direccion: texto, offset: entero, longitud: entero) -> bytes` | Lee `longitud` bytes desde `offset` en un segmento autorizado. |
+| `kernel_mem_liberar(direccion: texto) -> booleano` | Libera explícitamente un segmento propiedad del proceso. |
+| `kernel_inspeccionar(direccion: texto) -> texto` | Consulta en JSON el `/proc` virtual del núcleo: `lux://sistema/procesos`, `lux://sistema/montajes`, `lux://sistema/memoria`, `lux://sistema/eventos` o `lux://sistema/resumen`. |
+
+> **Puente remoto cifrado (`lux://red/<host:puerto>/*`):** usa el protocolo binario `LUXKIPC01` con cifrado autenticado **ChaCha20-Poly1305** (AEAD), ventana anti-*replay* de 60 segundos y bloqueo de saltos encadenados `lux://red/.../red/...`. Requiere definir la clave compartida en `LUX_KERNEL_CLAVE` (o `LUX_ENJAMBRE_CLAVE`) y declarar `pide red` autorizado para el nodo destino.
+
+---
+
+## 14. Ejemplos integradores
+
+### A. Microkernel incrustado (`v3.5.0`, `ejemplos/v35_microkernel.lux`)
+
+```lux
+// Lux v3.5.0 — Microkernel incrustado con direccionamiento propio (lux://)
+pide consola
+pide kernel
+
+// 1. Segmento de memoria compartida acotado en lux://mem/*
+kernel_mem_crear("lux://mem/config", 32)
+fijo VERSION_MEM = kernel_mem_escribir("lux://mem/config", 0, a_bytes("LUX-MK-3.5"))
+
+// 2. Lanzar un proceso hijo WASM aislado con cuota de fuel y supervisión 'si_falla'
+fijo CODIGO_WORKER = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea banner = a_texto(kernel_mem_leer(\"lux://mem/config\", 0, 10))\n    kernel_responder(a_entero(req[\"corr_id\"]), banner + \" -> \" + req[\"carga\"] + \" (@\" + a_texto(kernel_mi_pid()) + \")\")\n}\n"
+fijo PID_WORKER = kernel_lanzar("lux://proc/worker", CODIGO_WORKER, 5000000, "si_falla")
+
+// 3. Otorgar solo lectura sobre lux://mem/config y montar alias lógico estilo Plan 9
+kernel_mem_otorgar("lux://mem/config", PID_WORKER, falso)
+kernel_montar("lux://servicio/activo", "lux://proc/worker")
+
+// 4. RPC síncrono sobre el alias lógico + introspección /proc virtual
+sea respuesta = kernel_llamar("lux://servicio/activo", "saludar", "Hola Microkernel", 3000)
+muestra "PID raíz     : @" + a_texto(kernel_mi_pid())
+muestra "PID worker   : @" + a_texto(PID_WORKER)
+muestra "Mem versión  : " + a_texto(VERSION_MEM)
+muestra "Respuesta RPC: " + respuesta
+muestra "Resumen /proc: " + kernel_inspeccionar("lux://sistema/resumen")
+```
+
+### B. Plataforma Edge Autónoma (`v3.0 – v3.5`, `ejemplos/v30_plataforma_edge.lux`)
 
 Plataforma Edge completa con workers multi-núcleo, caché HTTP Zero-WASM, colas asíncronas con DLQ, tarea Cron periódica y endpoint `/metrics` en formato Prometheus:
 
 ```lux
-// Lux v3.2.0 — Plataforma Edge Autónoma:
+// Lux v3.5.0 — Plataforma Edge Autónoma:
 // Firewall v2.6 + Workers Multi-Núcleo v2.7 + Edge Router v2.8 + Edge KV/Caché v2.9
 // + Colas Asíncronas (DLQ) + Tareas Cron + Prometheus & OTLP v3.0
 
@@ -609,7 +698,7 @@ funcion manejar(req: mapa<texto>) -> vacio {
             http_responder(id, 200, {"Content-Type": "text/plain; version=0.0.4"}, prom)
         }
         "/detener" => {
-            http_responder(id, 200, {}, "Apagando Lux v3.2.0...")
+            http_responder(id, 200, {}, "Apagando Lux v3.5.0...")
             http_servir_detener(srv)
         }
         _ => http_responder(id, 404, {}, "Ruta no encontrada")
@@ -624,10 +713,10 @@ sea srv = http_escuchar("127.0.0.1:8080")
 estado_guardar("srv_id", a_texto(srv))
 http_cache_activar(srv, 512, 16)
 
-muestra "Lux v3.2.0 escuchando en http://127.0.0.1:${http_puerto(srv)} (4 workers + 2 consumidores de cola + cron)"
+muestra "Lux v3.5.0 escuchando en http://127.0.0.1:${http_puerto(srv)} (4 workers + 2 consumidores de cola + cron)"
 http_servir_con(srv, manejar, 4)
 
 tarea_detener(cron_id)
 http_cerrar(srv)
-muestra "Lux v3.2.0 detenido limpiamente."
+muestra "Lux v3.5.0 detenido limpiamente."
 ```

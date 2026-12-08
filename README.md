@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-114%20en%20verde-brightgreen.svg" alt="107 pruebas en verde" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-139%20en%20verde-brightgreen.svg" alt="139 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -41,7 +41,13 @@ cargo build --release
 
 ---
 
-## Características principales (v3.2.0)
+## Características principales (v3.5.0)
+
+* **Microkernel Incrustado con direccionamiento propio (`v3.5`, `lux://`):**
+  * **Direccionamiento lógico estilo Plan 9 (`lux://` y `@pid`):** espacios canónicos `lux://proc/*`, `lux://mem/*`, `lux://servicio/*`, `lux://sistema/*` y `lux://red/*`, con tabla de montajes/alias para *hot-swap* transparente y protección anti-ciclos (`kernel_montar`, `kernel_desmontar`).
+  * **Procesos WASM hijos y Supervisor automático (`wasmi`):** aislamiento real por proceso con cuota independiente de combustible (*fuel*), atenuación estricta de capacidades (ningún hijo puede escalar permisos del padre) y políticas de reinicio (`nunca`, `si_falla`, `siempre`) con *crash-loop breaker* (`kernel_mi_pid`, `kernel_lanzar`, `kernel_detener`).
+  * **Bus IPC/RPC, Memoria Compartida y `/proc` virtual:** buzón asíncrono acotado con *backpressure* (`kernel_enviar`, `kernel_recibir`), RPC síncrono correlacionado con protección anti-deadlock al morir o reiniciarse el destino (`kernel_llamar`, `kernel_responder`), segmentos `lux://mem/*` con permisos granulares por PID y reclamo automático (`kernel_mem_crear`, `kernel_mem_otorgar`, `kernel_mem_escribir`, `kernel_mem_leer`, `kernel_mem_liberar`) e introspección JSON en vivo (`kernel_inspeccionar`).
+  * **Puente Remoto Cifrado (`lux://red/<host:puerto>/*`):** enrutamiento transparente de mensajes y RPC hacia otros nodos Lux con cifrado autenticado **ChaCha20-Poly1305 (AEAD)** y ventana anti-*replay* de 60 s, protegido bajo doble candado `pide kernel` + `pide red` (`ejemplos/v35_microkernel.lux`).
 
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`, 0 dependencias externas nuevas):**
   * **Firewall WASM / eBPF-Light (`v2.6`):** filtrado de conexiones TCP/HTTP en instancias WASM aisladas antes del bucle de aplicación, con baneo temporal automático por IP y métricas en vivo (`ejemplos/v26_firewall.lux`).
@@ -52,6 +58,7 @@ cargo build --release
 
 * **Seguridad por capacidades (`pide`) y sandbox granular:**
   * `pide consola`, `pide teclado`, `pide tiempo`, `pide cripto`, `pide estado`
+  * `pide kernel "lux://proc/*"` — habilita el microkernel con control granular por dirección `lux://...`, `@pid` o comodín de prefijo (con soporte en `lux auditar`, `lux.permisos` y *Quick Fix* en `lux lsp`).
   * `pide archivos "./datos"` — restringe acceso a rutas autorizadas con protección anti *path-traversal* y validación de *symlinks*.
   * `pide sistema "git"` — lista blanca por comando (bloquea `ejecutar_shell` cuando el permiso está restringido).
   * `pide red "api.github.com:443"` — restringe conexiones salientes, redirecciones HTTP y puertos de escucha por `host:puerto`.
@@ -73,14 +80,14 @@ cargo build --release
 * **Ecosistema de desarrollo integrado (v2.3 – v2.5, 0 dependencias externas):**
   * **Scaffolding (`lux nuevo`):** genera proyectos listos en formato canónico con plantillas `basico`, `api` (SQLite + `pide estado`) y `enjambre`.
   * **Formateador canónico (`lux formatear`):** determinista e idempotente, respeta comentarios e interpolaciones `${...}`, con modos `--verificar` (CI), `--stdout` y `--sangria`.
-  * **Servidor LSP integrado (`lux lsp`):** JSON-RPC 2.0 sobre `stdin`/`stdout` para Neovim, VS Code y Helix con diagnósticos en tiempo real (`publishDiagnostics`), formateo (`formatting`), documentación (`hover`) y autocompletado (`completion`).
+  * **Servidor LSP integrado (`lux lsp`):** JSON-RPC 2.0 sobre `stdin`/`stdout` para Neovim, VS Code y Helix con diagnósticos en tiempo real (`publishDiagnostics`), formateo (`formatting`), documentación (`hover`), *Quick Fixes* de capacidades y autocompletado (`completion`).
   * **Pruebas unitarias aisladas (`lux probar`) y aserciones nativas:** descubre `*_prueba.lux`, `*_test.lux` o funciones `funcion prueba_*()` y corre cada prueba en su propia instancia WASM limpia con `afirmar(...)`, `afirmar_igual(...)`, `--filtro`, `--json` y `--grabar-fallos` (genera `.luxrec` automático al fallar).
 * **Runtime WebAssembly puro (0 imports del SO):**
   * **JSON nativo:** `json_a_mapa`, `json_a_lista`, `json_ruta` (navegación por rutas como `"usuario.roles.0"`), `mapa_a_json`, `lista_a_json`.
   * **Batería de texto UTF-8 e interpolación:** `"Hola ${nombre}"`, `contiene_texto`, `empieza_con`, `termina_con`, `recortar`, `a_mayusculas`, `a_minusculas`, `subcadena`, `reemplazar`, `dividir`, `unir`.
   * **Mapas $O(1)$:** `mapa<T>` implementado como tabla hash **FNV-1a** con sondeo lineal, *tombstones* y *rehash* automático.
   * **Arena de memoria determinística:** `memoria_marca()`, `memoria_usada()` y `memoria_restaurar(marca)` para reciclar memoria temporal en servidores y bucles largos con 0 fugas de RAM y sin GC.
-* **Sistema de tipos y control completo:** `entero`, `decimal`, `booleano`, `texto`, `bytes`, `lista<T>`, `mapa<T>`, `estructura`, `coincidir` (*pattern matching*), `importar` multiarchivo, operadores de bits y manejo de excepciones (`intentar / capturar / lanzar`) conectado tanto al runtime WASM como a errores del host.
+* **Sistema de tipos y control completo:** `entero`, `decimal`, `booleano`, `texto`, `bytes`, `lista<T>`, `mapa<T>`, `estructura`, `fijo` (constantes inmutables), `coincidir` (*pattern matching*), `importar` multiarchivo, operadores de bits y manejo de excepciones (`intentar / capturar / lanzar`) conectado tanto al runtime WASM como a errores del host.
 * **Ejecución en cualquier lugar:** motor integrado sobre `wasmi`, generación de binarios `.wasm` estándar y exportación a HTML autocontenido (`lux web`).
 
 ---
@@ -278,6 +285,54 @@ curl http://127.0.0.1:8080/metrics
 
 ---
 
+### 9. Microkernel incrustado `lux://` (`ejemplos/v35_microkernel.lux`)
+
+Orquesta procesos WASM hijos con cuota de combustible, memoria compartida acotada, tabla de montajes estilo Plan 9, RPC síncrono e introspección `/proc` virtual:
+
+```lux
+pide consola
+pide kernel
+
+// 1. Segmento de memoria compartida acotado en lux://mem/*
+kernel_mem_crear("lux://mem/config", 32)
+fijo VERSION_MEM = kernel_mem_escribir("lux://mem/config", 0, a_bytes("LUX-MK-3.5"))
+
+// 2. Lanzar un proceso hijo WASM aislado con cuota de fuel y supervisión 'si_falla'
+fijo CODIGO_WORKER = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea banner = a_texto(kernel_mem_leer(\"lux://mem/config\", 0, 10))\n    kernel_responder(a_entero(req[\"corr_id\"]), banner + \" -> \" + req[\"carga\"] + \" (@\" + a_texto(kernel_mi_pid()) + \")\")\n}\n"
+fijo PID_WORKER = kernel_lanzar("lux://proc/worker", CODIGO_WORKER, 5000000, "si_falla")
+
+// 3. Otorgar solo lectura sobre lux://mem/config y montar alias lógico estilo Plan 9
+kernel_mem_otorgar("lux://mem/config", PID_WORKER, falso)
+kernel_montar("lux://servicio/activo", "lux://proc/worker")
+
+// 4. RPC síncrono sobre el alias lógico + introspección /proc virtual
+sea respuesta = kernel_llamar("lux://servicio/activo", "saludar", "Hola Microkernel", 3000)
+muestra "PID raíz     : @" + a_texto(kernel_mi_pid())
+muestra "PID worker   : @" + a_texto(PID_WORKER)
+muestra "Mem versión  : " + a_texto(VERSION_MEM)
+muestra "Respuesta RPC: " + respuesta
+muestra "Resumen /proc: " + kernel_inspeccionar("lux://sistema/resumen")
+```
+
+```bash
+lux auditar ejemplos/v35_microkernel.lux
+lux ejecutar ejemplos/v35_microkernel.lux
+```
+
+**Nativas del Microkernel (`pide kernel`, 15 funciones):**
+
+| Grupo | Funciones |
+| :--- | :--- |
+| **Procesos y supervisión** | `kernel_mi_pid()`, `kernel_lanzar(dir, codigo_o_ruta, max_fuel, politica)`, `kernel_detener(destino)` |
+| **Montajes Plan 9** | `kernel_montar(alias, destino)`, `kernel_desmontar(alias)` |
+| **IPC y RPC** | `kernel_enviar(destino, asunto, carga)`, `kernel_recibir(timeout_ms)`, `kernel_llamar(destino, asunto, carga, timeout_ms)`, `kernel_responder(corr_id, carga)` |
+| **Memoria compartida** | `kernel_mem_crear(dir, tamano)`, `kernel_mem_otorgar(dir, pid, escritura)`, `kernel_mem_escribir(dir, offset, datos)`, `kernel_mem_leer(dir, offset, longitud)`, `kernel_mem_liberar(dir)` |
+| **Introspección `/proc`** | `kernel_inspeccionar(dir)` (`lux://sistema/procesos`, `montajes`, `memoria`, `eventos`, `resumen`) |
+
+Para enrutamiento entre nodos (`lux://red/<host:puerto>/<ruta>`), el programa declara `pide kernel` junto con `pide red "<host:puerto>"` y comparte la clave en `LUX_KERNEL_CLAVE` (o `LUX_ENJAMBRE_CLAVE`) sobre transporte cifrado **ChaCha20-Poly1305**.
+
+---
+
 ## Comandos del CLI
 
 | Comando | Descripción |
@@ -301,7 +356,7 @@ curl http://127.0.0.1:8080/metrics
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **114 pruebas automáticas** que cubren tipos, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`) y Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`):
+El compilador incluye **139 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`):
 
 ```bash
 cargo test
@@ -312,10 +367,11 @@ cargo test
 ## Arquitectura
 
 * **Parser y cargador:** gramática formal en `pest` y resolución de módulos (`src/lux.pest`, `src/parser.rs`, `src/cargador.rs`).
-* **Verificador estático:** chequeo de tipos, ámbitos y capacidades (`src/verificador.rs`).
+* **Verificador estático:** chequeo de tipos, ámbitos, inmutabilidad (`fijo`) y capacidades (`src/verificador.rs`).
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
 * **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://` y HTTP/HTTPS (`src/ejecutor.rs`, `src/red.rs`, `src/bd.rs`).
-* **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanador.rs`, `src/enjambre.rs`).
+* **Microkernel incrustado (`v3.5`):** direccionamiento lógico `lux://`, tabla de montajes, bus IPC/RPC, memoria compartida acotada y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
+* **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanar.rs`, `src/enjambre.rs`).
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
 * **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`).
 
