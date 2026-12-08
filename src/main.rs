@@ -2629,6 +2629,62 @@ mod tests {
     }
 
     #[test]
+    fn test_v34_fijo_global_y_local_compila_y_ejecuta() {
+        let codigo = r#"
+            pide consola
+            fijo VERSION: texto = "3.4.0"
+            fijo MAX_REINTENTOS = 5
+
+            funcion calcular(base: entero) -> entero {
+                fijo FACTOR = 2
+                sea total = base * FACTOR + MAX_REINTENTOS
+                si verdadero {
+                    // Sombreado válido en ámbito interno sin tocar el 'fijo' externo
+                    sea MAX_REINTENTOS = 100
+                    MAX_REINTENTOS = MAX_REINTENTOS + 1
+                    total = total + MAX_REINTENTOS
+                }
+                retorna total
+            }
+
+            muestra "v=" + VERSION
+            muestra "r=" + a_texto(calcular(10))
+            muestra "max=" + a_texto(MAX_REINTENTOS)
+        "#;
+
+        let (bytes, caps) = compilar_fuente(codigo).expect("fijo debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("fijo debe ejecutarse");
+        assert!(salida.contains("v=3.4.0\n"), "salida: {}", salida);
+        assert!(salida.contains("r=126\n"), "salida: {}", salida);
+        assert!(salida.contains("max=5\n"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v34_fijo_bloquea_reasignacion_mutacion_y_redeclaracion() {
+        // 1. Reasignación directa
+        let err1 = compilar_fuente("fijo X = 10\nX = 20\n").unwrap_err();
+        assert!(err1.contains("fijo") && err1.contains("X"), "err1: {}", err1);
+
+        // 2. Mutación de elemento en lista fija
+        let err2 = compilar_fuente("fijo nums = [1, 2, 3]\nnums[0] = 99\n").unwrap_err();
+        assert!(err2.contains("fijo") && err2.contains("nums"), "err2: {}", err2);
+
+        // 3. Mutación de clave en mapa fijo
+        let err3 = compilar_fuente(r#"fijo cfg: mapa<texto> = {"host": "a"}
+cfg["host"] = "b"
+"#).unwrap_err();
+        assert!(err3.contains("fijo") && err3.contains("cfg"), "err3: {}", err3);
+
+        // 4. Redeclaración en el mismo ámbito
+        let err4 = compilar_fuente("fijo LIMITE = 5\nsea LIMITE = 10\n").unwrap_err();
+        assert!(err4.contains("redeclarar") && err4.contains("LIMITE"), "err4: {}", err4);
+
+        // 5. 'fijo' reservado como palabra clave
+        assert!(compilar_fuente("sea fijo = 1\n").is_err());
+    }
+
+    #[test]
     fn ejecuta_sandbox_sistema_granular() {
         let codigo = r#"
             pide consola

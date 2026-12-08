@@ -412,7 +412,8 @@ fn publicar_diagnosticos<W: Write>(
 
 const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("pide", 14, "Declaración de capacidad", "Declara un permiso explícito del sandbox WASM (`pide consola`, `pide red \"host\"`, `pide base_datos \":memory:\"`, `pide estado`)."),
-    ("sea", 14, "Declaración de variable", "Declara una variable local: `sea nombre = valor` o tipada `sea m: mapa<texto> = {}`."),
+    ("sea", 14, "Declaración de variable", "Declara una variable mutable: `sea nombre = valor` o tipada `sea m: mapa<texto> = {}`."),
+    ("fijo", 14, "Declaración inmutable", "Declara una constante inmutable: `fijo MAX = 10` o `fijo PUERTO: texto = \"8080\"` (bloquea reasignaciones y mutaciones de índice/campo en compilación)."),
     ("funcion", 14, "Declaración de función", "Define una función reutilizable: `funcion suma(a: entero, b: entero) -> entero { ... }`."),
     ("retorna", 14, "Retorno de función", "Devuelve un valor desde la función actual."),
     ("si", 14, "Condicional", "Evalúa una condición booleana: `si cond { ... } sino { ... }`."),
@@ -571,6 +572,17 @@ fn construir_completaciones(codigo: Option<&str>) -> String {
                         json_escapar(&nombre)
                     ));
                 }
+            } else if let Some(resto) = t.strip_prefix("fijo ") {
+                let nombre: String = resto
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
+                    items.push(format!(
+                        "{{\"label\":{},\"kind\":21,\"detail\":\"Constante inmutable\"}}",
+                        json_escapar(&nombre)
+                    ));
+                }
             } else if let Some(resto) = t.strip_prefix("sea ") {
                 let nombre: String = resto
                     .chars()
@@ -667,6 +679,25 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
                     kind: 23, // Struct
                     detalle: "Estructura local".to_string(),
                     firma,
+                    linea,
+                    col_inicio,
+                    col_fin,
+                    linea_len,
+                    es_raiz,
+                });
+            }
+        } else if let Some(resto) = t.strip_prefix("fijo ") {
+            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let limpio = resto.trim_start();
+            let nombre = extraer_identificador(limpio);
+            if !nombre.is_empty() {
+                let col_inicio = (sangria + "fijo ".chars().count() + espacios) as u32;
+                let col_fin = col_inicio + nombre.chars().count() as u32;
+                simbolos.push(SimboloLocal {
+                    nombre,
+                    kind: 14, // Constant
+                    detalle: "Constante inmutable".to_string(),
+                    firma: t.to_string(),
                     linea,
                     col_inicio,
                     col_fin,

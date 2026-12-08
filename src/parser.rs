@@ -260,9 +260,11 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
             let mut nombre = String::new();
             let mut tipo = None;
             let mut valor = None;
+            let mut inmutable = false;
 
             for p in comando.into_inner() {
                 match p.as_rule() {
+                    Rule::kw_fijo => inmutable = true,
                     Rule::identificador => nombre = p.as_str().to_string(),
                     Rule::tipo => tipo = Some(parsear_tipo(p)),
                     Rule::expresion => valor = Some(parsear_expr(p)?),
@@ -274,6 +276,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 nombre,
                 tipo,
                 valor: valor.unwrap(),
+                inmutable,
                 linea,
             })
         }
