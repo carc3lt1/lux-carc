@@ -71,6 +71,7 @@ struct IndicesRuntime {
     print_f64: Option<u32>,
     print_bool: Option<u32>,
     read_line: Option<u32>,
+    read_all: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -409,12 +410,13 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         (None, None, None, None, None)
     };
 
-    let read_line = if caps.teclado {
-        let i = siguiente_fn;
-        siguiente_fn += 1;
-        Some(i)
+    let (read_line, read_all) = if caps.teclado {
+        let i_line = siguiente_fn;
+        let i_all = siguiente_fn + 1;
+        siguiente_fn += 2;
+        (Some(i_line), Some(i_all))
     } else {
-        None
+        (None, None)
     };
 
     let rt = IndicesRuntime {
@@ -473,6 +475,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         print_f64,
         print_bool,
         read_line,
+        read_all,
     };
 
     let mut gen = Generador {
@@ -489,6 +492,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             "leer".to_string(),
             InfoFuncion {
                 fn_idx: rl,
+                retorno: Tipo::Texto,
+            },
+        );
+    }
+    if let Some(ra) = rt.read_all {
+        gen.funciones.insert(
+            "leer_todo".to_string(),
+            InfoFuncion {
+                fn_idx: ra,
                 retorno: Tipo::Texto,
             },
         );
@@ -853,6 +865,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     }
     if caps.teclado {
         funcs.function(9); // read_line
+        funcs.function(9); // read_all
     }
     for (i, _) in defs_usuario.iter().enumerate() {
         funcs.function(base_tipos_usuario + i as u32);
@@ -990,6 +1003,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     }
     if let Some(fd_r) = rt.fd_read {
         code.function(&runtime::runtime_read_line(rt.alloc, fd_r));
+        code.function(&runtime::runtime_read_all(rt.alloc, fd_r));
     }
     for f in &funciones_compiladas {
         code.function(f);

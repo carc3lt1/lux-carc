@@ -242,7 +242,7 @@ fn ejecutar_cli() -> Result<(), String> {
                     "--plantilla" | "-p" => {
                         let val = args
                             .get(i + 1)
-                            .ok_or("Falta el tipo tras --plantilla (basico, api, enjambre)")?;
+                            .ok_or("Falta el tipo tras --plantilla (basico, api, enjambre, edge)")?;
                         plantilla = plantillas::TipoPlantilla::desde_str(val)?;
                         i += 2;
                     }
@@ -262,7 +262,7 @@ fn ejecutar_cli() -> Result<(), String> {
                 }
             }
             let dir = nombre
-                .ok_or("Uso: lux nuevo <nombre> [--plantilla basico|api|enjambre] [--forzar]")?;
+                .ok_or("Uso: lux nuevo <nombre> [--plantilla basico|api|enjambre|edge] [--forzar]")?;
             let creados = plantillas::crear_proyecto(&dir, plantilla, forzar)?;
             println!("Proyecto Lux '{}' creado:", dir);
             for p in creados {
@@ -846,7 +846,7 @@ fn mostrar_ayuda() {
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
            lux sanar <f.luxrec> <app.lux> [--aplicar] Auto-sanación verificada (3 candados + Replay)\n\
            lux formatear [--verificar] <ruta>        Formateador oficial de código .lux\n\
-           lux nuevo <nombre> [--plantilla tipo]     Crea proyecto (basico, api, enjambre)\n\
+           lux nuevo <nombre> [--plantilla tipo]     Crea proyecto (basico, api, enjambre, edge)\n\
            lux lsp                                   Servidor LSP JSON-RPC (diagnósticos, hover, formato)\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
@@ -2547,6 +2547,85 @@ mod tests {
         assert!(!salida.contains("ESCAPE_"), "salida: {}", salida);
 
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn test_v33_leer_todo_multilinea_y_payload_grande() {
+        let codigo = r#"
+            pide consola
+            pide teclado
+            sea completo = leer_todo()
+            muestra "len=" + a_texto(longitud(completo))
+            muestra "nombre=" + json_ruta(completo, "usuario")
+            muestra "final=" + json_ruta(completo, "fin")
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debería compilar leer_todo()");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar leer_todo()");
+        assert_eq!(
+            rep.imports,
+            vec![
+                "wasi_snapshot_preview1.fd_write",
+                "wasi_snapshot_preview1.fd_read"
+            ]
+        );
+
+        let relleno = "a".repeat(10_500);
+        let payload = format!(
+            "{{\n  \"usuario\": \"lux-edge\",\n  \"datos\": \"{}\",\n  \"fin\": \"ok-v33\"\n}}",
+            relleno
+        );
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], &payload)
+            .expect("debería leer payload completo");
+        assert!(salida.contains(&format!("len={}\n", payload.len())), "salida: {}", salida);
+        assert!(salida.contains("nombre=lux-edge\n"), "salida: {}", salida);
+        assert!(salida.contains("final=ok-v33\n"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v33_plantilla_edge_compila_wasi_puro_y_responde_json() {
+        let tmp = std::env::temp_dir().join(format!("lux_v33_edge_tpl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let nombre = "demo-edge";
+        let dir_proy = tmp.join(nombre);
+        let creados = plantillas::crear_proyecto_en(
+            &dir_proy,
+            nombre,
+            plantillas::TipoPlantilla::Edge,
+            true,
+        )
+        .expect("debería crear plantilla edge");
+        assert!(creados.len() >= 6);
+        assert!(dir_proy.join("src/worker.js").exists());
+        assert!(dir_proy.join("wrangler.toml").exists());
+        assert!(dir_proy.join(".github/workflows/deploy.yml").exists());
+
+        let fuente = std::fs::read_to_string(dir_proy.join("src/motor.lux")).unwrap();
+        let (bytes, caps) = compilar_fuente(&fuente).expect("motor.lux de plantilla edge debe compilar");
+
+        let rep = inspeccionar_wasm(&bytes).unwrap();
+        assert_eq!(
+            rep.imports,
+            vec![
+                "wasi_snapshot_preview1.fd_write",
+                "wasi_snapshot_preview1.fd_read"
+            ]
+        );
+
+        let req_salud = r#"{"metodo":"GET","ruta":"/salud","cuerpo":""}"#;
+        let out_salud = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], req_salud)
+            .expect("debería responder /salud");
+        assert!(out_salud.contains("\"estado\":\"200\""), "out: {}", out_salud);
+        assert!(out_salud.contains("\"servicio\":\"demo-edge\""), "out: {}", out_salud);
+
+        let req_eco = r#"{"metodo":"POST","ruta":"/eco","cuerpo":"hola desde cloudflare"}"#;
+        let out_eco = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], req_eco)
+            .expect("debería responder /eco");
+        assert!(out_eco.contains("hola desde cloudflare"), "out: {}", out_eco);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
