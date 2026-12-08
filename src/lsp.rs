@@ -431,7 +431,20 @@ const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("base_datos", 9, "Capacidad `pide base_datos`", "Habilita SQLite embebido (soporta ruta granular o `\":memory:\"`)."),
     ("red", 9, "Capacidad `pide red`", "Habilita cliente/servidor HTTP, HTTPS y WebSockets con control granular de destinos."),
     ("cripto", 9, "Capacidad `pide cripto`", "Habilita `uuid_v4`, `sha256`, `hmac_sha256` y primitivas `ring`."),
-    ("archivos", 9, "Capacidad `pide archivos`", "Habilita lectura y escritura de archivos con restricción opcional por ruta."),
+    ("teclado", 9, "Capacidad `pide teclado`", "Habilita `leer()` y `leer_todo()` sobre entrada estándar WASI (`fd_read`)."),
+    ("entorno", 9, "Capacidad `pide entorno`", "Habilita lectura controlada de variables de entorno con lista blanca opcional."),
+    ("archivos", 9, "Capacidad `pide archivos`", "Habilita lectura y escritura de archivos blindada por sandbox Zero-TOCTOU (`openat2`/`openat`, anti-symlink y anti-FIFO)."),
+    ("leer", 3, "leer() -> texto", "Lee una línea desde entrada estándar (hasta 1024 bytes; requiere `pide teclado`)."),
+    ("leer_todo", 3, "leer_todo() -> texto", "Lee entrada estándar completa hasta EOF en bloques dinámicos (WASI puro, ideal para payloads JSON/Edge; requiere `pide teclado`)."),
+    ("leer_archivo", 3, "leer_archivo(ruta: texto) -> texto", "Lee un archivo regular UTF-8 dentro del sandbox Zero-TOCTOU (requiere `pide archivos`)."),
+    ("escribir_archivo", 3, "escribir_archivo(ruta: texto, contenido: texto) -> booleano", "Escribe o reemplaza un archivo regular dentro del sandbox Zero-TOCTOU (requiere `pide archivos`)."),
+    ("agregar_archivo", 3, "agregar_archivo(ruta: texto, contenido: texto) -> booleano", "Agrega texto al final de un archivo regular dentro del sandbox Zero-TOCTOU (requiere `pide archivos`)."),
+    ("existe_archivo", 3, "existe_archivo(ruta: texto) -> booleano", "Verifica si existe una ruta dentro del sandbox sin seguir enlaces simbólicos (requiere `pide archivos`)."),
+    ("borrar_archivo", 3, "borrar_archivo(ruta: texto) -> booleano", "Elimina un archivo o carpeta vía `unlinkat` sin seguir enlaces simbólicos externos (requiere `pide archivos`)."),
+    ("crear_carpeta", 3, "crear_carpeta(ruta: texto) -> booleano", "Crea carpetas paso a paso con `mkdirat` dentro del sandbox (requiere `pide archivos`)."),
+    ("listar_carpeta", 3, "listar_carpeta(ruta: texto) -> lista<texto>", "Lista nombres de entradas de un directorio abierto por descriptor seguro (requiere `pide archivos`)."),
+    ("leer_bytes", 3, "leer_bytes(ruta: texto) -> bytes", "Lee bytes crudos de un archivo regular dentro del sandbox (requiere `pide archivos`)."),
+    ("escribir_bytes", 3, "escribir_bytes(ruta: texto, datos: bytes) -> booleano", "Escribe bytes crudos en un archivo regular dentro del sandbox (requiere `pide archivos`)."),
     ("sistema", 9, "Capacidad `pide sistema`", "Capacidad privilegiada para ejecutar comandos del sistema operativo."),
     ("db_abrir", 3, "db_abrir(ruta: texto) -> entero", "Abre una base de datos SQLite embebida y devuelve su manejador (requiere `pide base_datos`)."),
     ("db_ejecutar", 3, "db_ejecutar(db, sql, params) -> entero", "Ejecuta una sentencia SQL preparada (INSERT/UPDATE/CREATE) y devuelve filas afectadas."),
@@ -547,6 +560,17 @@ fn construir_completaciones(codigo: Option<&str>) -> String {
                         json_escapar(&nombre)
                     ));
                 }
+            } else if let Some(resto) = t.strip_prefix("estructura ") {
+                let nombre: String = resto
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
+                    items.push(format!(
+                        "{{\"label\":{},\"kind\":22,\"detail\":\"Estructura local\"}}",
+                        json_escapar(&nombre)
+                    ));
+                }
             } else if let Some(resto) = t.strip_prefix("sea ") {
                 let nombre: String = resto
                     .chars()
@@ -565,6 +589,115 @@ fn construir_completaciones(codigo: Option<&str>) -> String {
     format!("[{}]", items.join(","))
 }
 
+#[derive(Debug, Clone)]
+struct SimboloLocal {
+    nombre: String,
+    kind: u32,
+    detalle: String,
+    firma: String,
+    linea: u32,
+    col_inicio: u32,
+    col_fin: u32,
+    linea_len: u32,
+    es_raiz: bool,
+}
+
+fn extraer_identificador(s: &str) -> String {
+    s.chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
+
+fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
+    let mut simbolos = Vec::new();
+    for (idx, linea_raw) in codigo.lines().enumerate() {
+        let sangria = linea_raw.chars().take_while(|c| c.is_whitespace()).count();
+        let es_raiz = sangria == 0;
+        let t = linea_raw.trim();
+        let linea_len = linea_raw.chars().count() as u32;
+        let linea = idx as u32;
+
+        if let Some(resto) = t.strip_prefix("pide ") {
+            let cap = resto.trim();
+            if !cap.is_empty() {
+                let col_inicio = (sangria + "pide ".chars().count()) as u32;
+                let col_fin = col_inicio + cap.chars().count() as u32;
+                simbolos.push(SimboloLocal {
+                    nombre: format!("pide {}", cap),
+                    kind: 2, // Module
+                    detalle: "Capacidad del sandbox".to_string(),
+                    firma: t.to_string(),
+                    linea,
+                    col_inicio,
+                    col_fin,
+                    linea_len,
+                    es_raiz,
+                });
+            }
+        } else if let Some(resto) = t.strip_prefix("funcion ") {
+            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let limpio = resto.trim_start();
+            let nombre = extraer_identificador(limpio);
+            if !nombre.is_empty() {
+                let col_inicio = (sangria + "funcion ".chars().count() + espacios) as u32;
+                let col_fin = col_inicio + nombre.chars().count() as u32;
+                let firma = t.trim_end_matches('{').trim().to_string();
+                simbolos.push(SimboloLocal {
+                    nombre,
+                    kind: 12, // Function
+                    detalle: "Función local".to_string(),
+                    firma,
+                    linea,
+                    col_inicio,
+                    col_fin,
+                    linea_len,
+                    es_raiz,
+                });
+            }
+        } else if let Some(resto) = t.strip_prefix("estructura ") {
+            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let limpio = resto.trim_start();
+            let nombre = extraer_identificador(limpio);
+            if !nombre.is_empty() {
+                let col_inicio = (sangria + "estructura ".chars().count() + espacios) as u32;
+                let col_fin = col_inicio + nombre.chars().count() as u32;
+                let firma = t.trim_end_matches('{').trim().to_string();
+                simbolos.push(SimboloLocal {
+                    nombre,
+                    kind: 23, // Struct
+                    detalle: "Estructura local".to_string(),
+                    firma,
+                    linea,
+                    col_inicio,
+                    col_fin,
+                    linea_len,
+                    es_raiz,
+                });
+            }
+        } else if let Some(resto) = t.strip_prefix("sea ") {
+            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let limpio = resto.trim_start();
+            let nombre = extraer_identificador(limpio);
+            if !nombre.is_empty() {
+                let col_inicio = (sangria + "sea ".chars().count() + espacios) as u32;
+                let col_fin = col_inicio + nombre.chars().count() as u32;
+                simbolos.push(SimboloLocal {
+                    nombre,
+                    kind: 13, // Variable
+                    detalle: "Variable local".to_string(),
+                    firma: t.to_string(),
+                    linea,
+                    col_inicio,
+                    col_fin,
+                    linea_len,
+                    es_raiz,
+                });
+            }
+        }
+    }
+    simbolos
+}
+
 fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
     let Some(palabra) = palabra_en_posicion(codigo, linea, caracter) else {
         return "null".to_string();
@@ -578,7 +711,151 @@ fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
             );
         }
     }
+    for sim in extraer_simbolos(codigo) {
+        if sim.nombre == palabra && sim.kind != 2 {
+            let md = format!(
+                "**`{}`** — {} (línea {})\n\n```lux\n{}\n```",
+                sim.nombre,
+                sim.detalle,
+                sim.linea + 1,
+                sim.firma
+            );
+            return format!(
+                "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+                json_escapar(&md)
+            );
+        }
+    }
     "null".to_string()
+}
+
+fn construir_definicion(uri: &str, codigo: &str, linea: u32, caracter: u32) -> String {
+    let Some(palabra) = palabra_en_posicion(codigo, linea, caracter) else {
+        return "null".to_string();
+    };
+    for sim in extraer_simbolos(codigo) {
+        if sim.nombre == palabra && sim.kind != 2 {
+            return format!(
+                "{{\"uri\":{},\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
+                json_escapar(uri),
+                sim.linea,
+                sim.col_inicio,
+                sim.linea,
+                sim.col_fin
+            );
+        }
+    }
+    "null".to_string()
+}
+
+fn construir_simbolos_documento(codigo: &str) -> String {
+    let mut items = Vec::new();
+    for sim in extraer_simbolos(codigo) {
+        // En el esquema del documento incluimos capacidades, funciones, estructuras y variables raíz
+        if sim.kind == 13 && !sim.es_raiz {
+            continue;
+        }
+        items.push(format!(
+            "{{\"name\":{},\"detail\":{},\"kind\":{},\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"selectionRange\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
+            json_escapar(&sim.nombre),
+            json_escapar(&sim.detalle),
+            sim.kind,
+            sim.linea,
+            sim.linea,
+            sim.linea_len,
+            sim.linea,
+            sim.col_inicio,
+            sim.linea,
+            sim.col_fin
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
+fn linea_insercion_pide(codigo: &str) -> u32 {
+    let mut destino: u32 = 0;
+    for (idx, linea) in codigo.lines().enumerate() {
+        let t = linea.trim();
+        if t.starts_with("//") || t.starts_with("pide ") {
+            destino = (idx + 1) as u32;
+        } else if t.is_empty() && destino == idx as u32 {
+            destino = (idx + 1) as u32;
+        } else {
+            break;
+        }
+    }
+    destino
+}
+
+fn extraer_directiva_pide(mensaje: &str) -> Option<String> {
+    for delimitador in ['\'', '`', '"'] {
+        let patron = format!("{}pide ", delimitador);
+        if let Some(inicio) = mensaje.find(&patron) {
+            let resto = &mensaje[inicio + 1..];
+            if let Some(fin) = resto.find(delimitador) {
+                let candidato = resto[..fin].trim();
+                if candidato.starts_with("pide ") && !candidato.contains('\n') {
+                    return Some(candidato.to_string());
+                }
+            }
+        }
+    }
+
+    let lower = mensaje.to_ascii_lowercase();
+    if lower.contains("permiso") || lower.contains("capacidad") || lower.contains("pide") {
+        let mapa = [
+            ("teclado", "pide teclado"),
+            ("consola", "pide consola"),
+            ("base_datos", "pide base_datos"),
+            ("base de datos", "pide base_datos"),
+            ("archivos", "pide archivos"),
+            ("cripto", "pide cripto"),
+            ("estado", "pide estado"),
+            ("sistema", "pide sistema"),
+            ("entorno", "pide entorno"),
+            ("red", "pide red"),
+        ];
+        for (clave, directiva) in mapa {
+            if lower.contains(clave) {
+                return Some(directiva.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn construir_code_actions(uri: &str, codigo: &str, mensajes_cliente: &[String]) -> String {
+    let mut mensajes: Vec<String> = mensajes_cliente.to_vec();
+    for d in analizar_documento(codigo) {
+        if !mensajes.contains(&d.mensaje) {
+            mensajes.push(d.mensaje);
+        }
+    }
+
+    let linea_ins = linea_insercion_pide(codigo);
+    let mut acciones = Vec::new();
+    let mut vistas = std::collections::HashSet::new();
+
+    for msg in mensajes {
+        let Some(directiva) = extraer_directiva_pide(&msg) else {
+            continue;
+        };
+        if codigo.lines().any(|l| l.trim() == directiva) || !vistas.insert(directiva.clone()) {
+            continue;
+        }
+        let titulo = format!("Agregar '{}'", directiva);
+        let nuevo_texto = format!("{}\n", directiva);
+        acciones.push(format!(
+            "{{\"title\":{},\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+            json_escapar(&titulo),
+            json_escapar(uri),
+            linea_ins,
+            linea_ins,
+            json_escapar(&nuevo_texto)
+        ));
+    }
+
+    format!("[{}]", acciones.join(","))
 }
 
 fn construir_edicion_formateo(codigo: &str, sangria: usize) -> String {
@@ -622,7 +899,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
             "initialize" => {
                 if let Some(id_val) = id {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"_\",\"\\\"\"]}}}},\"serverInfo\":{{\"name\":\"lux-lsp\",\"version\":{}}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"codeActionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"_\",\"\\\"\"]}}}},\"serverInfo\":{{\"name\":\"lux-lsp\",\"version\":{}}}}}}}",
                         id_val.a_json(),
                         json_escapar(env!("CARGO_PKG_VERSION"))
                     );
@@ -761,6 +1038,84 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                     escribir_mensaje_lsp(escritor, &resp)?;
                 }
             }
+            "textDocument/definition" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let linea = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("line"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let caracter = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("character"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let resultado = uri
+                        .and_then(|u| documentos.get(u).map(|src| construir_definicion(u, src, linea, caracter)))
+                        .unwrap_or_else(|| "null".to_string());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        resultado
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "textDocument/documentSymbol" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let resultado = uri
+                        .and_then(|u| documentos.get(u))
+                        .map(|src| construir_simbolos_documento(src))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        resultado
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "textDocument/codeAction" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let mut diags_cliente = Vec::new();
+                    if let Some(arr) = params
+                        .and_then(|p| p.get("context"))
+                        .and_then(|c| c.get("diagnostics"))
+                        .and_then(|d| d.as_arr())
+                    {
+                        for d in arr {
+                            if let Some(m) = d.get("message").and_then(|v| v.as_str()) {
+                                diags_cliente.push(m.to_string());
+                            }
+                        }
+                    }
+                    let resultado = uri
+                        .and_then(|u| {
+                            documentos
+                                .get(u)
+                                .map(|src| construir_code_actions(u, src, &diags_cliente))
+                        })
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        resultado
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
             _ => {
                 if let Some(id_val) = id {
                     let resp = format!(
@@ -857,5 +1212,101 @@ mod tests {
         assert!(mensajes[4].contains("\"db_abrir\""));
         assert!(mensajes[5].contains("si verdadero {\\n    muestra"));
         assert!(mensajes[6].contains("\"id\":5") && mensajes[6].contains("\"result\":null"));
+    }
+
+    #[test]
+    fn test_v33_lsp_code_action_definition_y_symbols() {
+        let mut entrada = String::new();
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        // Abrir archivo que usa leer_todo() sin 'pide teclado'
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///edge.lux","languageId":"lux","version":1,"text":"// Worker Edge
+pide consola
+sea cuerpo = leer_todo()
+muestra cuerpo
+"}}}"#,
+        ));
+        // Pedir Quick Fix (codeAction)
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///edge.lux"},"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":24}},"context":{"diagnostics":[]}}}"#,
+        ));
+        // Actualizar con función y estructura locales válidas
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///edge.lux","version":2},"contentChanges":[{"text":"pide consola
+pide teclado
+estructura Evento { id: texto }
+funcion procesar(x: texto) -> texto {
+    retorna x
+}
+sea res = procesar(leer_todo())
+muestra res
+"}]}}"#,
+        ));
+        // Ir a definición de 'procesar' en línea 6, col 12
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///edge.lux"},"position":{"line":6,"character":12}}}"#,
+        ));
+        // Hover sobre función local 'procesar' en línea 6, col 12
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///edge.lux"},"position":{"line":6,"character":12}}}"#,
+        ));
+        // Hover sobre nativa 'leer_todo' en línea 6, col 22
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///edge.lux"},"position":{"line":6,"character":22}}}"#,
+        ));
+        // Outline / documentSymbol
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///edge.lux"}}}"#,
+        ));
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#,
+        ));
+        entrada.push_str(&enmarcar(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut lector = io::Cursor::new(entrada.into_bytes());
+        let mut salida = Vec::new();
+        ejecutar_servidor_con_io(&mut lector, &mut salida).expect("LSP v3.3 debe responder sin error");
+
+        let mut cur = io::Cursor::new(salida);
+        let mut mensajes = Vec::new();
+        while let Some(m) = leer_mensaje_lsp(&mut cur).unwrap() {
+            mensajes.push(m);
+        }
+
+        // 0: initialize
+        assert!(mensajes[0].contains("\"codeActionProvider\":true"), "init: {}", mensajes[0]);
+        assert!(mensajes[0].contains("\"definitionProvider\":true"), "init: {}", mensajes[0]);
+        assert!(mensajes[0].contains("\"documentSymbolProvider\":true"), "init: {}", mensajes[0]);
+
+        // 2: codeAction para insertar 'pide teclado' en línea 2 (justo tras '// Worker Edge' y 'pide consola')
+        let ca = mensajes.iter().find(|m| m.contains("\"id\":2")).expect("respuesta id:2");
+        assert!(ca.contains("Agregar 'pide teclado'"), "codeAction: {}", ca);
+        assert!(ca.contains("\"newText\":\"pide teclado\\n\""), "codeAction: {}", ca);
+        assert!(ca.contains("\"line\":2"), "debe insertar debajo de pide consola: {}", ca);
+
+        // 3: definition de 'procesar' apunta a línea 3, col 8..16
+        let def = mensajes.iter().find(|m| m.contains("\"id\":3")).expect("respuesta id:3");
+        assert!(def.contains("\"uri\":\"file:///edge.lux\""), "def: {}", def);
+        assert!(def.contains("\"line\":3"), "def: {}", def);
+        assert!(def.contains("\"character\":8"), "def: {}", def);
+
+        // 4: hover local de 'procesar'
+        let hov_local = mensajes.iter().find(|m| m.contains("\"id\":4")).expect("respuesta id:4");
+        assert!(hov_local.contains("funcion procesar(x: texto) -> texto"), "hover local: {}", hov_local);
+
+        // 5: hover nativo de 'leer_todo'
+        let hov_nat = mensajes.iter().find(|m| m.contains("\"id\":5")).expect("respuesta id:5");
+        assert!(hov_nat.contains("leer_todo() -> texto"), "hover leer_todo: {}", hov_nat);
+
+        // 6: documentSymbol contiene pide, estructura, funcion y variable raíz
+        let syms = mensajes.iter().find(|m| m.contains("\"id\":6")).expect("respuesta id:6");
+        assert!(syms.contains("\"name\":\"pide consola\""), "syms: {}", syms);
+        assert!(syms.contains("\"name\":\"Evento\""), "syms: {}", syms);
+        assert!(syms.contains("\"name\":\"procesar\""), "syms: {}", syms);
+        assert!(syms.contains("\"name\":\"res\""), "syms: {}", syms);
     }
 }
