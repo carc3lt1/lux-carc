@@ -368,21 +368,241 @@ struct EstadoRpc {
     cv: Condvar,
 }
 
+pub const MAGIA_DELTA_MEM: &[u8; 4] = b"LMDF";
+pub const TIPO_DELTA_COMPLETO: u8 = 1;
+pub const TIPO_DELTA_BLOQUES: u8 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermisoMem {
     Lectura,
+    Escritura,
     LecturaEscritura,
 }
 
 impl PermisoMem {
+    pub fn desde_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "r" | "lectura" => Some(Self::Lectura),
+            "w" | "escritura" => Some(Self::Escritura),
+            "rw" | "wr" | "lectura_escritura" | "lectura-escritura" => {
+                Some(Self::LecturaEscritura)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn puede_leer(self) -> bool {
+        matches!(self, Self::Lectura | Self::LecturaEscritura)
+    }
+
     pub fn puede_escribir(self) -> bool {
-        matches!(self, Self::LecturaEscritura)
+        matches!(self, Self::Escritura | Self::LecturaEscritura)
+    }
+}
+
+struct EstadoSenalSegmento {
+    frame_version: u64,
+    cerrado: bool,
+}
+
+struct SenalSegmento {
+    estado: std::sync::Mutex<EstadoSenalSegmento>,
+    condvar: std::sync::Condvar,
+}
+
+impl SenalSegmento {
+    fn nueva() -> Self {
+        Self {
+            estado: std::sync::Mutex::new(EstadoSenalSegmento {
+                frame_version: 0,
+                cerrado: false,
+            }),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn notificar(&self, nueva_version: u64) {
+        let mut est = self.estado.lock().unwrap();
+        est.frame_version = nueva_version;
+        self.condvar.notify_all();
+    }
+
+    fn cerrar(&self) {
+        let mut est = self.estado.lock().unwrap();
+        est.cerrado = true;
+        self.condvar.notify_all();
+    }
+
+    fn esperar_cambio(&self, version_conocida: u64, timeout_ms: u64) -> u64 {
+        let mut est = self.estado.lock().unwrap();
+        if est.frame_version > version_conocida || est.cerrado || timeout_ms == 0 {
+            return est.frame_version;
+        }
+        let limite = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while est.frame_version <= version_conocida && !est.cerrado {
+            let ahora = std::time::Instant::now();
+            if ahora >= limite {
+                break;
+            }
+            let restante = limite.saturating_duration_since(ahora);
+            let (guard, res) = self.condvar.wait_timeout(est, restante).unwrap();
+            est = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        est.frame_version
+    }
+}
+
+fn codificar_frame_completo(version: u64, datos: &[u8]) -> Result<Vec<u8>, String> {
+    let total = u32::try_from(datos.len())
+        .map_err(|_| "Tamaño de segmento excede u32 para delta LMDF".to_string())?;
+    let mut out = Vec::with_capacity(17 + datos.len());
+    out.extend_from_slice(MAGIA_DELTA_MEM);
+    out.push(TIPO_DELTA_COMPLETO);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(datos);
+    Ok(out)
+}
+
+fn codificar_delta_bloques(version: u64, anterior: &[u8], actual: &[u8]) -> Result<Vec<u8>, String> {
+    if anterior.len() != actual.len() {
+        return codificar_frame_completo(version, actual);
+    }
+    let total = u32::try_from(actual.len())
+        .map_err(|_| "Tamaño de segmento excede u32 para delta LMDF".to_string())?;
+
+    let mut rangos: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let n = actual.len();
+    while i < n {
+        if anterior[i] == actual[i] {
+            i += 1;
+            continue;
+        }
+        let inicio = i;
+        i += 1;
+        while i < n && anterior[i] != actual[i] {
+            i += 1;
+        }
+        if let Some(ultimo) = rangos.last_mut() {
+            if inicio.saturating_sub(ultimo.1) <= 8 {
+                ultimo.1 = i;
+                continue;
+            }
+        }
+        rangos.push((inicio, i));
+    }
+
+    let tam_delta: usize = 21 + rangos.iter().map(|(a, b)| 8 + (b - a)).sum::<usize>();
+    if tam_delta >= 17 + n {
+        return codificar_frame_completo(version, actual);
+    }
+
+    let num_bloques = u32::try_from(rangos.len())
+        .map_err(|_| "Demasiados bloques en delta LMDF".to_string())?;
+    let mut out = Vec::with_capacity(tam_delta);
+    out.extend_from_slice(MAGIA_DELTA_MEM);
+    out.push(TIPO_DELTA_BLOQUES);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&num_bloques.to_le_bytes());
+    for (a, b) in rangos {
+        let off = u32::try_from(a).map_err(|_| "Offset fuera de u32 en LMDF".to_string())?;
+        let len = u32::try_from(b - a).map_err(|_| "Longitud fuera de u32 en LMDF".to_string())?;
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&actual[a..b]);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn aplicar_delta_memoria(destino: &mut Vec<u8>, paquete: &[u8]) -> Result<u64, String> {
+    if paquete.len() < 17 || &paquete[0..4] != MAGIA_DELTA_MEM {
+        return Err("Paquete LMDF inválido o truncado".to_string());
+    }
+    let tipo = paquete[4];
+    let mut v_arr = [0u8; 8];
+    v_arr.copy_from_slice(&paquete[5..13]);
+    let version = u64::from_le_bytes(v_arr);
+    let mut t_arr = [0u8; 4];
+    t_arr.copy_from_slice(&paquete[13..17]);
+    let total = u32::from_le_bytes(t_arr) as usize;
+
+    match tipo {
+        TIPO_DELTA_COMPLETO => {
+            if paquete.len() != 17 + total {
+                return Err(format!(
+                    "Longitud de fotograma LMDF completo inconsistente ({} != {})",
+                    paquete.len(),
+                    17 + total
+                ));
+            }
+            destino.clear();
+            destino.extend_from_slice(&paquete[17..]);
+            Ok(version)
+        }
+        TIPO_DELTA_BLOQUES => {
+            if paquete.len() < 21 {
+                return Err("Cabecera de bloques LMDF truncada".to_string());
+            }
+            if destino.len() != total {
+                return Err(format!(
+                    "Se requiere fotograma completo antes de aplicar delta (buffer {} != {})",
+                    destino.len(),
+                    total
+                ));
+            }
+            let mut n_arr = [0u8; 4];
+            n_arr.copy_from_slice(&paquete[17..21]);
+            let num_bloques = u32::from_le_bytes(n_arr) as usize;
+            let mut pos = 21usize;
+            for _ in 0..num_bloques {
+                let fin_hdr = pos
+                    .checked_add(8)
+                    .ok_or_else(|| "Desbordamiento de cabecera de bloque LMDF".to_string())?;
+                if fin_hdr > paquete.len() {
+                    return Err("Bloque LMDF truncado en cabecera".to_string());
+                }
+                let mut o_arr = [0u8; 4];
+                o_arr.copy_from_slice(&paquete[pos..pos + 4]);
+                let mut l_arr = [0u8; 4];
+                l_arr.copy_from_slice(&paquete[pos + 4..pos + 8]);
+                let off = u32::from_le_bytes(o_arr) as usize;
+                let len = u32::from_le_bytes(l_arr) as usize;
+                pos = fin_hdr;
+
+                let fin_pkg = pos
+                    .checked_add(len)
+                    .ok_or_else(|| "Desbordamiento de datos LMDF".to_string())?;
+                let fin_dst = off
+                    .checked_add(len)
+                    .ok_or_else(|| "Desbordamiento de destino LMDF".to_string())?;
+                if fin_pkg > paquete.len() || fin_dst > destino.len() {
+                    return Err("Bloque LMDF fuera de límites".to_string());
+                }
+                destino[off..fin_dst].copy_from_slice(&paquete[pos..fin_pkg]);
+                pos = fin_pkg;
+            }
+            if pos != paquete.len() {
+                return Err("Bytes sobrantes al final del delta LMDF".to_string());
+            }
+            Ok(version)
+        }
+        otro => Err(format!("Tipo de paquete LMDF desconocido: {}", otro)),
     }
 }
 
 struct SegmentoMemoria {
     propietario_pid: u64,
     datos: Vec<u8>,
+    frente: Option<Vec<u8>>,
+    ultimo_delta: Vec<u8>,
+    frame_version: u64,
+    senal: Arc<SenalSegmento>,
     permisos: HashMap<u64, PermisoMem>,
     version: u64,
 }
@@ -1037,6 +1257,10 @@ impl NucleoLux {
             SegmentoMemoria {
                 propietario_pid,
                 datos: vec![0u8; tamano],
+                frente: None,
+                ultimo_delta: Vec::new(),
+                frame_version: 0,
+                senal: Arc::new(SenalSegmento::nueva()),
                 permisos,
                 version: 1,
             },
@@ -1074,6 +1298,141 @@ impl NucleoLux {
         }
         seg.permisos.insert(destino_pid, permiso);
         Ok(())
+    }
+
+    pub fn mem_otorgar_modo(
+        &self,
+        solicitante_pid: u64,
+        direccion_str: &str,
+        destino_pid: u64,
+        modo: &str,
+    ) -> Result<(), String> {
+        let m = modo.trim().to_ascii_lowercase();
+        if matches!(m.as_str(), "ninguno" | "revocar" | "none" | "") {
+            let canon = self.resolver_direccion(direccion_str)?.canonica();
+            let mut segs = self.segmentos.write().unwrap();
+            let seg = segs
+                .get_mut(&canon)
+                .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+            if solicitante_pid != 0 && seg.propietario_pid != solicitante_pid {
+                return Err(format!(
+                    "Solo el propietario (@{}) puede revocar permisos sobre '{}'",
+                    seg.propietario_pid, canon
+                ));
+            }
+            seg.permisos.remove(&destino_pid);
+            return Ok(());
+        }
+        let permiso = PermisoMem::desde_str(&m).ok_or_else(|| {
+            format!(
+                "Modo de memoria inválido '{}'. Usa 'r', 'w', 'rw' o 'ninguno'",
+                modo
+            )
+        })?;
+        self.mem_otorgar(solicitante_pid, direccion_str, destino_pid, permiso)
+    }
+
+    pub fn mem_presentar(&self, pid: u64, direccion_str: &str) -> Result<u64, String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let (nueva_version, senal) = {
+            let mut segs = self.segmentos.write().unwrap();
+            let seg = segs
+                .get_mut(&canon)
+                .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+            let autorizado = pid == 0
+                || seg.propietario_pid == pid
+                || seg
+                    .permisos
+                    .get(&pid)
+                    .map(|p| p.puede_escribir())
+                    .unwrap_or(false);
+            if !autorizado {
+                return Err(format!(
+                    "Permiso denegado: @{} no tiene escritura para presentar '{}'",
+                    pid, canon
+                ));
+            }
+            let next_ver = seg.frame_version + 1;
+            let paquete = match seg.frente.as_deref() {
+                Some(anterior) => codificar_delta_bloques(next_ver, anterior, &seg.datos)?,
+                None => codificar_frame_completo(next_ver, &seg.datos)?,
+            };
+            if let Some(frente) = seg.frente.as_mut() {
+                frente.copy_from_slice(&seg.datos);
+            } else {
+                seg.frente = Some(seg.datos.clone());
+            }
+            seg.ultimo_delta = paquete;
+            seg.frame_version = next_ver;
+            (next_ver, Arc::clone(&seg.senal))
+        };
+        senal.notificar(nueva_version);
+        Ok(nueva_version)
+    }
+
+    pub fn mem_esperar(
+        &self,
+        pid: u64,
+        direccion_str: &str,
+        version_conocida: u64,
+        timeout_ms: u64,
+    ) -> Result<u64, String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let senal = {
+            let segs = self.segmentos.read().unwrap();
+            let seg = segs
+                .get(&canon)
+                .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+            let autorizado = pid == 0
+                || seg.propietario_pid == pid
+                || seg
+                    .permisos
+                    .get(&pid)
+                    .map(|p| p.puede_leer())
+                    .unwrap_or(false);
+            if !autorizado {
+                return Err(format!(
+                    "Permiso denegado: @{} no tiene lectura para esperar '{}'",
+                    pid, canon
+                ));
+            }
+            Arc::clone(&seg.senal)
+        };
+        Ok(senal.esperar_cambio(version_conocida, timeout_ms))
+    }
+
+    pub fn mem_delta(
+        &self,
+        pid: u64,
+        direccion_str: &str,
+        desde_version: u64,
+    ) -> Result<Vec<u8>, String> {
+        let canon = self.resolver_direccion(direccion_str)?.canonica();
+        let segs = self.segmentos.read().unwrap();
+        let seg = segs
+            .get(&canon)
+            .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
+        let autorizado = pid == 0
+            || seg.propietario_pid == pid
+            || seg
+                .permisos
+                .get(&pid)
+                .map(|p| p.puede_leer())
+                .unwrap_or(false);
+        if !autorizado {
+            return Err(format!(
+                "Permiso denegado: @{} no tiene lectura sobre '{}'",
+                pid, canon
+            ));
+        }
+        if seg.frame_version == 0 || desde_version >= seg.frame_version {
+            return Ok(Vec::new());
+        }
+        if desde_version.saturating_add(1) == seg.frame_version && !seg.ultimo_delta.is_empty() {
+            return Ok(seg.ultimo_delta.clone());
+        }
+        let frente = seg.frente.as_deref().unwrap_or(&seg.datos);
+        codificar_frame_completo(seg.frame_version, frente)
     }
 
     pub fn mem_escribir(
@@ -1133,8 +1492,13 @@ impl NucleoLux {
             .get(&canon)
             .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
 
-        let autorizado =
-            pid == 0 || seg.propietario_pid == pid || seg.permisos.contains_key(&pid);
+        let autorizado = pid == 0
+            || seg.propietario_pid == pid
+            || seg
+                .permisos
+                .get(&pid)
+                .map(|p| p.puede_leer())
+                .unwrap_or(false);
         if !autorizado {
             return Err(format!(
                 "Permiso denegado: @{} no tiene lectura sobre '{}'",
@@ -1170,7 +1534,9 @@ impl NucleoLux {
             ));
         }
         let tam = seg.datos.len();
-        segs.remove(&canon);
+        if let Some(eliminado) = segs.remove(&canon) {
+            eliminado.senal.cerrar();
+        }
         let mut usada = self.mem_usada_bytes.lock().unwrap();
         *usada = usada.saturating_sub(tam);
         Ok(true)
@@ -1187,7 +1553,9 @@ impl NucleoLux {
             }
         }
         for k in &a_borrar {
-            segs.remove(k);
+            if let Some(eliminado) = segs.remove(k) {
+                eliminado.senal.cerrar();
+            }
         }
         if bytes_liberados > 0 {
             let mut usada = self.mem_usada_bytes.lock().unwrap();
@@ -1666,5 +2034,105 @@ mod tests {
         assert!(resumen.contains("\"procesos_totales\":2") && resumen.contains("\"procesos_activos\":1"));
         let eventos = k.inspeccionar("lux://sistema/eventos").unwrap();
         assert!(eventos.contains("proceso_finalizado"));
+    }
+
+    #[test]
+    fn test_v37_mem_permisos_solo_escritura_y_revocacion() {
+        let k = NucleoLux::por_defecto();
+        let padre = k
+            .registrar_proceso(None, "lux://proc/vnc_srv", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let app = k
+            .registrar_proceso(Some(padre), "lux://proc/app_gfx", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+
+        k.mem_crear(padre, "lux://mem/fb_acl", 64).unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/fb_acl", app, "w").unwrap();
+
+        // La app solo-escritura puede escribir y presentar, pero NO leer ni esperar ni pedir delta
+        k.mem_escribir(app, "lux://mem/fb_acl", 0, b"PIX!").unwrap();
+        assert_eq!(k.mem_presentar(app, "lux://mem/fb_acl").unwrap(), 1);
+        assert!(k.mem_leer(app, "lux://mem/fb_acl", 0, 4).is_err());
+        assert!(k.mem_esperar(app, "lux://mem/fb_acl", 0, 10).is_err());
+        assert!(k.mem_delta(app, "lux://mem/fb_acl", 0).is_err());
+
+        // El padre sí lee el fotograma presentado
+        let pkg = k.mem_delta(padre, "lux://mem/fb_acl", 0).unwrap();
+        let mut copia = Vec::new();
+        assert_eq!(aplicar_delta_memoria(&mut copia, &pkg).unwrap(), 1);
+        assert_eq!(&copia[0..4], b"PIX!");
+
+        // Revocar permiso bloquea escrituras futuras
+        k.mem_otorgar_modo(padre, "lux://mem/fb_acl", app, "ninguno").unwrap();
+        assert!(k.mem_escribir(app, "lux://mem/fb_acl", 0, b"NOPE").is_err());
+    }
+
+    #[test]
+    fn test_v37_mem_doble_buffer_sin_tearing_y_deltas_compactos() {
+        let k = NucleoLux::por_defecto();
+        let padre = k
+            .registrar_proceso(None, "lux://proc/srv", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let app = k
+            .registrar_proceso(Some(padre), "lux://proc/app", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+
+        // Framebuffer 80x24x4 = 7,680 bytes
+        let tam = 80 * 24 * 4;
+        k.mem_crear(padre, "lux://mem/vnc_fb", tam).unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/vnc_fb", app, "w").unwrap();
+
+        // Antes de presentar, no hay fotograma listo
+        assert!(k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap().is_empty());
+
+        // Fotograma 1: escribir cabecera y presentar
+        k.mem_escribir(app, "lux://mem/vnc_fb", 0, b"A ").unwrap();
+        assert_eq!(k.mem_presentar(app, "lux://mem/vnc_fb").unwrap(), 1);
+
+        let pkg1 = k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap();
+        assert_eq!(pkg1[4], TIPO_DELTA_COMPLETO);
+        let mut pantalla_cliente = Vec::new();
+        assert_eq!(aplicar_delta_memoria(&mut pantalla_cliente, &pkg1).unwrap(), 1);
+        assert_eq!(pantalla_cliente.len(), tam);
+        assert_eq!(&pantalla_cliente[0..4], b"A ");
+
+        // Modificación parcial en back buffer SIN presentar no debe filtrarse al front buffer
+        k.mem_escribir(app, "lux://mem/vnc_fb", 400, b"Z ").unwrap();
+        assert!(k.mem_delta(padre, "lux://mem/vnc_fb", 1).unwrap().is_empty());
+
+        // Presentar fotograma 2 -> debe emitir delta compacto (~33 bytes en vez de 7,680)
+        assert_eq!(k.mem_presentar(app, "lux://mem/vnc_fb").unwrap(), 2);
+        let pkg2 = k.mem_delta(padre, "lux://mem/vnc_fb", 1).unwrap();
+        assert_eq!(pkg2[4], TIPO_DELTA_BLOQUES);
+        assert!(pkg2.len() < 64, "Delta esperado < 64 bytes, obtuvo {}", pkg2.len());
+        assert_eq!(aplicar_delta_memoria(&mut pantalla_cliente, &pkg2).unwrap(), 2);
+        assert_eq!(&pantalla_cliente[400..404], b"Z ");
+
+        // Cliente atrasado (pidiendo desde v0 cuando estamos en v2) recibe fotograma completo
+        let pkg_sync = k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap();
+        assert_eq!(pkg_sync[4], TIPO_DELTA_COMPLETO);
+        let mut nuevo_cliente = Vec::new();
+        assert_eq!(aplicar_delta_memoria(&mut nuevo_cliente, &pkg_sync).unwrap(), 2);
+        assert_eq!(nuevo_cliente, pantalla_cliente);
+    }
+
+    #[test]
+    fn test_v37_mem_esperar_condvar_despierta_sin_espera_activa() {
+        let k = NucleoLux::por_defecto();
+        let pid = k
+            .registrar_proceso(None, "lux://proc/lector", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        k.mem_crear(pid, "lux://mem/sync", 16).unwrap();
+
+        let k_bg = Arc::clone(&k);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            k_bg.mem_escribir(pid, "lux://mem/sync", 0, b"LISTO").unwrap();
+            k_bg.mem_presentar(pid, "lux://mem/sync").unwrap()
+        });
+
+        let ver = k.mem_esperar(pid, "lux://mem/sync", 0, 1000).unwrap();
+        assert_eq!(ver, 1);
+        assert_eq!(h.join().unwrap(), 1);
     }
 }

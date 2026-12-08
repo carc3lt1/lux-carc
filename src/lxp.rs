@@ -406,6 +406,585 @@ impl CanalLxp {
         self.enviar_peticion(peticion)?;
         self.recibir_respuesta()
     }
+
+    pub fn dividir(self) -> Result<(EmisorLxp, ReceptorLxp), String> {
+        let stream_rx = self
+            .stream
+            .try_clone()
+            .map_err(|e| format!("Error clonando socket LXP/1 para full-duplex: {}", e))?;
+        let (tx_ses, rx_ses) = self.sesion.dividir();
+        Ok((
+            EmisorLxp {
+                stream: self.stream,
+                sesion: tx_ses,
+            },
+            ReceptorLxp {
+                stream: stream_rx,
+                sesion: rx_ses,
+            },
+        ))
+    }
+}
+
+pub struct EmisorLxp {
+    stream: TcpStream,
+    sesion: crate::luxnet::EmisorSesionLuxNet,
+}
+
+impl EmisorLxp {
+    fn enviar_trama_cifrada(&mut self, plano: &[u8]) -> Result<(), String> {
+        let cifrado = self.sesion.cifrar(AAD_LXP, plano)?;
+        if cifrado.len() > MAX_TRAMA_LXP {
+            return Err(format!(
+                "Trama LXP/1 excede límite ({} > {} bytes)",
+                cifrado.len(),
+                MAX_TRAMA_LXP
+            ));
+        }
+        let len = u32::try_from(cifrado.len())
+            .map_err(|_| "Longitud de trama LXP/1 fuera de rango".to_string())?
+            .to_le_bytes();
+        self.stream
+            .write_all(&len)
+            .and_then(|_| self.stream.write_all(&cifrado))
+            .and_then(|_| self.stream.flush())
+            .map_err(|e| format!("Error enviando trama cifrada LXP/1: {}", e))
+    }
+
+    pub fn enviar_peticion(&mut self, peticion: &PeticionLxp) -> Result<(), String> {
+        let plano = peticion.serializar()?;
+        self.enviar_trama_cifrada(&plano)
+    }
+
+    pub fn enviar_respuesta(&mut self, respuesta: &RespuestaLxp) -> Result<(), String> {
+        let plano = respuesta.serializar()?;
+        self.enviar_trama_cifrada(&plano)
+    }
+
+    pub fn cerrar(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+pub struct ReceptorLxp {
+    stream: TcpStream,
+    sesion: crate::luxnet::ReceptorSesionLuxNet,
+}
+
+impl ReceptorLxp {
+    pub fn par_remoto_id(&self) -> String {
+        self.sesion.par_remoto_id()
+    }
+
+    fn recibir_trama_timeout(&mut self, timeout_ms: u64) -> Result<Option<Vec<u8>>, String> {
+        let _ = self
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))));
+        let mut len_buf = [0u8; 4];
+        match self.stream.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("Conexión LXP/1 cerrada o interrumpida: {}", e)),
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_TRAMA_LXP {
+            return Err(format!("Tamaño de trama LXP/1 inválido: {} bytes", len));
+        }
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = vec![0u8; len];
+        self.stream
+            .read_exact(&mut buf)
+            .map_err(|e| format!("Error leyendo cuerpo de trama LXP/1: {}", e))?;
+        self.sesion.descifrar(AAD_LXP, &buf).map(Some)
+    }
+
+    pub fn recibir_peticion_timeout(
+        &mut self,
+        timeout_ms: u64,
+    ) -> Result<Option<PeticionLxp>, String> {
+        match self.recibir_trama_timeout(timeout_ms)? {
+            Some(plano) => PeticionLxp::deserializar(&plano).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn recibir_respuesta_timeout(
+        &mut self,
+        timeout_ms: u64,
+    ) -> Result<Option<RespuestaLxp>, String> {
+        match self.recibir_trama_timeout(timeout_ms)? {
+            Some(plano) => RespuestaLxp::deserializar(&plano).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+// ==================== GESTOR LUXNET PARA EL RUNTIME WASM ====================
+
+struct ColaAceptados {
+    cola: std::sync::Mutex<std::collections::VecDeque<CanalLxp>>,
+    condvar: std::sync::Condvar,
+}
+
+impl ColaAceptados {
+    fn nueva() -> Self {
+        Self {
+            cola: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn empujar(&self, canal: CanalLxp) {
+        let mut q = self.cola.lock().unwrap();
+        q.push_back(canal);
+        self.condvar.notify_one();
+    }
+
+    fn despertar_todos(&self) {
+        self.condvar.notify_all();
+    }
+
+    fn esperar(&self, detener: &AtomicBool, timeout_ms: u64) -> Option<CanalLxp> {
+        let mut q = self.cola.lock().unwrap();
+        if let Some(c) = q.pop_front() {
+            return Some(c);
+        }
+        if timeout_ms == 0 || detener.load(Ordering::Relaxed) {
+            return None;
+        }
+        let limite = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while q.is_empty() && !detener.load(Ordering::Relaxed) {
+            let ahora = std::time::Instant::now();
+            if ahora >= limite {
+                break;
+            }
+            let restante = limite.saturating_duration_since(ahora);
+            let (guard, res) = self.condvar.wait_timeout(q, restante).unwrap();
+            q = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        q.pop_front()
+    }
+}
+
+struct EscuchaLuxNet {
+    puerto_local: u16,
+    detener: Arc<AtomicBool>,
+    aceptados: Arc<ColaAceptados>,
+}
+
+impl Drop for EscuchaLuxNet {
+    fn drop(&mut self) {
+        self.detener.store(true, Ordering::Relaxed);
+        self.aceptados.despertar_todos();
+    }
+}
+
+struct ConexionLuxNet {
+    emisor: Arc<std::sync::Mutex<EmisorLxp>>,
+    receptor: Arc<std::sync::Mutex<ReceptorLxp>>,
+    ultimo_cuerpo_rx: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+fn ruta_lux_home_runtime() -> std::path::PathBuf {
+    if let Some(custom) = std::env::var_os("LUX_HOME") {
+        return std::path::PathBuf::from(custom);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(home).join(".lux");
+    }
+    std::path::PathBuf::from(".lux")
+}
+
+fn cargar_identidad_runtime() -> Result<IdentidadLux, String> {
+    let ruta = ruta_lux_home_runtime().join("identidad.key");
+    if ruta.exists() {
+        if let Ok(id) = IdentidadLux::cargar_de_archivo(&ruta) {
+            return Ok(id);
+        }
+    }
+    IdentidadLux::generar()
+}
+
+fn resolver_destino_luxnet(destino: &str) -> Result<(String, Option<[u8; TAM_CLAVE_PUB]>), String> {
+    let d = destino.trim();
+    if d.is_empty() {
+        return Err("Destino LuxNet vacío".to_string());
+    }
+    if let Some(idx) = d.find("/@") {
+        if d.starts_with("relay://") {
+            let ep = &d[..idx];
+            let id_parte = &d[idx + 1..];
+            let id_limpio = id_parte.split('/').next().unwrap_or(id_parte);
+            let dir = crate::luxnet::DireccionLuxNet::parsear(&format!("lux://{}/", id_limpio))?;
+            let res = dir.resolver(&crate::luxnet::LibretaLux::nueva())?;
+            return Ok((ep.to_string(), Some(res.clave_publica)));
+        }
+    }
+    if let Some(resto) = d.strip_prefix("lux://") {
+        if let Some(sin_arroba) = resto.strip_prefix('@') {
+            if let Some(idx) = sin_arroba.find('@') {
+                let id_hex = &sin_arroba[..idx];
+                let ep = sin_arroba[idx + 1..].trim_end_matches('/');
+                let dir = crate::luxnet::DireccionLuxNet::parsear(&format!("lux://@{}/", id_hex))?;
+                let res = dir.resolver(&crate::luxnet::LibretaLux::nueva())?;
+                return Ok((ep.to_string(), Some(res.clave_publica)));
+            }
+        }
+        let dir = crate::luxnet::DireccionLuxNet::parsear(d)?;
+        let ruta_libreta = ruta_lux_home_runtime().join("libreta.luxdns");
+        let libreta = if ruta_libreta.exists() {
+            crate::luxnet::LibretaLux::cargar_de_archivo(&ruta_libreta)?
+        } else {
+            crate::luxnet::LibretaLux::nueva()
+        };
+        let res = dir.resolver(&libreta)?;
+        let ep = res.endpoint.ok_or_else(|| {
+            format!(
+                "No se conoce el endpoint para '{}'. Usa 'lux://@id@host:puerto' o regístralo en 'lux libreta'",
+                d
+            )
+        })?;
+        return Ok((ep, Some(res.clave_publica)));
+    }
+    Ok((d.to_string(), None))
+}
+
+pub struct GestorLuxNet {
+    identidad: Arc<IdentidadLux>,
+    siguiente_id: std::sync::atomic::AtomicI64,
+    escuchas: std::sync::Mutex<std::collections::HashMap<i64, Arc<EscuchaLuxNet>>>,
+    conexiones: std::sync::Mutex<std::collections::HashMap<i64, Arc<ConexionLuxNet>>>,
+}
+
+impl GestorLuxNet {
+    pub fn por_defecto() -> Arc<Self> {
+        let identidad = cargar_identidad_runtime()
+            .or_else(|_| IdentidadLux::generar())
+            .expect("No se pudo inicializar identidad Ed25519 en tiempo de ejecución");
+        Arc::new(Self {
+            identidad: Arc::new(identidad),
+            siguiente_id: std::sync::atomic::AtomicI64::new(1),
+            escuchas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            conexiones: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    pub fn mi_id(&self) -> String {
+        self.identidad.id()
+    }
+
+    fn asignar_id(&self) -> i64 {
+        self.siguiente_id
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn escuchar(&self, direccion: &str) -> Result<i64, String> {
+        let d = direccion.trim();
+        let detener = Arc::new(AtomicBool::new(false));
+        let aceptados = Arc::new(ColaAceptados::nueva());
+
+        let puerto_local = if let Some(relay_addr) = d.strip_prefix("relay://") {
+            let relay_str = relay_addr.to_string();
+            let id_srv = Arc::clone(&self.identidad);
+            let det = Arc::clone(&detener);
+            let cola = Arc::clone(&aceptados);
+            // Verificar conectividad inmediata abriendo la primera ranura
+            let primera_ranura = crate::relay::abrir_ranura_servidor(
+                &relay_str,
+                &id_srv,
+                Duration::from_secs(5),
+            )?;
+            thread::Builder::new()
+                .name("luxnet-rt-relay".to_string())
+                .spawn(move || {
+                    let mut ranura_actual = Some(primera_ranura);
+                    while !det.load(Ordering::Relaxed) {
+                        let mut stream = match ranura_actual.take() {
+                            Some(s) => s,
+                            None => match crate::relay::abrir_ranura_servidor(
+                                &relay_str,
+                                &id_srv,
+                                Duration::from_secs(5),
+                            ) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    thread::sleep(Duration::from_millis(100));
+                                    continue;
+                                }
+                            },
+                        };
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut listo = false;
+                        let mut aviso = [0u8; 1];
+                        while !det.load(Ordering::Relaxed) {
+                            match stream.read_exact(&mut aviso) {
+                                Ok(()) if aviso[0] == crate::relay::ESTADO_EMPAREJADO => {
+                                    listo = true;
+                                    break;
+                                }
+                                Ok(()) => break,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if listo && !det.load(Ordering::Relaxed) {
+                            let id_c = Arc::clone(&id_srv);
+                            let cola_c = Arc::clone(&cola);
+                            let _ = thread::spawn(move || {
+                                if let Ok(canal) = CanalLxp::aceptar(
+                                    stream,
+                                    &id_c,
+                                    None,
+                                    Duration::from_secs(10),
+                                ) {
+                                    cola_c.empujar(canal);
+                                }
+                            });
+                        }
+                    }
+                })
+                .map_err(|e| format!("Error iniciando hilo relay LuxNet: {}", e))?;
+            0
+        } else {
+            let listener = TcpListener::bind(d)
+                .map_err(|e| format!("No se pudo escuchar LuxNet en '{}': {}", d, e))?;
+            let puerto = listener
+                .local_addr()
+                .map_err(|e| format!("Error obteniendo puerto local LuxNet: {}", e))?
+                .port();
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("Error configurando listener LuxNet no bloqueante: {}", e))?;
+            let id_srv = Arc::clone(&self.identidad);
+            let det = Arc::clone(&detener);
+            let cola = Arc::clone(&aceptados);
+            thread::Builder::new()
+                .name("luxnet-rt-tcp".to_string())
+                .spawn(move || {
+                    while !det.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let id_c = Arc::clone(&id_srv);
+                                let cola_c = Arc::clone(&cola);
+                                let _ = thread::spawn(move || {
+                                    if let Ok(canal) = CanalLxp::aceptar(
+                                        stream,
+                                        &id_c,
+                                        None,
+                                        Duration::from_secs(10),
+                                    ) {
+                                        cola_c.empujar(canal);
+                                    }
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .map_err(|e| format!("Error iniciando hilo TCP LuxNet: {}", e))?;
+            puerto
+        };
+
+        let id = self.asignar_id();
+        self.escuchas.lock().unwrap().insert(
+            id,
+            Arc::new(EscuchaLuxNet {
+                puerto_local,
+                detener,
+                aceptados,
+            }),
+        );
+        Ok(id)
+    }
+
+    pub fn puerto(&self, srv_id: i64) -> Result<u16, String> {
+        let esc = self
+            .escuchas
+            .lock()
+            .unwrap()
+            .get(&srv_id)
+            .cloned()
+            .ok_or_else(|| format!("Servidor LuxNet #{} no encontrado", srv_id))?;
+        Ok(esc.puerto_local)
+    }
+
+    fn registrar_canal(&self, canal: CanalLxp) -> Result<i64, String> {
+        let (emisor, receptor) = canal.dividir()?;
+        let id = self.asignar_id();
+        self.conexiones.lock().unwrap().insert(
+            id,
+            Arc::new(ConexionLuxNet {
+                emisor: Arc::new(std::sync::Mutex::new(emisor)),
+                receptor: Arc::new(std::sync::Mutex::new(receptor)),
+                ultimo_cuerpo_rx: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        );
+        Ok(id)
+    }
+
+    pub fn aceptar(&self, srv_id: i64, timeout_ms: u64) -> Result<i64, String> {
+        let esc = self
+            .escuchas
+            .lock()
+            .unwrap()
+            .get(&srv_id)
+            .cloned()
+            .ok_or_else(|| format!("Servidor LuxNet #{} no encontrado", srv_id))?;
+        match esc.aceptados.esperar(&esc.detener, timeout_ms) {
+            Some(canal) => self.registrar_canal(canal),
+            None => Ok(0),
+        }
+    }
+
+    pub fn conectar(&self, destino: &str, timeout_ms: u64) -> Result<i64, String> {
+        let (endpoint, pub_esperada) = resolver_destino_luxnet(destino)?;
+        let canal = CanalLxp::conectar(
+            &endpoint,
+            &self.identidad,
+            pub_esperada.as_ref(),
+            Duration::from_millis(timeout_ms.max(500)),
+        )?;
+        self.registrar_canal(canal)
+    }
+
+    fn obtener_conexion(&self, conn_id: i64) -> Result<Arc<ConexionLuxNet>, String> {
+        self.conexiones
+            .lock()
+            .unwrap()
+            .get(&conn_id)
+            .cloned()
+            .ok_or_else(|| format!("Conexión LuxNet #{} no encontrada", conn_id))
+    }
+
+    pub fn enviar_peticion(
+        &self,
+        conn_id: i64,
+        verbo_str: &str,
+        id_flujo: u32,
+        ruta: &str,
+        tipo_contenido: &str,
+        datos: Vec<u8>,
+    ) -> Result<(), String> {
+        let verbo = match verbo_str.trim().to_ascii_uppercase().as_str() {
+            "OBTENER" | "GET" => VerboLxp::Obtener,
+            "ENVIAR" | "SEND" => VerboLxp::Enviar,
+            "SUSCRIBIR" | "SUB" => VerboLxp::Suscribir,
+            "INVOCAR" | "RPC" => VerboLxp::Invocar,
+            otro => {
+                return Err(format!(
+                    "Verbo LXP/1 inválido '{}'. Usa OBTENER, ENVIAR, SUSCRIBIR o INVOCAR",
+                    otro
+                ))
+            }
+        };
+        let pet = PeticionLxp {
+            verbo,
+            id_flujo,
+            ruta: ruta.to_string(),
+            tipo_contenido: tipo_contenido.to_string(),
+            cuerpo: datos,
+        };
+        let conn = self.obtener_conexion(conn_id)?;
+        let mut emisor = conn.emisor.lock().unwrap();
+        emisor.enviar_peticion(&pet)
+    }
+
+    pub fn recibir_peticion(
+        &self,
+        conn_id: i64,
+        timeout_ms: u64,
+    ) -> Result<Option<(String, PeticionLxp)>, String> {
+        let conn = self.obtener_conexion(conn_id)?;
+        let mut receptor = conn.receptor.lock().unwrap();
+        let par = receptor.par_remoto_id();
+        match receptor.recibir_peticion_timeout(timeout_ms)? {
+            Some(pet) => {
+                *conn.ultimo_cuerpo_rx.lock().unwrap() = pet.cuerpo.clone();
+                Ok(Some((par, pet)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn responder(
+        &self,
+        conn_id: i64,
+        id_flujo: u32,
+        codigo: u8,
+        tipo_contenido: &str,
+        datos: Vec<u8>,
+    ) -> Result<(), String> {
+        let estado = EstadoLxp::desde_u8(codigo)?;
+        let resp = RespuestaLxp {
+            estado,
+            id_flujo,
+            tipo_contenido: tipo_contenido.to_string(),
+            cuerpo: datos,
+        };
+        let conn = self.obtener_conexion(conn_id)?;
+        let mut emisor = conn.emisor.lock().unwrap();
+        emisor.enviar_respuesta(&resp)
+    }
+
+    pub fn recibir_respuesta(
+        &self,
+        conn_id: i64,
+        timeout_ms: u64,
+    ) -> Result<Option<(String, RespuestaLxp)>, String> {
+        let conn = self.obtener_conexion(conn_id)?;
+        let mut receptor = conn.receptor.lock().unwrap();
+        let par = receptor.par_remoto_id();
+        match receptor.recibir_respuesta_timeout(timeout_ms)? {
+            Some(resp) => {
+                *conn.ultimo_cuerpo_rx.lock().unwrap() = resp.cuerpo.clone();
+                Ok(Some((par, resp)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn ultimo_cuerpo_bytes(&self, conn_id: i64) -> Result<Vec<u8>, String> {
+        let conn = self.obtener_conexion(conn_id)?;
+        let bytes = conn.ultimo_cuerpo_rx.lock().unwrap().clone();
+        Ok(bytes)
+    }
+
+    pub fn cerrar(&self, handle_id: i64) -> bool {
+        if let Some(esc) = self.escuchas.lock().unwrap().remove(&handle_id) {
+            esc.detener.store(true, Ordering::Relaxed);
+            esc.aceptados.despertar_todos();
+            return true;
+        }
+        if let Some(conn) = self.conexiones.lock().unwrap().remove(&handle_id) {
+            if let Ok(em) = conn.emisor.lock() {
+                em.cerrar();
+            }
+            return true;
+        }
+        false
+    }
 }
 
 // ==================== SERVIDOR CONCURRENTE LXP/1 ====================
@@ -764,5 +1343,76 @@ mod tests {
             .unwrap();
         assert_eq!(resp.estado, EstadoLxp::Ok);
         assert_eq!(resp.cuerpo, b"OK /estado");
+    }
+
+    #[test]
+    fn test_v37_lxp_canal_full_duplex_concurrente() {
+        let srv_id = Arc::new(IdentidadLux::generar().unwrap());
+        let cli_id = IdentidadLux::generar().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let srv_id_bg = Arc::clone(&srv_id);
+        let hilo_srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let canal = CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
+            let (mut tx, mut rx) = canal.dividir().unwrap();
+
+            // Hilo emisor de eventos de pantalla en paralelo con recepción de teclas
+            let h_emit = thread::spawn(move || {
+                for n in 0u8..5 {
+                    let resp = RespuestaLxp::evento(
+                        1,
+                        "application/vnd.lux.lmdf",
+                        vec![b'F', n, 0xAA, 0xBB],
+                    );
+                    tx.enviar_respuesta(&resp).unwrap();
+                    thread::sleep(Duration::from_millis(5));
+                }
+                tx.enviar_respuesta(&RespuestaLxp::fin_flujo(1)).unwrap();
+            });
+
+            let mut teclas = Vec::new();
+            for _ in 0..3 {
+                let pet = rx.recibir_peticion_timeout(2000).unwrap().unwrap();
+                assert_eq!(pet.verbo, VerboLxp::Enviar);
+                teclas.push(String::from_utf8(pet.cuerpo).unwrap());
+            }
+            h_emit.join().unwrap();
+            teclas
+        });
+
+        let canal_cli = CanalLxp::conectar(
+            &addr,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let (mut tx_cli, mut rx_cli) = canal_cli.dividir().unwrap();
+
+        let h_teclas = thread::spawn(move || {
+            for k in ["UP", "DOWN", "ENTER"] {
+                tx_cli
+                    .enviar_peticion(&PeticionLxp::enviar(2, "/entrada", "text/plain", k.as_bytes().to_vec()))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(4));
+            }
+        });
+
+        let mut frames = 0usize;
+        loop {
+            let resp = rx_cli.recibir_respuesta_timeout(2000).unwrap().unwrap();
+            if resp.estado == EstadoLxp::FinFlujo {
+                break;
+            }
+            assert_eq!(resp.estado, EstadoLxp::Evento);
+            assert_eq!(resp.cuerpo.len(), 4);
+            frames += 1;
+        }
+        h_teclas.join().unwrap();
+        let teclas = hilo_srv.join().unwrap();
+        assert_eq!(frames, 5);
+        assert_eq!(teclas, vec!["UP", "DOWN", "ENTER"]);
     }
 }

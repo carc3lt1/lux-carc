@@ -441,6 +441,9 @@ fn w_caps(out: &mut Vec<u8>, c: &Capacidades) {
     w_bool(out, c.kernel);
     w_bool(out, c.kernel_libre);
     w_vec_str(out, &c.rutas_kernel);
+    w_bool(out, c.luxnet);
+    w_bool(out, c.luxnet_libre);
+    w_vec_str(out, &c.destinos_luxnet);
 }
 
 struct CursorBytes<'a> {
@@ -543,6 +546,9 @@ impl<'a> CursorBytes<'a> {
             kernel: self.r_bool()?,
             kernel_libre: self.r_bool()?,
             rutas_kernel: self.r_vec_str()?,
+            luxnet: self.r_bool()?,
+            luxnet_libre: self.r_bool()?,
+            destinos_luxnet: self.r_vec_str()?,
         })
     }
 }

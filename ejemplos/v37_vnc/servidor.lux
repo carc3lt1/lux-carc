@@ -1,0 +1,54 @@
+pide consola
+pide kernel
+pide luxnet
+
+// 1. Framebuffer compartido de 80x24 celdas (4 bytes/celda = 7,680 bytes)
+kernel_mem_crear("lux://mem/vnc_fb", 7680)
+
+// 2. App gráfica aislada LUX-PAINT (solo 'pide kernel', sin red ni disco)
+fijo CODIGO_APP = "pide kernel\n\nsea col = 40\nsea fila = 12\nsea color_id = 1\nsea color_ch = \".\"\nsea modo = 0\n\n// Pintar barra superior (fila 0) e indicador inicial en (75,0)-(76,0)\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 0, a_bytes(\" {;!L{;!U{;!X{;!-{;!V{;!N{;!C{;! {;!|{;! .;!1.;!:.;!V.;!e.;!r.;! 3;!23;!:3;!C3;!i3;!a3;! -;!3-;!:-;!A-;!z-;!u-;! ~;!4~;!:~;!M~;!a~;!g~;! |;!5|;!:|;!R|;!o|;!j|;! v;!6v;!:v;!Lv;!iv;!mv;! {;!7{;!:{;!B{;!o{;!r{;! {;!|{;! {;![{;!B{;!]{;!M{;!o{;!d{;! {;![{;!C{;!]{;!L{;!i{;!m{;!p{;! {;!|{;! {;! {;! {;! {;! {;! {;! {;! {;! {;!\"))\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 75 * 4, a_bytes(\" .;*\"))\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 76 * 4, a_bytes(\" .;*\"))\n\n// Cursor inicial en el centro del lienzo\nkernel_mem_escribir(\"lux://mem/vnc_fb\", (fila * 80 + col) * 4, a_bytes(\"@{\"))\nkernel_mem_escribir(\"lux://mem/vnc_fb\", (fila * 80 + col) * 4 + 3, a_bytes(\"!\"))\nkernel_mem_presentar(\"lux://mem/vnc_fb\")\n\nmientras verdadero {\n    sea msg = kernel_recibir(2000)\n    si contiene(msg, \"carga\") {\n        sea ev = msg[\"carga\"]\n        si ev == \"SALIR\" { romper }\n\n        sea limpiar = falso\n        sea cambio_herr = falso\n        sea pintar_pos = falso\n        sea movio_tecla = falso\n        sea pc = col\n        sea pf = fila\n\n        // Atajos de teclado: colores 1..7, modo B, limpiar C\n        si ev == \"TECLA:1\" { color_id = 1\n            color_ch = \".\"\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:2\" { color_id = 2\n            color_ch = \"3\"\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:3\" { color_id = 3\n            color_ch = \"-\"\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:4\" { color_id = 4\n            color_ch = \"~\"\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:5\" { color_id = 5\n            color_ch = \"|\"\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:6\" { color_id = 6\n            color_ch = \"v\"\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:7\" { color_id = 7\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:BACKSPACE\" { color_id = 7\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:b\" { modo = 1 - modo\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:B\" { modo = 1 - modo\n            cambio_herr = verdadero\n        } sino si ev == \"TECLA:c\" { limpiar = verdadero\n        } sino si ev == \"TECLA:C\" { limpiar = verdadero\n        } sino si ev == \"TECLA: \" { pintar_pos = verdadero\n        } sino si ev == \"TECLA:ENTER\" { pintar_pos = verdadero\n        } sino si ev == \"TECLA:UP\" {\n            pintar_pos = verdadero\n            si fila > 1 { fila = fila - 1 }\n            movio_tecla = verdadero\n        } sino si ev == \"TECLA:DOWN\" {\n            pintar_pos = verdadero\n            si fila < 23 { fila = fila + 1 }\n            movio_tecla = verdadero\n        } sino si ev == \"TECLA:LEFT\" {\n            pintar_pos = verdadero\n            si col > 0 { col = col - 1 }\n            movio_tecla = verdadero\n        } sino si ev == \"TECLA:RIGHT\" {\n            pintar_pos = verdadero\n            si col < 79 { col = col + 1 }\n            movio_tecla = verdadero\n        } sino {\n            // Parsear evento RATON:x,y,btn,DOWN desde bytes sin depender de utilidades extra\n            sea b = a_bytes(ev)\n            si longitud(b) > 6 y b[0] == 82 y b[1] == 65 y b[2] == 84 y b[3] == 79 y b[4] == 78 y b[5] == 58 {\n                sea idx = 6\n                sea n_col = 0\n                mientras idx < longitud(b) y b[idx] >= 48 y b[idx] <= 57 {\n                    n_col = n_col * 10 + (b[idx] - 48)\n                    idx = idx + 1\n                }\n                si idx < longitud(b) y b[idx] == 44 { idx = idx + 1 }\n                sea n_fila = 0\n                mientras idx < longitud(b) y b[idx] >= 48 y b[idx] <= 57 {\n                    n_fila = n_fila * 10 + (b[idx] - 48)\n                    idx = idx + 1\n                }\n                si idx < longitud(b) y b[idx] == 44 { idx = idx + 1 }\n                sea n_btn = 0\n                mientras idx < longitud(b) y b[idx] >= 48 y b[idx] <= 57 {\n                    n_btn = n_btn * 10 + (b[idx] - 48)\n                    idx = idx + 1\n                }\n                si idx < longitud(b) y b[idx] == 44 { idx = idx + 1 }\n                // 'D' = 68 (DOWN) y n_btn < 64 (ignora rueda de scroll)\n                si idx < longitud(b) y b[idx] == 68 y n_btn < 64 {\n                    sea rc = n_col - 1\n                    sea rf = n_fila - 1\n                    si rf == 0 {\n                        // Toques sobre la barra superior\n                        si rc >= 10 y rc <= 15 { color_id = 1\n                            color_ch = \".\"\n                            cambio_herr = verdadero\n                        } sino si rc >= 16 y rc <= 21 { color_id = 2\n                            color_ch = \"3\"\n                            cambio_herr = verdadero\n                        } sino si rc >= 22 y rc <= 27 { color_id = 3\n                            color_ch = \"-\"\n                            cambio_herr = verdadero\n                        } sino si rc >= 28 y rc <= 33 { color_id = 4\n                            color_ch = \"~\"\n                            cambio_herr = verdadero\n                        } sino si rc >= 34 y rc <= 39 { color_id = 5\n                            color_ch = \"|\"\n                            cambio_herr = verdadero\n                        } sino si rc >= 40 y rc <= 45 { color_id = 6\n                            color_ch = \"v\"\n                            cambio_herr = verdadero\n                        } sino si rc >= 46 y rc <= 51 { color_id = 7\n                            cambio_herr = verdadero\n                        } sino si rc >= 54 y rc <= 60 { modo = 1 - modo\n                            cambio_herr = verdadero\n                        } sino si rc >= 62 y rc <= 68 { limpiar = verdadero }\n                    } sino si rf >= 1 y rf <= 23 y rc >= 0 y rc <= 79 {\n                        pc = rc\n                        pf = rf\n                        col = rc\n                        fila = rf\n                        pintar_pos = verdadero\n                    }\n                }\n            }\n        }\n\n        si limpiar {\n            sea cf = 1\n            mientras cf <= 23 {\n                sea cc = 0\n                mientras cc < 80 {\n                    sea loff = (cf * 80 + cc) * 4\n                    kernel_mem_escribir(\"lux://mem/vnc_fb\", loff, a_bytes(\" \"))\n                    kernel_mem_escribir(\"lux://mem/vnc_fb\", loff + 3, a_bytes(\" \"))\n                    cc = cc + 1\n                }\n                cf = cf + 1\n            }\n            kernel_mem_escribir(\"lux://mem/vnc_fb\", (fila * 80 + col) * 4, a_bytes(\"@{\"))\n            kernel_mem_escribir(\"lux://mem/vnc_fb\", (fila * 80 + col) * 4 + 3, a_bytes(\"!\"))\n            kernel_mem_presentar(\"lux://mem/vnc_fb\")\n        }\n\n        si pintar_pos {\n            sea poff = (pf * 80 + pc) * 4\n            si color_id == 7 {\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", poff, a_bytes(\" \"))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", poff + 3, a_bytes(\" \"))\n            } sino si modo == 0 {\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", poff, a_bytes(\" \" + color_ch))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", poff + 3, a_bytes(\"*\"))\n            } sino {\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", poff, a_bytes(\"#\" + color_ch))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", poff + 3, a_bytes(\"!\"))\n            }\n            si movio_tecla {\n                sea coff = (fila * 80 + col) * 4\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", coff, a_bytes(\"@{\"))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", coff + 3, a_bytes(\"!\"))\n            }\n            kernel_mem_presentar(\"lux://mem/vnc_fb\")\n        }\n\n        si cambio_herr {\n            // Actualizar muestra de color/modo activo en (75,0)-(76,0)\n            si color_id == 7 {\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", 75 * 4, a_bytes(\"X{;!\"))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", 76 * 4, a_bytes(\"X{;!\"))\n            } sino si modo == 0 {\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", 75 * 4, a_bytes(\" \" + color_ch + \";*\"))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", 76 * 4, a_bytes(\" \" + color_ch + \";*\"))\n            } sino {\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", 75 * 4, a_bytes(\"#\" + color_ch + \";!\"))\n                kernel_mem_escribir(\"lux://mem/vnc_fb\", 76 * 4, a_bytes(\"#\" + color_ch + \";!\"))\n            }\n            kernel_mem_presentar(\"lux://mem/vnc_fb\")\n        }\n    }\n}\n"
+
+fijo APP = kernel_lanzar("lux://proc/app_vnc", CODIGO_APP, 200000000, "si_falla")
+
+// 3. Permiso estricto SOLO ESCRITURA sobre el framebuffer para la app
+kernel_mem_otorgar_modo("lux://mem/vnc_fb", APP, "w")
+
+// 4. Exponer servidor LVNC/1 sobre LXP/1
+sea srv = luxnet_escuchar("127.0.0.1:9443")
+muestra "Servidor LVNC/1 LUX-PAINT listo en 127.0.0.1:9443 | ID: " + luxnet_mi_id()
+
+sea conn = luxnet_aceptar(srv, 60000)
+si conn > 0 {
+    sea sub = luxnet_recibir(conn, 5000)
+    sea flujo_video = a_entero(sub["id_flujo"])
+    sea ver = kernel_mem_esperar("lux://mem/vnc_fb", 0, 1000)
+    sea inicial = kernel_mem_delta("lux://mem/vnc_fb", 0)
+    si longitud(inicial) > 0 {
+        luxnet_emitir(conn, flujo_video, "application/vnd.lux.lmdf", inicial)
+    }
+
+    sea activo = verdadero
+    mientras activo {
+        sea req = luxnet_recibir(conn, 10)
+        si contiene(req, "cerrado") {
+            activo = falso
+        } sino si contiene(req, "cuerpo") {
+            sea ev = req["cuerpo"]
+            kernel_enviar("lux://proc/app_vnc", "entrada", ev)
+            si ev == "SALIR" {
+                activo = falso
+            }
+        }
+
+        sea nueva_ver = kernel_mem_esperar("lux://mem/vnc_fb", ver, 8)
+        si nueva_ver > ver {
+            sea delta = kernel_mem_delta("lux://mem/vnc_fb", ver)
+            si longitud(delta) > 0 {
+                luxnet_emitir(conn, flujo_video, "application/vnd.lux.lmdf", delta)
+            }
+            ver = nueva_ver
+        }
+    }
+    luxnet_cerrar(conn)
+}
+luxnet_cerrar(srv)

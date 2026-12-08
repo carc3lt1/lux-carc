@@ -203,6 +203,55 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("kernel_mem_escribir", vec![Tipo::Texto, Tipo::Entero, Tipo::Bytes], Tipo::Entero),
         ("kernel_mem_leer", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Bytes),
         ("kernel_mem_liberar", vec![Tipo::Texto], Tipo::Booleano),
+        ("kernel_mem_otorgar_modo", vec![Tipo::Texto, Tipo::Entero, Tipo::Texto], Tipo::Vacio),
+        ("kernel_mem_presentar", vec![Tipo::Texto], Tipo::Entero),
+        ("kernel_mem_esperar", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        ("kernel_mem_delta", vec![Tipo::Texto, Tipo::Entero], Tipo::Bytes),
+        ("luxnet_mi_id", vec![], Tipo::Texto),
+        ("luxnet_escuchar", vec![Tipo::Texto], Tipo::Entero),
+        ("luxnet_puerto", vec![Tipo::Entero], Tipo::Entero),
+        ("luxnet_aceptar", vec![Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        ("luxnet_conectar", vec![Tipo::Texto], Tipo::Entero),
+        (
+            "luxnet_enviar",
+            vec![
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Bytes,
+            ],
+            Tipo::Booleano,
+        ),
+        (
+            "luxnet_recibir",
+            vec![Tipo::Entero, Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "luxnet_responder",
+            vec![
+                Tipo::Entero,
+                Tipo::Entero,
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Bytes,
+            ],
+            Tipo::Booleano,
+        ),
+        (
+            "luxnet_emitir",
+            vec![Tipo::Entero, Tipo::Entero, Tipo::Texto, Tipo::Bytes],
+            Tipo::Booleano,
+        ),
+        (
+            "luxnet_recibir_respuesta",
+            vec![Tipo::Entero, Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        ("luxnet_cuerpo_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        ("luxnet_cerrar", vec![Tipo::Entero], Tipo::Booleano),
         ("kernel_inspeccionar", vec![Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -387,6 +436,24 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         v.capacidades.agregar_kernel(Some(rt));
                     } else {
                         v.capacidades.agregar_kernel(None);
+                    }
+                }
+                "luxnet" => {
+                    if let Some(r) = recurso {
+                        let rt = r.trim();
+                        if rt.is_empty()
+                            || rt.contains(',')
+                            || rt.contains(')')
+                            || rt.contains(char::is_whitespace)
+                        {
+                            return Err(format!(
+                                "Línea {}: destino inválido en 'pide luxnet \"{}\"'",
+                                linea, r
+                            ));
+                        }
+                        v.capacidades.agregar_luxnet(Some(rt));
+                    } else {
+                        v.capacidades.agregar_luxnet(None);
                     }
                 }
                 "base_datos" => {
@@ -1984,11 +2051,34 @@ impl Verificador {
                     | "kernel_mem_escribir"
                     | "kernel_mem_leer"
                     | "kernel_mem_liberar"
+                    | "kernel_mem_otorgar_modo"
+                    | "kernel_mem_presentar"
+                    | "kernel_mem_esperar"
+                    | "kernel_mem_delta"
                     | "kernel_inspeccionar"
                         if !self.capacidades.kernel =>
                     {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de kernel (agrega 'pide kernel' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "luxnet_mi_id"
+                    | "luxnet_escuchar"
+                    | "luxnet_puerto"
+                    | "luxnet_aceptar"
+                    | "luxnet_conectar"
+                    | "luxnet_enviar"
+                    | "luxnet_recibir"
+                    | "luxnet_responder"
+                    | "luxnet_emitir"
+                    | "luxnet_recibir_respuesta"
+                    | "luxnet_cuerpo_bytes"
+                    | "luxnet_cerrar"
+                        if !self.capacidades.luxnet =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de LuxNet (agrega 'pide luxnet' al inicio)",
                             linea, nombre
                         ));
                     }

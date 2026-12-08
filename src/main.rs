@@ -3,6 +3,7 @@ mod kernel;
 mod luxnet;
 mod lxp;
 mod relay;
+mod vnc;
 mod capsula;
 mod bd;
 mod caja_negra;
@@ -758,6 +759,19 @@ fn ejecutar_cli() -> Result<(), String> {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_publicar(&cli_args[2..])
         }
+        Some("vnc") => {
+            let destino = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            if destino.is_empty() || destino == "--ayuda" || destino == "-h" {
+                println!("Uso: lux vnc <destino>");
+                println!("  Ejemplos:");
+                println!("    lux vnc 127.0.0.1:9443");
+                println!("    lux vnc lux://carc3lt.lux/");
+                println!("    lux vnc relay://host:9555/@id_hex");
+                println!("  Controles: flechas/teclado/ratón SGR; Ctrl+Q o Ctrl+C para salir.");
+                return Ok(());
+            }
+            vnc::ejecutar_visor_vnc(destino).map_err(|e| format!("Error en visor LVNC/1: {}", e))
+        }
         Some("navegar") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_navegar(&cli_args[2..])
@@ -1338,9 +1352,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.kernel_libre {
         advertencias.push("'pide kernel' sin dirección restringida permite controlar cualquier proceso y segmento del microkernel".to_string());
     }
+    if caps.luxnet_libre {
+        advertencias.push("'pide luxnet' sin destino restringido permite conexiones y servidores LXP/1 hacia cualquier nodo".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet {
         "MEDIO"
     } else {
         "BAJO"
@@ -1391,7 +1408,8 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
             "    \"entorno\": {{\"activo\": {}, \"libre\": {}, \"variables\": {}}},\n",
             "    \"red\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}},\n",
             "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
-            "    \"kernel\": {{\"activo\": {}, \"libre\": {}, \"direcciones\": {}}}\n",
+            "    \"kernel\": {{\"activo\": {}, \"libre\": {}, \"direcciones\": {}}},\n",
+            "    \"luxnet\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}}\n",
             "  }},\n",
             "  \"advertencias\": {}\n",
             "}}"
@@ -1422,6 +1440,9 @@ fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usi
         caps.kernel,
         caps.kernel_libre,
         lista_json(&caps.rutas_kernel),
+        caps.luxnet,
+        caps.luxnet_libre,
+        lista_json(&caps.destinos_luxnet),
         lista_json(&advertencias),
     )
 }
@@ -1626,6 +1647,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             "LIBRE (control total del microkernel)".to_string()
         } else {
             format!("restringido a {:?}", caps.rutas_kernel)
+        }
+    );
+    println!(
+        "  luxnet    : {}",
+        if !caps.luxnet {
+            "no".to_string()
+        } else if caps.luxnet_libre {
+            "LIBRE (LXP/1 sin restricciones)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.destinos_luxnet)
         }
     );
     println!(
@@ -5927,5 +5958,114 @@ muestra "RECUPERADO:" + estado_leer("sesion")
             assert_eq!(fmt1, fmt2, "el formateador debe ser idempotente");
             compilar_fuente(&fmt1).expect("la plantilla formateada debía compilar limpia");
         }
+    }
+
+    #[test]
+    fn test_v37_lux_framebuffer_doble_buffer_y_delta() {
+        let codigo = r#"
+pide consola
+pide kernel
+
+kernel_mem_crear("lux://mem/vnc_fb", 256)
+
+fijo CODIGO_APP = "pide kernel\nsea r1 = kernel_recibir(3000)\nsea lectura_bloq = \"no\"\nintentar {\n    sea _ = kernel_mem_leer(\"lux://mem/vnc_fb\", 0, 4)\n} capturar e {\n    lectura_bloq = \"si\"\n}\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 0, a_bytes(\"HOLA\"))\nkernel_mem_presentar(\"lux://mem/vnc_fb\")\nkernel_responder(a_entero(r1[\"corr_id\"]), lectura_bloq)\nsea r2 = kernel_recibir(3000)\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 100, a_bytes(\"LUX!\"))\nkernel_mem_presentar(\"lux://mem/vnc_fb\")\nkernel_responder(a_entero(r2[\"corr_id\"]), \"ok2\")\n"
+
+fijo APP = kernel_lanzar("lux://proc/app_gfx", CODIGO_APP, 2000000, "nunca")
+kernel_mem_otorgar_modo("lux://mem/vnc_fb", APP, "w")
+
+sea bloq = kernel_llamar("lux://proc/app_gfx", "frame", "1", 3000)
+sea v1 = kernel_mem_esperar("lux://mem/vnc_fb", 0, 2000)
+sea d1 = kernel_mem_delta("lux://mem/vnc_fb", 0)
+
+sea ok2 = kernel_llamar("lux://proc/app_gfx", "frame", "2", 3000)
+sea v2 = kernel_mem_esperar("lux://mem/vnc_fb", v1, 2000)
+sea d2 = kernel_mem_delta("lux://mem/vnc_fb", v1)
+
+muestra "bloq=" + bloq + "|ok2=" + ok2 + "|v=" + a_texto(v2) + "|full=" + a_texto(longitud(d1)) + "|delta=" + a_texto(longitud(d2))
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar prueba v3.7");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar prueba v3.7");
+        let linea = salida.trim();
+        assert_eq!(linea, "bloq=si|ok2=ok2|v=2|full=273|delta=33");
+    }
+
+    #[test]
+    fn test_v37_luxnet_servidor_cliente_y_lmdf_en_lux() {
+        let codigo = r#"
+pide consola
+pide kernel
+pide luxnet
+
+kernel_mem_crear("lux://mem/vnc_demo", 128)
+kernel_mem_escribir("lux://mem/vnc_demo", 0, a_bytes("INIT"))
+kernel_mem_presentar("lux://mem/vnc_demo")
+kernel_mem_escribir("lux://mem/vnc_demo", 40, a_bytes("ABCD"))
+kernel_mem_presentar("lux://mem/vnc_demo")
+sea delta_lmdf = kernel_mem_delta("lux://mem/vnc_demo", 1)
+
+sea srv = luxnet_escuchar("127.0.0.1:0")
+sea puerto = luxnet_puerto(srv)
+sea mi_id = luxnet_mi_id()
+
+fijo CODIGO_CLI = "pide kernel\npide luxnet\nsea req = kernel_recibir(3000)\nsea c = luxnet_conectar(req[\"carga\"])\nluxnet_enviar(c, \"SUSCRIBIR\", 1, \"/pantalla\", \"\", a_bytes(\"\"))\nsea ev = luxnet_recibir_respuesta(c, 3000)\nsea crudo = luxnet_cuerpo_bytes(c)\nluxnet_enviar(c, \"ENVIAR\", 2, \"/entrada\", \"text/plain\", a_bytes(\"TECLA:A\"))\nluxnet_cerrar(c)\nkernel_responder(a_entero(req[\"corr_id\"]), ev[\"estado\"] + \":\" + a_texto(longitud(crudo)))\n"
+
+fijo CLI_PID = kernel_lanzar("lux://proc/cli_vnc", CODIGO_CLI, 4000000, "nunca")
+sea destino_cli = "lux://" + mi_id + "@127.0.0.1:" + a_texto(puerto)
+kernel_enviar("lux://proc/cli_vnc", "conectar", destino_cli)
+
+sea conn = luxnet_aceptar(srv, 3000)
+sea sub = luxnet_recibir(conn, 3000)
+luxnet_emitir(conn, a_entero(sub["id_flujo"]), "application/vnd.lux.lmdf", delta_lmdf)
+sea inp = luxnet_recibir(conn, 3000)
+
+luxnet_cerrar(conn)
+luxnet_cerrar(srv)
+
+muestra "sub=" + sub["verbo"] + ":" + sub["ruta"] + "|in=" + inp["cuerpo"] + "|delta=" + a_texto(longitud(delta_lmdf))
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar test luxnet v3.7");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar test luxnet v3.7");
+        assert_eq!(
+            salida.trim(),
+            "sub=SUSCRIBIR:/pantalla|in=TECLA:A|delta=33"
+        );
+    }
+
+    #[test]
+    fn test_v37_luxnet_via_relay_ciego_desde_lux() {
+        let relay_srv = relay::ServidorRelay::iniciar("127.0.0.1:0").unwrap();
+        let relay_ep = relay_srv.direccion_local().to_string();
+
+        let codigo = format!(
+            r#"
+pide consola
+pide kernel
+pide luxnet
+
+sea srv = luxnet_escuchar("relay://{ep}")
+sea mi_id = luxnet_mi_id()
+
+fijo CODIGO_CLI = "pide kernel\npide luxnet\nsea req = kernel_recibir(3000)\nsea c = luxnet_conectar(req[\"carga\"])\nluxnet_enviar(c, \"INVOCAR\", 7, \"/ping\", \"text/plain\", a_bytes(\"hola-nat\"))\nsea resp = luxnet_recibir_respuesta(c, 3000)\nluxnet_cerrar(c)\nkernel_responder(a_entero(req[\"corr_id\"]), resp[\"cuerpo\"])\n"
+
+fijo _CLI = kernel_lanzar("lux://proc/cli_relay", CODIGO_CLI, 4000000, "nunca")
+sea destino = "relay://{ep}/" + mi_id
+kernel_enviar("lux://proc/cli_relay", "go", destino)
+
+sea conn = luxnet_aceptar(srv, 4000)
+sea pet = luxnet_recibir(conn, 4000)
+luxnet_responder(conn, a_entero(pet["id_flujo"]), 20, "text/plain", a_bytes("pong:" + pet["cuerpo"]))
+
+luxnet_cerrar(conn)
+luxnet_cerrar(srv)
+muestra "relay_rx=" + pet["verbo"] + ":" + pet["ruta"] + ":" + pet["cuerpo"]
+"#,
+            ep = relay_ep
+        );
+        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar test relay en Lux");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar test relay en Lux");
+        assert_eq!(salida.trim(), "relay_rx=INVOCAR:/ping:hola-nat");
     }
 }
