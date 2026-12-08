@@ -2,6 +2,7 @@ mod ast;
 mod kernel;
 mod luxnet;
 mod lxp;
+mod relay;
 mod bd;
 mod caja_negra;
 mod cargador;
@@ -747,6 +748,10 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("libreta") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_libreta(&cli_args[2..])
+        }
+        Some("relay") => {
+            let cli_args: Vec<String> = std::env::args().collect();
+            ejecutar_cli_relay(&cli_args[2..])
         }
         Some("ayuda" | "--help" | "-h") => {
             mostrar_ayuda();
@@ -2169,6 +2174,19 @@ fn ejecutar_cli_libreta(args: &[String]) -> Result<(), String> {
             "Subcomando desconocido. Uso: lux libreta <registrar|importar|listar|resolver|borrar>"
                 .to_string(),
         ),
+    }
+}
+
+
+fn ejecutar_cli_relay(args: &[String]) -> Result<(), String> {
+    let bind = extraer_flag_valor(args, "--escuchar")?
+        .unwrap_or_else(|| "0.0.0.0:9555".to_string());
+    let srv = relay::ServidorRelay::iniciar(&bind)?;
+    println!("Relay ciego LuxNet escuchando en: {}", srv.direccion_local());
+    println!("Protocolo: LUXRLY01 (retransmisión cifrada E2E sin acceso a claves)");
+    println!("Presiona Ctrl+C para detener.");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
     }
 }
 

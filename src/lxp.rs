@@ -249,14 +249,29 @@ impl CanalLxp {
         servidor_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let addr = endpoint
-            .to_socket_addrs()
-            .map_err(|e| format!("No se pudo resolver endpoint '{}': {}", endpoint, e))?
-            .next()
-            .ok_or_else(|| format!("Endpoint '{}' sin direcciones resolubles", endpoint))?;
+        let stream = if let Some(relay_addr) = endpoint.strip_prefix("relay://") {
+            let destino = servidor_esperado.ok_or_else(|| {
+                "Se requiere la clave pública del servidor para conectar por relay://".to_string()
+            })?;
+            crate::relay::conectar_por_relay(relay_addr, destino, timeout)?
+        } else {
+            let addr = endpoint
+                .to_socket_addrs()
+                .map_err(|e| format!("No se pudo resolver endpoint '{}': {}", endpoint, e))?
+                .next()
+                .ok_or_else(|| format!("Endpoint '{}' sin direcciones resolubles", endpoint))?;
+            TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| format!("Error conectando a '{}': {}", endpoint, e))?
+        };
+        Self::conectar_sobre_stream(stream, identidad_local, servidor_esperado, timeout)
+    }
 
-        let mut stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| format!("Error conectando a '{}': {}", endpoint, e))?;
+    pub fn conectar_sobre_stream(
+        mut stream: TcpStream,
+        identidad_local: &IdentidadLux,
+        servidor_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
