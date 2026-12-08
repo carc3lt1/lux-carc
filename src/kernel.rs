@@ -682,6 +682,44 @@ impl NucleoLux {
         true
     }
 
+    pub fn registrar_reinicio(&self, pid: u64, motivo: &str) {
+        if let Some(proc) = self.obtener_proceso(pid) {
+            proc.meta.lock().unwrap().estado = EstadoProceso::Iniciando;
+            let mut rpcs = self.rpcs.lock().unwrap();
+            let huerfanos: Vec<u64> = rpcs
+                .iter()
+                .filter(|(_, e)| e.destino_pid == pid)
+                .map(|(&cid, _)| cid)
+                .collect();
+            for cid in huerfanos {
+                if let Some(est) = rpcs.remove(&cid) {
+                    *est.resultado.lock().unwrap() = Some(Err(format!(
+                        "Proceso destino @{} ('{}') falló y se está reiniciando ({})",
+                        pid, proc.direccion, motivo
+                    )));
+                    est.cv.notify_all();
+                }
+            }
+            drop(rpcs);
+            self.registrar_evento("proceso_reiniciado", pid, &proc.direccion, motivo);
+        }
+    }
+
+    /// Detiene todos los procesos activos excepto el indicado (limpieza al finalizar el proceso raíz).
+    pub fn detener_todos_activos_excepto(&self, excluir_pid: u64) {
+        let activos: Vec<u64> = {
+            let procs = self.procesos.read().unwrap();
+            procs
+                .values()
+                .filter(|p| p.pid != excluir_pid && p.estado().esta_activo())
+                .map(|p| p.pid)
+                .collect()
+        };
+        for pid in activos {
+            let _ = self.finalizar_proceso(pid, EstadoProceso::Detenido);
+        }
+    }
+
     /// Termina un proceso, reclama sus segmentos `lux://mem/*`, desbloquea RPCs pendientes y notifica al padre.
     pub fn finalizar_proceso(&self, pid: u64, estado_final: EstadoProceso) -> Result<(), String> {
         let proc = self

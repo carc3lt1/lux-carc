@@ -39,8 +39,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
-fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
+pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
     let programa = cargador::cargar_desde_codigo(codigo, None)?;
     let caps = verificador::verificar(&programa)?;
     let wasm_bytes = codegen::compilar(&programa, &caps)?;
@@ -2759,6 +2758,100 @@ cfg["host"] = "b"
 
         let json = formatear_auditoria_json("kernel_test.lux", &caps, wasm.len());
         assert!(json.contains("\"kernel\": {\"activo\": true, \"libre\": false"), "json: {}", json);
+    }
+
+    #[test]
+    fn test_v35_microkernel_multiproceso_rpc_montaje_y_mem() {
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            // 1. Crear segmento compartido lux://mem/buf y escribir payload binario
+            kernel_mem_crear("lux://mem/buf", 16)
+            sea ver = kernel_mem_escribir("lux://mem/buf", 0, a_bytes("LUX!"))
+
+            // 2. Lanzar proceso hijo WASM aislado que responde RPC y lee la memoria compartida
+            fijo CODIGO_HIJO = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea datos = kernel_mem_leer(\"lux://mem/buf\", 0, 4)\n    sea texto_mem = a_texto(datos)\n    kernel_responder(a_entero(req[\"corr_id\"]), texto_mem + \":\" + req[\"carga\"] + \":@\" + a_texto(kernel_mi_pid()))\n}\n"
+            fijo PID_HIJO = kernel_lanzar("lux://proc/worker", CODIGO_HIJO, 5000000, "nunca")
+
+            // 3. Otorgar solo lectura al hijo sobre lux://mem/buf y montar alias lógico
+            kernel_mem_otorgar("lux://mem/buf", PID_HIJO, falso)
+            kernel_montar("lux://servicio/eco", "lux://proc/worker")
+
+            // 4. Llamada RPC síncrona por alias lógico
+            sea resp = kernel_llamar("lux://servicio/eco", "saludo", "hola", 3000)
+            muestra "init_pid=" + a_texto(kernel_mi_pid())
+            muestra "hijo_pid=" + a_texto(PID_HIJO)
+            muestra "ver=" + a_texto(ver)
+            muestra "resp=" + resp
+            muestra "ps=" + kernel_inspeccionar("lux://sistema/procesos")
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa multiproceso debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa multiproceso debe ejecutarse");
+        assert!(salida.contains("init_pid=1\n"), "salida: {}", salida);
+        assert!(salida.contains("hijo_pid=2\n"), "salida: {}", salida);
+        assert!(salida.contains("ver=2\n"), "salida: {}", salida);
+        assert!(salida.contains("resp=LUX!:hola:@2\n"), "salida: {}", salida);
+        assert!(salida.contains("lux://proc/worker"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v35_supervisor_reinicio_automatico_si_falla_y_atenuacion() {
+        // 1. Verificar supervisor: el hijo crashea en el 1er intento, el kernel lo reinicia y responde al 2do RPC
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            kernel_mem_crear("lux://mem/estado", 4)
+            fijo CODIGO_RESILIENTE = "pide kernel\nsea req = kernel_recibir(3000)\nsi contiene(req, \"asunto\") {\n    sea b = kernel_mem_leer(\"lux://mem/estado\", 0, 1)\n    si b[0] == 0 {\n        kernel_mem_escribir(\"lux://mem/estado\", 0, a_bytes(\"1\"))\n        lanzar \"FALLO_SIMULADO\"\n    }\n    kernel_responder(a_entero(req[\"corr_id\"]), \"recuperado:\" + req[\"carga\"])\n}\n"
+
+            fijo PID = kernel_lanzar("lux://proc/resiliente", CODIGO_RESILIENTE, 5000000, "si_falla")
+            kernel_mem_otorgar("lux://mem/estado", PID, verdadero)
+
+            // Primer RPC debe disparar el crash del hijo y desbloquearse sin deadlock
+            sea fallo_capturado = "no"
+            intentar {
+                sea _r1 = kernel_llamar("lux://proc/resiliente", "trabajo", "uno", 3000)
+            } capturar err {
+                fallo_capturado = "si"
+            }
+
+            // Segundo RPC es atendido por el proceso reiniciado automáticamente
+            sea r2 = kernel_llamar("lux://proc/resiliente", "trabajo", "dos", 3000)
+            sea ps = kernel_inspeccionar("lux://sistema/procesos")
+            muestra "fallo=" + fallo_capturado
+            muestra "r2=" + r2
+            muestra "ps=" + ps
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa supervisor debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa supervisor debe ejecutarse");
+        assert!(salida.contains("fallo=si\n"), "salida: {}", salida);
+        assert!(salida.contains("r2=recuperado:dos\n"), "salida: {}", salida);
+        assert!(salida.contains("\"reinicios\":1"), "salida: {}", salida);
+
+        // 2. Atenuación real en runtime: padre SIN 'pide red' no puede lanzar hijo CON 'pide red'
+        let codigo_escalado = r#"
+            pide consola
+            pide kernel
+            sea bloqueado = "no"
+            intentar {
+                sea _p = kernel_lanzar("lux://proc/malicioso", "pide red\nsea x = 1\n", 100000, "nunca")
+            } capturar err {
+                bloqueado = err
+            }
+            muestra bloqueado
+        "#;
+        let (wasm2, caps2) = compilar_fuente(codigo_escalado).unwrap();
+        let salida2 = ejecutor::ejecutar_wasm_capturado(&wasm2, &caps2, vec![], "").unwrap();
+        assert!(
+            salida2.contains("Atenuación de capacidades violada"),
+            "salida2: {}",
+            salida2
+        );
     }
 
     #[test]

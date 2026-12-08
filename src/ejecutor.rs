@@ -109,6 +109,8 @@ pub(crate) struct EstadoHost {
     entrada_simulada: Option<(Vec<u8>, usize)>,
     pub(crate) limites: StoreLimits,
     max_combustible: u64,
+    nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
+    kernel_pid: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -155,6 +157,8 @@ pub(crate) fn crear_estado_worker(
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
     }
 }
 
@@ -203,6 +207,8 @@ pub fn ejecutar_wasm_con_limites(
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
     };
     let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(())
@@ -255,6 +261,8 @@ pub fn ejecutar_wasm_capturado_con_limites(
         entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
     };
     let out = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -325,6 +333,8 @@ impl SesionHotSwap {
             entrada_simulada: None,
             limites: construir_limites_store(limites.max_memoria_bytes),
             max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
         };
         Self {
             estado: Some(estado),
@@ -476,6 +486,8 @@ pub fn ejecutar_wasm_desde_paquete(
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
     };
     let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -525,6 +537,8 @@ pub fn ejecutar_wasm_grabando(
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
     };
     let (estado_final, _res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
     match estado_final.caja_negra {
@@ -572,6 +586,8 @@ pub fn rebobinar_wasm(
         entrada_simulada: Some((Vec::new(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
+            nucleo: crate::kernel::NucleoLux::por_defecto(),
+            kernel_pid: 0,
     };
     let (estado_final, res) =
         ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
@@ -1752,6 +1768,470 @@ pub(crate) fn construir_linker(
                 )
                 .map_err(|e| format!("Error enlazando enjambre_migrar: {}", e))?;
         }
+    }
+
+    // ---- LUX HOST: kernel (microkernel incrustado lux://) ----
+    if caps.kernel {
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mi_pid",
+                |caller: Caller<'_, EstadoHost>| -> i64 { caller.data().kernel_pid as i64 },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mi_pid: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_lanzar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 fuente_ptr: i32,
+                 max_fuel: i64,
+                 politica_ptr: i32|
+                 -> i64 {
+                    let direccion = leer_texto_wasm(&caller, dir_ptr);
+                    let fuente_o_ruta = leer_texto_wasm(&caller, fuente_ptr);
+                    let politica_str = leer_texto_wasm(&caller, politica_ptr);
+
+                    if let Err(e) = verificar_acceso_kernel(&caller, &direccion) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+
+                    let politica = match crate::kernel::PoliticaReinicio::desde_str(&politica_str) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
+
+                    // Si parece archivo .lux (una línea), requiere permiso 'pide archivos'
+                    let fuente = if !fuente_o_ruta.contains('\n')
+                        && fuente_o_ruta.trim().ends_with(".lux")
+                    {
+                        let caps_padre = &caller.data().caps;
+                        if !caps_padre.archivos {
+                            lanzar_error_host(
+                                &mut caller,
+                                "Cargar un archivo .lux con kernel_lanzar() requiere 'pide archivos' (o pasa código Lux inline)",
+                            );
+                            return -1;
+                        }
+                        let ruta_segura = if caps_padre.archivos_libre {
+                            match resolver_ruta_segura(Path::new(fuente_o_ruta.trim())) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    return -1;
+                                }
+                            }
+                        } else {
+                            match validar_ruta_archivo(
+                                fuente_o_ruta.trim(),
+                                &caller.data().rutas_archivos,
+                            ) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    return -1;
+                                }
+                            }
+                        };
+                        match std::fs::read_to_string(&ruta_segura) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                lanzar_error_host(
+                                    &mut caller,
+                                    &format!("No se pudo leer '{}': {}", fuente_o_ruta, e),
+                                );
+                                return -1;
+                            }
+                        }
+                    } else {
+                        fuente_o_ruta
+                    };
+
+                    let (wasm_hijo, caps_hijo) = match crate::compilar_fuente(&fuente) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("Error compilando proceso hijo '{}': {}", direccion, e),
+                            );
+                            return -1;
+                        }
+                    };
+
+                    let fuel_hijo = if max_fuel > 0 {
+                        max_fuel as u64
+                    } else {
+                        LimitesEjecucion::default().max_combustible
+                    };
+                    let padre_pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+
+                    let pid_hijo = match nucleo.registrar_proceso(
+                        if padre_pid > 0 { Some(padre_pid) } else { None },
+                        &direccion,
+                        caps_hijo.clone(),
+                        fuel_hijo,
+                        politica,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
+
+                    lanzar_hilo_proceso_kernel(nucleo, pid_hijo, wasm_hijo, caps_hijo, fuel_hijo);
+                    pid_hijo as i64
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_lanzar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_detener",
+                |mut caller: Caller<'_, EstadoHost>, dest_ptr: i32| -> i32 {
+                    let dest = leer_texto_wasm(&caller, dest_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    let Ok(pid) = nucleo.resolver_pid(&dest) else {
+                        return 0;
+                    };
+                    let Some(proc) = nucleo.obtener_proceso(pid) else {
+                        return 0;
+                    };
+                    if !proc.estado().esta_activo() {
+                        return 0;
+                    }
+                    match nucleo.finalizar_proceso(pid, crate::kernel::EstadoProceso::Detenido) {
+                        Ok(()) => 1,
+                        Err(_) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_detener: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_montar",
+                |mut caller: Caller<'_, EstadoHost>, alias_ptr: i32, dest_ptr: i32| {
+                    let alias = leer_texto_wasm(&caller, alias_ptr);
+                    let dest = leer_texto_wasm(&caller, dest_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &alias) {
+                        lanzar_error_host(&mut caller, &e);
+                        return;
+                    }
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                        return;
+                    }
+                    if let Err(e) = caller.data().nucleo.montar(&alias, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_montar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_desmontar",
+                |mut caller: Caller<'_, EstadoHost>, alias_ptr: i32| -> i32 {
+                    let alias = leer_texto_wasm(&caller, alias_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &alias) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                    match caller.data().nucleo.desmontar(&alias) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_desmontar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_enviar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dest_ptr: i32,
+                 asunto_ptr: i32,
+                 carga_ptr: i32|
+                 -> i32 {
+                    let dest = leer_texto_wasm(&caller, dest_ptr);
+                    let asunto = leer_texto_wasm(&caller, asunto_ptr);
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    match caller.data().nucleo.enviar(pid, &dest, &asunto, &carga) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_enviar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_recibir",
+                |mut caller: Caller<'_, EstadoHost>, timeout_ms: i64| -> i32 {
+                    let pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    match nucleo.recibir(pid, timeout_ms.max(0) as u64) {
+                        Ok(Some(msg)) => {
+                            let id_s = msg.id.to_string();
+                            let corr_s = msg
+                                .corr_id
+                                .map(|c| c.to_string())
+                                .unwrap_or_default();
+                            let origen_pid_s = msg.origen_pid.to_string();
+                            let marca_s = msg.marca_ms.to_string();
+                            let pares: Vec<(&str, &str)> = vec![
+                                ("ok", "verdadero"),
+                                ("id", id_s.as_str()),
+                                ("corr_id", corr_s.as_str()),
+                                ("origen_pid", origen_pid_s.as_str()),
+                                ("origen", msg.origen_uri.as_str()),
+                                ("destino", msg.destino.as_str()),
+                                ("asunto", msg.asunto.as_str()),
+                                ("carga", msg.carga.as_str()),
+                                ("marca_ms", marca_s.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Ok(None) => escribir_mapa_textos_wasm(&mut caller, &[]),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_recibir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_llamar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dest_ptr: i32,
+                 asunto_ptr: i32,
+                 carga_ptr: i32,
+                 timeout_ms: i64|
+                 -> i32 {
+                    let dest = leer_texto_wasm(&caller, dest_ptr);
+                    let asunto = leer_texto_wasm(&caller, asunto_ptr);
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                        return ADDR_EMPTY_STR;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    match nucleo.llamar(pid, &dest, &asunto, &carga, timeout_ms.max(1) as u64) {
+                        Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_llamar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_responder",
+                |mut caller: Caller<'_, EstadoHost>, corr_id: i64, carga_ptr: i32| -> i32 {
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    match caller.data().nucleo.responder(corr_id.max(0) as u64, &carga) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_responder: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_crear",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32, tamano: i64| {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    if let Err(e) = caller.data().nucleo.mem_crear(pid, &dir, tamano.max(0) as usize) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_crear: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_otorgar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 destino_pid: i64,
+                 escritura: i32| {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    let perm = if escritura != 0 {
+                        crate::kernel::PermisoMem::LecturaEscritura
+                    } else {
+                        crate::kernel::PermisoMem::Lectura
+                    };
+                    if let Err(e) = caller
+                        .data()
+                        .nucleo
+                        .mem_otorgar(pid, &dir, destino_pid.max(0) as u64, perm)
+                    {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_otorgar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_escribir",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 offset: i64,
+                 datos_ptr: i32|
+                 -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    let pid = caller.data().kernel_pid;
+                    match caller
+                        .data()
+                        .nucleo
+                        .mem_escribir(pid, &dir, offset.max(0) as usize, &datos)
+                    {
+                        Ok(ver) => ver as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_escribir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_leer",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 offset: i64,
+                 longitud: i64|
+                 -> i32 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return ADDR_EMPTY_STR;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    match caller
+                        .data()
+                        .nucleo
+                        .mem_leer(pid, &dir, offset.max(0) as usize, longitud.max(0) as usize)
+                    {
+                        Ok((bytes, _ver)) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_leer: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_liberar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i32 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    match caller.data().nucleo.mem_liberar(pid, &dir) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_liberar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_inspeccionar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i32 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return ADDR_EMPTY_STR;
+                    }
+                    match caller.data().nucleo.inspeccionar(&dir) {
+                        Ok(json) => escribir_texto_wasm(&mut caller, &json),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_inspeccionar: {}", e))?;
     }
 
     // ---- LUX HOST: base_datos (SQLite embebido) ----
@@ -3690,6 +4170,21 @@ fn ejecutar_interno_con_estado(
 ) -> Result<(EstadoHost, Result<(), String>), String> {
     estado.wasm_actual = wasm_bytes.to_vec();
     estado.permisos_actuales = caps.serializar_permisos();
+    let es_raiz_kernel = caps.kernel && estado.kernel_pid == 0;
+    if es_raiz_kernel {
+        if let Ok(pid) = estado.nucleo.registrar_proceso(
+            None,
+            "lux://proc/init",
+            caps.clone(),
+            limites.max_combustible,
+            crate::kernel::PoliticaReinicio::Nunca,
+        ) {
+            let _ = estado
+                .nucleo
+                .actualizar_estado(pid, crate::kernel::EstadoProceso::Ejecutando);
+            estado.kernel_pid = pid;
+        }
+    }
     let es_replay = matches!(estado.caja_negra, ModoCajaNegra::Reproducir(_));
     let es_hot_swap = estado.senal_recarga.is_some();
     let mut config = Config::default();
@@ -3766,10 +4261,158 @@ fn ejecutar_interno_con_estado(
                 }
             }
         }
-        return Ok((store.into_data(), Err(err_msg)));
+        let pid_actual = store.data().kernel_pid;
+        if pid_actual > 0 && limites.max_combustible > 0 {
+            if let Ok(restante) = store.get_fuel() {
+                store
+                    .data()
+                    .nucleo
+                    .registrar_fuel(pid_actual, limites.max_combustible.saturating_sub(restante));
+            }
+        }
+        let estado_final = store.into_data();
+        if es_raiz_kernel && estado_final.kernel_pid > 0 {
+            estado_final
+                .nucleo
+                .detener_todos_activos_excepto(estado_final.kernel_pid);
+            let _ = estado_final.nucleo.finalizar_proceso(
+                estado_final.kernel_pid,
+                crate::kernel::EstadoProceso::Fallido(err_msg.clone()),
+            );
+        }
+        return Ok((estado_final, Err(err_msg)));
     }
 
-    Ok((store.into_data(), Ok(())))
+    let pid_actual = store.data().kernel_pid;
+    if pid_actual > 0 && limites.max_combustible > 0 {
+        if let Ok(restante) = store.get_fuel() {
+            store
+                .data()
+                .nucleo
+                .registrar_fuel(pid_actual, limites.max_combustible.saturating_sub(restante));
+        }
+    }
+    let estado_final = store.into_data();
+    if es_raiz_kernel && estado_final.kernel_pid > 0 {
+        estado_final
+            .nucleo
+            .detener_todos_activos_excepto(estado_final.kernel_pid);
+        let _ = estado_final.nucleo.finalizar_proceso(
+            estado_final.kernel_pid,
+            crate::kernel::EstadoProceso::Terminado,
+        );
+    }
+    Ok((estado_final, Ok(())))
+}
+
+// ======================== MICROKERNEL: SUPERVISOR Y PERMISOS ========================
+
+fn verificar_acceso_kernel(caller: &Caller<'_, EstadoHost>, direccion: &str) -> Result<(), String> {
+    let d = caller.data();
+    if d.caps.kernel_libre {
+        return Ok(());
+    }
+    if crate::kernel::direccion_autorizada(direccion, &d.caps.rutas_kernel, false) {
+        return Ok(());
+    }
+    if let Ok(crate::kernel::DireccionKernel::Pid(pid)) =
+        crate::kernel::DireccionKernel::parsear(direccion)
+    {
+        if let Some(proc) = d.nucleo.obtener_proceso(pid) {
+            if crate::kernel::direccion_autorizada(&proc.direccion, &d.caps.rutas_kernel, false) {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "Permiso de kernel denegado para '{}' (autorizado: {:?})",
+        direccion, d.caps.rutas_kernel
+    ))
+}
+
+fn lanzar_hilo_proceso_kernel(
+    nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
+    pid: u64,
+    wasm_hijo: Vec<u8>,
+    caps_hijo: Capacidades,
+    max_fuel: u64,
+) {
+    let _ = std::thread::Builder::new()
+        .name(format!("lux-proc-{}", pid))
+        .spawn(move || {
+            let limites = LimitesEjecucion {
+                max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
+                max_combustible: max_fuel,
+            };
+            loop {
+                // Si el proceso fue detenido externamente antes de arrancar, salir sin reiniciar
+                if let Some(proc) = nucleo.obtener_proceso(pid) {
+                    if !proc.estado().esta_activo() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+
+                let _ = nucleo.actualizar_estado(pid, crate::kernel::EstadoProceso::Ejecutando);
+
+                let mut estado_hijo = crear_estado_worker(
+                    &caps_hijo,
+                    Vec::new(),
+                    wasm_hijo.clone(),
+                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    None,
+                    limites,
+                );
+                estado_hijo.nucleo = std::sync::Arc::clone(&nucleo);
+                estado_hijo.kernel_pid = pid;
+
+                let resultado =
+                    match ejecutar_interno_con_estado(&wasm_hijo, &caps_hijo, estado_hijo, limites) {
+                        Ok((_, res_exec)) => res_exec,
+                        Err(e) => Err(e),
+                    };
+
+                // Si fue detenido explícitamente durante su ejecución, no reiniciar
+                if let Some(proc) = nucleo.obtener_proceso(pid) {
+                    if proc.estado() == crate::kernel::EstadoProceso::Detenido {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+
+                match resultado {
+                    Ok(()) => {
+                        if nucleo.evaluar_reinicio(pid, false) {
+                            nucleo.registrar_reinicio(pid, "reinicio por política 'siempre'");
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            continue;
+                        }
+                        let _ = nucleo.finalizar_proceso(pid, crate::kernel::EstadoProceso::Terminado);
+                        break;
+                    }
+                    Err(err_msg) => {
+                        if nucleo.evaluar_reinicio(pid, true) {
+                            nucleo.registrar_reinicio(pid, &err_msg);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            continue;
+                        }
+                        let _ = nucleo.finalizar_proceso(
+                            pid,
+                            crate::kernel::EstadoProceso::Fallido(err_msg),
+                        );
+                        break;
+                    }
+                }
+            }
+        });
 }
 
 // ======================== SANDBOX DE RUTAS Y ERRORES ========================
