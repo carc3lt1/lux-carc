@@ -1,6 +1,7 @@
 mod ast;
 mod kernel;
 mod luxnet;
+mod lxp;
 mod bd;
 mod caja_negra;
 mod cargador;
@@ -738,6 +739,14 @@ fn ejecutar_cli() -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        Some("identidad") => {
+            let cli_args: Vec<String> = std::env::args().collect();
+            return ejecutar_cli_identidad(&cli_args[2..]);
+        }
+        Some("libreta") => {
+            let cli_args: Vec<String> = std::env::args().collect();
+            return ejecutar_cli_libreta(&cli_args[2..]);
         }
         Some("ayuda" | "--help" | "-h") => {
             mostrar_ayuda();
@@ -1933,6 +1942,235 @@ WebAssembly.instantiate(wasmBytes, imports).then(({{ instance }}) => {{
 }
 
 // ======================== PRUEBAS AUTOMÁTICAS ========================
+
+
+// ==================== CLI LUXNET v3.6 (identidad y libreta) ====================
+
+fn ruta_base_luxnet() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("LUX_HOME") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return std::path::PathBuf::from(home).join(".lux");
+        }
+    }
+    std::path::PathBuf::from(".lux")
+}
+
+fn extraer_flag_valor(args: &[String], nombre: &str) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == nombre {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("Falta valor para la opción '{}'", nombre))?;
+            return Ok(Some(val.clone()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn tiene_flag(args: &[String], nombre: &str) -> bool {
+    args.iter().any(|a| a == nombre)
+}
+
+fn posicionales_sin_flags(args: &[String], flags_con_valor: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if flags_con_valor.contains(&a.as_str()) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out
+}
+
+fn ejecutar_cli_identidad(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("mostrar");
+    let resto = if args.is_empty() { &[][..] } else { &args[1..] };
+    let ruta_id = extraer_flag_valor(resto, "--archivo")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ruta_base_luxnet().join("identidad.key"));
+
+    match sub {
+        "crear" => {
+            if ruta_id.exists() && !tiene_flag(resto, "--forzar") {
+                return Err(format!(
+                    "Ya existe una identidad en '{}' (usa --forzar para sobrescribir)",
+                    ruta_id.display()
+                ));
+            }
+            let id = luxnet::IdentidadLux::generar()?;
+            id.guardar_en_archivo(&ruta_id)?;
+            println!("Identidad LuxNet creada en: {}", ruta_id.display());
+            println!("ID completo : {}", id.id());
+            println!("ID corto    : {}", id.id_corto());
+            Ok(())
+        }
+        "mostrar" => {
+            let id = luxnet::IdentidadLux::cargar_de_archivo(&ruta_id)?;
+            println!("Archivo     : {}", ruta_id.display());
+            println!("ID completo : {}", id.id());
+            println!("ID corto    : {}", id.id_corto());
+            Ok(())
+        }
+        "firmar" => {
+            let pos = posicionales_sin_flags(resto, &["--archivo", "--ttl-horas"]);
+            if pos.len() < 2 {
+                return Err(
+                    "Uso: lux identidad firmar <nombre.lux> <host:puerto> [--ttl-horas N] [--archivo ruta]"
+                        .to_string(),
+                );
+            }
+            let ttl_horas: u64 = extraer_flag_valor(resto, "--ttl-horas")?
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("--ttl-horas inválido: '{}'", s))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let ttl_ms = ttl_horas.saturating_mul(3_600_000);
+            let id = luxnet::IdentidadLux::cargar_de_archivo(&ruta_id)?;
+            let reg = id.firmar_registro(&pos[0], &pos[1], ttl_ms)?;
+            println!("{}", reg.serializar_linea());
+            Ok(())
+        }
+        _ => Err(
+            "Subcomando desconocido. Uso: lux identidad <crear|mostrar|firmar> [opciones]"
+                .to_string(),
+        ),
+    }
+}
+
+fn ejecutar_cli_libreta(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("listar");
+    let resto = if args.is_empty() { &[][..] } else { &args[1..] };
+    let ruta_libreta = extraer_flag_valor(resto, "--libreta")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ruta_base_luxnet().join("libreta.luxdns"));
+    let ruta_id = extraer_flag_valor(resto, "--identidad")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ruta_base_luxnet().join("identidad.key"));
+
+    let cargar_o_nueva = |ruta: &std::path::Path| -> Result<luxnet::LibretaLux, String> {
+        if ruta.exists() {
+            luxnet::LibretaLux::cargar_de_archivo(ruta)
+        } else {
+            Ok(luxnet::LibretaLux::nueva())
+        }
+    };
+
+    match sub {
+        "registrar" => {
+            let pos =
+                posicionales_sin_flags(resto, &["--libreta", "--identidad", "--ttl-horas"]);
+            if pos.len() < 2 {
+                return Err(
+                    "Uso: lux libreta registrar <nombre.lux> <host:puerto> [--ttl-horas N] [--forzar]"
+                        .to_string(),
+                );
+            }
+            let ttl_horas: u64 = extraer_flag_valor(resto, "--ttl-horas")?
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("--ttl-horas inválido: '{}'", s))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let id = luxnet::IdentidadLux::cargar_de_archivo(&ruta_id)?;
+            let reg = id.firmar_registro(&pos[0], &pos[1], ttl_horas.saturating_mul(3_600_000))?;
+            let mut libreta = cargar_o_nueva(&ruta_libreta)?;
+            if tiene_flag(resto, "--forzar") {
+                libreta.forzar_registrar(reg.clone())?;
+            } else {
+                libreta.registrar(reg.clone())?;
+            }
+            libreta.guardar_en_archivo(&ruta_libreta)?;
+            println!(
+                "Registrado {} -> {} ({})",
+                reg.nombre,
+                reg.endpoint,
+                reg.id()
+            );
+            Ok(())
+        }
+        "importar" => {
+            let pos = posicionales_sin_flags(resto, &["--libreta"]);
+            if pos.is_empty() {
+                return Err("Uso: lux libreta importar <linea_luxdns> [--forzar]".to_string());
+            }
+            let reg = luxnet::RegistroNombreLux::deserializar_linea(&pos[0])?;
+            let mut libreta = cargar_o_nueva(&ruta_libreta)?;
+            if tiene_flag(resto, "--forzar") {
+                libreta.forzar_registrar(reg.clone())?;
+            } else {
+                libreta.registrar(reg.clone())?;
+            }
+            libreta.guardar_en_archivo(&ruta_libreta)?;
+            println!("Importado {} -> {} ({})", reg.nombre, reg.endpoint, reg.id());
+            Ok(())
+        }
+        "listar" => {
+            let libreta = cargar_o_nueva(&ruta_libreta)?;
+            let registros = libreta.listar();
+            if registros.is_empty() {
+                println!("Libreta vacía ({}).", ruta_libreta.display());
+            } else {
+                for r in registros {
+                    println!("{} -> {} ({})", r.nombre, r.endpoint, r.id());
+                }
+            }
+            Ok(())
+        }
+        "resolver" => {
+            let pos = posicionales_sin_flags(resto, &["--libreta"]);
+            if pos.is_empty() {
+                return Err("Uso: lux libreta resolver <lux://...>".to_string());
+            }
+            let libreta = cargar_o_nueva(&ruta_libreta)?;
+            let dir = luxnet::DireccionLuxNet::parsear(&pos[0])?;
+            let res = dir.resolver(&libreta)?;
+            println!("ID       : @{}", luxnet::a_hex(&res.clave_publica));
+            println!("Nombre   : {}", res.nombre.as_deref().unwrap_or("(directo)"));
+            println!(
+                "Endpoint : {}",
+                res.endpoint.as_deref().unwrap_or("(sin endpoint)")
+            );
+            println!("Ruta     : {}", res.ruta);
+            Ok(())
+        }
+        "borrar" => {
+            let pos = posicionales_sin_flags(resto, &["--libreta"]);
+            if pos.is_empty() {
+                return Err("Uso: lux libreta borrar <nombre.lux>".to_string());
+            }
+            let mut libreta = cargar_o_nueva(&ruta_libreta)?;
+            if libreta.eliminar(&pos[0]) {
+                libreta.guardar_en_archivo(&ruta_libreta)?;
+                println!("Eliminado '{}' de la libreta.", pos[0]);
+                Ok(())
+            } else {
+                Err(format!("'{}' no estaba en la libreta", pos[0]))
+            }
+        }
+        _ => Err(
+            "Subcomando desconocido. Uso: lux libreta <registrar|importar|listar|resolver|borrar>"
+                .to_string(),
+        ),
+    }
+}
 
 #[cfg(test)]
 mod tests {
