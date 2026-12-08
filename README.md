@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/carc3lt1/lux-lang/main/assets/logo.svg" alt="Lux Logo" width="220" />
+  <img src="https://raw.githubusercontent.com/carc3lt1/lux-carc/main/assets/logo.svg" alt="Lux Logo" width="220" />
 </p>
 
 <h1 align="center">Lux</h1>
 
 <p align="center">
-  <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/carc3lt1/lux-lang/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-114%20en%20verde-brightgreen.svg" alt="107 pruebas en verde" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-114%20en%20verde-brightgreen.svg" alt="107 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -17,7 +17,7 @@ Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un pr
 
 ---
 
-📖 **Referencia del lenguaje:** consulta el [Diccionario completo de sintaxis y funciones nativas (`SINTAXIS.md`)](https://github.com/carc3lt1/lux-lang/blob/main/SINTAXIS.md).
+📖 **Referencia del lenguaje:** consulta el [Diccionario completo de sintaxis y funciones nativas (`SINTAXIS.md`)](https://github.com/carc3lt1/lux-carc/blob/main/SINTAXIS.md).
 
 ## Instalación rápida
 
@@ -29,13 +29,13 @@ cargo install lux-compiler
 
 ### Binarios precompilados
 
-Descarga el binario para tu plataforma desde [Releases en GitHub](https://github.com/carc3lt1/lux-lang/releases).
+Descarga el binario para tu plataforma desde [Releases en GitHub](https://github.com/carc3lt1/lux-carc/releases).
 
 ### Desde el código fuente
 
 ```bash
-git clone https://github.com/carc3lt1/lux-lang.git
-cd lux-lang
+git clone https://github.com/carc3lt1/lux-carc.git
+cd lux-carc
 cargo build --release
 ```
 
@@ -98,7 +98,7 @@ sea cabeceras: mapa<texto> = {
     "User-Agent": "Lux-v2.5"
 }
 
-sea resp = http_enviar("GET", "https://api.github.com/repos/carc3lt1/lux-lang", cabeceras, "")
+sea resp = http_enviar("GET", "https://api.github.com/repos/carc3lt1/lux-carc", cabeceras, "")
 muestra "Estado HTTP : " + resp["estado"]
 muestra "Repositorio : " + json_ruta(resp["cuerpo"], "full_name")
 muestra "Descripción : " + json_ruta(resp["cuerpo"], "description")
