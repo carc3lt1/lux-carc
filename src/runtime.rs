@@ -1160,6 +1160,148 @@ pub fn runtime_read_line(fn_alloc: u32, fn_fd_read: u32) -> Function {
     f
 }
 
+/// Lee todo stdin (fd 0) hasta EOF en bloques dinámicos (4 KiB -> 16 MiB máx.),
+/// preservando saltos de línea para payloads JSON/Edge en WASI puro.
+pub fn runtime_read_all(fn_alloc: u32, fn_fd_read: u32) -> Function {
+    // 0: cap, 1: len, 2: ptr, 3: nread, 4: new_cap, 5: new_ptr, 6: idx
+    let mut f = Function::new(vec![(7, ValType::I32)]);
+
+    const INIT_CAP: i32 = 4096;
+    const MAX_CAP: i32 = 16 * 1024 * 1024;
+
+    f.instruction(&Instruction::I32Const(INIT_CAP));
+    f.instruction(&Instruction::LocalSet(0));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(1));
+
+    // ptr = alloc(cap + 4)
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(2));
+
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+
+    // Cortar al llegar al tope anti-OOM (16 MiB)
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Const(MAX_CAP));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    // Si len >= cap, duplicar capacidad y copiar contenido previo
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::If(BlockType::Empty));
+
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::LocalSet(4));
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(MAX_CAP));
+    f.instruction(&Instruction::I32GtU);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::I32Const(MAX_CAP));
+    f.instruction(&Instruction::LocalSet(4));
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::Call(fn_alloc));
+    f.instruction(&Instruction::LocalSet(5));
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(6));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32GeU);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Add);
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Load8U(mem(0)));
+    f.instruction(&Instruction::I32Store8(mem(0)));
+
+    f.instruction(&Instruction::LocalGet(6));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(6));
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    f.instruction(&Instruction::LocalGet(5));
+    f.instruction(&Instruction::LocalSet(2));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::LocalSet(0));
+    f.instruction(&Instruction::End);
+
+    // Configurar iov: ptr + 4 + len, largo = cap - len
+    f.instruction(&Instruction::I32Const(ADDR_IOV_BUF));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32Const(4));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::I32Const(ADDR_IOV_LEN));
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    // fd_read(0, ADDR_IOV_BUF, 1, ADDR_NWRITTEN)
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Const(ADDR_IOV_BUF));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Const(ADDR_NWRITTEN));
+    f.instruction(&Instruction::Call(fn_fd_read));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Ne);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::I32Const(ADDR_NWRITTEN));
+    f.instruction(&Instruction::I32Load(mem(2)));
+    f.instruction(&Instruction::LocalTee(3));
+    f.instruction(&Instruction::I32Eqz);
+    f.instruction(&Instruction::BrIf(1));
+
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(1));
+    f.instruction(&Instruction::Br(0));
+
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+
+    // Escribir longitud final al inicio del string Lux
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::I32Store(mem(2)));
+
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::End);
+    f
+}
+
 // ======================== LISTAS DINÁMICAS (SLOTS DE 8 BYTES) ========================
 // Cabecera de lista (12 bytes): [0: len (i32)] [4: cap (i32)] [8: data_ptr (i32)]
 

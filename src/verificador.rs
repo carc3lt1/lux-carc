@@ -20,6 +20,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
     // Funciones nativas por capacidad
     let nativas: Vec<(&str, Vec<Tipo>, Tipo)> = vec![
         ("leer", vec![], Tipo::Texto),
+        ("leer_todo", vec![], Tipo::Texto),
         // archivos
         ("leer_archivo", vec![Tipo::Texto], Tipo::Texto),
         (
@@ -1903,6 +1904,12 @@ impl Verificador {
                     "leer" if !self.capacidades.teclado => {
                         return Err(format!(
                             "Línea {}: 'leer()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
+                            linea
+                        ));
+                    }
+                    "leer_todo" if !self.capacidades.teclado => {
+                        return Err(format!(
+                            "Línea {}: 'leer_todo()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
                             linea
                         ));
                     }

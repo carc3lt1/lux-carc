@@ -1,6 +1,6 @@
 [package]
 name = "lux-compiler"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2021"
 description = "Lenguaje de programación en español compilado a WebAssembly nativo con sandbox por capacidades"
 license = "MIT"
@@ -23,3 +23,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1.0.12"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
