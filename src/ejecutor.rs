@@ -2301,6 +2301,115 @@ pub(crate) fn construir_linker(
         linker
             .func_wrap(
                 "lux",
+                "kernel_mem_otorgar_modo",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 destino_pid: i64,
+                 modo_ptr: i32| {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return;
+                    }
+                    let modo = leer_texto_wasm(&caller, modo_ptr);
+                    let pid = caller.data().kernel_pid;
+                    if let Err(e) = caller.data().nucleo.mem_otorgar_modo(
+                        pid,
+                        &dir,
+                        destino_pid.max(0) as u64,
+                        &modo,
+                    ) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_otorgar_modo: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_presentar",
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    match caller.data().nucleo.mem_presentar(pid, &dir) {
+                        Ok(ver) => ver as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_presentar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_esperar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 version_conocida: i64,
+                 timeout_ms: i64|
+                 -> i64 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    match caller.data().nucleo.mem_esperar(
+                        pid,
+                        &dir,
+                        version_conocida.max(0) as u64,
+                        timeout_ms.max(0) as u64,
+                    ) {
+                        Ok(ver) => ver as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_esperar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_mem_delta",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dir_ptr: i32,
+                 desde_version: i64|
+                 -> i32 {
+                    let dir = leer_texto_wasm(&caller, dir_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
+                        lanzar_error_host(&mut caller, &e);
+                        return ADDR_EMPTY_STR;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    match caller
+                        .data()
+                        .nucleo
+                        .mem_delta(pid, &dir, desde_version.max(0) as u64)
+                    {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_mem_delta: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
                 "kernel_inspeccionar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i32 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);

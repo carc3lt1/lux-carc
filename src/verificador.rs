@@ -203,6 +203,10 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ("kernel_mem_escribir", vec![Tipo::Texto, Tipo::Entero, Tipo::Bytes], Tipo::Entero),
         ("kernel_mem_leer", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Bytes),
         ("kernel_mem_liberar", vec![Tipo::Texto], Tipo::Booleano),
+        ("kernel_mem_otorgar_modo", vec![Tipo::Texto, Tipo::Entero, Tipo::Texto], Tipo::Vacio),
+        ("kernel_mem_presentar", vec![Tipo::Texto], Tipo::Entero),
+        ("kernel_mem_esperar", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        ("kernel_mem_delta", vec![Tipo::Texto, Tipo::Entero], Tipo::Bytes),
         ("kernel_inspeccionar", vec![Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -1984,6 +1988,10 @@ impl Verificador {
                     | "kernel_mem_escribir"
                     | "kernel_mem_leer"
                     | "kernel_mem_liberar"
+                    | "kernel_mem_otorgar_modo"
+                    | "kernel_mem_presentar"
+                    | "kernel_mem_esperar"
+                    | "kernel_mem_delta"
                     | "kernel_inspeccionar"
                         if !self.capacidades.kernel =>
                     {

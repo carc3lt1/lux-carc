@@ -5928,4 +5928,34 @@ muestra "RECUPERADO:" + estado_leer("sesion")
             compilar_fuente(&fmt1).expect("la plantilla formateada debía compilar limpia");
         }
     }
+
+    #[test]
+    fn test_v37_lux_framebuffer_doble_buffer_y_delta() {
+        let codigo = r#"
+pide consola
+pide kernel
+
+kernel_mem_crear("lux://mem/vnc_fb", 256)
+
+fijo CODIGO_APP = "pide kernel\nsea r1 = kernel_recibir(3000)\nsea lectura_bloq = \"no\"\nintentar {\n    sea _ = kernel_mem_leer(\"lux://mem/vnc_fb\", 0, 4)\n} capturar e {\n    lectura_bloq = \"si\"\n}\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 0, a_bytes(\"HOLA\"))\nkernel_mem_presentar(\"lux://mem/vnc_fb\")\nkernel_responder(a_entero(r1[\"corr_id\"]), lectura_bloq)\nsea r2 = kernel_recibir(3000)\nkernel_mem_escribir(\"lux://mem/vnc_fb\", 100, a_bytes(\"LUX!\"))\nkernel_mem_presentar(\"lux://mem/vnc_fb\")\nkernel_responder(a_entero(r2[\"corr_id\"]), \"ok2\")\n"
+
+fijo APP = kernel_lanzar("lux://proc/app_gfx", CODIGO_APP, 2000000, "nunca")
+kernel_mem_otorgar_modo("lux://mem/vnc_fb", APP, "w")
+
+sea bloq = kernel_llamar("lux://proc/app_gfx", "frame", "1", 3000)
+sea v1 = kernel_mem_esperar("lux://mem/vnc_fb", 0, 2000)
+sea d1 = kernel_mem_delta("lux://mem/vnc_fb", 0)
+
+sea ok2 = kernel_llamar("lux://proc/app_gfx", "frame", "2", 3000)
+sea v2 = kernel_mem_esperar("lux://mem/vnc_fb", v1, 2000)
+sea d2 = kernel_mem_delta("lux://mem/vnc_fb", v1)
+
+muestra "bloq=" + bloq + "|ok2=" + ok2 + "|v=" + a_texto(v2) + "|full=" + a_texto(longitud(d1)) + "|delta=" + a_texto(longitud(d2))
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar prueba v3.7");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar prueba v3.7");
+        let linea = salida.trim();
+        assert_eq!(linea, "bloq=si|ok2=ok2|v=2|full=273|delta=33");
+    }
 }

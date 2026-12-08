@@ -218,6 +218,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("kernel_mem_escribir", 40, Tipo::Entero);
         add_host("kernel_mem_leer", 19, Tipo::Bytes);
         add_host("kernel_mem_liberar", 2, Tipo::Booleano);
+        add_host("kernel_mem_otorgar_modo", 44, Tipo::Vacio);
+        add_host("kernel_mem_presentar", 45, Tipo::Entero);
+        add_host("kernel_mem_esperar", 34, Tipo::Entero);
+        add_host("kernel_mem_delta", 39, Tipo::Bytes);
         add_host("kernel_inspeccionar", 2, Tipo::Texto);
     }
     if caps.base_datos {
@@ -718,6 +722,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I32, ValType::I64, ValType::I32], []); // 44: kernel_mem_otorgar
+    types
+        .ty()
+        .function([ValType::I32], [ValType::I64]); // 45: kernel_mem_presentar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
