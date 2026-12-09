@@ -839,20 +839,21 @@ impl GestorLuxNet {
         let aceptados = Arc::new(ColaAceptados::nueva());
 
         let puerto_local = if let Some(relay_addr) = d.strip_prefix("relay://") {
-            let relay_str = relay_addr.to_string();
-            let id_srv = Arc::clone(&self.identidad);
-            let det = Arc::clone(&detener);
-            let cola = Arc::clone(&aceptados);
-            // Verificar conectividad inmediata abriendo la primera ranura
-            let primera_ranura = crate::relay::abrir_ranura_servidor(
-                &relay_str,
-                &id_srv,
+            // Verificar conectividad inmediata abriendo la primera ranura y mantener 3 ranuras paralelas
+            let mut primera_opt = Some(crate::relay::abrir_ranura_servidor(
+                relay_addr,
+                &self.identidad,
                 Duration::from_secs(5),
-            )?;
-            thread::Builder::new()
-                .name("luxnet-rt-relay".to_string())
-                .spawn(move || {
-                    let mut ranura_actual = Some(primera_ranura);
+            )?);
+            for slot_idx in 0..3usize {
+                let relay_str = relay_addr.to_string();
+                let id_srv = Arc::clone(&self.identidad);
+                let det = Arc::clone(&detener);
+                let cola = Arc::clone(&aceptados);
+                let mut ranura_actual = if slot_idx == 0 { primera_opt.take() } else { None };
+                thread::Builder::new()
+                    .name(format!("luxnet-rt-relay-{}", slot_idx))
+                    .spawn(move || {
                     while !det.load(Ordering::Relaxed) {
                         let mut stream = match ranura_actual.take() {
                             Some(s) => s,
@@ -905,8 +906,9 @@ impl GestorLuxNet {
                             });
                         }
                     }
-                })
-                .map_err(|e| format!("Error iniciando hilo relay LuxNet: {}", e))?;
+                    })
+                    .map_err(|e| format!("Error iniciando hilo relay LuxNet: {}", e))?;
+            }
             0
         } else {
             let listener = TcpListener::bind(d)

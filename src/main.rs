@@ -6135,4 +6135,73 @@ muestra "activos=" + a_texto(activos) + "|dif=" + a_texto(difundidos) + "|rest="
             "activos=2|dif=2|rest=0|ver=2|ok=verdadero,verdadero"
         );
     }
+
+    #[test]
+    fn test_v38_lux_vnc_multicliente_via_relay_y_rgba() {
+        let relay_srv = relay::ServidorRelay::iniciar("127.0.0.1:0").unwrap();
+        let relay_ep = relay_srv.direccion_local().to_string();
+
+        let codigo = format!(
+            r#"
+pide consola
+pide kernel
+pide luxnet
+pide cripto
+
+// Framebuffer RGBA 8x4 (128 bytes)
+kernel_mem_crear("lux://mem/rgba_relay", 128)
+kernel_mem_escribir("lux://mem/rgba_relay", 0, hex_decodificar("ff0080ff"))
+sea ver = kernel_mem_presentar("lux://mem/rgba_relay")
+
+sea srv = luxnet_escuchar("relay://{ep}")
+sea mi_id = luxnet_mi_id()
+sea destino = "relay://{ep}/" + mi_id
+
+// Visor que recibe cabecera LVNC1:RGBA:8x4 + keyframe + delta difundido a través del relay
+fijo CODIGO_VISOR = "pide kernel\npide luxnet\nsea req = kernel_recibir(4000)\nsea c = luxnet_conectar(req[\"carga\"])\nluxnet_enviar(c, \"SUSCRIBIR\", 1, \"/pantalla\", \"\", a_bytes(\"\"))\nsea info = luxnet_recibir_respuesta(c, 4000)\nsea kf = luxnet_recibir_respuesta(c, 4000)\nluxnet_enviar(c, \"ENVIAR\", 2, \"/entrada\", \"text/plain\", a_bytes(req[\"asunto\"]))\nsea d = luxnet_recibir_respuesta(c, 4000)\nluxnet_cerrar(c)\nkernel_responder(a_entero(req[\"corr_id\"]), info[\"cuerpo\"] + \"|\" + kf[\"bytes\"] + \"|\" + d[\"bytes\"])\n"
+
+fijo _V1 = kernel_lanzar("lux://proc/vr1", CODIGO_VISOR, 4000000, "nunca")
+fijo _V2 = kernel_lanzar("lux://proc/vr2", CODIGO_VISOR, 4000000, "nunca")
+
+kernel_enviar("lux://proc/vr1", "RATON:2,2,0,DOWN", destino)
+sea c1 = luxnet_aceptar(srv, 4000)
+sea s1 = luxnet_recibir(c1, 4000)
+luxnet_emitir(c1, a_entero(s1["id_flujo"]), "application/vnd.lux.vnc-info", a_bytes("LVNC1:RGBA:8x4"))
+luxnet_emitir(c1, a_entero(s1["id_flujo"]), "application/vnd.lux.lmdf", kernel_mem_delta("lux://mem/rgba_relay", 0))
+luxnet_sala_unir("rgba", c1, a_entero(s1["id_flujo"]))
+
+kernel_enviar("lux://proc/vr2", "RATON:4,2,0,DOWN", destino)
+sea c2 = luxnet_aceptar(srv, 4000)
+sea s2 = luxnet_recibir(c2, 4000)
+luxnet_emitir(c2, a_entero(s2["id_flujo"]), "application/vnd.lux.vnc-info", a_bytes("LVNC1:RGBA:8x4"))
+luxnet_emitir(c2, a_entero(s2["id_flujo"]), "application/vnd.lux.lmdf", kernel_mem_delta("lux://mem/rgba_relay", 0))
+luxnet_sala_unir("rgba", c2, a_entero(s2["id_flujo"]))
+
+sea e1 = luxnet_sala_recibir("rgba", 4000)
+sea e2 = luxnet_sala_recibir("rgba", 4000)
+
+// Pintar nuevo píxel RGBA y difundir delta por relay a ambos visores
+kernel_mem_escribir("lux://mem/rgba_relay", 64, hex_decodificar("00ffccff"))
+sea ver2 = kernel_mem_presentar("lux://mem/rgba_relay")
+sea dif = luxnet_sala_difundir("rgba", "application/vnd.lux.lmdf", kernel_mem_delta("lux://mem/rgba_relay", ver))
+
+sea _d1 = luxnet_sala_recibir("rgba", 4000)
+sea _d2 = luxnet_sala_recibir("rgba", 4000)
+
+luxnet_cerrar(c1)
+luxnet_cerrar(c2)
+luxnet_cerrar(srv)
+
+muestra "relay_rgba=ok|dif=" + a_texto(dif) + "|ver=" + a_texto(ver2) + "|in=" + e1["ok"] + "," + e2["ok"]
+"#,
+            ep = relay_ep
+        );
+        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar test relay+rgba v3.8");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar test relay+rgba v3.8");
+        assert_eq!(
+            salida.trim(),
+            "relay_rgba=ok|dif=2|ver=2|in=verdadero,verdadero"
+        );
+    }
 }
