@@ -49,6 +49,11 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             Tipo::Booleano,
         ),
         ("crear_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        (
+            "info_archivo",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         // texto (WASM puro, sin permisos)
         (
             "contiene_texto",
@@ -2253,7 +2258,7 @@ impl Verificador {
                     }
                     "leer_archivo" | "escribir_archivo" | "agregar_archivo" | "existe_archivo"
                     | "borrar_archivo" | "crear_carpeta" | "listar_carpeta" | "leer_bytes"
-                    | "escribir_bytes"
+                    | "escribir_bytes" | "info_archivo"
                         if !self.capacidades.archivos =>
                     {
                         return Err(format!(

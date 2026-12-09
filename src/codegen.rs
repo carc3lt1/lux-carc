@@ -166,6 +166,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("listar_carpeta", 2, Tipo::Lista(Box::new(Tipo::Texto)));
         add_host("leer_bytes", 2, Tipo::Bytes);
         add_host("escribir_bytes", 6, Tipo::Booleano);
+        add_host("info_archivo", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
     }
     if caps.sistema {
         add_host("ejecutar_comando", 6, Tipo::Texto);

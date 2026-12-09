@@ -6819,4 +6819,160 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_e2e_info_archivo_wasm_con_y_sin_enlaces() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        // Sin 'pide archivos' debe fallar en verificación
+        let err_cap = compilar_fuente(r#"sea m = info_archivo("a.txt")"#)
+            .expect_err("info_archivo sin pide archivos debe fallar");
+        assert!(err_cap.contains("archivos"), "error inesperado: {}", err_cap);
+
+        let raiz_raw =
+            std::env::temp_dir().join(format!("lux_v42_info_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz_raw);
+        std::fs::create_dir_all(&raiz_raw).unwrap();
+        let raiz = std::fs::canonicalize(&raiz_raw).unwrap();
+
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&externo).unwrap();
+        std::fs::write(sub.join("datos.txt"), "hola-enlace").unwrap();
+        let arch_ro = sub.join("ro.txt");
+        std::fs::write(&arch_ro, "ro").unwrap();
+        std::fs::set_permissions(&arch_ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(externo.join("secreto.txt"), "SECRETO").unwrap();
+
+        symlink("sub/datos.txt", caja.join("alias.txt")).unwrap();
+        symlink("sub", caja.join("sub_link")).unwrap();
+        symlink("sub/no_existe.txt", caja.join("roto.txt")).unwrap();
+        symlink("../externo/secreto.txt", caja.join("escape.txt")).unwrap();
+
+        let caja_s = caja.to_string_lossy();
+
+        // 1) Con pide archivos "enlaces:..."
+        let codigo_enlaces = format!(
+            r#"
+            pide consola
+            pide archivos "enlaces:{caja}/"
+
+            sea ia = info_archivo("{caja}/sub/datos.txt")
+            muestra "arch=" + ia["existe"] + ":" + ia["tipo"] + ":" + ia["tamano"] + ":" + ia["solo_lectura"]
+            muestra "mod_pos=" + a_texto(a_entero(ia["modificado_ms"]) > 0)
+
+            sea iro = info_archivo("{caja}/sub/ro.txt")
+            muestra "ro=" + iro["solo_lectura"]
+
+            sea ic = info_archivo("{caja}/sub")
+            muestra "carp=" + ic["existe"] + ":" + ic["tipo"] + ":" + ic["tamano"]
+
+            sea ino = info_archivo("{caja}/no_existe.txt")
+            muestra "inex=" + ino["existe"] + ":" + ino["tipo"] + ":" + ino["tamano"] + ":" + ino["modificado_ms"] + ":" + ino["solo_lectura"]
+
+            sea il = info_archivo("{caja}/alias.txt")
+            muestra "link_arch=" + il["existe"] + ":" + il["tipo"] + ":" + il["tamano"]
+
+            sea ild = info_archivo("{caja}/sub_link")
+            muestra "link_dir=" + ild["existe"] + ":" + ild["tipo"] + ":" + ild["tamano"]
+
+            sea ir = info_archivo("{caja}/roto.txt")
+            muestra "roto=" + ir["existe"] + ":" + ir["tipo"]
+
+            intentar {{
+                sea _ = info_archivo("{caja}/escape.txt")
+                muestra "ESC_ESCAPE"
+            }} capturar err {{
+                muestra "bloq_esc=" + err
+            }}
+            "#,
+            caja = caja_s
+        );
+
+        let (bytes_e, caps_e) =
+            compilar_fuente(&codigo_enlaces).expect("debería compilar E2E info_archivo enlaces:");
+        let salida_e = ejecutor::ejecutar_wasm_capturado(&bytes_e, &caps_e, vec![], "")
+            .expect("debería ejecutar E2E info_archivo enlaces:");
+
+        assert!(
+            salida_e.contains("arch=verdadero:archivo:11:falso\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(salida_e.contains("mod_pos=verdadero\n"), "salida: {}", salida_e);
+        assert!(salida_e.contains("ro=verdadero\n"), "salida: {}", salida_e);
+        assert!(
+            salida_e.contains("carp=verdadero:carpeta:0\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("inex=falso:inexistente:0:0:falso\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("link_arch=verdadero:archivo:11\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("link_dir=verdadero:carpeta:0\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("roto=falso:inexistente\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("bloq_esc=permiso denegado:"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(!salida_e.contains("ESC_"), "salida: {}", salida_e);
+
+        // 2) Sin enlaces: debe inspeccionar archivos/carpetas reales y rechazar symlinks capturando PermisoDenegado
+        let codigo_estricto = format!(
+            r#"
+            pide consola
+            pide archivos "{caja}/"
+
+            sea ia = info_archivo("{caja}/sub/datos.txt")
+            muestra "ok=" + ia["existe"] + ":" + ia["tipo"] + ":" + ia["tamano"]
+
+            intentar {{
+                sea _ = info_archivo("{caja}/alias.txt")
+                muestra "ESC_SYMLINK"
+            }} capturar err {{
+                muestra "bloq_sym=" + err
+            }}
+            "#,
+            caja = caja_s
+        );
+
+        let (bytes_s, caps_s) =
+            compilar_fuente(&codigo_estricto).expect("debería compilar E2E info_archivo estricto");
+        let salida_s = ejecutor::ejecutar_wasm_capturado(&bytes_s, &caps_s, vec![], "")
+            .expect("debería ejecutar E2E info_archivo estricto");
+
+        assert!(
+            salida_s.contains("ok=verdadero:archivo:11\n"),
+            "salida: {}",
+            salida_s
+        );
+        assert!(
+            salida_s.contains("bloq_sym=permiso denegado:"),
+            "salida: {}",
+            salida_s
+        );
+        assert!(!salida_s.contains("ESC_"), "salida: {}", salida_s);
+
+        let _ = std::fs::set_permissions(&arch_ro, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
 }

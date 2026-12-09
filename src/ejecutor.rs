@@ -1053,6 +1053,48 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando escribir_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "info_archivo",
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    match crate::sandbox_fs::info_archivo(&ruta, &permitidas) {
+                        Ok(info) => {
+                            let existe_s = if info.existe { "verdadero" } else { "falso" };
+                            let tamano_s = info.tamano.to_string();
+                            let mod_s = info.modificado_ms.to_string();
+                            let solo_lectura_s = if info.solo_lectura {
+                                "verdadero"
+                            } else {
+                                "falso"
+                            };
+                            let pares = [
+                                ("existe", existe_s),
+                                ("tipo", info.tipo),
+                                ("tamano", tamano_s.as_str()),
+                                ("modificado_ms", mod_s.as_str()),
+                                ("solo_lectura", solo_lectura_s),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al inspeccionar '{}': {}", ruta, e),
+                            );
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando info_archivo: {}", e))?;
     }
 
     // ---- LUX HOST: sistema ----
