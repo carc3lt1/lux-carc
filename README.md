@@ -41,7 +41,12 @@ cargo build --release
 
 ---
 
-## Características principales (v3.8.0)
+## Características principales (v4.0.0)
+
+* **Ecosistema Políglota y Contenedores OCI (`v4.0.0`, 0 dependencias nuevas):**
+  * **Puente políglota auditable (`pide puente`):** lista blanca estricta por binario (`python3`, `php`, `bash`, `java`), ejecución directa sin *shell* con entorno depurado y *workers* persistentes NDJSON conectados al microkernel `NucleoLux` (`puente_disponible`, `puente_ejecutar`, `puente_lanzar`, `puente_llamar`, `puente_detener`).
+  * **Docker Engine API y empaquetado OCI (`pide docker`):** lista blanca por imagen OCI, cliente HTTP/1.1 nativo sobre socket Unix local o TCP remoto (`docker_ping`, `docker_listar`, `docker_ejecutar`, `docker_logs`, `docker_detener`) y generador `lux empaquetar --docker` (`Dockerfile` multi-etapa no-root + etiquetas `lux.permisos`).
+  * **Sidecar inverso (`lux puente`) y SDKs cero dependencias:** servidor NDJSON por `stdin`/`stdout` o `--socket` Unix y generador `lux puente --sdk <python|php|bash|java|todos>` (`lux.py`, `Lux.php`, `lux.sh`, `Lux.java`) para ejecutar módulos `.lux` y enviar mensajes cifrados por `LuxNet` desde lenguajes externos.
 
 * **Ecosistema LuxNet soberano (`v3.6`, protocolo `LXP/1`, 0 dependencias nuevas):**
   * **Identidad Ed25519 y DNS soberano local (`lux identidad` / `lux libreta`):** cada nodo genera su par de claves Ed25519 (`@<clave_hex>`, PKCS#8 `0600`), negocia sesiones con *Perfect Forward Secrecy* (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` anti-*replay*) y resuelve nombres firmados `*.lux` (`.luxdns`) con protección anti-suplantación y anti-*rollback*.
@@ -378,7 +383,7 @@ lux navegar lux://demo.lux/hola
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **173 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas:
+El compilador incluye **183 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), y el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`):
 
 ```bash
 cargo test
@@ -393,6 +398,7 @@ cargo test
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
 * **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://` y HTTP/HTTPS (`src/ejecutor.rs`, `src/red.rs`, `src/bd.rs`).
 * **Microkernel incrustado (`v3.5`):** direccionamiento lógico `lux://`, tabla de montajes, bus IPC/RPC, memoria compartida acotada y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
+* **Ecosistema Políglota, Docker OCI y Sidecar (`v4.0.0`):** puente de runtimes externos y *workers* NDJSON sobre `NucleoLux` (`src/puente.rs`), cliente HTTP/Unix del Docker Engine API y empaquetador OCI (`src/docker.rs`), y servidor *sidecar* `lux puente` con generador de SDKs cero dependencias (`src/sidecar.rs`).
 * **Ecosistema LuxNet soberano (`v3.6`):** identidad Ed25519, handshake X25519 PFS y libreta `.luxdns` (`src/luxnet.rs`), protocolo binario multiplexado `LXP/1` (`src/lxp.rs`), *relay* ciego `LUXRLY01` y agente NAT (`src/relay.rs`), y publicador/navegador de cápsulas WASM auditadas (`src/capsula.rs`).
 * **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanar.rs`, `src/enjambre.rs`).
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
