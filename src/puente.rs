@@ -183,12 +183,14 @@ pub fn ejecutar_puntual(
         });
     }
 
-    let stdout_h = child.stdout.take().map(|out| {
-        thread::spawn(move || leer_con_limite(out, MAX_SALIDA_PUENTE))
-    });
-    let stderr_h = child.stderr.take().map(|err| {
-        thread::spawn(move || leer_con_limite(err, MAX_SALIDA_PUENTE))
-    });
+    let stdout_h = child
+        .stdout
+        .take()
+        .map(|out| thread::spawn(move || leer_con_limite(out, MAX_SALIDA_PUENTE)));
+    let stderr_h = child
+        .stderr
+        .take()
+        .map(|err| thread::spawn(move || leer_con_limite(err, MAX_SALIDA_PUENTE)));
 
     let limite_tiempo = if timeout_ms == 0 {
         Duration::from_secs(30)
@@ -325,10 +327,7 @@ fn leer_cadena_json(s: &str, i: &mut usize) -> Option<String> {
                     }
                     let hex = &s[*i..*i + 4];
                     *i += 4;
-                    if let Some(c) = u32::from_str_radix(hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
+                    if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
                         out.push(c);
                     }
                 }
@@ -382,7 +381,8 @@ fn leer_valor_json_crudo(s: &str, i: &mut usize) -> Option<String> {
         }
         return None;
     }
-    while *i < bytes.len() && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+    while *i < bytes.len()
+        && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
     {
         *i += 1;
     }
@@ -542,7 +542,10 @@ impl GestorPuente {
             let mut mapa = self.trabajadores.lock().unwrap();
             if let Some(prev) = mapa.get(&uri_norm) {
                 if prev.vivo.load(Ordering::Relaxed) {
-                    return Err(format!("Ya existe un trabajador puente activo en '{}'", uri_norm));
+                    return Err(format!(
+                        "Ya existe un trabajador puente activo en '{}'",
+                        uri_norm
+                    ));
                 }
                 mapa.remove(&uri_norm);
             }
@@ -567,7 +570,10 @@ impl GestorPuente {
             Ok(c) => c,
             Err(e) => {
                 let _ = nucleo.finalizar_proceso(pid, EstadoProceso::Detenido);
-                return Err(format!("Error lanzando trabajador '{}' en puente: {}", rt, e));
+                return Err(format!(
+                    "Error lanzando trabajador '{}' en puente: {}",
+                    rt, e
+                ));
             }
         };
 
@@ -671,9 +677,10 @@ impl GestorPuente {
                             );
                             let fallo = match stdin_ipc.lock() {
                                 Ok(mut g) => match g.as_mut() {
-                                    Some(w) => {
-                                        w.write_all(trama.as_bytes()).and_then(|_| w.flush()).is_err()
-                                    }
+                                    Some(w) => w
+                                        .write_all(trama.as_bytes())
+                                        .and_then(|_| w.flush())
+                                        .is_err(),
                                     None => true,
                                 },
                                 Err(_) => true,
@@ -737,7 +744,11 @@ impl GestorPuente {
                 Ok(RespuestaPuente {
                     ok: false,
                     carga: String::new(),
-                    error: format!("Tiempo de espera agotado ({} ms) llamando a '{}'", espera.as_millis(), uri),
+                    error: format!(
+                        "Tiempo de espera agotado ({} ms) llamando a '{}'",
+                        espera.as_millis(),
+                        uri
+                    ),
                 })
             }
         }
@@ -863,5 +874,31 @@ mod tests {
         assert!(!res_to.ok);
         assert!(res_to.timeout);
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_puente_ndjson_entradas_invalidas_y_campos_borde() {
+        assert!(parsear_respuesta_ndjson("").is_none());
+        assert!(parsear_respuesta_ndjson("   \n\t").is_none());
+        assert!(parsear_respuesta_ndjson("log suelto del worker").is_none());
+        assert!(parsear_respuesta_ndjson("[1, 2, 3]").is_none());
+        assert!(parsear_respuesta_ndjson("{\"corr_id\" 7}").is_none());
+        assert!(parsear_respuesta_ndjson("{\"carga\":\"sin cerrar}").is_none());
+        assert!(parsear_respuesta_ndjson("{\"carga\":\"\\u12\"}").is_none());
+        assert!(parsear_respuesta_ndjson("{\"carga\":{\"a\":[1").is_none());
+
+        let r_borde =
+            parsear_respuesta_ndjson("{\"corr_id\":\"no_num\",\"carga\":\"ok\",\"error\":\"\"}")
+                .expect("objeto con campos borde debe parsear");
+        assert_eq!(r_borde.corr_id, None);
+        assert_eq!(r_borde.carga.as_deref(), Some("ok"));
+        assert_eq!(r_borde.error, None);
+
+        let r_null =
+            parsear_respuesta_ndjson("{\"corr_id\":null,\"carga\":{\"k\":\"}\"},\"error\":null}")
+                .expect("objeto con null y carga anidada debe parsear");
+        assert_eq!(r_null.corr_id, None);
+        assert_eq!(r_null.carga.as_deref(), Some("{\"k\":\"}\"}"));
+        assert_eq!(r_null.error, None);
     }
 }
