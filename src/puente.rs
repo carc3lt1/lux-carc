@@ -128,6 +128,34 @@ fn leer_con_limite<R: Read>(mut reader: R, limite: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
+fn aislar_grupo_proceso(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn aislar_grupo_proceso(_cmd: &mut std::process::Command) {}
+
+#[cfg(unix)]
+fn terminar_arbol_proceso(child: &mut std::process::Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminar_arbol_proceso(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Ejecuta un proceso externo autorizado de forma puntual sin shell, con stdin y timeout.
 pub fn ejecutar_puntual(
     caps: &Capacidades,
@@ -138,6 +166,7 @@ pub fn ejecutar_puntual(
 ) -> Result<ResultadoPuente, String> {
     let rt = verificar_runtime_autorizado(caps, runtime)?;
     let mut cmd = construir_comando_seguro(&rt, args);
+    aislar_grupo_proceso(&mut cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -174,15 +203,13 @@ pub fn ejecutar_puntual(
             Ok(None) => {
                 if inicio.elapsed() >= limite_tiempo {
                     expiro = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminar_arbol_proceso(&mut child);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminar_arbol_proceso(&mut child);
                 break None;
             }
         }
@@ -775,6 +802,30 @@ mod tests {
         assert!(parseado.puente);
         assert!(!parseado.puente_libre);
         assert_eq!(parseado.runtimes_puente, vec!["python3", "bash"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v401_puente_timeout_mata_subprocesos_nietos() {
+        let caps = Capacidades {
+            puente: true,
+            runtimes_puente: vec!["sh".to_string()],
+            ..Default::default()
+        };
+
+        let t0 = Instant::now();
+        let res = ejecutar_puntual(
+            &caps,
+            "sh",
+            &["-c".to_string(), "sleep 5 & wait".to_string()],
+            "",
+            150,
+        )
+        .unwrap();
+
+        assert!(res.timeout);
+        assert!(!res.ok);
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

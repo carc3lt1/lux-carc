@@ -1,4 +1,4 @@
-name: Lux CI (v4.0.0)
+name: Lux CI (v4.0)
 
 on:
   push:
@@ -156,7 +156,7 @@ jobs:
       - name: Smoke test Ecosistema Políglota, OCI y Sidecar (v4.0.0)
         run: |
           set -euo pipefail
-          ./target/release/lux --version | grep -q '4.0.0'
+          ./target/release/lux --version | grep -q '4.0.'
           ./target/release/lux auditar ejemplos/v40_poliglota/orquestador.lux | grep -q 'puente    : restringido'
           ./target/release/lux auditar ejemplos/v40_poliglota/docker_oci.lux | grep -q 'docker    : restringido'
           TMP_V4=$(mktemp -d)
