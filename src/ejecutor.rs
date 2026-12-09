@@ -1053,6 +1053,48 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando escribir_bytes: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "info_archivo",
+                |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&caller, ruta_ptr);
+                    let permitidas = caller.data().rutas_archivos.clone();
+                    match crate::sandbox_fs::info_archivo(&ruta, &permitidas) {
+                        Ok(info) => {
+                            let existe_s = if info.existe { "verdadero" } else { "falso" };
+                            let tamano_s = info.tamano.to_string();
+                            let mod_s = info.modificado_ms.to_string();
+                            let solo_lectura_s = if info.solo_lectura {
+                                "verdadero"
+                            } else {
+                                "falso"
+                            };
+                            let pares = [
+                                ("existe", existe_s),
+                                ("tipo", info.tipo),
+                                ("tamano", tamano_s.as_str()),
+                                ("modificado_ms", mod_s.as_str()),
+                                ("solo_lectura", solo_lectura_s),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al inspeccionar '{}': {}", ruta, e),
+                            );
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando info_archivo: {}", e))?;
     }
 
     // ---- LUX HOST: sistema ----
@@ -2959,6 +3001,50 @@ pub(crate) fn construir_linker(
         linker
             .func_wrap(
                 "lux",
+                "puente_lanzar_politica",
+                |mut caller: Caller<'_, EstadoHost>,
+                 uri_ptr: i32,
+                 rt_ptr: i32,
+                 args_ptr: i32,
+                 politica_ptr: i32|
+                 -> i64 {
+                    let uri = leer_texto_wasm(&caller, uri_ptr);
+                    let rt = leer_texto_wasm(&caller, rt_ptr);
+                    let args = leer_lista_textos_wasm(&caller, args_ptr);
+                    let politica_str = leer_texto_wasm(&caller, politica_ptr);
+                    let politica = match crate::kernel::PoliticaReinicio::desde_str(&politica_str) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    let caps_act = caller.data().caps.clone();
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    let padre_pid = caller.data().kernel_pid;
+                    let gestor = std::sync::Arc::clone(&caller.data().puente);
+                    match gestor.lanzar_con_politica(
+                        &caps_act,
+                        &nucleo,
+                        padre_pid,
+                        &uri,
+                        &rt,
+                        &args,
+                        politica,
+                    ) {
+                        Ok(pid) => pid as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_lanzar_politica: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
                 "puente_llamar",
                 |mut caller: Caller<'_, EstadoHost>,
                  uri_ptr: i32,
@@ -2999,6 +3085,36 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando puente_detener: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "puente_estado",
+                |mut caller: Caller<'_, EstadoHost>, uri_ptr: i32| -> i32 {
+                    let uri = leer_texto_wasm(&caller, uri_ptr);
+                    let est = caller.data().puente.estado(&uri);
+                    let existe_s = if est.existe { "verdadero" } else { "falso" };
+                    let activo_s = if est.activo { "verdadero" } else { "falso" };
+                    let pid_s = est.pid.to_string();
+                    let os_pid_s = est.os_pid.to_string();
+                    let reinicios_s = est.reinicios.to_string();
+                    let backoff_s = est.backoff_ms.to_string();
+                    let pares = vec![
+                        ("existe", existe_s),
+                        ("uri", est.uri.as_str()),
+                        ("estado", est.estado.as_str()),
+                        ("activo", activo_s),
+                        ("pid", pid_s.as_str()),
+                        ("os_pid", os_pid_s.as_str()),
+                        ("politica", est.politica.as_str()),
+                        ("reinicios", reinicios_s.as_str()),
+                        ("backoff_ms", backoff_s.as_str()),
+                        ("ultimo_error", est.ultimo_error.as_str()),
+                    ];
+                    escribir_mapa_textos_wasm(&mut caller, &pares)
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_estado: {}", e))?;
     }
 
     if caps.docker {
@@ -5436,7 +5552,11 @@ fn validar_ruta_archivo(ruta: &str, permitidas: &[String]) -> Result<PathBuf, St
     }
     let objetivo = resolver_ruta_segura(Path::new(ruta))?;
     for base in permitidas {
-        let base_resuelta = resolver_ruta_segura(Path::new(base))?;
+        let (_, base_limpia) = crate::sandbox_fs::analizar_regla_archivo(base);
+        if base_limpia.trim().is_empty() {
+            continue;
+        }
+        let base_resuelta = resolver_ruta_segura(Path::new(base_limpia))?;
         if objetivo.starts_with(&base_resuelta) {
             return Ok(objetivo);
         }

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::process::{Child, ChildStdin, ChildStdout, ChildStderr, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,9 @@ use crate::ast::Capacidades;
 use crate::kernel::{EstadoProceso, NucleoLux, PoliticaReinicio};
 
 const MAX_SALIDA_PUENTE: usize = 4 * 1024 * 1024;
+const BACKOFF_ESCALONES_MS: &[u64] = &[20, 50, 150, 400, 1000];
+const MAX_REINICIOS_CONSECUTIVOS: u32 = 5;
+const VENTANA_ESTABILIDAD_MS: u64 = 2000;
 const VARS_ENTORNO_SEGURAS: &[&str] = &[
     "PATH",
     "PREFIX",
@@ -38,6 +41,20 @@ pub struct RespuestaPuente {
     pub ok: bool,
     pub carga: String,
     pub error: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EstadoPuente {
+    pub existe: bool,
+    pub uri: String,
+    pub estado: String,
+    pub activo: bool,
+    pub pid: u64,
+    pub os_pid: u32,
+    pub politica: String,
+    pub reinicios: u32,
+    pub backoff_ms: u64,
+    pub ultimo_error: String,
 }
 
 /// Valida que el nombre de runtime sea un binario simple sin separadores de ruta
@@ -183,12 +200,14 @@ pub fn ejecutar_puntual(
         });
     }
 
-    let stdout_h = child.stdout.take().map(|out| {
-        thread::spawn(move || leer_con_limite(out, MAX_SALIDA_PUENTE))
-    });
-    let stderr_h = child.stderr.take().map(|err| {
-        thread::spawn(move || leer_con_limite(err, MAX_SALIDA_PUENTE))
-    });
+    let stdout_h = child
+        .stdout
+        .take()
+        .map(|out| thread::spawn(move || leer_con_limite(out, MAX_SALIDA_PUENTE)));
+    let stderr_h = child
+        .stderr
+        .take()
+        .map(|err| thread::spawn(move || leer_con_limite(err, MAX_SALIDA_PUENTE)));
 
     let limite_tiempo = if timeout_ms == 0 {
         Duration::from_secs(30)
@@ -325,10 +344,7 @@ fn leer_cadena_json(s: &str, i: &mut usize) -> Option<String> {
                     }
                     let hex = &s[*i..*i + 4];
                     *i += 4;
-                    if let Some(c) = u32::from_str_radix(hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
+                    if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
                         out.push(c);
                     }
                 }
@@ -382,7 +398,8 @@ fn leer_valor_json_crudo(s: &str, i: &mut usize) -> Option<String> {
         }
         return None;
     }
-    while *i < bytes.len() && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+    while *i < bytes.len()
+        && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
     {
         *i += 1;
     }
@@ -446,21 +463,126 @@ fn parsear_respuesta_ndjson(linea: &str) -> Option<RespuestaNdjson> {
 
 type MapaPendientes = Arc<Mutex<HashMap<u64, mpsc::Sender<RespuestaPuente>>>>;
 
+fn politica_a_texto(politica: PoliticaReinicio) -> &'static str {
+    match politica {
+        PoliticaReinicio::Nunca => "nunca",
+        PoliticaReinicio::SiFalla => "si_falla",
+        PoliticaReinicio::Siempre => "siempre",
+    }
+}
+
+fn spawnear_proceso_puente(
+    rt: &str,
+    args: &[String],
+    uri_norm: &str,
+    pid: u64,
+) -> Result<(Child, ChildStdin, ChildStdout, Option<ChildStderr>), String> {
+    let mut cmd = construir_comando_seguro(rt, args);
+    aislar_grupo_proceso(&mut cmd);
+    cmd.env("LUX_WORKER_URI", uri_norm)
+        .env("LUX_WORKER_PID", pid.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Error lanzando trabajador '{}' en puente: {}", rt, e))?;
+
+    let stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| "No se pudo capturar stdin del trabajador".to_string())?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "No se pudo capturar stdout del trabajador".to_string())?;
+    let stderr_pipe = child.stderr.take();
+    Ok((child, stdin_pipe, stdout_pipe, stderr_pipe))
+}
+
+struct EstadoTrabajador {
+    estado: &'static str,
+    detener: bool,
+    activo: bool,
+    os_pid: u32,
+    reinicios: u32,
+    fallos_consecutivos: u32,
+    escalon_backoff: usize,
+    backoff_ms: u64,
+    ultimo_error: String,
+    ultimo_inicio: Instant,
+}
+
 struct TrabajadorPuente {
     pid: u64,
-    detener: Arc<AtomicBool>,
-    vivo: Arc<AtomicBool>,
-    stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
+    uri: String,
+    politica: PoliticaReinicio,
+    estado: Mutex<EstadoTrabajador>,
+    cv_control: Condvar,
+    stdin: Mutex<Option<BufWriter<ChildStdin>>>,
     pendientes: MapaPendientes,
     hijo: Mutex<Option<Child>>,
     nucleo: Arc<NucleoLux>,
 }
 
 impl TrabajadorPuente {
-    fn escribir_linea(&self, linea: &str) -> Result<(), String> {
-        if !self.vivo.load(Ordering::Relaxed) {
-            return Err("El trabajador externo del puente ya no está activo".to_string());
+    fn debe_detener(&self) -> bool {
+        self.estado.lock().unwrap().detener
+    }
+
+    fn esta_en_curso(&self) -> bool {
+        let st = self.estado.lock().unwrap();
+        !st.detener && (st.activo || st.estado == "reiniciando")
+    }
+
+    fn marcar_llamada_exitosa(&self) {
+        if let Ok(mut st) = self.estado.lock() {
+            st.escalon_backoff = 0;
+            st.fallos_consecutivos = 0;
+            st.backoff_ms = 0;
         }
+    }
+
+    fn instantanea_estado(&self) -> EstadoPuente {
+        let st = self.estado.lock().unwrap();
+        EstadoPuente {
+            existe: true,
+            uri: self.uri.clone(),
+            estado: st.estado.to_string(),
+            activo: st.activo,
+            pid: self.pid,
+            os_pid: st.os_pid,
+            politica: politica_a_texto(self.politica).to_string(),
+            reinicios: st.reinicios,
+            backoff_ms: st.backoff_ms,
+            ultimo_error: st.ultimo_error.clone(),
+        }
+    }
+
+    fn esperar_listo_para_escribir(&self, max_espera: Duration) -> Result<(), String> {
+        let limite = Instant::now() + max_espera;
+        let mut st = self.estado.lock().unwrap();
+        loop {
+            if st.detener || st.estado == "detenido" || st.estado == "fallido" {
+                return Err("El trabajador externo del puente ya no está activo".to_string());
+            }
+            if st.activo {
+                return Ok(());
+            }
+            let restante = limite.saturating_duration_since(Instant::now());
+            if restante.is_zero() {
+                return Err(
+                    "El trabajador externo del puente está reiniciando (tiempo agotado)".to_string(),
+                );
+            }
+            let (nuevo, _) = self.cv_control.wait_timeout(st, restante).unwrap();
+            st = nuevo;
+        }
+    }
+
+    fn escribir_linea(&self, linea: &str, max_espera: Duration) -> Result<(), String> {
+        self.esperar_listo_para_escribir(max_espera)?;
         let mut guard = self.stdin.lock().unwrap();
         let writer = guard
             .as_mut()
@@ -471,21 +593,30 @@ impl TrabajadorPuente {
             .map_err(|e| format!("Error enviando mensaje NDJSON al trabajador: {}", e))
     }
 
-    fn detener_interno(&self) {
-        self.detener.store(true, Ordering::Relaxed);
-        self.vivo.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = self.stdin.lock() {
-            let _ = guard.take();
-        }
+    fn drenar_pendientes(&self, motivo: &str) {
         if let Ok(mut pend) = self.pendientes.lock() {
             for (_, tx) in pend.drain() {
                 let _ = tx.send(RespuestaPuente {
                     ok: false,
                     carga: String::new(),
-                    error: "Trabajador puente detenido".to_string(),
+                    error: motivo.to_string(),
                 });
             }
         }
+    }
+
+    fn detener_interno(&self) {
+        if let Ok(mut st) = self.estado.lock() {
+            st.detener = true;
+            st.activo = false;
+            st.estado = "detenido";
+            st.os_pid = 0;
+            self.cv_control.notify_all();
+        }
+        if let Ok(mut guard) = self.stdin.lock() {
+            let _ = guard.take();
+        }
+        self.drenar_pendientes("Trabajador puente detenido");
         if let Ok(mut child_guard) = self.hijo.lock() {
             if let Some(mut child) = child_guard.take() {
                 let inicio = Instant::now();
@@ -498,14 +629,231 @@ impl TrabajadorPuente {
                     thread::sleep(Duration::from_millis(5));
                 }
                 if !salio {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminar_arbol_proceso(&mut child);
                 }
             }
         }
         let _ = self
             .nucleo
             .finalizar_proceso(self.pid, EstadoProceso::Detenido);
+    }
+}
+
+fn leer_stdout_trabajador(trab: &TrabajadorPuente, stdout_pipe: ChildStdout) {
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut linea = String::new();
+    while !trab.debe_detener() {
+        linea.clear();
+        match reader.read_line(&mut linea) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Some(resp) = parsear_respuesta_ndjson(&linea) {
+                    if let Some(cid) = resp.corr_id {
+                        let tx_opt = trab.pendientes.lock().unwrap().remove(&cid);
+                        if let Some(tx) = tx_opt {
+                            let r = if let Some(err) = resp.error {
+                                RespuestaPuente {
+                                    ok: false,
+                                    carga: resp.carga.unwrap_or_default(),
+                                    error: err,
+                                }
+                            } else {
+                                trab.marcar_llamada_exitosa();
+                                RespuestaPuente {
+                                    ok: true,
+                                    carga: resp.carga.unwrap_or_default(),
+                                    error: String::new(),
+                                }
+                            };
+                            let _ = tx.send(r);
+                        } else if let Some(c) = resp.carga {
+                            trab.marcar_llamada_exitosa();
+                            let _ = trab.nucleo.responder(cid, &c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn supervisar_trabajador(
+    trab: Arc<TrabajadorPuente>,
+    rt: String,
+    args: Vec<String>,
+    uri_norm: String,
+    mut stdout_pipe: ChildStdout,
+    mut stderr_pipe: Option<ChildStderr>,
+) {
+    let pid = trab.pid;
+    loop {
+        if let Some(err_pipe) = stderr_pipe.take() {
+            thread::Builder::new()
+                .name(format!("lux-puente-err-{}", pid))
+                .spawn(move || {
+                    let _ = leer_con_limite(err_pipe, 64 * 1024);
+                })
+                .ok();
+        }
+
+        leer_stdout_trabajador(&trab, stdout_pipe);
+
+        if let Ok(mut g) = trab.stdin.lock() {
+            let _ = g.take();
+        }
+
+        let detenido_manual = trab.debe_detener();
+        trab.drenar_pendientes(if detenido_manual {
+            "Trabajador puente detenido"
+        } else {
+            "El trabajador externo cerró su salida"
+        });
+
+        let mut exit_ok = false;
+        let mut msg_salida = "El trabajador externo cerró su salida".to_string();
+        let child_opt = trab.hijo.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child_opt {
+            if let Ok(status) = child.wait() {
+                exit_ok = status.success();
+                msg_salida = match status.code() {
+                    Some(c) => format!("proceso finalizó con código {}", c),
+                    None => "proceso terminado por señal externa (p. ej. SIGKILL)".to_string(),
+                };
+            }
+        }
+
+        if detenido_manual {
+            break;
+        }
+
+        // Bucle de evaluación de política y reinicio con backoff progresivo cancelable
+        let mut siguiente_pipes: Option<(ChildStdout, Option<ChildStderr>)> = None;
+        let mut fallo_definitivo = false;
+        loop {
+            let retardo_ms = {
+                let mut st = trab.estado.lock().unwrap();
+                if st.detener {
+                    break;
+                }
+                let es_fallo = !exit_ok;
+                let debe_reiniciar = match trab.politica {
+                    PoliticaReinicio::Nunca => false,
+                    PoliticaReinicio::SiFalla => es_fallo,
+                    PoliticaReinicio::Siempre => true,
+                };
+                if !debe_reiniciar {
+                    st.activo = false;
+                    st.os_pid = 0;
+                    st.estado = if es_fallo { "fallido" } else { "detenido" };
+                    if es_fallo {
+                        st.ultimo_error = msg_salida.clone();
+                    }
+                    trab.cv_control.notify_all();
+                    fallo_definitivo = es_fallo;
+                    break;
+                }
+
+                if st.ultimo_inicio.elapsed() >= Duration::from_millis(VENTANA_ESTABILIDAD_MS) {
+                    st.escalon_backoff = 0;
+                    st.fallos_consecutivos = 0;
+                }
+                if st.fallos_consecutivos >= MAX_REINICIOS_CONSECUTIVOS {
+                    st.activo = false;
+                    st.os_pid = 0;
+                    st.estado = "fallido";
+                    st.ultimo_error = format!(
+                        "Límite de reinicios consecutivos ({}) alcanzado: {}",
+                        MAX_REINICIOS_CONSECUTIVOS, msg_salida
+                    );
+                    trab.cv_control.notify_all();
+                    fallo_definitivo = true;
+                    break;
+                }
+
+                let idx = st.escalon_backoff.min(BACKOFF_ESCALONES_MS.len() - 1);
+                let espera_ms = BACKOFF_ESCALONES_MS[idx];
+                st.activo = false;
+                st.os_pid = 0;
+                st.estado = "reiniciando";
+                st.backoff_ms = espera_ms;
+                st.ultimo_error = msg_salida.clone();
+                trab.cv_control.notify_all();
+
+                let limite = Instant::now() + Duration::from_millis(espera_ms);
+                while !st.detener {
+                    let restante = limite.saturating_duration_since(Instant::now());
+                    if restante.is_zero() {
+                        break;
+                    }
+                    let (nuevo_st, res) = trab.cv_control.wait_timeout(st, restante).unwrap();
+                    st = nuevo_st;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                if st.detener {
+                    break;
+                }
+                st.fallos_consecutivos += 1;
+                st.escalon_backoff =
+                    (st.escalon_backoff + 1).min(BACKOFF_ESCALONES_MS.len() - 1);
+                espera_ms
+            };
+
+            let _ = retardo_ms;
+            match spawnear_proceso_puente(&rt, &args, &uri_norm, pid) {
+                Ok((mut nuevo_child, nuevo_stdin, nuevo_stdout, nuevo_stderr)) => {
+                    let nuevo_os_pid = nuevo_child.id();
+                    if trab.debe_detener() {
+                        terminar_arbol_proceso(&mut nuevo_child);
+                        break;
+                    }
+                    *trab.stdin.lock().unwrap() = Some(BufWriter::new(nuevo_stdin));
+                    *trab.hijo.lock().unwrap() = Some(nuevo_child);
+                    {
+                        let mut st = trab.estado.lock().unwrap();
+                        if st.detener {
+                            drop(st);
+                            if let Ok(mut g) = trab.hijo.lock() {
+                                if let Some(mut ch) = g.take() {
+                                    terminar_arbol_proceso(&mut ch);
+                                }
+                            }
+                            break;
+                        }
+                        st.activo = true;
+                        st.estado = "activo";
+                        st.os_pid = nuevo_os_pid;
+                        st.reinicios += 1;
+                        st.ultimo_inicio = Instant::now();
+                        trab.cv_control.notify_all();
+                    }
+                    siguiente_pipes = Some((nuevo_stdout, nuevo_stderr));
+                    break;
+                }
+                Err(e) => {
+                    exit_ok = false;
+                    msg_salida = e;
+                }
+            }
+        }
+
+        match siguiente_pipes {
+            Some((out_p, err_p)) => {
+                stdout_pipe = out_p;
+                stderr_pipe = err_p;
+            }
+            None => {
+                let estado_proc = if fallo_definitivo {
+                    let motivo = trab.estado.lock().unwrap().ultimo_error.clone();
+                    EstadoProceso::Fallido(motivo)
+                } else {
+                    EstadoProceso::Detenido
+                };
+                let _ = trab.nucleo.finalizar_proceso(pid, estado_proc);
+                break;
+            }
+        }
     }
 }
 
@@ -531,18 +879,43 @@ impl GestorPuente {
         runtime: &str,
         args: &[String],
     ) -> Result<u64, String> {
+        self.lanzar_con_politica(
+            caps,
+            nucleo,
+            padre_pid,
+            uri,
+            runtime,
+            args,
+            PoliticaReinicio::SiFalla,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lanzar_con_politica(
+        &self,
+        caps: &Capacidades,
+        nucleo: &Arc<NucleoLux>,
+        padre_pid: u64,
+        uri: &str,
+        runtime: &str,
+        args: &[String],
+        politica: PoliticaReinicio,
+    ) -> Result<u64, String> {
         let rt = verificar_runtime_autorizado(caps, runtime)?;
         let uri_norm = uri.trim().to_string();
         if uri_norm.is_empty() {
             return Err("La URI del trabajador puente no puede estar vacía".to_string());
         }
 
-        // Evitar duplicados vivos en la misma URI
+        // Evitar duplicados vivos o en recuperación en la misma URI
         {
             let mut mapa = self.trabajadores.lock().unwrap();
             if let Some(prev) = mapa.get(&uri_norm) {
-                if prev.vivo.load(Ordering::Relaxed) {
-                    return Err(format!("Ya existe un trabajador puente activo en '{}'", uri_norm));
+                if prev.esta_en_curso() {
+                    return Err(format!(
+                        "Ya existe un trabajador puente activo en '{}'",
+                        uri_norm
+                    ));
                 }
                 mapa.remove(&uri_norm);
             }
@@ -556,152 +929,126 @@ impl GestorPuente {
             PoliticaReinicio::Nunca,
         )?;
 
-        let mut cmd = construir_comando_seguro(&rt, args);
-        cmd.env("LUX_WORKER_URI", &uri_norm)
-            .env("LUX_WORKER_PID", pid.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = nucleo.finalizar_proceso(pid, EstadoProceso::Detenido);
-                return Err(format!("Error lanzando trabajador '{}' en puente: {}", rt, e));
-            }
-        };
-
-        let stdin_pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| "No se pudo capturar stdin del trabajador".to_string())?;
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| "No se pudo capturar stdout del trabajador".to_string())?;
-        let stderr_pipe = child.stderr.take();
-
-        let detener = Arc::new(AtomicBool::new(false));
-        let vivo = Arc::new(AtomicBool::new(true));
-        let stdin_arc = Arc::new(Mutex::new(Some(BufWriter::new(stdin_pipe))));
-        let pendientes: MapaPendientes = Arc::new(Mutex::new(HashMap::new()));
-
-        // Hilo drenador de stderr para evitar bloqueos por buffer lleno
-        if let Some(err_pipe) = stderr_pipe {
-            thread::Builder::new()
-                .name(format!("lux-puente-err-{}", pid))
-                .spawn(move || {
-                    let _ = leer_con_limite(err_pipe, 64 * 1024);
-                })
-                .ok();
-        }
-
-        // Hilo lector de stdout (NDJSON -> respuestas puente_llamar o NucleoLux::responder)
-        let det_rx = Arc::clone(&detener);
-        let vivo_rx = Arc::clone(&vivo);
-        let pend_rx = Arc::clone(&pendientes);
-        let nuc_rx = Arc::clone(nucleo);
-        thread::Builder::new()
-            .name(format!("lux-puente-rx-{}", pid))
-            .spawn(move || {
-                let mut reader = BufReader::new(stdout_pipe);
-                let mut linea = String::new();
-                while !det_rx.load(Ordering::Relaxed) {
-                    linea.clear();
-                    match reader.read_line(&mut linea) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Some(resp) = parsear_respuesta_ndjson(&linea) {
-                                if let Some(cid) = resp.corr_id {
-                                    let tx_opt = pend_rx.lock().unwrap().remove(&cid);
-                                    if let Some(tx) = tx_opt {
-                                        let r = if let Some(err) = resp.error {
-                                            RespuestaPuente {
-                                                ok: false,
-                                                carga: resp.carga.unwrap_or_default(),
-                                                error: err,
-                                            }
-                                        } else {
-                                            RespuestaPuente {
-                                                ok: true,
-                                                carga: resp.carga.unwrap_or_default(),
-                                                error: String::new(),
-                                            }
-                                        };
-                                        let _ = tx.send(r);
-                                    } else if let Some(c) = resp.carga {
-                                        let _ = nuc_rx.responder(cid, &c);
-                                    }
-                                }
-                            }
-                        }
-                    }
+        let (child, stdin_pipe, stdout_pipe, stderr_pipe) =
+            match spawnear_proceso_puente(&rt, args, &uri_norm, pid) {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = nucleo.finalizar_proceso(pid, EstadoProceso::Detenido);
+                    return Err(e);
                 }
-                vivo_rx.store(false, Ordering::Relaxed);
-                if let Ok(mut pend) = pend_rx.lock() {
-                    for (_, tx) in pend.drain() {
-                        let _ = tx.send(RespuestaPuente {
-                            ok: false,
-                            carga: String::new(),
-                            error: "El trabajador externo cerró su salida".to_string(),
-                        });
-                    }
-                }
-                let _ = nuc_rx.finalizar_proceso(pid, EstadoProceso::Detenido);
-            })
-            .map_err(|e| format!("Error iniciando hilo lector de puente: {}", e))?;
+            };
 
-        // Hilo puente IPC: reenvía mensajes del buzón de NucleoLux hacia stdin del trabajador
-        let det_ipc = Arc::clone(&detener);
-        let vivo_ipc = Arc::clone(&vivo);
-        let stdin_ipc = Arc::clone(&stdin_arc);
-        let nuc_ipc = Arc::clone(nucleo);
-        thread::Builder::new()
-            .name(format!("lux-puente-ipc-{}", pid))
-            .spawn(move || {
-                while !det_ipc.load(Ordering::Relaxed) && vivo_ipc.load(Ordering::Relaxed) {
-                    match nuc_ipc.recibir(pid, 40) {
-                        Ok(Some(msg)) => {
-                            let trama = serializar_trama_ndjson(
-                                msg.id,
-                                msg.corr_id,
-                                &msg.origen_uri,
-                                &msg.asunto,
-                                &msg.carga,
-                            );
-                            let fallo = match stdin_ipc.lock() {
-                                Ok(mut g) => match g.as_mut() {
-                                    Some(w) => {
-                                        w.write_all(trama.as_bytes()).and_then(|_| w.flush()).is_err()
-                                    }
-                                    None => true,
-                                },
-                                Err(_) => true,
-                            };
-                            if fallo {
-                                vivo_ipc.store(false, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                        Ok(None) => continue,
-                        Err(_) => break,
-                    }
-                }
-            })
-            .map_err(|e| format!("Error iniciando hilo IPC de puente: {}", e))?;
-
+        let os_pid = child.id();
         let trab = Arc::new(TrabajadorPuente {
             pid,
-            detener,
-            vivo,
-            stdin: stdin_arc,
-            pendientes,
+            uri: uri_norm.clone(),
+            politica,
+            estado: Mutex::new(EstadoTrabajador {
+                estado: "activo",
+                detener: false,
+                activo: true,
+                os_pid,
+                reinicios: 0,
+                fallos_consecutivos: 0,
+                escalon_backoff: 0,
+                backoff_ms: 0,
+                ultimo_error: String::new(),
+                ultimo_inicio: Instant::now(),
+            }),
+            cv_control: Condvar::new(),
+            stdin: Mutex::new(Some(BufWriter::new(stdin_pipe))),
+            pendientes: Arc::new(Mutex::new(HashMap::new())),
             hijo: Mutex::new(Some(child)),
             nucleo: Arc::clone(nucleo),
         });
 
+        // Hilo supervisor (lee NDJSON de stdout y auto-recupera con backoff progresivo)
+        let trab_sup = Arc::clone(&trab);
+        let rt_sup = rt;
+        let args_sup = args.to_vec();
+        let uri_sup = uri_norm.clone();
+        if let Err(e) = thread::Builder::new()
+            .name(format!("lux-puente-sup-{}", pid))
+            .spawn(move || {
+                supervisar_trabajador(trab_sup, rt_sup, args_sup, uri_sup, stdout_pipe, stderr_pipe);
+            })
+        {
+            trab.detener_interno();
+            return Err(format!("Error iniciando hilo supervisor de puente: {}", e));
+        }
+
+        // Hilo puente IPC: reenvía mensajes del buzón de NucleoLux hacia stdin del trabajador
+        let trab_ipc = Arc::clone(&trab);
+        if let Err(e) = thread::Builder::new()
+            .name(format!("lux-puente-ipc-{}", pid))
+            .spawn(move || loop {
+                {
+                    let mut st = trab_ipc.estado.lock().unwrap();
+                    while !st.detener && !st.activo {
+                        if st.estado == "detenido" || st.estado == "fallido" {
+                            return;
+                        }
+                        let (nuevo, _) = trab_ipc
+                            .cv_control
+                            .wait_timeout(st, Duration::from_millis(50))
+                            .unwrap();
+                        st = nuevo;
+                    }
+                    if st.detener {
+                        return;
+                    }
+                }
+
+                match trab_ipc.nucleo.recibir(pid, 40) {
+                    Ok(Some(msg)) => {
+                        let trama = serializar_trama_ndjson(
+                            msg.id,
+                            msg.corr_id,
+                            &msg.origen_uri,
+                            &msg.asunto,
+                            &msg.carga,
+                        );
+                        let _ = match trab_ipc.stdin.lock() {
+                            Ok(mut g) => match g.as_mut() {
+                                Some(w) => {
+                                    w.write_all(trama.as_bytes()).and_then(|_| w.flush()).is_err()
+                                }
+                                None => true,
+                            },
+                            Err(_) => true,
+                        };
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            })
+        {
+            trab.detener_interno();
+            return Err(format!("Error iniciando hilo IPC de puente: {}", e));
+        }
+
         self.trabajadores.lock().unwrap().insert(uri_norm, trab);
         Ok(pid)
+    }
+
+    pub fn estado(&self, uri: &str) -> EstadoPuente {
+        let uri_norm = uri.trim();
+        let trab = self.trabajadores.lock().unwrap().get(uri_norm).cloned();
+        match trab {
+            Some(t) => t.instantanea_estado(),
+            None => EstadoPuente {
+                existe: false,
+                uri: uri_norm.to_string(),
+                estado: "inexistente".to_string(),
+                activo: false,
+                pid: 0,
+                os_pid: 0,
+                politica: "nunca".to_string(),
+                reinicios: 0,
+                backoff_ms: 0,
+                ultimo_error: String::new(),
+            },
+        }
     }
 
     pub fn llamar(
@@ -719,17 +1066,18 @@ impl GestorPuente {
             .cloned()
             .ok_or_else(|| format!("No existe trabajador puente registrado en '{}'", uri))?;
 
+        let espera_ms = if timeout_ms == 0 { 5000 } else { timeout_ms };
+        let espera = Duration::from_millis(espera_ms);
         let corr_id = self.siguiente_corr.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         trab.pendientes.lock().unwrap().insert(corr_id, tx);
 
         let trama = serializar_trama_ndjson(corr_id, Some(corr_id), "lux://puente", asunto, carga);
-        if let Err(e) = trab.escribir_linea(&trama) {
+        if let Err(e) = trab.escribir_linea(&trama, espera) {
             trab.pendientes.lock().unwrap().remove(&corr_id);
             return Err(e);
         }
 
-        let espera = Duration::from_millis(if timeout_ms == 0 { 5000 } else { timeout_ms });
         match rx.recv_timeout(espera) {
             Ok(resp) => Ok(resp),
             Err(_) => {
@@ -737,7 +1085,11 @@ impl GestorPuente {
                 Ok(RespuestaPuente {
                     ok: false,
                     carga: String::new(),
-                    error: format!("Tiempo de espera agotado ({} ms) llamando a '{}'", espera.as_millis(), uri),
+                    error: format!(
+                        "Tiempo de espera agotado ({} ms) llamando a '{}'",
+                        espera.as_millis(),
+                        uri
+                    ),
                 })
             }
         }
@@ -863,5 +1215,157 @@ mod tests {
         assert!(!res_to.ok);
         assert!(res_to.timeout);
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_puente_ndjson_entradas_invalidas_y_campos_borde() {
+        assert!(parsear_respuesta_ndjson("").is_none());
+        assert!(parsear_respuesta_ndjson("   \n\t").is_none());
+        assert!(parsear_respuesta_ndjson("log suelto del worker").is_none());
+        assert!(parsear_respuesta_ndjson("[1, 2, 3]").is_none());
+        assert!(parsear_respuesta_ndjson("{\"corr_id\" 7}").is_none());
+        assert!(parsear_respuesta_ndjson("{\"carga\":\"sin cerrar}").is_none());
+        assert!(parsear_respuesta_ndjson("{\"carga\":\"\\u12\"}").is_none());
+        assert!(parsear_respuesta_ndjson("{\"carga\":{\"a\":[1").is_none());
+
+        let r_borde =
+            parsear_respuesta_ndjson("{\"corr_id\":\"no_num\",\"carga\":\"ok\",\"error\":\"\"}")
+                .expect("objeto con campos borde debe parsear");
+        assert_eq!(r_borde.corr_id, None);
+        assert_eq!(r_borde.carga.as_deref(), Some("ok"));
+        assert_eq!(r_borde.error, None);
+
+        let r_null =
+            parsear_respuesta_ndjson("{\"corr_id\":null,\"carga\":{\"k\":\"}\"},\"error\":null}")
+                .expect("objeto con null y carga anidada debe parsear");
+        assert_eq!(r_null.corr_id, None);
+        assert_eq!(r_null.carga.as_deref(), Some("{\"k\":\"}\"}"));
+        assert_eq!(r_null.error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_puente_autorecuperacion_sigkill_y_backoff_cancelable() {
+        let gestor = GestorPuente::nuevo();
+        let nucleo = NucleoLux::nuevo(crate::kernel::ConfigKernel::default());
+        let mut caps = Capacidades::default();
+        caps.agregar_puente(Some("sh"));
+
+        let uri = "lux://proc/sh_resiliente";
+        let script = r#"while IFS= read -r l; do cid=${l#*corr_id*:}; cid=${cid%%,*}; echo '{"corr_id":'$cid',"carga":"os_pid='$$'"}'; done"#;
+
+        let t0 = Instant::now();
+        let pid = gestor
+            .lanzar(
+                &caps,
+                &nucleo,
+                0,
+                uri,
+                "sh",
+                &["-c".to_string(), script.to_string()],
+            )
+            .expect("debe lanzar worker sh resiliente");
+        assert!(pid > 0);
+
+        let est1 = gestor.estado(uri);
+        assert!(est1.existe);
+        assert!(est1.activo);
+        assert_eq!(est1.estado, "activo");
+        assert_eq!(est1.politica, "si_falla");
+        assert_eq!(est1.reinicios, 0);
+        assert!(est1.os_pid > 0);
+
+        let r1 = gestor
+            .llamar(uri, "ping", "", 1500)
+            .expect("primera llamada debe responder");
+        assert!(r1.ok);
+        assert_eq!(r1.carga, format!("os_pid={}", est1.os_pid));
+
+        // Matar el proceso hijo con SIGKILL usando `kill -9` vía PATH
+        let kill_st = Command::new("kill")
+            .args(["-9", &est1.os_pid.to_string()])
+            .status()
+            .expect("comando kill debe ejecutarse");
+        assert!(kill_st.success());
+
+        // Esperar recuperación con backoff progresivo (< 2s)
+        let mut est2 = gestor.estado(uri);
+        let limite = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < limite {
+            if est2.activo && est2.reinicios >= 1 && est2.os_pid > 0 && est2.os_pid != est1.os_pid
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+            est2 = gestor.estado(uri);
+        }
+
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "la recuperación tardó {:?}",
+            t0.elapsed()
+        );
+        assert!(est2.activo, "estado tras SIGKILL: {:?}", est2);
+        assert_eq!(est2.estado, "activo");
+        assert!(est2.reinicios >= 1);
+        assert_ne!(est2.os_pid, est1.os_pid);
+
+        // Tras llamada exitosa se reinicia el escalón de backoff
+        let r2 = gestor
+            .llamar(uri, "ping", "", 1500)
+            .expect("segunda llamada tras SIGKILL debe responder");
+        assert!(r2.ok);
+        assert_eq!(r2.carga, format!("os_pid={}", est2.os_pid));
+        assert_eq!(gestor.estado(uri).backoff_ms, 0);
+
+        assert!(gestor.detener(uri));
+        let est_fin = gestor.estado(uri);
+        assert!(!est_fin.activo);
+        assert_eq!(est_fin.estado, "inexistente");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_puente_detener_cancela_backoff_al_instante() {
+        let gestor = GestorPuente::nuevo();
+        let nucleo = NucleoLux::nuevo(crate::kernel::ConfigKernel::default());
+        let mut caps = Capacidades::default();
+        caps.agregar_puente(Some("sh"));
+
+        let uri = "lux://proc/sh_falla_backoff";
+        gestor
+            .lanzar_con_politica(
+                &caps,
+                &nucleo,
+                0,
+                uri,
+                "sh",
+                &["-c".to_string(), "exit 1".to_string()],
+                PoliticaReinicio::SiFalla,
+            )
+            .expect("debe lanzar worker con fallo inmediato");
+
+        // Esperar a que avance al escalón largo de backoff (400ms o 1000ms)
+        let limite = Instant::now() + Duration::from_millis(1200);
+        loop {
+            let est = gestor.estado(uri);
+            if est.estado == "reiniciando" && est.backoff_ms >= 400 {
+                break;
+            }
+            assert!(
+                Instant::now() < limite,
+                "no entró en backoff >= 400ms a tiempo: {:?}",
+                est
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let t_stop = Instant::now();
+        assert!(gestor.detener(uri));
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(200),
+            "detener() bloqueó {:?} durante el backoff",
+            t_stop.elapsed()
+        );
     }
 }

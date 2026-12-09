@@ -41,7 +41,12 @@ cargo build --release
 
 ---
 
-## Características principales (v4.1.0)
+## Características principales (v4.2.0)
+
+* **Resiliencia Políglota y Sandbox de Archivos Zero-TOCTOU (`v4.2.0`, 0 dependencias nuevas):**
+  * **Resiliencia en Puente Políglota (`puente`):** auto-recuperación de *workers* NDJSON con *backoff* exponencial cancelable, política opcional en `puente_lanzar` (`"si_falla"` por defecto, `"nunca"` o `"siempre"`) y observabilidad con `puente_estado(uri)`.
+  * **Symlinks internos opt-in (`sandbox_fs`):** prefijo `pide archivos "enlaces:<ruta>"` para seguir *symlinks* relativos internos solo en lectura e inspección con paridad Zero-TOCTOU entre `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`) y respaldo manual `openat + readlinkat`, preservando herencia de menor privilegio.
+  * **Inspección Zero-TOCTOU (`info_archivo`):** nueva función nativa `info_archivo(ruta) -> mapa<texto>` (`existe`, `tipo`, `tamano`, `modificado_ms`, `solo_lectura`) compatible con `enlaces:<ruta>` y protección anti-FIFO.
 
 * **Autonomía de Red y JSON Unicode (`v4.1.0`, 0 dependencias nuevas):**
   * Decodificación Unicode completa (`\uXXXX` y pares sustitutos UTF-16 hacia UTF-8 de 1–4 bytes) en el parser JSON WASM puro (`json_ruta`, `json_a_mapa`, `json_a_lista`).

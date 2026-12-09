@@ -14,6 +14,41 @@ use std::path::{Component, Path, PathBuf};
 /// Límite máximo de lectura en memoria por operación (64 MiB) para evitar DoS/OOM.
 pub const MAX_LECTURA_BYTES: u64 = 64 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoliticaSymlinks {
+    Bloquear,
+    SoloInternos,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoArchivo {
+    pub existe: bool,
+    pub tipo: &'static str,
+    pub tamano: u64,
+    pub modificado_ms: u64,
+    pub solo_lectura: bool,
+}
+
+impl InfoArchivo {
+    pub fn inexistente() -> Self {
+        Self {
+            existe: false,
+            tipo: "inexistente",
+            tamano: 0,
+            modificado_ms: 0,
+            solo_lectura: false,
+        }
+    }
+}
+
+pub fn analizar_regla_archivo(regla: &str) -> (PoliticaSymlinks, &str) {
+    if let Some(ruta) = regla.trim().strip_prefix("enlaces:") {
+        (PoliticaSymlinks::SoloInternos, ruta.trim())
+    } else {
+        (PoliticaSymlinks::Bloquear, regla)
+    }
+}
+
 #[derive(Debug)]
 pub enum ErrorSandbox {
     PermisoDenegado(String),
@@ -45,6 +80,7 @@ enum RutaObjetivo {
         base_relativa_desde_cwd: Option<Vec<std::ffi::OsString>>,
         cwd_canon: PathBuf,
         rel_comps: Vec<std::ffi::OsString>,
+        politica: PoliticaSymlinks,
     },
 }
 
@@ -99,12 +135,14 @@ fn resolver_objetivo(ruta: &str, permitidas: &[String]) -> Result<RutaObjetivo, 
         })?;
 
     let objetivo_abs = normalizar_lexico(Path::new(ruta), &cwd_canon);
+    let mut mejor: Option<(usize, u8, RutaObjetivo)> = None;
 
     for base in permitidas {
-        if base.as_bytes().contains(&0) || base.trim().is_empty() {
+        let (politica, base_limpia) = analizar_regla_archivo(base);
+        if base_limpia.as_bytes().contains(&0) || base_limpia.trim().is_empty() {
             continue;
         }
-        let base_path = Path::new(base);
+        let base_path = Path::new(base_limpia);
         let base_abs = normalizar_lexico(base_path, &cwd_canon);
 
         if let Ok(rel) = objetivo_abs.strip_prefix(&base_abs) {
@@ -135,13 +173,37 @@ fn resolver_objetivo(ruta: &str, permitidas: &[String]) -> Result<RutaObjetivo, 
                 None
             };
 
-            return Ok(RutaObjetivo::Confinada {
-                base_abs,
-                base_relativa_desde_cwd,
-                cwd_canon,
-                rel_comps,
-            });
+            let especificidad = base_abs.components().count();
+            let prio = match politica {
+                PoliticaSymlinks::SoloInternos => 1,
+                PoliticaSymlinks::Bloquear => 0,
+            };
+
+            let reemplazar = match &mejor {
+                None => true,
+                Some((mejor_esp, mejor_prio, _)) => {
+                    (especificidad, prio) > (*mejor_esp, *mejor_prio)
+                }
+            };
+
+            if reemplazar {
+                mejor = Some((
+                    especificidad,
+                    prio,
+                    RutaObjetivo::Confinada {
+                        base_abs,
+                        base_relativa_desde_cwd,
+                        cwd_canon: cwd_canon.clone(),
+                        rel_comps,
+                        politica,
+                    },
+                ));
+            }
         }
+    }
+
+    if let Some((_, _, obj)) = mejor {
+        return Ok(obj);
     }
 
     Err(ErrorSandbox::PermisoDenegado(format!(
@@ -156,12 +218,15 @@ fn resolver_objetivo(ruta: &str, permitidas: &[String]) -> Result<RutaObjetivo, 
 #[cfg(unix)]
 mod imp {
     use super::*;
+    use std::collections::VecDeque;
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
 
-    struct Fd(libc::c_int);
+    const MAX_SALTOS_SYMLINK: usize = 16;
+
+    pub(super) struct Fd(libc::c_int);
 
     impl Fd {
         fn raw(&self) -> libc::c_int {
@@ -237,7 +302,8 @@ mod imp {
         }
     }
 
-    /// Intenta usar `openat2(2)` en Linux/Android con `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`.
+    /// Intenta usar `openat2(2)` en Linux/Android con `RESOLVE_BENEATH` y `RESOLVE_NO_MAGICLINKS`
+    /// (añadiendo `RESOLVE_NO_SYMLINKS` salvo bajo `PoliticaSymlinks::SoloInternos`).
     /// Devuelve `None` si el kernel o seccomp no soporta `openat2`, para activar el respaldo `openat` paso a paso.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn intentar_openat2(
@@ -246,6 +312,7 @@ mod imp {
         flags: libc::c_int,
         mode: u64,
         para_escritura: bool,
+        politica: PoliticaSymlinks,
     ) -> Option<Result<Fd, ErrorSandbox>> {
         #[repr(C)]
         struct OpenHow {
@@ -258,10 +325,17 @@ mod imp {
         const RESOLVE_NO_SYMLINKS: u64 = 0x04;
         const RESOLVE_BENEATH: u64 = 0x08;
 
+        let resolve = match politica {
+            PoliticaSymlinks::Bloquear => {
+                RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+            }
+            PoliticaSymlinks::SoloInternos => RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+        };
+
         let how = OpenHow {
             flags: (flags as libc::c_uint) as u64,
             mode,
-            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+            resolve,
         };
         let res = unsafe {
             libc::syscall(
@@ -289,6 +363,7 @@ mod imp {
         _flags: libc::c_int,
         _mode: u64,
         _para_escritura: bool,
+        _politica: PoliticaSymlinks,
     ) -> Option<Result<Fd, ErrorSandbox>> {
         None
     }
@@ -314,6 +389,7 @@ pub fn backend_kernel() -> &'static str {
                             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
                             0,
                             false,
+                            PoliticaSymlinks::Bloquear,
                         )
                         .is_some()
                         {
@@ -402,7 +478,7 @@ pub fn backend_kernel() -> &'static str {
     }
 
     /// Abre el `dirfd` anclado a la raíz autorizada, impidiendo que la propia raíz sea un symlink.
-    fn anclar_base(
+    pub(super) fn anclar_base(
         base_abs: &Path,
         base_relativa_desde_cwd: Option<&[OsString]>,
         cwd_canon: &Path,
@@ -439,12 +515,389 @@ pub fn backend_kernel() -> &'static str {
         abrir_dir_absoluto(base_abs, true)
     }
 
-    /// Abre un archivo regular dentro de `base_fd` sin TOCTOU ni symlinks.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ObjetivoManual {
+        ArchivoLectura,
+        Directorio,
+        Existe,
+        InfoArchivo,
+    }
+
+    enum ResultadoManual {
+        Fd(Fd),
+        Existe(bool),
+        Info(InfoArchivo),
+    }
+
+    fn dup_fd_cloexec(fd: &Fd) -> Result<Fd, ErrorSandbox> {
+        let dup = unsafe { libc::fcntl(fd.raw(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(ErrorSandbox::Io(io::Error::last_os_error()));
+        }
+        Ok(Fd(dup))
+    }
+
+    fn leer_symlink_en_dirfd(dirfd: &Fd, c_name: &CStr) -> Result<Vec<u8>, ErrorSandbox> {
+        let mut cap = 256usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let n = unsafe {
+                libc::readlinkat(
+                    dirfd.raw(),
+                    c_name.as_ptr(),
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(mapear_error_apertura(io::Error::last_os_error(), false));
+            }
+            let n = n as usize;
+            if n < buf.len() {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            if cap >= 65536 {
+                return Err(ErrorSandbox::PermisoDenegado(
+                    "permiso denegado: destino de enlace simbólico demasiado largo".to_string(),
+                ));
+            }
+            cap *= 2;
+        }
+    }
+
+    fn encolar_destino_symlink(
+        cola: &mut VecDeque<Vec<u8>>,
+        destino: &[u8],
+    ) -> Result<(), ErrorSandbox> {
+        if destino.starts_with(b"/") {
+            return Err(ErrorSandbox::PermisoDenegado(
+                "permiso denegado: enlace simbólico absoluto bloqueado".to_string(),
+            ));
+        }
+        if destino.is_empty() {
+            return Err(ErrorSandbox::Io(io::Error::from_raw_os_error(libc::ENOENT)));
+        }
+        let mut nuevos: Vec<Vec<u8>> = destino
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_vec())
+            .collect();
+        if destino.ends_with(b"/") {
+            nuevos.push(b".".to_vec());
+        }
+        for comp in nuevos.into_iter().rev() {
+            cola.push_front(comp);
+        }
+        Ok(())
+    }
+
+    /// Resuelve `rel_comps` desde `base_fd` con `openat` + `readlinkat` manteniendo una pila
+    /// de descriptores anclada a `base_fd` (usado como respaldo cuando `openat2` no está disponible).
+    fn resolver_en_base_manual(
+        base_fd: &Fd,
+        rel_comps: &[OsString],
+        objetivo: ObjetivoManual,
+    ) -> Result<ResultadoManual, ErrorSandbox> {
+        let mut pila = vec![dup_fd_cloexec(base_fd)?];
+        let mut cola: VecDeque<Vec<u8>> = rel_comps
+            .iter()
+            .map(|s| s.as_os_str().as_bytes().to_vec())
+            .collect();
+        let mut saltos: usize = 0;
+
+        while let Some(seg) = cola.pop_front() {
+            if seg == b"." {
+                continue;
+            }
+            if seg == b".." {
+                if pila.len() <= 1 {
+                    return Err(ErrorSandbox::PermisoDenegado(
+                        "permiso denegado: intento de escape '..' sobre la base del sandbox"
+                            .to_string(),
+                    ));
+                }
+                pila.pop();
+                continue;
+            }
+
+            let c_seg = CString::new(seg).map_err(|_| {
+                ErrorSandbox::PermisoDenegado(
+                    "permiso denegado: byte nulo detectado en componente de ruta".to_string(),
+                )
+            })?;
+            let cur = pila.last().unwrap();
+            let es_ultimo = cola.is_empty();
+
+            if !es_ultimo || objetivo == ObjetivoManual::Directorio {
+                let next = unsafe {
+                    libc::openat(
+                        cur.raw(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next >= 0 {
+                    pila.push(Fd(next));
+                    continue;
+                }
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        libc::fstatat(
+                            cur.raw(),
+                            c_seg.as_ptr(),
+                            &mut st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } == 0
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                    {
+                        saltos += 1;
+                        if saltos > MAX_SALTOS_SYMLINK {
+                            return Err(ErrorSandbox::PermisoDenegado(
+                                "permiso denegado: exceso de saltos o ciclo en enlaces simbólicos"
+                                    .to_string(),
+                            ));
+                        }
+                        let destino = leer_symlink_en_dirfd(cur, &c_seg)?;
+                        encolar_destino_symlink(&mut cola, &destino)?;
+                        continue;
+                    }
+                }
+                if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                    match objetivo {
+                        ObjetivoManual::Existe => return Ok(ResultadoManual::Existe(false)),
+                        ObjetivoManual::InfoArchivo => {
+                            return Ok(ResultadoManual::Info(InfoArchivo::inexistente()));
+                        }
+                        ObjetivoManual::ArchivoLectura | ObjetivoManual::Directorio => {}
+                    }
+                }
+                return Err(mapear_error_dir(cur.raw(), &c_seg, err));
+            }
+
+            match objetivo {
+                ObjetivoManual::ArchivoLectura => {
+                    let raw = unsafe {
+                        libc::openat(
+                            cur.raw(),
+                            c_seg.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC
+                                | libc::O_NONBLOCK,
+                        )
+                    };
+                    if raw >= 0 {
+                        let fd = Fd(raw);
+                        verificar_archivo_regular(&fd)?;
+                        return Ok(ResultadoManual::Fd(fd));
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        saltos += 1;
+                        if saltos > MAX_SALTOS_SYMLINK {
+                            return Err(ErrorSandbox::PermisoDenegado(
+                                "permiso denegado: exceso de saltos o ciclo en enlaces simbólicos"
+                                    .to_string(),
+                            ));
+                        }
+                        let destino = leer_symlink_en_dirfd(cur, &c_seg)?;
+                        encolar_destino_symlink(&mut cola, &destino)?;
+                        continue;
+                    }
+                    return Err(mapear_error_apertura(err, false));
+                }
+                ObjetivoManual::Existe => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        libc::fstatat(
+                            cur.raw(),
+                            c_seg.as_ptr(),
+                            &mut st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } < 0
+                    {
+                        let err = io::Error::last_os_error();
+                        if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                            return Ok(ResultadoManual::Existe(false));
+                        }
+                        return Err(mapear_error_apertura(err, false));
+                    }
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                        saltos += 1;
+                        if saltos > MAX_SALTOS_SYMLINK {
+                            return Err(ErrorSandbox::PermisoDenegado(
+                                "permiso denegado: exceso de saltos o ciclo en enlaces simbólicos"
+                                    .to_string(),
+                            ));
+                        }
+                        let destino = leer_symlink_en_dirfd(cur, &c_seg)?;
+                        encolar_destino_symlink(&mut cola, &destino)?;
+                        continue;
+                    }
+                    return Ok(ResultadoManual::Existe(true));
+                }
+                ObjetivoManual::InfoArchivo => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        libc::fstatat(
+                            cur.raw(),
+                            c_seg.as_ptr(),
+                            &mut st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } < 0
+                    {
+                        let err = io::Error::last_os_error();
+                        if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                            return Ok(ResultadoManual::Info(InfoArchivo::inexistente()));
+                        }
+                        return Err(mapear_error_apertura(err, false));
+                    }
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                        saltos += 1;
+                        if saltos > MAX_SALTOS_SYMLINK {
+                            return Err(ErrorSandbox::PermisoDenegado(
+                                "permiso denegado: exceso de saltos o ciclo en enlaces simbólicos"
+                                    .to_string(),
+                            ));
+                        }
+                        let destino = leer_symlink_en_dirfd(cur, &c_seg)?;
+                        encolar_destino_symlink(&mut cola, &destino)?;
+                        continue;
+                    }
+                    return Ok(ResultadoManual::Info(stat_a_info(&st)?));
+                }
+                ObjetivoManual::Directorio => unreachable!(),
+            }
+        }
+
+        match objetivo {
+            ObjetivoManual::ArchivoLectura => {
+                let dir_fd = pila.pop().unwrap();
+                verificar_archivo_regular(&dir_fd)?;
+                Ok(ResultadoManual::Fd(dir_fd))
+            }
+            ObjetivoManual::Directorio => Ok(ResultadoManual::Fd(pila.pop().unwrap())),
+            ObjetivoManual::Existe => Ok(ResultadoManual::Existe(true)),
+            ObjetivoManual::InfoArchivo => {
+                let dir_fd = pila.pop().unwrap();
+                Ok(ResultadoManual::Info(fstat_a_info(&dir_fd)?))
+            }
+        }
+    }
+
+    pub(super) fn abrir_archivo_lectura_manual(
+        base_fd: &Fd,
+        rel_comps: &[OsString],
+    ) -> Result<Fd, ErrorSandbox> {
+        if rel_comps.is_empty() {
+            return Err(ErrorSandbox::PermisoDenegado(
+                "permiso denegado: la ruta apunta a un directorio, no a un archivo regular"
+                    .to_string(),
+            ));
+        }
+        match resolver_en_base_manual(base_fd, rel_comps, ObjetivoManual::ArchivoLectura)? {
+            ResultadoManual::Fd(fd) => Ok(fd),
+            ResultadoManual::Existe(_) | ResultadoManual::Info(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn abrir_dir_manual(
+        base_fd: &Fd,
+        rel_comps: &[OsString],
+    ) -> Result<Fd, ErrorSandbox> {
+        if rel_comps.is_empty() {
+            return dup_fd_cloexec(base_fd);
+        }
+        match resolver_en_base_manual(base_fd, rel_comps, ObjetivoManual::Directorio)? {
+            ResultadoManual::Fd(fd) => Ok(fd),
+            ResultadoManual::Existe(_) | ResultadoManual::Info(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn existe_manual(
+        base_fd: &Fd,
+        rel_comps: &[OsString],
+    ) -> Result<bool, ErrorSandbox> {
+        if rel_comps.is_empty() {
+            return Ok(true);
+        }
+        match resolver_en_base_manual(base_fd, rel_comps, ObjetivoManual::Existe)? {
+            ResultadoManual::Existe(v) => Ok(v),
+            ResultadoManual::Fd(_) | ResultadoManual::Info(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn info_archivo_manual(
+        base_fd: &Fd,
+        rel_comps: &[OsString],
+    ) -> Result<InfoArchivo, ErrorSandbox> {
+        if rel_comps.is_empty() {
+            return fstat_a_info(base_fd);
+        }
+        match resolver_en_base_manual(base_fd, rel_comps, ObjetivoManual::InfoArchivo)? {
+            ResultadoManual::Info(info) => Ok(info),
+            ResultadoManual::Fd(_) | ResultadoManual::Existe(_) => unreachable!(),
+        }
+    }
+
+    fn stat_a_info(st: &libc::stat) -> Result<InfoArchivo, ErrorSandbox> {
+        let tipo_raw = st.st_mode & libc::S_IFMT;
+        let (tipo, tamano) = if tipo_raw == libc::S_IFREG {
+            ("archivo", st.st_size.max(0) as u64)
+        } else if tipo_raw == libc::S_IFDIR {
+            ("carpeta", 0)
+        } else if tipo_raw == libc::S_IFLNK {
+            return Err(ErrorSandbox::PermisoDenegado(
+                "permiso denegado: enlace simbólico bloqueado".to_string(),
+            ));
+        } else {
+            return Err(ErrorSandbox::PermisoDenegado(
+                "permiso denegado: tipo de archivo especial bloqueado (FIFO, socket o dispositivo)"
+                    .to_string(),
+            ));
+        };
+
+        let secs = st.st_mtime as i128;
+        let nsec = st.st_mtime_nsec as i128;
+        let modificado_ms = if secs < 0 {
+            0
+        } else {
+            let ms_secs = (secs as u64).saturating_mul(1000);
+            let ms_nsec = if nsec > 0 { (nsec as u64) / 1_000_000 } else { 0 };
+            ms_secs.saturating_add(ms_nsec)
+        };
+        let solo_lectura = (st.st_mode & 0o222) == 0;
+
+        Ok(InfoArchivo {
+            existe: true,
+            tipo,
+            tamano,
+            modificado_ms,
+            solo_lectura,
+        })
+    }
+
+    fn fstat_a_info(fd: &Fd) -> Result<InfoArchivo, ErrorSandbox> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.raw(), &mut st) } < 0 {
+            return Err(mapear_error_apertura(io::Error::last_os_error(), false));
+        }
+        stat_a_info(&st)
+    }
+
+    /// Abre un archivo regular dentro de `base_fd` sin TOCTOU (permitiendo symlinks internos solo en lectura bajo `SoloInternos`).
     fn abrir_archivo_en_base(
         base_fd: &Fd,
         rel_comps: &[OsString],
         flags_base: libc::c_int,
         para_escritura: bool,
+        politica: PoliticaSymlinks,
     ) -> Result<Fd, ErrorSandbox> {
         if rel_comps.is_empty() {
             return Err(ErrorSandbox::PermisoDenegado(
@@ -453,7 +906,16 @@ pub fn backend_kernel() -> &'static str {
             ));
         }
 
-        let flags = flags_base | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let politica_efectiva = if para_escritura {
+            PoliticaSymlinks::Bloquear
+        } else {
+            politica
+        };
+
+        let mut flags = flags_base | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        if politica_efectiva == PoliticaSymlinks::Bloquear {
+            flags |= libc::O_NOFOLLOW;
+        }
         let mode: u64 = if (flags & libc::O_CREAT) != 0 {
             0o666
         } else {
@@ -461,28 +923,40 @@ pub fn backend_kernel() -> &'static str {
         };
 
         let rel_c = comps_a_rel_cstring(rel_comps)?;
-        let fd = match intentar_openat2(base_fd.raw(), &rel_c, flags, mode, para_escritura) {
+        let fd = match intentar_openat2(
+            base_fd.raw(),
+            &rel_c,
+            flags,
+            mode,
+            para_escritura,
+            politica_efectiva,
+        ) {
             Some(res) => res?,
-            None => {
-                let (dirs, ultimo) = rel_comps.split_at(rel_comps.len() - 1);
-                let padre = caminar_directorios(base_fd, dirs, false)?;
-                let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
-                let raw = unsafe {
-                    libc::openat(
-                        padre.raw(),
-                        c_ultimo.as_ptr(),
-                        flags,
-                        0o666 as libc::c_uint,
-                    )
-                };
-                if raw < 0 {
-                    return Err(mapear_error_apertura(
-                        io::Error::last_os_error(),
-                        para_escritura,
-                    ));
+            None => match politica_efectiva {
+                PoliticaSymlinks::SoloInternos => {
+                    return abrir_archivo_lectura_manual(base_fd, rel_comps);
                 }
-                Fd(raw)
-            }
+                PoliticaSymlinks::Bloquear => {
+                    let (dirs, ultimo) = rel_comps.split_at(rel_comps.len() - 1);
+                    let padre = caminar_directorios(base_fd, dirs, false)?;
+                    let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
+                    let raw = unsafe {
+                        libc::openat(
+                            padre.raw(),
+                            c_ultimo.as_ptr(),
+                            flags,
+                            0o666 as libc::c_uint,
+                        )
+                    };
+                    if raw < 0 {
+                        return Err(mapear_error_apertura(
+                            io::Error::last_os_error(),
+                            para_escritura,
+                        ));
+                    }
+                    Fd(raw)
+                }
+            },
         };
 
         verificar_archivo_regular(&fd)?;
@@ -503,7 +977,7 @@ pub fn backend_kernel() -> &'static str {
         Ok(st)
     }
 
-    fn leer_desde_fd(fd: Fd) -> Result<Vec<u8>, ErrorSandbox> {
+    pub(super) fn leer_desde_fd(fd: Fd) -> Result<Vec<u8>, ErrorSandbox> {
         let st = verificar_archivo_regular(&fd)?;
         if st.st_size > 0 && (st.st_size as u64) > MAX_LECTURA_BYTES {
             return Err(ErrorSandbox::PermisoDenegado(format!(
@@ -523,7 +997,7 @@ pub fn backend_kernel() -> &'static str {
         Ok(buf)
     }
 
-    fn listar_en_dirfd(dir_fd: &Fd) -> Result<Vec<String>, ErrorSandbox> {
+    pub(super) fn listar_en_dirfd(dir_fd: &Fd) -> Result<Vec<String>, ErrorSandbox> {
         let dup = unsafe { libc::fcntl(dir_fd.raw(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(ErrorSandbox::Io(io::Error::last_os_error()));
@@ -650,6 +1124,7 @@ pub fn backend_kernel() -> &'static str {
                 base_relativa_desde_cwd,
                 cwd_canon,
                 rel_comps,
+                politica,
             } => {
                 let base_fd = anclar_base(
                     &base_abs,
@@ -657,7 +1132,7 @@ pub fn backend_kernel() -> &'static str {
                     &cwd_canon,
                     false,
                 )?;
-                let fd = abrir_archivo_en_base(&base_fd, &rel_comps, libc::O_RDONLY, false)?;
+                let fd = abrir_archivo_en_base(&base_fd, &rel_comps, libc::O_RDONLY, false, politica)?;
                 leer_desde_fd(fd)
             }
         }
@@ -697,6 +1172,7 @@ pub fn backend_kernel() -> &'static str {
                 base_relativa_desde_cwd,
                 cwd_canon,
                 rel_comps,
+                politica: _,
             } => {
                 let base_fd = anclar_base(
                     &base_abs,
@@ -704,7 +1180,13 @@ pub fn backend_kernel() -> &'static str {
                     &cwd_canon,
                     false,
                 )?;
-                abrir_archivo_en_base(&base_fd, &rel_comps, flags_base, true)?
+                abrir_archivo_en_base(
+                    &base_fd,
+                    &rel_comps,
+                    flags_base,
+                    true,
+                    PoliticaSymlinks::Bloquear,
+                )?
             }
         };
 
@@ -745,6 +1227,7 @@ pub fn backend_kernel() -> &'static str {
                 base_relativa_desde_cwd,
                 cwd_canon,
                 rel_comps,
+                politica,
             } => {
                 let base_fd = match anclar_base(
                     &base_abs,
@@ -766,6 +1249,34 @@ pub fn backend_kernel() -> &'static str {
 
                 if rel_comps.is_empty() {
                     return Ok(true);
+                }
+
+                if politica == PoliticaSymlinks::SoloInternos {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        let rel_c = comps_a_rel_cstring(&rel_comps)?;
+                        match intentar_openat2(
+                            base_fd.raw(),
+                            &rel_c,
+                            libc::O_PATH | libc::O_CLOEXEC,
+                            0,
+                            false,
+                            PoliticaSymlinks::SoloInternos,
+                        ) {
+                            Some(Ok(_fd)) => return Ok(true),
+                            Some(Err(ErrorSandbox::Io(ref e)))
+                                if matches!(
+                                    e.raw_os_error(),
+                                    Some(libc::ENOENT) | Some(libc::ENOTDIR)
+                                ) =>
+                            {
+                                return Ok(false);
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => {}
+                        }
+                    }
+                    return existe_manual(&base_fd, &rel_comps);
                 }
 
                 let (dirs, ultimo) = rel_comps.split_at(rel_comps.len() - 1);
@@ -809,6 +1320,121 @@ pub fn backend_kernel() -> &'static str {
         }
     }
 
+    pub fn info_archivo(ruta: &str, permitidas: &[String]) -> Result<InfoArchivo, ErrorSandbox> {
+        match resolver_objetivo(ruta, permitidas)? {
+            RutaObjetivo::SinRestriccion(p) => {
+                let c = os_a_cstring(p.as_os_str())?;
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        libc::AT_FDCWD,
+                        c.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } < 0
+                {
+                    let e = io::Error::last_os_error();
+                    if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                        return Ok(InfoArchivo::inexistente());
+                    }
+                    return Err(mapear_error_apertura(e, false));
+                }
+                stat_a_info(&st)
+            }
+            RutaObjetivo::Confinada {
+                base_abs,
+                base_relativa_desde_cwd,
+                cwd_canon,
+                rel_comps,
+                politica,
+            } => {
+                let base_fd = match anclar_base(
+                    &base_abs,
+                    base_relativa_desde_cwd.as_deref(),
+                    &cwd_canon,
+                    false,
+                ) {
+                    Ok(fd) => fd,
+                    Err(ErrorSandbox::Io(e))
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOENT) | Some(libc::ENOTDIR)
+                        ) =>
+                    {
+                        return Ok(InfoArchivo::inexistente());
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                if rel_comps.is_empty() {
+                    return fstat_a_info(&base_fd);
+                }
+
+                if politica == PoliticaSymlinks::SoloInternos {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        let rel_c = comps_a_rel_cstring(&rel_comps)?;
+                        match intentar_openat2(
+                            base_fd.raw(),
+                            &rel_c,
+                            libc::O_PATH | libc::O_CLOEXEC,
+                            0,
+                            false,
+                            PoliticaSymlinks::SoloInternos,
+                        ) {
+                            Some(Ok(fd)) => return fstat_a_info(&fd),
+                            Some(Err(ErrorSandbox::Io(ref e)))
+                                if matches!(
+                                    e.raw_os_error(),
+                                    Some(libc::ENOENT) | Some(libc::ENOTDIR)
+                                ) =>
+                            {
+                                return Ok(InfoArchivo::inexistente());
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => {}
+                        }
+                    }
+                    return info_archivo_manual(&base_fd, &rel_comps);
+                }
+
+                let (dirs, ultimo) = rel_comps.split_at(rel_comps.len() - 1);
+                let padre = match caminar_directorios(&base_fd, dirs, false) {
+                    Ok(fd) => fd,
+                    Err(ErrorSandbox::Io(e))
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOENT) | Some(libc::ENOTDIR)
+                        ) =>
+                    {
+                        return Ok(InfoArchivo::inexistente());
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        padre.raw(),
+                        c_ultimo.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } < 0
+                {
+                    let e = io::Error::last_os_error();
+                    if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                        return Ok(InfoArchivo::inexistente());
+                    }
+                    return Err(mapear_error_apertura(e, false));
+                }
+                stat_a_info(&st)
+            }
+        }
+    }
+
     pub fn crear_carpeta(ruta: &str, permitidas: &[String]) -> Result<(), ErrorSandbox> {
         match resolver_objetivo(ruta, permitidas)? {
             RutaObjetivo::SinRestriccion(p) => {
@@ -820,6 +1446,7 @@ pub fn backend_kernel() -> &'static str {
                 base_relativa_desde_cwd,
                 cwd_canon,
                 rel_comps,
+                politica: _,
             } => {
                 let base_fd = anclar_base(
                     &base_abs,
@@ -844,6 +1471,7 @@ pub fn backend_kernel() -> &'static str {
                 base_relativa_desde_cwd,
                 cwd_canon,
                 rel_comps,
+                politica,
             } => {
                 let base_fd = anclar_base(
                     &base_abs,
@@ -855,16 +1483,43 @@ pub fn backend_kernel() -> &'static str {
                     return listar_en_dirfd(&base_fd);
                 }
                 let rel_c = comps_a_rel_cstring(&rel_comps)?;
-                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-                let dir_fd = match intentar_openat2(base_fd.raw(), &rel_c, flags, 0, false) {
-                    Some(Ok(fd)) => fd,
-                    Some(Err(ErrorSandbox::Io(ref e)))
-                        if e.raw_os_error() == Some(libc::ENOTDIR) =>
-                    {
-                        caminar_directorios(&base_fd, &rel_comps, false)?
+                let dir_fd = match politica {
+                    PoliticaSymlinks::Bloquear => {
+                        let flags =
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                        match intentar_openat2(
+                            base_fd.raw(),
+                            &rel_c,
+                            flags,
+                            0,
+                            false,
+                            PoliticaSymlinks::Bloquear,
+                        ) {
+                            Some(Ok(fd)) => fd,
+                            Some(Err(ErrorSandbox::Io(ref e)))
+                                if e.raw_os_error() == Some(libc::ENOTDIR) =>
+                            {
+                                caminar_directorios(&base_fd, &rel_comps, false)?
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => caminar_directorios(&base_fd, &rel_comps, false)?,
+                        }
                     }
-                    Some(Err(e)) => return Err(e),
-                    None => caminar_directorios(&base_fd, &rel_comps, false)?,
+                    PoliticaSymlinks::SoloInternos => {
+                        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+                        match intentar_openat2(
+                            base_fd.raw(),
+                            &rel_c,
+                            flags,
+                            0,
+                            false,
+                            PoliticaSymlinks::SoloInternos,
+                        ) {
+                            Some(Ok(fd)) => fd,
+                            Some(Err(e)) => return Err(e),
+                            None => abrir_dir_manual(&base_fd, &rel_comps)?,
+                        }
+                    }
                 };
                 listar_en_dirfd(&dir_fd)
             }
@@ -903,6 +1558,7 @@ pub fn backend_kernel() -> &'static str {
                 base_relativa_desde_cwd,
                 cwd_canon,
                 rel_comps,
+                politica: _,
             } => {
                 if rel_comps.is_empty() {
                     if base_abs == Path::new("/") || base_abs == cwd_canon {
@@ -1048,6 +1704,46 @@ mod imp {
         Ok(p.exists())
     }
 
+    pub fn info_archivo(ruta: &str, permitidas: &[String]) -> Result<InfoArchivo, ErrorSandbox> {
+        let p = ruta_final(resolver_objetivo(ruta, permitidas)?);
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(InfoArchivo::inexistente());
+            }
+            Err(e) => return Err(ErrorSandbox::Io(e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(ErrorSandbox::PermisoDenegado(
+                "permiso denegado: enlace simbólico bloqueado".to_string(),
+            ));
+        }
+        let tipo = if meta.is_dir() {
+            "carpeta"
+        } else if meta.is_file() {
+            "archivo"
+        } else {
+            return Err(ErrorSandbox::PermisoDenegado(
+                "permiso denegado: tipo de archivo especial bloqueado".to_string(),
+            ));
+        };
+        let tamano = if meta.is_dir() { 0 } else { meta.len() };
+        let modificado_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let solo_lectura = meta.permissions().readonly();
+        Ok(InfoArchivo {
+            existe: true,
+            tipo,
+            tamano,
+            modificado_ms,
+            solo_lectura,
+        })
+    }
+
     pub fn crear_carpeta(ruta: &str, permitidas: &[String]) -> Result<(), ErrorSandbox> {
         let p = ruta_final(resolver_objetivo(ruta, permitidas)?);
         fs::create_dir_all(&p)?;
@@ -1120,6 +1816,10 @@ pub fn agregar_bytes(
 
 pub fn existe(ruta: &str, permitidas: &[String]) -> Result<bool, ErrorSandbox> {
     imp::existe(ruta, permitidas)
+}
+
+pub fn info_archivo(ruta: &str, permitidas: &[String]) -> Result<InfoArchivo, ErrorSandbox> {
+    imp::info_archivo(ruta, permitidas)
 }
 
 pub fn crear_carpeta(ruta: &str, permitidas: &[String]) -> Result<(), ErrorSandbox> {
@@ -1353,5 +2053,727 @@ mod tests {
             borrar(".", &[]),
             Err(ErrorSandbox::PermisoDenegado(_))
         ));
+    }
+
+    #[test]
+    fn test_v42_analizar_regla_archivo_y_especificidad() {
+        assert_eq!(
+            analizar_regla_archivo("enlaces:./datos"),
+            (PoliticaSymlinks::SoloInternos, "./datos")
+        );
+        assert_eq!(
+            analizar_regla_archivo("./datos"),
+            (PoliticaSymlinks::Bloquear, "./datos")
+        );
+        assert_eq!(
+            analizar_regla_archivo("enlaces:"),
+            (PoliticaSymlinks::SoloInternos, "")
+        );
+
+        let raiz = dir_prueba("especificidad");
+        let caja = raiz.join("caja");
+        let estricto = caja.join("estricto");
+        let permisivo = caja.join("permisivo");
+        fs::create_dir_all(&estricto).unwrap();
+        fs::create_dir_all(&permisivo).unwrap();
+
+        // 1) Más específica (estricto sin enlaces) prevalece sobre enlaces:caja
+        let reglas1 = vec![
+            format!("enlaces:{}", caja.display()),
+            estricto.to_string_lossy().into_owned(),
+        ];
+        match resolver_objetivo(&estricto.join("a.txt").to_string_lossy(), &reglas1).unwrap() {
+            RutaObjetivo::Confinada { politica, .. } => {
+                assert_eq!(politica, PoliticaSymlinks::Bloquear);
+            }
+            _ => panic!("esperaba Confinada"),
+        }
+
+        // 2) Más específica (enlaces:permisivo) prevalece sobre caja sin enlaces
+        let reglas2 = vec![
+            caja.to_string_lossy().into_owned(),
+            format!("enlaces:{}", permisivo.display()),
+        ];
+        match resolver_objetivo(&permisivo.join("a.txt").to_string_lossy(), &reglas2).unwrap() {
+            RutaObjetivo::Confinada { politica, .. } => {
+                assert_eq!(politica, PoliticaSymlinks::SoloInternos);
+            }
+            _ => panic!("esperaba Confinada"),
+        }
+
+        // 3) Empate exacto prioriza SoloInternos
+        let reglas3 = vec![
+            caja.to_string_lossy().into_owned(),
+            format!("enlaces:{}", caja.display()),
+        ];
+        match resolver_objetivo(&caja.join("a.txt").to_string_lossy(), &reglas3).unwrap() {
+            RutaObjetivo::Confinada { politica, .. } => {
+                assert_eq!(politica, PoliticaSymlinks::SoloInternos);
+            }
+            _ => panic!("esperaba Confinada"),
+        }
+
+        let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_enlaces_internos_lectura_inspeccion_y_bloqueos() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let raiz = dir_prueba("v42_enlaces");
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        let sub2 = sub.join("anidado");
+        fs::create_dir_all(&sub2).unwrap();
+        fs::create_dir_all(&externo).unwrap();
+
+        fs::write(sub.join("real.txt"), "contenido interno").unwrap();
+        fs::write(sub2.join("profundo.txt"), "cadena ok").unwrap();
+        fs::write(externo.join("secreto.txt"), "SECRETO_EXTERNO").unwrap();
+
+        // 1) Symlink relativo a archivo interno
+        let link_rel = caja.join("alias.txt");
+        symlink("sub/real.txt", &link_rel).unwrap();
+
+        // 2) Symlink de directorio intermedio + cadena de symlinks
+        let link_dir = caja.join("acceso_sub");
+        symlink("sub", &link_dir).unwrap();
+        let link_dir2 = caja.join("cadena_dir");
+        symlink("acceso_sub/anidado", &link_dir2).unwrap();
+        let link_cadena_arch = caja.join("cadena_arch.txt");
+        symlink("cadena_dir/profundo.txt", &link_cadena_arch).unwrap();
+
+        // 3) Enlace interno roto
+        let link_roto = caja.join("roto.txt");
+        symlink("sub/no_existe.txt", &link_roto).unwrap();
+
+        // 4) Escape ../ (archivo y directorio, directo y desde subcarpeta)
+        let link_escape_arch = caja.join("escape_arch.txt");
+        symlink("../externo/secreto.txt", &link_escape_arch).unwrap();
+        let link_escape_dir = caja.join("escape_dir");
+        symlink("../externo", &link_escape_dir).unwrap();
+        let link_escape_anidado = sub.join("escape_doble.txt");
+        symlink("../../externo/secreto.txt", &link_escape_anidado).unwrap();
+
+        // 5) Symlink absoluto (externo e interno)
+        let link_abs_ext = caja.join("abs_ext.txt");
+        symlink(externo.join("secreto.txt"), &link_abs_ext).unwrap();
+        let link_abs_int = caja.join("abs_int.txt");
+        symlink(sub.join("real.txt"), &link_abs_int).unwrap();
+
+        // 6) Ciclo de symlinks
+        let ciclo_a = caja.join("ciclo_a");
+        let ciclo_b = caja.join("ciclo_b");
+        symlink("ciclo_b", &ciclo_a).unwrap();
+        symlink("ciclo_a", &ciclo_b).unwrap();
+
+        // 7) FIFO por symlink interno
+        let fifo = sub.join("tubo.pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        let link_fifo = caja.join("link_fifo.pipe");
+        symlink("sub/tubo.pipe", &link_fifo).unwrap();
+
+        // --- Sin prefijo "enlaces:": bloqueo total incluso para symlinks internos ---
+        let perm_estricto = vec![caja.to_string_lossy().into_owned()];
+        assert!(matches!(
+            leer_texto(&link_rel.to_string_lossy(), &perm_estricto),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            existe(&link_rel.to_string_lossy(), &perm_estricto),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            listar_carpeta(&link_dir.to_string_lossy(), &perm_estricto),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            escribir_bytes(&link_rel.to_string_lossy(), b"no", &perm_estricto),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // --- Con prefijo "enlaces:": solo lectura e inspección ---
+        let perm_enlaces = vec![format!("enlaces:{}", caja.display())];
+
+        // Lecturas válidas
+        assert_eq!(
+            leer_texto(&link_rel.to_string_lossy(), &perm_enlaces).unwrap(),
+            "contenido interno"
+        );
+        assert_eq!(
+            leer_bytes(&link_rel.to_string_lossy(), &perm_enlaces).unwrap(),
+            b"contenido interno"
+        );
+        assert_eq!(
+            leer_texto(&link_dir.join("real.txt").to_string_lossy(), &perm_enlaces).unwrap(),
+            "contenido interno"
+        );
+        assert_eq!(
+            leer_texto(&link_cadena_arch.to_string_lossy(), &perm_enlaces).unwrap(),
+            "cadena ok"
+        );
+
+        // listar_carpeta en symlink interno y cadena
+        let mut listado = listar_carpeta(&link_dir.to_string_lossy(), &perm_enlaces).unwrap();
+        listado.sort();
+        assert_eq!(
+            listado,
+            vec!["anidado", "escape_doble.txt", "real.txt", "tubo.pipe"]
+        );
+        assert_eq!(
+            listar_carpeta(&link_dir2.to_string_lossy(), &perm_enlaces).unwrap(),
+            vec!["profundo.txt"]
+        );
+
+        // existe válido y roto; leer roto -> Err(Io(_))
+        assert!(existe(&link_rel.to_string_lossy(), &perm_enlaces).unwrap());
+        assert!(existe(&link_cadena_arch.to_string_lossy(), &perm_enlaces).unwrap());
+        assert!(!existe(&link_roto.to_string_lossy(), &perm_enlaces).unwrap());
+        assert!(matches!(
+            leer_texto(&link_roto.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::Io(_))
+        ));
+        assert!(matches!(
+            leer_bytes(&link_roto.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::Io(_))
+        ));
+
+        // Bloqueo de escape ../
+        assert!(matches!(
+            leer_texto(&link_escape_arch.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            leer_texto(
+                &link_escape_dir.join("secreto.txt").to_string_lossy(),
+                &perm_enlaces
+            ),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            listar_carpeta(&link_escape_dir.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            existe(&link_escape_arch.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            leer_texto(&link_escape_anidado.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // Bloqueo de symlink absoluto (externo e interno)
+        assert!(matches!(
+            leer_texto(&link_abs_ext.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            leer_texto(&link_abs_int.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            existe(&link_abs_int.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // Bloqueo de ciclo de symlinks
+        assert!(matches!(
+            leer_texto(&ciclo_a.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            listar_carpeta(&ciclo_a.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            existe(&ciclo_a.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // Bloqueo de FIFO por symlink interno (sin colgarse)
+        assert!(matches!(
+            leer_texto(&link_fifo.to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // Bloqueo estricto de escritura, agregado y creación de carpeta a través de symlinks internos
+        assert!(matches!(
+            escribir_bytes(&link_rel.to_string_lossy(), b"pwn", &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            agregar_bytes(&link_rel.to_string_lossy(), b"pwn", &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            escribir_bytes(
+                &link_dir.join("nuevo.txt").to_string_lossy(),
+                b"pwn",
+                &perm_enlaces
+            ),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            crear_carpeta(&link_dir.join("nueva_sub").to_string_lossy(), &perm_enlaces),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert_eq!(fs::read_to_string(sub.join("real.txt")).unwrap(), "contenido interno");
+
+        // borrar elimina solo el enlace sin tocar el objetivo
+        borrar(&link_rel.to_string_lossy(), &perm_enlaces).unwrap();
+        assert!(fs::symlink_metadata(&link_rel).is_err());
+        assert_eq!(fs::read_to_string(sub.join("real.txt")).unwrap(), "contenido interno");
+
+        borrar(&link_dir.to_string_lossy(), &perm_enlaces).unwrap();
+        assert!(fs::symlink_metadata(&link_dir).is_err());
+        assert!(sub.join("real.txt").exists());
+
+        let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_respaldo_manual_openat_readlinkat_paridad() {
+        use std::ffi::{CString, OsString};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let raiz = dir_prueba("v42_manual");
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        let sub2 = sub.join("deep");
+        fs::create_dir_all(&sub2).unwrap();
+        fs::create_dir_all(&externo).unwrap();
+
+        fs::write(sub.join("real.txt"), "manual ok").unwrap();
+        fs::write(sub2.join("hoja.txt"), "hoja manual").unwrap();
+        fs::write(externo.join("secreto.txt"), "NO").unwrap();
+
+        symlink("sub/real.txt", caja.join("alias.txt")).unwrap();
+        symlink("sub/", caja.join("dir_slash")).unwrap();
+        symlink("sub/real.txt/", caja.join("arch_slash")).unwrap();
+        symlink("dir_slash/deep", caja.join("cadena")).unwrap();
+        symlink("cadena/hoja.txt", caja.join("alias_cadena.txt")).unwrap();
+        symlink("sub/faltante.txt", caja.join("roto.txt")).unwrap();
+        symlink("../externo/secreto.txt", caja.join("escape.txt")).unwrap();
+        symlink("../../externo/secreto.txt", sub.join("escape2.txt")).unwrap();
+        symlink(sub.join("real.txt"), caja.join("abs_int.txt")).unwrap();
+        symlink(externo.join("secreto.txt"), caja.join("abs_ext.txt")).unwrap();
+
+        // Cadena de 17 saltos (> MAX_SALTOS_SYMLINK = 16)
+        symlink("sub/real.txt", caja.join("s0")).unwrap();
+        for i in 1..=17 {
+            symlink(format!("s{}", i - 1), caja.join(format!("s{}", i))).unwrap();
+        }
+
+        // FIFO interno
+        let fifo = sub.join("pipe.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        symlink("sub/pipe.fifo", caja.join("link_fifo")).unwrap();
+
+        let cwd_canon = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let base_fd = imp::anclar_base(&caja, None, &cwd_canon, false).unwrap();
+
+        let comps = |partes: &[&str]| -> Vec<OsString> {
+            partes.iter().map(OsString::from).collect()
+        };
+
+        // Lectura archivo por symlink, cadena y límite exacto de 16 saltos (s15 = 16 saltos: s15->...->s0->real.txt)
+        let fd_alias = imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["alias.txt"])).unwrap();
+        assert_eq!(imp::leer_desde_fd(fd_alias).unwrap(), b"manual ok");
+
+        let fd_cadena =
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["alias_cadena.txt"])).unwrap();
+        assert_eq!(imp::leer_desde_fd(fd_cadena).unwrap(), b"hoja manual");
+
+        let fd_16 = imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["s15"])).unwrap();
+        assert_eq!(imp::leer_desde_fd(fd_16).unwrap(), b"manual ok");
+
+        // 17 saltos (> 16) debe fallar con PermisoDenegado
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["s16"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            imp::existe_manual(&base_fd, &comps(&["s16"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // Destino terminado en '/' exige directorio
+        let fd_dir = imp::abrir_dir_manual(&base_fd, &comps(&["dir_slash"])).unwrap();
+        assert!(imp::listar_en_dirfd(&fd_dir)
+            .unwrap()
+            .contains(&"real.txt".to_string()));
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["dir_slash"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["arch_slash"])),
+            Err(ErrorSandbox::Io(_))
+        ));
+        assert!(!imp::existe_manual(&base_fd, &comps(&["arch_slash"])).unwrap());
+
+        // Enlace roto: existe -> false, leer -> Err(Io)
+        assert!(!imp::existe_manual(&base_fd, &comps(&["roto.txt"])).unwrap());
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["roto.txt"])),
+            Err(ErrorSandbox::Io(_))
+        ));
+
+        // Escapes .. sobre base, absolutos (interno/externo) y FIFO bloqueados
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["escape.txt"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["sub", "escape2.txt"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["abs_int.txt"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["abs_ext.txt"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["link_fifo"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(imp::existe_manual(&base_fd, &comps(&["link_fifo"])).unwrap());
+
+        let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn test_v42_info_archivo_basico_y_global() {
+        let raiz = dir_prueba("v42_info_basico");
+        let caja = raiz.join("caja");
+        let sub = caja.join("sub");
+        let fuera = raiz.join("fuera");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&fuera).unwrap();
+
+        let arch = sub.join("datos.bin");
+        fs::write(&arch, b"hola mundo!").unwrap();
+        let arch_fuera = fuera.join("secreto.txt");
+        fs::write(&arch_fuera, b"NO").unwrap();
+
+        let permitidas = vec![caja.to_string_lossy().into_owned()];
+
+        // 1) Archivo regular
+        let info_arch = info_archivo(&arch.to_string_lossy(), &permitidas).unwrap();
+        assert!(info_arch.existe);
+        assert_eq!(info_arch.tipo, "archivo");
+        assert_eq!(info_arch.tamano, 11);
+        assert!(info_arch.modificado_ms > 0);
+        assert!(!info_arch.solo_lectura);
+
+        // 2) solo_lectura con chmod 0o444 (en Unix) / readonly
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&arch, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&arch).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&arch, perms).unwrap();
+        }
+        let info_ro = info_archivo(&arch.to_string_lossy(), &permitidas).unwrap();
+        assert!(info_ro.existe);
+        assert_eq!(info_ro.tipo, "archivo");
+        assert_eq!(info_ro.tamano, 11);
+        assert!(info_ro.solo_lectura);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&arch, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // 3) Carpeta (subcarpeta y base rel_comps.is_empty())
+        let info_sub = info_archivo(&sub.to_string_lossy(), &permitidas).unwrap();
+        assert!(info_sub.existe);
+        assert_eq!(info_sub.tipo, "carpeta");
+        assert_eq!(info_sub.tamano, 0);
+        assert!(info_sub.modificado_ms > 0);
+
+        let info_base = info_archivo(&caja.to_string_lossy(), &permitidas).unwrap();
+        assert!(info_base.existe);
+        assert_eq!(info_base.tipo, "carpeta");
+        assert_eq!(info_base.tamano, 0);
+
+        // 4) Inexistente (directo y bajo carpeta inexistente)
+        let info_no = info_archivo(&sub.join("no_existe.txt").to_string_lossy(), &permitidas).unwrap();
+        assert_eq!(info_no, InfoArchivo::inexistente());
+        assert!(!info_no.existe);
+        assert_eq!(info_no.tipo, "inexistente");
+        assert_eq!(info_no.tamano, 0);
+        assert_eq!(info_no.modificado_ms, 0);
+        assert!(!info_no.solo_lectura);
+
+        let info_no_dir = info_archivo(
+            &caja.join("fantasma/a.txt").to_string_lossy(),
+            &permitidas,
+        )
+        .unwrap();
+        assert_eq!(info_no_dir, InfoArchivo::inexistente());
+
+        // 5) Fuera del sandbox bloqueado
+        assert!(matches!(
+            info_archivo(&arch_fuera.to_string_lossy(), &permitidas),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // 6) Modo global (SinRestriccion): archivo, carpeta, inexistente
+        let info_glob = info_archivo(&arch.to_string_lossy(), &[]).unwrap();
+        assert!(info_glob.existe);
+        assert_eq!(info_glob.tipo, "archivo");
+        assert_eq!(info_glob.tamano, 11);
+        let info_glob_dir = info_archivo(&sub.to_string_lossy(), &[]).unwrap();
+        assert!(info_glob_dir.existe);
+        assert_eq!(info_glob_dir.tipo, "carpeta");
+        assert_eq!(info_glob_dir.tamano, 0);
+        assert_eq!(
+            info_archivo(&sub.join("no.txt").to_string_lossy(), &[]).unwrap(),
+            InfoArchivo::inexistente()
+        );
+
+        let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_info_archivo_symlinks_fifo_y_bloqueos() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let raiz = dir_prueba("v42_info_unix");
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&externo).unwrap();
+
+        let real = sub.join("real.txt");
+        fs::write(&real, b"contenido-17bytes").unwrap();
+        fs::write(externo.join("secreto.txt"), b"SECRETO").unwrap();
+
+        let link_arch = caja.join("alias.txt");
+        let link_dir = caja.join("sub_link");
+        let link_roto = caja.join("roto.txt");
+        let link_escape = caja.join("escape.txt");
+        let link_abs = caja.join("abs.txt");
+        let ciclo_a = caja.join("ciclo_a");
+        let ciclo_b = caja.join("ciclo_b");
+
+        symlink("sub/real.txt", &link_arch).unwrap();
+        symlink("sub", &link_dir).unwrap();
+        symlink("sub/faltante.txt", &link_roto).unwrap();
+        symlink("../externo/secreto.txt", &link_escape).unwrap();
+        symlink(sub.join("real.txt"), &link_abs).unwrap();
+        symlink("ciclo_b", &ciclo_a).unwrap();
+        symlink("ciclo_a", &ciclo_b).unwrap();
+
+        let fifo = sub.join("tubo.pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        let link_fifo = caja.join("link_fifo.pipe");
+        symlink("sub/tubo.pipe", &link_fifo).unwrap();
+
+        // Bloqueo sin "enlaces:" y en modo global (&[])
+        let perm_estricto = vec![caja.to_string_lossy().into_owned()];
+        for ruta in [&link_arch, &link_dir, &fifo] {
+            assert!(matches!(
+                info_archivo(&ruta.to_string_lossy(), &perm_estricto),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                info_archivo(&ruta.to_string_lossy(), &[]),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+        }
+
+        // Con "enlaces:"
+        let perm_enlaces = vec![format!("enlaces:{}", caja.display())];
+
+        // Symlink interno a archivo
+        let info_link_arch = info_archivo(&link_arch.to_string_lossy(), &perm_enlaces).unwrap();
+        assert!(info_link_arch.existe);
+        assert_eq!(info_link_arch.tipo, "archivo");
+        assert_eq!(info_link_arch.tamano, 17);
+        assert!(info_link_arch.modificado_ms > 0);
+        assert!(!info_link_arch.solo_lectura);
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o444)).unwrap();
+        let info_link_ro = info_archivo(&link_arch.to_string_lossy(), &perm_enlaces).unwrap();
+        assert!(info_link_ro.solo_lectura);
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Symlink interno a carpeta
+        let info_link_dir = info_archivo(&link_dir.to_string_lossy(), &perm_enlaces).unwrap();
+        assert!(info_link_dir.existe);
+        assert_eq!(info_link_dir.tipo, "carpeta");
+        assert_eq!(info_link_dir.tamano, 0);
+        assert!(info_link_dir.modificado_ms > 0);
+
+        // Enlace interno roto -> inexistente
+        let info_roto = info_archivo(&link_roto.to_string_lossy(), &perm_enlaces).unwrap();
+        assert_eq!(info_roto, InfoArchivo::inexistente());
+
+        // Escape ../, absoluto, ciclo, FIFO directo y FIFO vía symlink interno -> PermisoDenegado
+        for bloqueado in [&link_escape, &link_abs, &ciclo_a, &fifo, &link_fifo] {
+            assert!(
+                matches!(
+                    info_archivo(&bloqueado.to_string_lossy(), &perm_enlaces),
+                    Err(ErrorSandbox::PermisoDenegado(_))
+                ),
+                "debería bloquear {:?}",
+                bloqueado
+            );
+        }
+
+        let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_info_archivo_respaldo_manual_openat_readlinkat() {
+        use std::ffi::{CString, OsString};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let raiz = dir_prueba("v42_info_manual");
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&externo).unwrap();
+
+        let real = sub.join("real.txt");
+        fs::write(&real, b"manual-info-123").unwrap();
+        fs::write(externo.join("secreto.txt"), b"NO").unwrap();
+
+        symlink("sub/real.txt", caja.join("alias.txt")).unwrap();
+        symlink("sub/", caja.join("dir_slash")).unwrap();
+        symlink("sub/real.txt/", caja.join("arch_slash")).unwrap();
+        symlink("sub/faltante.txt", caja.join("roto.txt")).unwrap();
+        symlink("../externo/secreto.txt", caja.join("escape.txt")).unwrap();
+        symlink("../../externo/secreto.txt", sub.join("escape2.txt")).unwrap();
+        symlink(sub.join("real.txt"), caja.join("abs_int.txt")).unwrap();
+
+        // Cadena de 16 y 17 saltos (> MAX_SALTOS_SYMLINK = 16)
+        symlink("sub/real.txt", caja.join("s0")).unwrap();
+        for i in 1..=17 {
+            symlink(format!("s{}", i - 1), caja.join(format!("s{}", i))).unwrap();
+        }
+
+        // Ciclo
+        symlink("ciclo_b", caja.join("ciclo_a")).unwrap();
+        symlink("ciclo_a", caja.join("ciclo_b")).unwrap();
+
+        // FIFO directo y vía symlink
+        let fifo = sub.join("pipe.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        symlink("sub/pipe.fifo", caja.join("link_fifo")).unwrap();
+
+        let cwd_canon = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let base_fd = imp::anclar_base(&caja, None, &cwd_canon, false).unwrap();
+        let perm_enlaces = vec![format!("enlaces:{}", caja.display())];
+
+        let comps = |partes: &[&str]| -> Vec<OsString> {
+            partes.iter().map(OsString::from).collect()
+        };
+
+        // Paridad archivo regular, carpeta y raíz vacía
+        let m_base = imp::info_archivo_manual(&base_fd, &[]).unwrap();
+        assert_eq!(m_base, info_archivo(&caja.to_string_lossy(), &perm_enlaces).unwrap());
+        assert_eq!(m_base.tipo, "carpeta");
+        assert_eq!(m_base.tamano, 0);
+
+        let m_alias = imp::info_archivo_manual(&base_fd, &comps(&["alias.txt"])).unwrap();
+        assert_eq!(
+            m_alias,
+            info_archivo(&caja.join("alias.txt").to_string_lossy(), &perm_enlaces).unwrap()
+        );
+        assert_eq!(m_alias.tipo, "archivo");
+        assert_eq!(m_alias.tamano, 15);
+        assert!(m_alias.modificado_ms > 0);
+        assert!(!m_alias.solo_lectura);
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o444)).unwrap();
+        let m_ro = imp::info_archivo_manual(&base_fd, &comps(&["alias.txt"])).unwrap();
+        assert!(m_ro.solo_lectura);
+        assert_eq!(
+            m_ro,
+            info_archivo(&caja.join("alias.txt").to_string_lossy(), &perm_enlaces).unwrap()
+        );
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let m_dir = imp::info_archivo_manual(&base_fd, &comps(&["dir_slash"])).unwrap();
+        assert_eq!(m_dir.tipo, "carpeta");
+        assert_eq!(m_dir.tamano, 0);
+        assert_eq!(
+            m_dir,
+            info_archivo(&caja.join("dir_slash").to_string_lossy(), &perm_enlaces).unwrap()
+        );
+
+        // 16 saltos ok, 17 saltos (> MAX_SALTOS_SYMLINK = 16) bloqueado
+        let m_16 = imp::info_archivo_manual(&base_fd, &comps(&["s15"])).unwrap();
+        assert_eq!(m_16.tipo, "archivo");
+        assert_eq!(m_16.tamano, 15);
+        assert!(matches!(
+            imp::info_archivo_manual(&base_fd, &comps(&["s16"])),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        // Enlace roto y rutas inexistentes -> InfoArchivo::inexistente()
+        assert_eq!(
+            imp::info_archivo_manual(&base_fd, &comps(&["roto.txt"])).unwrap(),
+            InfoArchivo::inexistente()
+        );
+        assert_eq!(
+            imp::info_archivo_manual(&base_fd, &comps(&["arch_slash"])).unwrap(),
+            InfoArchivo::inexistente()
+        );
+        assert_eq!(
+            imp::info_archivo_manual(&base_fd, &comps(&["no_existe"])).unwrap(),
+            InfoArchivo::inexistente()
+        );
+
+        // Bloqueos: escape .., absoluto, ciclo, FIFO directo y vía symlink
+        for caso in [
+            vec!["escape.txt"],
+            vec!["sub", "escape2.txt"],
+            vec!["abs_int.txt"],
+            vec!["ciclo_a"],
+            vec!["sub", "pipe.fifo"],
+            vec!["link_fifo"],
+        ] {
+            assert!(
+                matches!(
+                    imp::info_archivo_manual(&base_fd, &comps(&caso)),
+                    Err(ErrorSandbox::PermisoDenegado(_))
+                ),
+                "respaldo manual debía bloquear {:?}",
+                caso
+            );
+        }
+
+        let _ = fs::remove_dir_all(&raiz);
     }
 }

@@ -166,6 +166,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("listar_carpeta", 2, Tipo::Lista(Box::new(Tipo::Texto)));
         add_host("leer_bytes", 2, Tipo::Bytes);
         add_host("escribir_bytes", 6, Tipo::Booleano);
+        add_host("info_archivo", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
     }
     if caps.sistema {
         add_host("ejecutar_comando", 6, Tipo::Texto);
@@ -247,8 +248,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("puente_disponible", 55, Tipo::Booleano);
         add_host("puente_ejecutar", 56, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("puente_lanzar", 54, Tipo::Entero);
+        add_host("puente_lanzar_politica", 60, Tipo::Entero);
         add_host("puente_llamar", 56, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("puente_detener", 55, Tipo::Booleano);
+        add_host("puente_estado", 55, Tipo::Mapa(Box::new(Tipo::Texto)));
     }
     if caps.docker {
         add_host("docker_ping", 55, Tipo::Booleano);
@@ -821,6 +824,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         ],
         [ValType::I32],
     ); // 59: docker_ejecutar
+    types.ty().function(
+        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+        [ValType::I64],
+    ); // 60: puente_lanzar_politica
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
@@ -2567,6 +2574,8 @@ impl Generador {
                 _ => {
                     let nombre_fn = if nombre == "http_enviar" && argumentos.len() == 5 {
                         "http_enviar_timeout"
+                    } else if nombre == "puente_lanzar" && argumentos.len() == 4 {
+                        "puente_lanzar_politica"
                     } else {
                         nombre.as_str()
                     };

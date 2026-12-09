@@ -49,6 +49,11 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             Tipo::Booleano,
         ),
         ("crear_bytes", vec![Tipo::Entero], Tipo::Bytes),
+        (
+            "info_archivo",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         // texto (WASM puro, sin permisos)
         (
             "contiene_texto",
@@ -295,6 +300,11 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
         ("puente_detener", vec![Tipo::Texto], Tipo::Booleano),
+        (
+            "puente_estado",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         ("docker_ping", vec![Tipo::Texto], Tipo::Booleano),
         (
             "docker_listar",
@@ -582,7 +592,8 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 }
                 "archivos" => {
                     if let Some(r) = recurso {
-                        if r.trim().is_empty() || r.contains(',') || r.contains(')') {
+                        let (_, ruta_limpia) = crate::sandbox_fs::analizar_regla_archivo(r);
+                        if ruta_limpia.trim().is_empty() || r.contains(',') || r.contains(')') {
                             return Err(format!(
                                 "Línea {}: ruta inválida en 'pide archivos \"{}\"'",
                                 linea, r
@@ -2203,6 +2214,7 @@ impl Verificador {
                     | "puente_lanzar"
                     | "puente_llamar"
                     | "puente_detener"
+                    | "puente_estado"
                         if !self.capacidades.puente =>
                     {
                         return Err(format!(
@@ -2246,7 +2258,7 @@ impl Verificador {
                     }
                     "leer_archivo" | "escribir_archivo" | "agregar_archivo" | "existe_archivo"
                     | "borrar_archivo" | "crear_carpeta" | "listar_carpeta" | "leer_bytes"
-                    | "escribir_bytes"
+                    | "escribir_bytes" | "info_archivo"
                         if !self.capacidades.archivos =>
                     {
                         return Err(format!(
@@ -2328,6 +2340,33 @@ impl Verificador {
                     .funciones
                     .get(nombre)
                     .ok_or_else(|| format!("Línea {}: función '{}' no definida", linea, nombre))?;
+                if nombre == "puente_lanzar" && argumentos.len() == 4 {
+                    for (i, (arg, esperado)) in
+                        argumentos[..3].iter().zip(&firma.parametros).enumerate()
+                    {
+                        let actual = self.verificar_expr_con_esperado(arg, Some(esperado))?;
+                        if &actual != esperado {
+                            return Err(format!(
+                                "Línea {}: argumento {} de '{}' debe ser '{}', no '{}'",
+                                arg.linea(),
+                                i + 1,
+                                nombre,
+                                esperado,
+                                actual
+                            ));
+                        }
+                    }
+                    let t_pol =
+                        self.verificar_expr_con_esperado(&argumentos[3], Some(&Tipo::Texto))?;
+                    if t_pol != Tipo::Texto {
+                        return Err(format!(
+                            "Línea {}: argumento 4 de 'puente_lanzar' (politica) debe ser 'texto', no '{}'",
+                            argumentos[3].linea(),
+                            t_pol
+                        ));
+                    }
+                    return Ok(firma.retorno.clone());
+                }
                 if nombre == "http_enviar" && argumentos.len() == 5 {
                     for (i, (arg, esperado)) in
                         argumentos[..4].iter().zip(&firma.parametros).enumerate()

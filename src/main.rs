@@ -6437,6 +6437,69 @@ muestra "pid_ok=" + a_texto(pid > 0) + "|r1=" + r1["carga"] + "|final=" + final 
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_lux_puente_estado_y_autorecuperacion_sigkill() {
+        let codigo = r#"
+pide consola
+pide tiempo
+pide puente "sh"
+pide puente "kill"
+
+fijo SCRIPT_SH = "while IFS=,: read -r _a _b _c cid _d; do echo '{\"corr_id\":'$cid',\"carga\":\"os_pid='$$'\" }'; done"
+
+sea pid = puente_lanzar("lux://proc/sh_sup", "sh", ["-c", SCRIPT_SH])
+sea e1 = puente_estado("lux://proc/sh_sup")
+sea r1 = puente_llamar("lux://proc/sh_sup", "ping", "", 1500)
+
+// Enviar SIGKILL al proceso hijo vía PATH (sin /bin/sh ni dependencias nuevas)
+sea _k = puente_ejecutar("kill", ["-9", e1["os_pid"]], "", 1500)
+
+// Esperar recuperación con backoff progresivo (< 2s)
+sea e2 = puente_estado("lux://proc/sh_sup")
+sea i = 0
+mientras i < 120 {
+    si e2["activo"] == "verdadero" y e2["reinicios"] != "0" y e2["os_pid"] != e1["os_pid"] {
+        romper
+    }
+    dormir(15)
+    e2 = puente_estado("lux://proc/sh_sup")
+    i = i + 1
+}
+
+sea r2 = puente_llamar("lux://proc/sh_sup", "ping", "", 1500)
+sea stop1 = puente_detener("lux://proc/sh_sup")
+
+// Sobrecarga ABI de 4 args con política explícita "nunca"
+sea _pid2 = puente_lanzar("lux://proc/sh_nunca", "sh", ["-c", "exit 1"], "nunca")
+sea e_nunca = puente_estado("lux://proc/sh_nunca")
+sea j = 0
+mientras j < 40 {
+    si e_nunca["estado"] == "fallido" { romper }
+    dormir(10)
+    e_nunca = puente_estado("lux://proc/sh_nunca")
+    j = j + 1
+}
+sea _stop2 = puente_detener("lux://proc/sh_nunca")
+
+muestra "pid=" + a_texto(pid > 0) + "|pol=" + e1["politica"] + "|r1=" + a_texto(r1["ok"] == "verdadero") + "|rec=" + e2["estado"] + ":" + e2["reinicios"] + "|nuevo_pid=" + a_texto(e2["os_pid"] != e1["os_pid"]) + "|r2=" + a_texto(r2["carga"] == "os_pid=" + e2["os_pid"]) + "|stop=" + a_texto(stop1) + "|nunca=" + e_nunca["estado"] + ":" + e_nunca["reinicios"]
+"#;
+        let t0 = std::time::Instant::now();
+        let (wasm, caps) =
+            compilar_fuente(codigo).expect("debe compilar puente_estado y sobrecarga v4.2");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar recuperación puente v4.2");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "ejecución tardó {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            salida.trim(),
+            "pid=verdadero|pol=si_falla|r1=verdadero|rec=activo:1|nuevo_pid=verdadero|r2=verdadero|stop=verdadero|nunca=fallido:0"
+        );
+    }
+
     #[test]
     fn test_v40_lux_docker_engine_desde_wasm() {
         let (ep_tcp, _det, h) = docker::mock_test::iniciar_mock_tcp(9);
@@ -6610,6 +6673,306 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
 "#;
         let err = compilar_fuente(invalido).expect_err("5to argumento texto debe fallar");
         assert!(err.contains("timeout_ms"), "error inesperado: {}", err);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_wasm_archivos_enlaces_internos_e2e() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        // El verificador debe rechazar "enlaces:" sin ruta
+        let err_vacio = compilar_fuente(
+            r#"
+            pide archivos "enlaces:"
+            muestra existe_archivo("a")
+            "#,
+        )
+        .expect_err("pide archivos \"enlaces:\" vacío debe fallar");
+        assert!(err_vacio.contains("ruta inválida"), "error inesperado: {}", err_vacio);
+
+        let err_espacios = compilar_fuente(
+            r#"
+            pide archivos "enlaces:   "
+            muestra existe_archivo("a")
+            "#,
+        )
+        .expect_err("pide archivos \"enlaces:   \" debe fallar");
+        assert!(
+            err_espacios.contains("ruta inválida"),
+            "error inesperado: {}",
+            err_espacios
+        );
+
+        let raiz_raw = std::env::temp_dir().join(format!("lux_v42_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz_raw);
+        std::fs::create_dir_all(&raiz_raw).unwrap();
+        let raiz = std::fs::canonicalize(&raiz_raw).unwrap();
+
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&externo).unwrap();
+        std::fs::write(sub.join("datos.txt"), "hola-enlace").unwrap();
+        std::fs::write(externo.join("secreto.txt"), "SECRETO").unwrap();
+
+        symlink("sub/datos.txt", caja.join("alias.txt")).unwrap();
+        symlink("sub", caja.join("sub_link")).unwrap();
+        symlink("sub/no_existe.txt", caja.join("roto.txt")).unwrap();
+        symlink("../externo/secreto.txt", caja.join("escape.txt")).unwrap();
+        symlink(sub.join("datos.txt"), caja.join("absoluto.txt")).unwrap();
+
+        let fifo = sub.join("trampa.pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        symlink("sub/trampa.pipe", caja.join("fifo_link")).unwrap();
+
+        let caja_s = caja.to_string_lossy();
+        let codigo = format!(
+            r#"
+            pide consola
+            pide archivos "enlaces:{caja}/"
+
+            muestra "leer=" + leer_archivo("{caja}/alias.txt")
+            muestra "existe_ok=" + a_texto(existe_archivo("{caja}/alias.txt"))
+            muestra "existe_roto=" + a_texto(existe_archivo("{caja}/roto.txt"))
+
+            sea entradas = listar_carpeta("{caja}/sub_link")
+            muestra "listar=" + a_texto(longitud(entradas))
+
+            intentar {{
+                sea _ = escribir_archivo("{caja}/alias.txt", "pwn")
+                muestra "ESC_ESCRITURA"
+            }} capturar err {{
+                muestra "bloq_escr=" + err
+            }}
+
+            intentar {{
+                sea _ = crear_carpeta("{caja}/sub_link/nueva")
+                muestra "ESC_CARPETA"
+            }} capturar err {{
+                muestra "bloq_carp=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/escape.txt")
+                muestra "ESC_ESCAPE"
+            }} capturar err {{
+                muestra "bloq_esc=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/absoluto.txt")
+                muestra "ESC_ABS"
+            }} capturar err {{
+                muestra "bloq_abs=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/fifo_link")
+                muestra "ESC_FIFO"
+            }} capturar err {{
+                muestra "bloq_fifo=" + err
+            }}
+
+            borrar_archivo("{caja}/alias.txt")
+            muestra "objetivo_tras_borrar=" + leer_archivo("{caja}/sub/datos.txt")
+            "#,
+            caja = caja_s
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("debería compilar E2E enlaces:");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar WASM");
+        assert_eq!(
+            rep.permisos_lux.as_deref(),
+            Some(format!("consola,archivos(enlaces:{}/)", caja_s).as_str())
+        );
+        let caps_rec = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        assert_eq!(caps_rec, caps);
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps_rec, vec![], "")
+            .expect("debería ejecutar E2E enlaces:");
+
+        assert!(salida.contains("leer=hola-enlace\n"), "salida: {}", salida);
+        assert!(salida.contains("existe_ok=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("existe_roto=falso\n"), "salida: {}", salida);
+        assert!(salida.contains("listar=2\n"), "salida: {}", salida);
+        assert!(salida.contains("bloq_escr=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_carp=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_esc=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_abs=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_fifo=permiso denegado:"), "salida: {}", salida);
+        assert!(
+            salida.contains("objetivo_tras_borrar=hola-enlace\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(!salida.contains("ESC_"), "salida: {}", salida);
+        assert!(std::fs::symlink_metadata(caja.join("alias.txt")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(sub.join("datos.txt")).unwrap(),
+            "hola-enlace"
+        );
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_e2e_info_archivo_wasm_con_y_sin_enlaces() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        // Sin 'pide archivos' debe fallar en verificación
+        let err_cap = compilar_fuente(r#"sea m = info_archivo("a.txt")"#)
+            .expect_err("info_archivo sin pide archivos debe fallar");
+        assert!(err_cap.contains("archivos"), "error inesperado: {}", err_cap);
+
+        let raiz_raw =
+            std::env::temp_dir().join(format!("lux_v42_info_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz_raw);
+        std::fs::create_dir_all(&raiz_raw).unwrap();
+        let raiz = std::fs::canonicalize(&raiz_raw).unwrap();
+
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&externo).unwrap();
+        std::fs::write(sub.join("datos.txt"), "hola-enlace").unwrap();
+        let arch_ro = sub.join("ro.txt");
+        std::fs::write(&arch_ro, "ro").unwrap();
+        std::fs::set_permissions(&arch_ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(externo.join("secreto.txt"), "SECRETO").unwrap();
+
+        symlink("sub/datos.txt", caja.join("alias.txt")).unwrap();
+        symlink("sub", caja.join("sub_link")).unwrap();
+        symlink("sub/no_existe.txt", caja.join("roto.txt")).unwrap();
+        symlink("../externo/secreto.txt", caja.join("escape.txt")).unwrap();
+
+        let caja_s = caja.to_string_lossy();
+
+        // 1) Con pide archivos "enlaces:..."
+        let codigo_enlaces = format!(
+            r#"
+            pide consola
+            pide archivos "enlaces:{caja}/"
+
+            sea ia = info_archivo("{caja}/sub/datos.txt")
+            muestra "arch=" + ia["existe"] + ":" + ia["tipo"] + ":" + ia["tamano"] + ":" + ia["solo_lectura"]
+            muestra "mod_pos=" + a_texto(a_entero(ia["modificado_ms"]) > 0)
+
+            sea iro = info_archivo("{caja}/sub/ro.txt")
+            muestra "ro=" + iro["solo_lectura"]
+
+            sea ic = info_archivo("{caja}/sub")
+            muestra "carp=" + ic["existe"] + ":" + ic["tipo"] + ":" + ic["tamano"]
+
+            sea ino = info_archivo("{caja}/no_existe.txt")
+            muestra "inex=" + ino["existe"] + ":" + ino["tipo"] + ":" + ino["tamano"] + ":" + ino["modificado_ms"] + ":" + ino["solo_lectura"]
+
+            sea il = info_archivo("{caja}/alias.txt")
+            muestra "link_arch=" + il["existe"] + ":" + il["tipo"] + ":" + il["tamano"]
+
+            sea ild = info_archivo("{caja}/sub_link")
+            muestra "link_dir=" + ild["existe"] + ":" + ild["tipo"] + ":" + ild["tamano"]
+
+            sea ir = info_archivo("{caja}/roto.txt")
+            muestra "roto=" + ir["existe"] + ":" + ir["tipo"]
+
+            intentar {{
+                sea _ = info_archivo("{caja}/escape.txt")
+                muestra "ESC_ESCAPE"
+            }} capturar err {{
+                muestra "bloq_esc=" + err
+            }}
+            "#,
+            caja = caja_s
+        );
+
+        let (bytes_e, caps_e) =
+            compilar_fuente(&codigo_enlaces).expect("debería compilar E2E info_archivo enlaces:");
+        let salida_e = ejecutor::ejecutar_wasm_capturado(&bytes_e, &caps_e, vec![], "")
+            .expect("debería ejecutar E2E info_archivo enlaces:");
+
+        assert!(
+            salida_e.contains("arch=verdadero:archivo:11:falso\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(salida_e.contains("mod_pos=verdadero\n"), "salida: {}", salida_e);
+        assert!(salida_e.contains("ro=verdadero\n"), "salida: {}", salida_e);
+        assert!(
+            salida_e.contains("carp=verdadero:carpeta:0\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("inex=falso:inexistente:0:0:falso\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("link_arch=verdadero:archivo:11\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("link_dir=verdadero:carpeta:0\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("roto=falso:inexistente\n"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(
+            salida_e.contains("bloq_esc=permiso denegado:"),
+            "salida: {}",
+            salida_e
+        );
+        assert!(!salida_e.contains("ESC_"), "salida: {}", salida_e);
+
+        // 2) Sin enlaces: debe inspeccionar archivos/carpetas reales y rechazar symlinks capturando PermisoDenegado
+        let codigo_estricto = format!(
+            r#"
+            pide consola
+            pide archivos "{caja}/"
+
+            sea ia = info_archivo("{caja}/sub/datos.txt")
+            muestra "ok=" + ia["existe"] + ":" + ia["tipo"] + ":" + ia["tamano"]
+
+            intentar {{
+                sea _ = info_archivo("{caja}/alias.txt")
+                muestra "ESC_SYMLINK"
+            }} capturar err {{
+                muestra "bloq_sym=" + err
+            }}
+            "#,
+            caja = caja_s
+        );
+
+        let (bytes_s, caps_s) =
+            compilar_fuente(&codigo_estricto).expect("debería compilar E2E info_archivo estricto");
+        let salida_s = ejecutor::ejecutar_wasm_capturado(&bytes_s, &caps_s, vec![], "")
+            .expect("debería ejecutar E2E info_archivo estricto");
+
+        assert!(
+            salida_s.contains("ok=verdadero:archivo:11\n"),
+            "salida: {}",
+            salida_s
+        );
+        assert!(
+            salida_s.contains("bloq_sym=permiso denegado:"),
+            "salida: {}",
+            salida_s
+        );
+        assert!(!salida_s.contains("ESC_"), "salida: {}", salida_s);
+
+        let _ = std::fs::set_permissions(&arch_ro, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
 }
