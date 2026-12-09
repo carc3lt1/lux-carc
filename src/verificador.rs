@@ -2328,6 +2328,33 @@ impl Verificador {
                     .funciones
                     .get(nombre)
                     .ok_or_else(|| format!("Línea {}: función '{}' no definida", linea, nombre))?;
+                if nombre == "http_enviar" && argumentos.len() == 5 {
+                    for (i, (arg, esperado)) in
+                        argumentos[..4].iter().zip(&firma.parametros).enumerate()
+                    {
+                        let actual = self.verificar_expr_con_esperado(arg, Some(esperado))?;
+                        if &actual != esperado {
+                            return Err(format!(
+                                "Línea {}: argumento {} de '{}' debe ser '{}', no '{}'",
+                                arg.linea(),
+                                i + 1,
+                                nombre,
+                                esperado,
+                                actual
+                            ));
+                        }
+                    }
+                    let t_to =
+                        self.verificar_expr_con_esperado(&argumentos[4], Some(&Tipo::Entero))?;
+                    if t_to != Tipo::Entero {
+                        return Err(format!(
+                            "Línea {}: argumento 5 de 'http_enviar' (timeout_ms) debe ser 'entero', no '{}'",
+                            argumentos[4].linea(),
+                            t_to
+                        ));
+                    }
+                    return Ok(firma.retorno.clone());
+                }
                 if argumentos.len() != firma.parametros.len() {
                     return Err(format!(
                         "Línea {}: '{}' espera {} argumento(s), recibió {}",

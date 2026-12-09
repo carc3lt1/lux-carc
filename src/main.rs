@@ -6467,4 +6467,149 @@ muestra "ping=" + a_texto(vivo) + "|ok=" + res["ok"] + "|cod=" + res["codigo"] +
             r#"ping=verdadero|ok=verdadero|cod=0|id=luxctr01|out=HOLA_DESDE_CONTENEDOR_OCI|logs=HOLA_DESDE_CONTENEDOR_OCI|ctrs=[{"Id":"luxctr01","Image":"alpine:3.20","State":"running"}]|stop=verdadero"#
         );
     }
+    #[test]
+    fn test_v41_json_unicode_y_pares_sustitutos() {
+        let codigo = r#"
+pide consola
+
+sea j = "{\"temp\":\"45.8\\u00b0C\",\"msg\":\"Energ\\u00eda: \\u00e1\\u00e9\\u00ed\\u00f3\\u00fa\\u00f1\",\"icono\":\"\\u26a1\\ud83d\\udd0b\\uD83D\\uDE80\",\"ascii\":\"\\u0041\",\"lit\":\"\\\\u00b0\",\"huerfano1\":\"\\ud83d\",\"huerfano2\":\"\\udc00\"}"
+
+sea m = json_a_mapa(j)
+sea l = json_a_lista("[\"\\u00b0\",\"\\uD83D\\uDE80\"]")
+
+sea err_inc = ""
+intentar {
+    sea _x = json_ruta("{\"a\":\"\\u00b\"}", "a")
+} capturar e {
+    err_inc = e
+}
+
+sea err_hex = ""
+intentar {
+    sea _y = json_ruta("{\"a\":\"\\u00zz\"}", "a")
+} capturar e {
+    err_hex = e
+}
+
+muestra json_ruta(j, "temp") + "|" + json_ruta(j, "msg") + "|" + json_ruta(j, "icono") + "|" + json_ruta(j, "ascii") + "|" + json_ruta(j, "lit") + "|" + m["temp"] + "|" + l[0] + l[1] + "|" + json_ruta(j, "huerfano1") + json_ruta(j, "huerfano2") + "|" + err_inc + "|" + err_hex
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar JSON Unicode v4.1");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar JSON Unicode v4.1");
+        let esperado = concat!(
+            r#"45.8°C|Energía: áéíóúñ|⚡🔋🚀|A|\u00b0|45.8°C|°🚀|"#,
+            "\u{FFFD}\u{FFFD}",
+            r#"|JSON invalido: escape \u incompleto|JSON invalido: digito hex invalido en \u"#
+        );
+        assert_eq!(salida.trim_end(), esperado);
+
+        // Garantía de caja cerrada: json_ruta sin ningún 'pide' compila con 0 imports del host
+        let puro = r#"
+sea _t = json_ruta("{\"temp\":\"45.8\\u00b0C\"}", "temp")
+"#;
+        let (wasm_puro, caps_puro) = compilar_fuente(puro).expect("debe compilar JSON puro");
+        assert!(!caps_puro.consola && !caps_puro.red && !caps_puro.archivos);
+        ejecutor::ejecutar_wasm_capturado(&wasm_puro, &caps_puro, vec![], "")
+            .expect("debe ejecutar JSON puro con 0 imports");
+    }
+
+    #[test]
+    fn test_v41_http_enviar_timeout_configurable() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = listener.local_addr().unwrap().port();
+
+        let srv = thread::spawn(move || {
+            let mut hilos = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                hilos.push(thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let primera = req.lines().next().unwrap_or("");
+                    if primera.contains("/lento") {
+                        thread::sleep(Duration::from_millis(550));
+                        let body = r#"{"temp":"45.8\u00b0C","ok":"si"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let body = "default-ok";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    let _ = stream.flush();
+                }));
+            }
+            for h in hilos {
+                let _ = h.join();
+            }
+        });
+
+        let codigo = format!(
+            r#"
+pide consola
+pide red "127.0.0.1:{puerto}"
+
+sea h: mapa<texto> = {{}}
+
+sea fallo_corto = "no"
+intentar {{
+    sea _r1 = http_enviar("POST", "http://127.0.0.1:{puerto}/lento", h, "ping", 150)
+}} capturar _e {{
+    fallo_corto = "si"
+}}
+
+sea r2 = http_enviar("POST", "http://127.0.0.1:{puerto}/lento", h, "ping", 2500)
+sea temp = json_ruta(r2["cuerpo"], "temp")
+
+sea r3 = http_enviar("GET", "http://127.0.0.1:{puerto}/rapido", h, "")
+
+sea fallo_neg = ""
+intentar {{
+    sea _r4 = http_enviar("GET", "http://127.0.0.1:{puerto}/rapido", h, "", -5)
+}} capturar e {{
+    fallo_neg = e
+}}
+
+muestra fallo_corto + "|" + r2["estado"] + "|" + temp + "|" + r3["estado"] + "|" + r3["cuerpo"] + "|" + fallo_neg
+"#,
+            puerto = puerto
+        );
+
+        let t0 = Instant::now();
+        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar http_enviar con timeout v4.1");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar http_enviar con timeout v4.1");
+        srv.join().unwrap();
+
+        assert!(t0.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            salida.trim_end(),
+            "si|200|45.8°C|200|default-ok|timeout_ms de http_enviar no puede ser negativo"
+        );
+
+        // Verificar que el verificador rechaza un 5to argumento no entero
+        let invalido = r#"
+pide red
+sea h: mapa<texto> = {}
+sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
+"#;
+        let err = compilar_fuente(invalido).expect_err("5to argumento texto debe fallar");
+        assert!(err.contains("timeout_ms"), "error inesperado: {}", err);
+    }
+
 }

@@ -512,7 +512,7 @@ const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("http_post", 3, "http_post(url: texto, cuerpo: texto) -> mapa<texto>", "Realiza una petición HTTP/HTTPS POST."),
     ("uuid_v4", 3, "uuid_v4() -> texto", "Genera un UUID v4 criptográficamente seguro (registrado en Caja Negra)."),
     ("sha256", 3, "sha256(datos: texto) -> texto", "Calcula el hash SHA-256 en hexadecimal."),
-    ("json_ruta", 3, "json_ruta(json: texto, ruta: texto) -> texto", "Extrae un campo desde una cadena JSON."),
+    ("json_ruta", 3, "json_ruta(json: texto, ruta: texto) -> texto", "Extrae un campo desde una cadena JSON con soporte Unicode completo (\\uXXXX y pares sustitutos)."),
     ("mapa_a_json", 3, "mapa_a_json(m: mapa<texto>) -> texto", "Serializa un mapa de textos a JSON."),
     ("longitud", 3, "longitud(valor) -> entero", "Devuelve la longitud de un texto, lista o mapa."),
     ("a_entero", 3, "a_entero(valor) -> entero", "Convierte un texto o número a entero."),

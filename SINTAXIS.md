@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.0.0
+# Diccionario de Sintaxis — Lux v4.1.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -310,7 +310,7 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | :--- | :--- |
 | `json_a_mapa(json: texto) -> mapa<texto>` | Parsea un objeto JSON plano a `mapa<texto>` |
 | `json_a_lista(json: texto) -> lista<texto>` | Parsea un arreglo JSON a `lista<texto>` |
-| `json_ruta(json: texto, ruta: texto) -> texto` | Extrae un valor anidado por ruta (ej. `"usuario.roles.0"`) |
+| `json_ruta(json: texto, ruta: texto) -> texto` | Extrae un valor anidado por ruta (ej. `"usuario.roles.0"`); decodifica escapes Unicode `\uXXXX` y pares sustitutos UTF-16 a UTF-8 en WASM puro (`v4.1.0`) |
 | `mapa_a_json(m: mapa<texto>) -> texto` | Serializa un mapa a texto JSON |
 | `lista_a_json(l: lista<texto>) -> texto` | Serializa una lista a texto JSON |
 
@@ -439,7 +439,7 @@ El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por 
 | Función | Descripción |
 | :--- | :--- |
 | `http_obtener(url: texto) -> mapa<texto>` | Realiza una petición `GET` sobre `http://` o `https://` y devuelve el mapa de respuesta |
-| `http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto) -> mapa<texto>` | Envía una petición REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) con cabeceras personalizadas y cuerpo |
+| `http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto [, timeout_ms: entero]) -> mapa<texto>` | Envía una petición REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) con cabeceras, cuerpo y límite opcional `timeout_ms` en milisegundos (`30000` por defecto, `v4.1.0`) |
 
 **Claves del `mapa<texto>` devuelto por `http_obtener` y `http_enviar`:** `"estado"`, `"cuerpo"` (soporta `chunked`, límite 16 MB), `"cabeceras"` (JSON en minúsculas) y `"url_final"` (hasta 5 redirecciones validadas contra `pide red` y limpiando `Authorization`/`Cookie` entre orígenes).
 
