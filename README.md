@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-155%20en%20verde-brightgreen.svg" alt="155 pruebas en verde" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-173%20en%20verde-brightgreen.svg" alt="173 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -41,7 +41,7 @@ cargo build --release
 
 ---
 
-## Características principales (v3.6.0)
+## Características principales (v3.8.0)
 
 * **Ecosistema LuxNet soberano (`v3.6`, protocolo `LXP/1`, 0 dependencias nuevas):**
   * **Identidad Ed25519 y DNS soberano local (`lux identidad` / `lux libreta`):** cada nodo genera su par de claves Ed25519 (`@<clave_hex>`, PKCS#8 `0600`), negocia sesiones con *Perfect Forward Secrecy* (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` anti-*replay*) y resuelve nombres firmados `*.lux` (`.luxdns`) con protección anti-suplantación y anti-*rollback*.
@@ -378,7 +378,7 @@ lux navegar lux://demo.lux/hola
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **155 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas:
+El compilador incluye **173 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas:
 
 ```bash
 cargo test

@@ -477,9 +477,39 @@ impl ReceptorLxp {
     }
 
     fn recibir_trama_timeout(&mut self, timeout_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        let _ = self
-            .stream
-            .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let mut pfd = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let espera = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+            loop {
+                let rc = unsafe { libc::poll(&mut pfd, 1, espera) };
+                if rc == 0 {
+                    return Ok(None);
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("Error en poll() LXP/1: {}", err));
+                }
+                break;
+            }
+            let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = self
+                .stream
+                .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))));
+        }
+
         let mut len_buf = [0u8; 4];
         match self.stream.read_exact(&mut len_buf) {
             Ok(()) => {}
@@ -497,7 +527,10 @@ impl ReceptorLxp {
         if len == 0 || len > MAX_TRAMA_LXP {
             return Err(format!("Tamaño de trama LXP/1 inválido: {} bytes", len));
         }
+
+        #[cfg(not(unix))]
         let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
+
         let mut buf = vec![0u8; len];
         self.stream
             .read_exact(&mut buf)
@@ -659,11 +692,122 @@ fn resolver_destino_luxnet(destino: &str) -> Result<(String, Option<[u8; TAM_CLA
     Ok((d.to_string(), None))
 }
 
+pub struct EventoEntradaSala {
+    pub conn_id: i64,
+    pub par: String,
+    pub peticion: Option<PeticionLxp>,
+    pub desconectado: bool,
+    pub error: String,
+}
+
+struct ColaEntradaSala {
+    cola: std::sync::Mutex<std::collections::VecDeque<EventoEntradaSala>>,
+    condvar: std::sync::Condvar,
+}
+
+impl ColaEntradaSala {
+    fn nueva() -> Self {
+        Self {
+            cola: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn empujar(&self, ev: EventoEntradaSala) {
+        let mut q = self.cola.lock().unwrap();
+        q.push_back(ev);
+        self.condvar.notify_one();
+    }
+
+    fn despertar_todos(&self) {
+        self.condvar.notify_all();
+    }
+
+    fn esperar(&self, timeout_ms: u64) -> Option<EventoEntradaSala> {
+        let mut q = self.cola.lock().unwrap();
+        if let Some(ev) = q.pop_front() {
+            return Some(ev);
+        }
+        if timeout_ms == 0 {
+            return None;
+        }
+        let limite = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while q.is_empty() {
+            let ahora = std::time::Instant::now();
+            if ahora >= limite {
+                break;
+            }
+            let restante = limite.saturating_duration_since(ahora);
+            let (guard, res) = self.condvar.wait_timeout(q, restante).unwrap();
+            q = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        q.pop_front()
+    }
+}
+
+struct MensajeDifusion {
+    tipo_contenido: Arc<str>,
+    datos: Arc<Vec<u8>>,
+}
+
+struct SuscriptorSala {
+    conn_id: i64,
+    tx_salida: std::sync::mpsc::SyncSender<MensajeDifusion>,
+    detener: Arc<AtomicBool>,
+    vivo: Arc<AtomicBool>,
+}
+
+struct SalaLuxNet {
+    suscriptores: std::sync::Mutex<Vec<SuscriptorSala>>,
+    entrada: Arc<ColaEntradaSala>,
+}
+
+impl SalaLuxNet {
+    fn nueva() -> Self {
+        Self {
+            suscriptores: std::sync::Mutex::new(Vec::new()),
+            entrada: Arc::new(ColaEntradaSala::nueva()),
+        }
+    }
+
+    fn expulsar(&self, conn_id: i64) -> bool {
+        let mut lista = self.suscriptores.lock().unwrap();
+        let antes = lista.len();
+        lista.retain(|s| {
+            if s.conn_id == conn_id {
+                s.detener.store(true, Ordering::Relaxed);
+                s.vivo.store(false, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+        lista.len() < antes
+    }
+}
+
+impl Drop for SalaLuxNet {
+    fn drop(&mut self) {
+        if let Ok(mut lista) = self.suscriptores.lock() {
+            for s in lista.iter() {
+                s.detener.store(true, Ordering::Relaxed);
+                s.vivo.store(false, Ordering::Relaxed);
+            }
+            lista.clear();
+        }
+        self.entrada.despertar_todos();
+    }
+}
+
 pub struct GestorLuxNet {
     identidad: Arc<IdentidadLux>,
     siguiente_id: std::sync::atomic::AtomicI64,
     escuchas: std::sync::Mutex<std::collections::HashMap<i64, Arc<EscuchaLuxNet>>>,
     conexiones: std::sync::Mutex<std::collections::HashMap<i64, Arc<ConexionLuxNet>>>,
+    salas: std::sync::Mutex<std::collections::HashMap<String, Arc<SalaLuxNet>>>,
 }
 
 impl GestorLuxNet {
@@ -676,6 +820,7 @@ impl GestorLuxNet {
             siguiente_id: std::sync::atomic::AtomicI64::new(1),
             escuchas: std::sync::Mutex::new(std::collections::HashMap::new()),
             conexiones: std::sync::Mutex::new(std::collections::HashMap::new()),
+            salas: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -694,20 +839,21 @@ impl GestorLuxNet {
         let aceptados = Arc::new(ColaAceptados::nueva());
 
         let puerto_local = if let Some(relay_addr) = d.strip_prefix("relay://") {
-            let relay_str = relay_addr.to_string();
-            let id_srv = Arc::clone(&self.identidad);
-            let det = Arc::clone(&detener);
-            let cola = Arc::clone(&aceptados);
-            // Verificar conectividad inmediata abriendo la primera ranura
-            let primera_ranura = crate::relay::abrir_ranura_servidor(
-                &relay_str,
-                &id_srv,
+            // Verificar conectividad inmediata abriendo la primera ranura y mantener 3 ranuras paralelas
+            let mut primera_opt = Some(crate::relay::abrir_ranura_servidor(
+                relay_addr,
+                &self.identidad,
                 Duration::from_secs(5),
-            )?;
-            thread::Builder::new()
-                .name("luxnet-rt-relay".to_string())
-                .spawn(move || {
-                    let mut ranura_actual = Some(primera_ranura);
+            )?);
+            for slot_idx in 0..3usize {
+                let relay_str = relay_addr.to_string();
+                let id_srv = Arc::clone(&self.identidad);
+                let det = Arc::clone(&detener);
+                let cola = Arc::clone(&aceptados);
+                let mut ranura_actual = if slot_idx == 0 { primera_opt.take() } else { None };
+                thread::Builder::new()
+                    .name(format!("luxnet-rt-relay-{}", slot_idx))
+                    .spawn(move || {
                     while !det.load(Ordering::Relaxed) {
                         let mut stream = match ranura_actual.take() {
                             Some(s) => s,
@@ -760,8 +906,9 @@ impl GestorLuxNet {
                             });
                         }
                     }
-                })
-                .map_err(|e| format!("Error iniciando hilo relay LuxNet: {}", e))?;
+                    })
+                    .map_err(|e| format!("Error iniciando hilo relay LuxNet: {}", e))?;
+            }
             0
         } else {
             let listener = TcpListener::bind(d)
@@ -971,11 +1118,187 @@ impl GestorLuxNet {
         Ok(bytes)
     }
 
+    fn obtener_o_crear_sala(&self, nombre: &str) -> Arc<SalaLuxNet> {
+        let clave = nombre.trim().to_string();
+        let mut mapa = self.salas.lock().unwrap();
+        mapa.entry(clave)
+            .or_insert_with(|| Arc::new(SalaLuxNet::nueva()))
+            .clone()
+    }
+
+    pub fn sala_unir(&self, nombre_sala: &str, conn_id: i64, id_flujo: u32) -> Result<bool, String> {
+        let conn = self.obtener_conexion(conn_id)?;
+        let sala = self.obtener_o_crear_sala(nombre_sala);
+        {
+            let mut lista = sala.suscriptores.lock().unwrap();
+            lista.retain(|s| s.vivo.load(Ordering::Relaxed));
+            if lista.iter().any(|s| s.conn_id == conn_id) {
+                return Ok(false);
+            }
+        }
+
+        let detener = Arc::new(AtomicBool::new(false));
+        let vivo = Arc::new(AtomicBool::new(true));
+        let (tx_salida, rx_salida) = std::sync::mpsc::sync_channel::<MensajeDifusion>(128);
+
+        let emisor_tx = Arc::clone(&conn.emisor);
+        let det_tx = Arc::clone(&detener);
+        let vivo_tx = Arc::clone(&vivo);
+        thread::Builder::new()
+            .name(format!("luxnet-sala-tx-{}", conn_id))
+            .spawn(move || {
+                while !det_tx.load(Ordering::Relaxed) {
+                    match rx_salida.recv_timeout(Duration::from_millis(50)) {
+                        Ok(msg) => {
+                            let resp = RespuestaLxp {
+                                estado: EstadoLxp::Evento,
+                                id_flujo,
+                                tipo_contenido: msg.tipo_contenido.to_string(),
+                                cuerpo: (*msg.datos).clone(),
+                            };
+                            let fallo = match emisor_tx.lock() {
+                                Ok(mut em) => em.enviar_respuesta(&resp).is_err(),
+                                Err(_) => true,
+                            };
+                            if fallo {
+                                vivo_tx.store(false, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                vivo_tx.store(false, Ordering::Relaxed);
+            })
+            .map_err(|e| format!("Error iniciando hilo emisor de sala LuxNet: {}", e))?;
+
+        let receptor_rx = Arc::clone(&conn.receptor);
+        let ultimo_rx = Arc::clone(&conn.ultimo_cuerpo_rx);
+        let cola_rx = Arc::clone(&sala.entrada);
+        let det_rx = Arc::clone(&detener);
+        let vivo_rx = Arc::clone(&vivo);
+        thread::Builder::new()
+            .name(format!("luxnet-sala-rx-{}", conn_id))
+            .spawn(move || {
+                while !det_rx.load(Ordering::Relaxed) && vivo_rx.load(Ordering::Relaxed) {
+                    let res = match receptor_rx.lock() {
+                        Ok(mut rec) => {
+                            let par = rec.par_remoto_id();
+                            rec.recibir_peticion_timeout(50).map(|opt| (par, opt))
+                        }
+                        Err(_) => Err("Receptor LXP/1 bloqueado".to_string()),
+                    };
+                    match res {
+                        Ok((par, Some(pet))) => {
+                            if let Ok(mut buf) = ultimo_rx.lock() {
+                                *buf = pet.cuerpo.clone();
+                            }
+                            cola_rx.empujar(EventoEntradaSala {
+                                conn_id,
+                                par,
+                                peticion: Some(pet),
+                                desconectado: false,
+                                error: String::new(),
+                            });
+                        }
+                        Ok((_, None)) => continue,
+                        Err(e) => {
+                            vivo_rx.store(false, Ordering::Relaxed);
+                            if !det_rx.load(Ordering::Relaxed) {
+                                cola_rx.empujar(EventoEntradaSala {
+                                    conn_id,
+                                    par: String::new(),
+                                    peticion: None,
+                                    desconectado: true,
+                                    error: e,
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Error iniciando hilo receptor de sala LuxNet: {}", e))?;
+
+        sala.suscriptores.lock().unwrap().push(SuscriptorSala {
+            conn_id,
+            tx_salida,
+            detener,
+            vivo,
+        });
+        Ok(true)
+    }
+
+    pub fn sala_salir(&self, nombre_sala: &str, conn_id: i64) -> bool {
+        let sala = self.salas.lock().unwrap().get(nombre_sala.trim()).cloned();
+        match sala {
+            Some(s) => s.expulsar(conn_id),
+            None => false,
+        }
+    }
+
+    pub fn sala_difundir(&self, nombre_sala: &str, tipo_contenido: &str, datos: Vec<u8>) -> usize {
+        let sala = match self.salas.lock().unwrap().get(nombre_sala.trim()).cloned() {
+            Some(s) => s,
+            None => return 0,
+        };
+        let tipo_arc: Arc<str> = Arc::from(tipo_contenido);
+        let datos_arc = Arc::new(datos);
+        let mut enviados = 0usize;
+        let mut lista = sala.suscriptores.lock().unwrap();
+        lista.retain(|s| {
+            if !s.vivo.load(Ordering::Relaxed) {
+                return false;
+            }
+            let msg = MensajeDifusion {
+                tipo_contenido: Arc::clone(&tipo_arc),
+                datos: Arc::clone(&datos_arc),
+            };
+            match s.tx_salida.try_send(msg) {
+                Ok(()) => {
+                    enviados += 1;
+                    true
+                }
+                Err(_) => {
+                    s.detener.store(true, Ordering::Relaxed);
+                    s.vivo.store(false, Ordering::Relaxed);
+                    false
+                }
+            }
+        });
+        enviados
+    }
+
+    pub fn sala_recibir(&self, nombre_sala: &str, timeout_ms: u64) -> Option<EventoEntradaSala> {
+        let sala = self.obtener_o_crear_sala(nombre_sala);
+        let ev = sala.entrada.esperar(timeout_ms)?;
+        if ev.desconectado {
+            sala.expulsar(ev.conn_id);
+        }
+        Some(ev)
+    }
+
+    pub fn sala_contar(&self, nombre_sala: &str) -> usize {
+        let sala = match self.salas.lock().unwrap().get(nombre_sala.trim()).cloned() {
+            Some(s) => s,
+            None => return 0,
+        };
+        let mut lista = sala.suscriptores.lock().unwrap();
+        lista.retain(|s| s.vivo.load(Ordering::Relaxed));
+        lista.len()
+    }
+
     pub fn cerrar(&self, handle_id: i64) -> bool {
         if let Some(esc) = self.escuchas.lock().unwrap().remove(&handle_id) {
             esc.detener.store(true, Ordering::Relaxed);
             esc.aceptados.despertar_todos();
             return true;
+        }
+        let salas_activas: Vec<Arc<SalaLuxNet>> =
+            self.salas.lock().unwrap().values().cloned().collect();
+        for s in salas_activas {
+            s.expulsar(handle_id);
         }
         if let Some(conn) = self.conexiones.lock().unwrap().remove(&handle_id) {
             if let Ok(em) = conn.emisor.lock() {
@@ -1414,5 +1737,101 @@ mod tests {
         let teclas = hilo_srv.join().unwrap();
         assert_eq!(frames, 5);
         assert_eq!(teclas, vec!["UP", "DOWN", "ENTER"]);
+    }
+
+    #[test]
+    fn test_v38_receptor_poll_no_bloqueante_0ms() {
+        let srv_id = Arc::new(IdentidadLux::generar().unwrap());
+        let cli_id = IdentidadLux::generar().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let srv_id_bg = Arc::clone(&srv_id);
+        let h = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let canal = CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
+            let (_tx, mut rx) = canal.dividir().unwrap();
+
+            let t0 = std::time::Instant::now();
+            assert!(rx.recibir_peticion_timeout(0).unwrap().is_none());
+            assert!(t0.elapsed() < Duration::from_millis(50));
+
+            let pet = rx.recibir_peticion_timeout(2000).unwrap().unwrap();
+            String::from_utf8(pet.cuerpo).unwrap()
+        });
+
+        let canal_cli = CanalLxp::conectar(
+            &addr,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let (mut tx_cli, _rx_cli) = canal_cli.dividir().unwrap();
+        thread::sleep(Duration::from_millis(40));
+        tx_cli
+            .enviar_peticion(&PeticionLxp::enviar(1, "/entrada", "text/plain", b"PING0".to_vec()))
+            .unwrap();
+
+        assert_eq!(h.join().unwrap(), "PING0");
+    }
+
+    #[test]
+    fn test_v38_sala_difusion_multicliente_y_desconexion() {
+        let gestor_srv = GestorLuxNet::por_defecto();
+        let gestor_c1 = GestorLuxNet::por_defecto();
+        let gestor_c2 = GestorLuxNet::por_defecto();
+
+        let srv = gestor_srv.escuchar("127.0.0.1:0").unwrap();
+        let puerto = gestor_srv.puerto(srv).unwrap();
+        let dest = format!("127.0.0.1:{}", puerto);
+
+        let c1 = gestor_c1.conectar(&dest, 3000).unwrap();
+        let s1 = gestor_srv.aceptar(srv, 3000).unwrap();
+        let c2 = gestor_c2.conectar(&dest, 3000).unwrap();
+        let s2 = gestor_srv.aceptar(srv, 3000).unwrap();
+
+        assert!(gestor_srv.sala_unir("vnc", s1, 1).unwrap());
+        assert!(gestor_srv.sala_unir("vnc", s2, 1).unwrap());
+        assert_eq!(gestor_srv.sala_contar("vnc"), 2);
+
+        // Difundir delta a ambos visores en paralelo
+        let enviados = gestor_srv.sala_difundir("vnc", "application/vnd.lux.lmdf", b"DELTA1".to_vec());
+        assert_eq!(enviados, 2);
+
+        let (_, r1) = gestor_c1.recibir_respuesta(c1, 2000).unwrap().unwrap();
+        let (_, r2) = gestor_c2.recibir_respuesta(c2, 2000).unwrap().unwrap();
+        assert_eq!(r1.cuerpo, b"DELTA1");
+        assert_eq!(r2.cuerpo, b"DELTA1");
+
+        // Ambos visores envían teclas y el servidor las recibe multiplexadas
+        gestor_c1.enviar_peticion(c1, "ENVIAR", 2, "/entrada", "text/plain", b"TECLA:A".to_vec()).unwrap();
+        gestor_c2.enviar_peticion(c2, "ENVIAR", 2, "/entrada", "text/plain", b"TECLA:B".to_vec()).unwrap();
+
+        let mut recibidas = Vec::new();
+        for _ in 0..2 {
+            let ev = gestor_srv.sala_recibir("vnc", 2000).unwrap();
+            assert!(!ev.desconectado);
+            recibidas.push(String::from_utf8(ev.peticion.unwrap().cuerpo).unwrap());
+        }
+        recibidas.sort();
+        assert_eq!(recibidas, vec!["TECLA:A", "TECLA:B"]);
+
+        // Cliente 1 se desconecta: sala lo purga y cliente 2 sigue recibiendo
+        gestor_c1.cerrar(c1);
+        let ev_desc = gestor_srv.sala_recibir("vnc", 2000).unwrap();
+        assert!(ev_desc.desconectado);
+        assert_eq!(ev_desc.conn_id, s1);
+        assert_eq!(gestor_srv.sala_contar("vnc"), 1);
+
+        let env2 = gestor_srv.sala_difundir("vnc", "application/vnd.lux.lmdf", b"DELTA2".to_vec());
+        assert_eq!(env2, 1);
+        let (_, r2b) = gestor_c2.recibir_respuesta(c2, 2000).unwrap().unwrap();
+        assert_eq!(r2b.cuerpo, b"DELTA2");
+
+        gestor_c2.cerrar(c2);
+        gestor_srv.cerrar(s1);
+        gestor_srv.cerrar(s2);
+        gestor_srv.cerrar(srv);
     }
 }

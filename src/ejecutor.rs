@@ -2750,6 +2750,118 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando luxnet_cerrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_sala_unir",
+                |mut caller: Caller<'_, EstadoHost>,
+                 sala_ptr: i32,
+                 conn_id: i64,
+                 id_flujo: i64|
+                 -> i32 {
+                    let sala = leer_texto_wasm(&caller, sala_ptr);
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.sala_unir(&sala, conn_id, id_flujo.max(0) as u32) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_sala_unir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_sala_salir",
+                |caller: Caller<'_, EstadoHost>, sala_ptr: i32, conn_id: i64| -> i32 {
+                    let sala = leer_texto_wasm(&caller, sala_ptr);
+                    if caller.data().luxnet.sala_salir(&sala, conn_id) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_sala_salir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_sala_difundir",
+                |caller: Caller<'_, EstadoHost>,
+                 sala_ptr: i32,
+                 tipo_ptr: i32,
+                 datos_ptr: i32|
+                 -> i64 {
+                    let sala = leer_texto_wasm(&caller, sala_ptr);
+                    let tipo = leer_texto_wasm(&caller, tipo_ptr);
+                    let datos = leer_bytes_wasm(&caller, datos_ptr);
+                    caller.data().luxnet.sala_difundir(&sala, &tipo, datos) as i64
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_sala_difundir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_sala_recibir",
+                |mut caller: Caller<'_, EstadoHost>, sala_ptr: i32, timeout_ms: i64| -> i32 {
+                    let sala = leer_texto_wasm(&caller, sala_ptr);
+                    let gestor = std::sync::Arc::clone(&caller.data().luxnet);
+                    match gestor.sala_recibir(&sala, timeout_ms.max(0) as u64) {
+                        Some(ev) if ev.desconectado => {
+                            let cid_s = ev.conn_id.to_string();
+                            let pares = vec![
+                                ("ok", "falso"),
+                                ("desconectado", "verdadero"),
+                                ("conn_id", cid_s.as_str()),
+                                ("error", ev.error.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Some(ev) => {
+                            if let Some(pet) = ev.peticion {
+                                let cid_s = ev.conn_id.to_string();
+                                let flujo_s = pet.id_flujo.to_string();
+                                let bytes_s = pet.cuerpo.len().to_string();
+                                let cuerpo_s = String::from_utf8_lossy(&pet.cuerpo).to_string();
+                                let pares: Vec<(&str, &str)> = vec![
+                                    ("ok", "verdadero"),
+                                    ("conn_id", cid_s.as_str()),
+                                    ("verbo", pet.verbo.nombre()),
+                                    ("id_flujo", flujo_s.as_str()),
+                                    ("ruta", pet.ruta.as_str()),
+                                    ("tipo", pet.tipo_contenido.as_str()),
+                                    ("par", ev.par.as_str()),
+                                    ("cuerpo", cuerpo_s.as_str()),
+                                    ("bytes", bytes_s.as_str()),
+                                ];
+                                escribir_mapa_textos_wasm(&mut caller, &pares)
+                            } else {
+                                escribir_mapa_textos_wasm(&mut caller, &[])
+                            }
+                        }
+                        None => escribir_mapa_textos_wasm(&mut caller, &[]),
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_sala_recibir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "luxnet_sala_contar",
+                |caller: Caller<'_, EstadoHost>, sala_ptr: i32| -> i64 {
+                    let sala = leer_texto_wasm(&caller, sala_ptr);
+                    caller.data().luxnet.sala_contar(&sala) as i64
+                },
+            )
+            .map_err(|e| format!("Error enlazando luxnet_sala_contar: {}", e))?;
     }
 
     // ---- LUX HOST: base_datos (SQLite embebido) ----

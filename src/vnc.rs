@@ -55,6 +55,17 @@ impl CabeceraLvnc {
     }
 
     #[allow(dead_code)]
+    pub fn rgba(ancho: u16, alto: u16) -> Self {
+        Self {
+            version: VERSION_LVNC,
+            modo: ModoLvnc::Rgba,
+            ancho,
+            alto,
+            stride: ancho.saturating_mul(4),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn serializar(&self) -> [u8; 12] {
         let mut out = [0u8; 12];
         out[0..4].copy_from_slice(MAGIA_LVNC);
@@ -67,6 +78,38 @@ impl CabeceraLvnc {
     }
 
     pub fn deserializar(buf: &[u8]) -> Result<Self, String> {
+        if let Ok(txt) = std::str::from_utf8(buf) {
+            if let Some(resto) = txt.trim().strip_prefix("LVNC1:") {
+                let mut partes = resto.split(':');
+                let modo_str = partes.next().unwrap_or("").trim().to_ascii_uppercase();
+                let dims = partes.next().unwrap_or("").trim();
+                let (w_s, h_s) = dims
+                    .split_once('x')
+                    .or_else(|| dims.split_once('X'))
+                    .ok_or_else(|| "Dimensiones LVNC1 inválidas (usa WxH)".to_string())?;
+                let ancho: u16 = w_s
+                    .parse()
+                    .map_err(|_| "Ancho LVNC1 inválido".to_string())?;
+                let alto: u16 = h_s
+                    .parse()
+                    .map_err(|_| "Alto LVNC1 inválido".to_string())?;
+                if ancho == 0 || alto == 0 {
+                    return Err("Geometría LVNC inválida (ancho o alto igual a 0)".to_string());
+                }
+                let modo = match modo_str.as_str() {
+                    "CELDAS" | "TUI" => ModoLvnc::Celdas,
+                    "RGBA" | "PIXEL" => ModoLvnc::Rgba,
+                    otro => return Err(format!("Modo LVNC1 textual desconocido: {}", otro)),
+                };
+                return Ok(Self {
+                    version: VERSION_LVNC,
+                    modo,
+                    ancho,
+                    alto,
+                    stride: ancho.saturating_mul(4),
+                });
+            }
+        }
         if buf.len() < 12 || &buf[0..4] != MAGIA_LVNC {
             return Err("Cabecera LVNC/1 inválida o truncada".to_string());
         }
@@ -165,6 +208,91 @@ pub fn renderizar_celdas_ansi(
 
             cursor_x = x + 1;
             cursor_y = y;
+        }
+    }
+
+    if !out.is_empty() {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+    out
+}
+
+fn leer_pixel_rgba(buf: &[u8], ancho: usize, alto: usize, x: usize, y: usize) -> (u8, u8, u8) {
+    if y >= alto {
+        return (0, 0, 0);
+    }
+    let idx = (y * ancho + x) * 4;
+    let r = buf[idx];
+    let g = buf[idx + 1];
+    let b = buf[idx + 2];
+    let a = buf[idx + 3];
+    match a {
+        255 => (r, g, b),
+        0 => (0, 0, 0),
+        _ => (
+            ((u16::from(r) * u16::from(a)) / 255) as u8,
+            ((u16::from(g) * u16::from(a)) / 255) as u8,
+            ((u16::from(b) * u16::from(a)) / 255) as u8,
+        ),
+    }
+}
+
+/// Renderiza un framebuffer RGBA (4 bytes/píxel) en TrueColor 24-bit usando medios bloques '▀'.
+/// Cada celda de terminal representa 2 píxeles verticales (arriba=FG, abajo=BG).
+pub fn renderizar_rgba_halfblock_ansi(
+    ancho: u16,
+    alto: u16,
+    anterior: &[u8],
+    actual: &[u8],
+) -> Vec<u8> {
+    let w = ancho as usize;
+    let h = alto as usize;
+    let tam_esperado = w.saturating_mul(h).saturating_mul(4);
+    if tam_esperado == 0 || actual.len() < tam_esperado {
+        return Vec::new();
+    }
+
+    let completo = anterior.len() != actual.len();
+    let filas_term = h.div_ceil(2);
+    let mut out = Vec::with_capacity(if completo { w * filas_term * 24 } else { 512 });
+
+    if completo {
+        out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
+    }
+
+    let mut ultimo_fg: Option<(u8, u8, u8)> = None;
+    let mut ultimo_bg: Option<(u8, u8, u8)> = None;
+    let mut cursor_x: usize = usize::MAX;
+    let mut cursor_y: usize = usize::MAX;
+
+    for ty in 0..filas_term {
+        let y_sup = ty * 2;
+        let y_inf = y_sup + 1;
+        for x in 0..w {
+            let sup = leer_pixel_rgba(actual, w, h, x, y_sup);
+            let inf = leer_pixel_rgba(actual, w, h, x, y_inf);
+            if !completo {
+                let sup_ant = leer_pixel_rgba(anterior, w, h, x, y_sup);
+                let inf_ant = leer_pixel_rgba(anterior, w, h, x, y_inf);
+                if sup == sup_ant && inf == inf_ant {
+                    continue;
+                }
+            }
+
+            if cursor_y != ty || cursor_x != x {
+                let _ = write!(out, "\x1b[{};{}H", ty + 1, x + 1);
+            }
+            if ultimo_fg != Some(sup) {
+                let _ = write!(out, "\x1b[38;2;{};{};{}m", sup.0, sup.1, sup.2);
+                ultimo_fg = Some(sup);
+            }
+            if ultimo_bg != Some(inf) {
+                let _ = write!(out, "\x1b[48;2;{};{};{}m", inf.0, inf.1, inf.2);
+                ultimo_bg = Some(inf);
+            }
+            out.extend_from_slice("▀".as_bytes());
+            cursor_x = x + 1;
+            cursor_y = ty;
         }
     }
 
@@ -423,14 +551,21 @@ pub fn ejecutar_visor_vnc(destino: &str) -> Result<(), String> {
                 }
                 if resp.tipo_contenido == MIME_LMDF
                     && aplicar_delta_memoria(&mut fb_actual, &resp.cuerpo).is_ok()
-                    && cabecera.modo == ModoLvnc::Celdas
                 {
-                    let ansi = renderizar_celdas_ansi(
-                        cabecera.ancho,
-                        cabecera.alto,
-                        &fb_anterior,
-                        &fb_actual,
-                    );
+                    let ansi = match cabecera.modo {
+                        ModoLvnc::Celdas => renderizar_celdas_ansi(
+                            cabecera.ancho,
+                            cabecera.alto,
+                            &fb_anterior,
+                            &fb_actual,
+                        ),
+                        ModoLvnc::Rgba => renderizar_rgba_halfblock_ansi(
+                            cabecera.ancho,
+                            cabecera.alto,
+                            &fb_anterior,
+                            &fb_actual,
+                        ),
+                    };
                     if !ansi.is_empty() {
                         let _ = stdout.write_all(&ansi);
                         let _ = stdout.flush();
@@ -584,5 +719,112 @@ mod tests {
         assert_eq!(fin.estado, EstadoLxp::FinFlujo);
 
         assert_eq!(h_srv.join().unwrap(), "TECLA:RIGHT");
+    }
+
+    #[test]
+    fn test_v38_vnc_rgba_cabecera_binaria_y_texto() {
+        let cab = CabeceraLvnc::rgba(64, 48);
+        let bin = cab.serializar();
+        assert_eq!(CabeceraLvnc::deserializar(&bin).unwrap(), cab);
+        assert_eq!(CabeceraLvnc::deserializar(b"LVNC1:RGBA:64x48").unwrap(), cab);
+        assert_eq!(
+            CabeceraLvnc::deserializar(b"LVNC1:CELDAS:80x24").unwrap(),
+            CabeceraLvnc::celdas(80, 24)
+        );
+    }
+
+    #[test]
+    fn test_v38_vnc_rgba_render_halfblock_diferencial() {
+        // Lienzo 2x3 RGBA (altura impar -> 2 filas de terminal con '▀')
+        let mut f1 = vec![0u8; 2 * 3 * 4];
+        // Píxel (0,0) rojo opaco; píxel (0,1) azul 50% alpha
+        f1[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        f1[8..12].copy_from_slice(&[0, 0, 200, 128]);
+        // Píxel (1,2) verde opaco (fila impar inferior -> bg negro)
+        f1[20..24].copy_from_slice(&[0, 255, 0, 255]);
+
+        let ansi1 = renderizar_rgba_halfblock_ansi(2, 3, &[], &f1);
+        let s1 = String::from_utf8(ansi1).unwrap();
+        assert!(s1.contains("\x1b[2J\x1b[H"));
+        assert!(s1.contains("\x1b[38;2;255;0;0m"));
+        assert!(s1.contains("\x1b[48;2;0;0;100m"));
+        assert!(s1.contains("▀"));
+
+        // Delta de un solo píxel en (1,1) -> celda (col 2, fila 1)
+        let mut f2 = f1.clone();
+        f2[12..16].copy_from_slice(&[10, 20, 30, 255]);
+        let ansi2 = renderizar_rgba_halfblock_ansi(2, 3, &f1, &f2);
+        let s2 = String::from_utf8(ansi2).unwrap();
+        assert!(!s2.contains("\x1b[2J"));
+        assert!(s2.contains("\x1b[1;2H"));
+        assert!(s2.contains("\x1b[48;2;10;20;30m"));
+    }
+
+    #[test]
+    fn test_v38_vnc_rgba_flujo_completo_lxp_lmdf() {
+        let srv_id = Arc::new(IdentidadLux::generar().unwrap());
+        let cli_id = IdentidadLux::generar().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let srv_id_bg = Arc::clone(&srv_id);
+        let h_srv = thread::spawn(move || {
+            let k = NucleoLux::por_defecto();
+            let pid = k
+                .registrar_proceso(
+                    None,
+                    "lux://proc/rgba_srv",
+                    Capacidades::default(),
+                    0,
+                    PoliticaReinicio::Nunca,
+                )
+                .unwrap();
+            k.mem_crear(pid, "lux://mem/rgba_fb", 4 * 4 * 4).unwrap();
+            k.mem_escribir(pid, "lux://mem/rgba_fb", 0, &[255, 128, 0, 255])
+                .unwrap();
+            k.mem_presentar(pid, "lux://mem/rgba_fb").unwrap();
+            let d1 = k.mem_delta(pid, "lux://mem/rgba_fb", 0).unwrap();
+
+            let (stream, _) = listener.accept().unwrap();
+            let canal =
+                CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
+            let (mut tx, mut rx) = canal.dividir().unwrap();
+            let sub = rx.recibir_peticion_timeout(2000).unwrap().unwrap();
+            tx.enviar_respuesta(&RespuestaLxp::evento(
+                sub.id_flujo,
+                MIME_LVNC_INFO,
+                b"LVNC1:RGBA:4x4".to_vec(),
+            ))
+            .unwrap();
+            tx.enviar_respuesta(&RespuestaLxp::evento(sub.id_flujo, MIME_LMDF, d1))
+                .unwrap();
+            tx.enviar_respuesta(&RespuestaLxp::fin_flujo(sub.id_flujo))
+                .unwrap();
+        });
+
+        let canal_cli = CanalLxp::conectar(
+            &addr,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let (mut tx, mut rx) = canal_cli.dividir().unwrap();
+        tx.enviar_peticion(&PeticionLxp::suscribir(1, "/pantalla"))
+            .unwrap();
+
+        let info = rx.recibir_respuesta_timeout(2000).unwrap().unwrap();
+        let cab = CabeceraLvnc::deserializar(&info.cuerpo).unwrap();
+        assert_eq!(cab, CabeceraLvnc::rgba(4, 4));
+
+        let frame = rx.recibir_respuesta_timeout(2000).unwrap().unwrap();
+        let mut fb = Vec::new();
+        aplicar_delta_memoria(&mut fb, &frame.cuerpo).unwrap();
+        let ansi = renderizar_rgba_halfblock_ansi(cab.ancho, cab.alto, &[], &fb);
+        assert!(String::from_utf8(ansi)
+            .unwrap()
+            .contains("\x1b[38;2;255;128;0m"));
+
+        h_srv.join().unwrap();
     }
 }

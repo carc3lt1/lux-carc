@@ -237,6 +237,11 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("luxnet_recibir_respuesta", 49, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("luxnet_cuerpo_bytes", 5, Tipo::Bytes);
         add_host("luxnet_cerrar", 5, Tipo::Booleano);
+        add_host("luxnet_sala_unir", 52, Tipo::Booleano);
+        add_host("luxnet_sala_salir", 53, Tipo::Booleano);
+        add_host("luxnet_sala_difundir", 54, Tipo::Entero);
+        add_host("luxnet_sala_recibir", 53, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("luxnet_sala_contar", 45, Tipo::Entero);
     }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);
@@ -771,6 +776,15 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I64, ValType::I64, ValType::I32, ValType::I32],
         [ValType::I32],
     ); // 51: luxnet_emitir
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64, ValType::I64], [ValType::I32]); // 52: luxnet_sala_unir
+    types
+        .ty()
+        .function([ValType::I32, ValType::I64], [ValType::I32]); // 53: luxnet_sala_salir / sala_recibir
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I64]); // 54: luxnet_sala_difundir
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
