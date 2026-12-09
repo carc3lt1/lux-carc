@@ -447,6 +447,9 @@ fn w_caps(out: &mut Vec<u8>, c: &Capacidades) {
     w_bool(out, c.puente);
     w_bool(out, c.puente_libre);
     w_vec_str(out, &c.runtimes_puente);
+    w_bool(out, c.docker);
+    w_bool(out, c.docker_libre);
+    w_vec_str(out, &c.imagenes_docker);
 }
 
 struct CursorBytes<'a> {
@@ -555,6 +558,9 @@ impl<'a> CursorBytes<'a> {
             puente: self.r_bool()?,
             puente_libre: self.r_bool()?,
             runtimes_puente: self.r_vec_str()?,
+            docker: self.r_bool()?,
+            docker_libre: self.r_bool()?,
+            imagenes_docker: self.r_vec_str()?,
         })
     }
 }

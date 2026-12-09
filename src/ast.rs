@@ -29,6 +29,9 @@ pub struct Capacidades {
     pub puente: bool,
     pub puente_libre: bool,
     pub runtimes_puente: Vec<String>,
+    pub docker: bool,
+    pub docker_libre: bool,
+    pub imagenes_docker: Vec<String>,
 }
 
 impl Capacidades {
@@ -239,6 +242,40 @@ impl Capacidades {
             }
         }
 
+        if self.docker {
+            if !limite.docker {
+                violaciones.push("intento de escalar permiso 'pide docker'".to_string());
+            } else if !limite.docker_libre {
+                if self.docker_libre {
+                    violaciones.push(
+                        "intento de ampliar 'pide docker' a acceso sin restricciones".to_string(),
+                    );
+                } else {
+                    for img in &self.imagenes_docker {
+                        let im_n = img.trim().to_ascii_lowercase();
+                        let autorizado = limite.imagenes_docker.iter().any(|o| {
+                            let on = o.trim().to_ascii_lowercase();
+                            if on == "*" || on == im_n {
+                                true
+                            } else if let Some(pref) = on.strip_suffix('*') {
+                                im_n.starts_with(pref)
+                            } else if !on.contains(':') {
+                                im_n.starts_with(&format!("{}:", on))
+                            } else {
+                                false
+                            }
+                        });
+                        if !autorizado {
+                            violaciones.push(format!(
+                                "imagen no autorizada en 'pide docker': '{}'",
+                                img
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if violaciones.is_empty() {
             Ok(())
         } else {
@@ -247,7 +284,7 @@ impl Capacidades {
     }
 
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel || self.luxnet || self.puente
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel || self.luxnet || self.puente || self.docker
     }
 
     pub fn agregar_kernel(&mut self, recurso: Option<&str>) {
@@ -290,6 +327,21 @@ impl Capacidades {
             Some(rt) => {
                 if !self.puente_libre && !self.runtimes_puente.iter().any(|r| r == rt) {
                     self.runtimes_puente.push(rt.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn agregar_docker(&mut self, recurso: Option<&str>) {
+        self.docker = true;
+        match recurso {
+            None => {
+                self.docker_libre = true;
+                self.imagenes_docker.clear();
+            }
+            Some(img) => {
+                if !self.docker_libre && !self.imagenes_docker.iter().any(|i| i == img) {
+                    self.imagenes_docker.push(img.to_string());
                 }
             }
         }
@@ -444,6 +496,15 @@ impl Capacidades {
                 }
             }
         }
+        if self.docker {
+            if self.imagenes_docker.is_empty() {
+                lista.push("docker".to_string());
+            } else {
+                for img in &self.imagenes_docker {
+                    lista.push(format!("docker({})", img));
+                }
+            }
+        }
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
@@ -535,6 +596,13 @@ impl Capacidades {
                     .and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_puente(Some(rt));
+                } else if it == "docker" {
+                    c.agregar_docker(None);
+                } else if let Some(img) = it
+                    .strip_prefix("docker(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_docker(Some(img));
                 }
             }
         }

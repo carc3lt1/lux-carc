@@ -5,6 +5,7 @@ mod lxp;
 mod relay;
 mod vnc;
 mod puente;
+mod docker;
 mod capsula;
 mod bd;
 mod caja_negra;
@@ -773,6 +774,82 @@ fn ejecutar_cli() -> Result<(), String> {
             }
             vnc::ejecutar_visor_vnc(destino).map_err(|e| format!("Error en visor LVNC/1: {}", e))
         }
+        Some("empaquetar") => {
+            let mut usar_docker = false;
+            let mut archivo: Option<String> = None;
+            let mut dir_salida: Option<String> = None;
+            let mut puerto: Option<u16> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--docker" => {
+                        usar_docker = true;
+                        i += 1;
+                    }
+                    "--salida" | "-o" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el directorio para --salida")?;
+                        dir_salida = Some(val.clone());
+                        i += 2;
+                    }
+                    "--puerto" | "-p" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número de puerto para --puerto")?;
+                        let p: u16 = val
+                            .parse()
+                            .map_err(|_| format!("Puerto inválido en --puerto: '{}'", val))?;
+                        puerto = Some(p);
+                        i += 2;
+                    }
+                    "--ayuda" | "-h" => {
+                        println!("Uso: lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
+                        println!("  Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
+                        return Ok(());
+                    }
+                    otro if !otro.starts_with('-') && archivo.is_none() => {
+                        archivo = Some(otro.to_string());
+                        i += 1;
+                    }
+                    otro => {
+                        return Err(format!("Argumento desconocido en 'lux empaquetar': '{}'", otro));
+                    }
+                }
+            }
+            if !usar_docker {
+                return Err("Especifica el formato de empaquetado: 'lux empaquetar --docker <archivo.lux>'".to_string());
+            }
+            let ruta_str = archivo
+                .ok_or("Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>")?;
+            let ruta_fuente = std::path::Path::new(&ruta_str);
+            let codigo = std::fs::read_to_string(ruta_fuente)
+                .map_err(|e| format!("No se pudo leer '{}': {}", ruta_str, e))?;
+            let (wasm, caps) = compilar_fuente(&codigo)?;
+            let salida_dir = dir_salida
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    let stem = ruta_fuente
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("app_lux");
+                    std::path::PathBuf::from(format!("dist-docker-{}", stem))
+                });
+            let pkg = docker::generar_paquete_docker(
+                ruta_fuente,
+                &wasm,
+                &caps,
+                &salida_dir,
+                puerto,
+            )?;
+            println!("Paquete OCI generado en: {}", pkg.directorio.display());
+            println!("  WASM        : {}", pkg.ruta_wasm.display());
+            println!("  Dockerfile  : {}", pkg.ruta_dockerfile.display());
+            println!("  .dockerignore: {}", pkg.ruta_dockerignore.display());
+            println!("  lux.permisos: {}", pkg.permisos);
+            println!("Construir     : docker build -t {} {}", pkg.nombre_imagen, pkg.directorio.display());
+            Ok(())
+        }
         Some("navegar") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_navegar(&cli_args[2..])
@@ -1359,9 +1436,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.puente_libre {
         advertencias.push("'pide puente' sin lista blanca restringida permite invocar cualquier binario del sistema".to_string());
     }
+    if caps.docker_libre {
+        advertencias.push("'pide docker' sin lista blanca de imágenes permite ejecutar cualquier contenedor OCI".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet || caps.puente {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet || caps.puente || caps.docker {
         "MEDIO"
     } else {
         "BAJO"
@@ -1671,6 +1751,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             "LIBRE (cualquier runtime externo)".to_string()
         } else {
             format!("restringido a {:?}", caps.runtimes_puente)
+        }
+    );
+    println!(
+        "  docker    : {}",
+        if !caps.docker {
+            "no".to_string()
+        } else if caps.docker_libre {
+            "LIBRE (cualquier imagen OCI)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.imagenes_docker)
         }
     );
     println!(
@@ -6281,6 +6371,37 @@ muestra "pid_ok=" + a_texto(pid > 0) + "|r1=" + r1["carga"] + "|final=" + final 
         assert_eq!(
             salida.trim(),
             "pid_ok=verdadero|r1=10|final=42|stop=verdadero"
+        );
+    }
+
+    #[test]
+    fn test_v40_lux_docker_engine_desde_wasm() {
+        let (ep_tcp, _det, h) = docker::mock_test::iniciar_mock_tcp(9);
+        let codigo = format!(
+            r#"
+pide consola
+pide docker "alpine:*"
+
+sea vivo = docker_ping("{ep}")
+sea ctrs = docker_listar("{ep}", verdadero)
+sea res = docker_ejecutar("{ep}", "alpine:3.20", ["echo", "hola"], ["A=1"], 4000)
+sea logs = docker_logs("{ep}", res["id"], 10)
+sea stop = docker_detener("{ep}", res["id"])
+
+muestra "ping=" + a_texto(vivo) + "|ok=" + res["ok"] + "|cod=" + res["codigo"] + "|id=" + res["id"] + "|out=" + res["salida"] + "|logs=" + logs + "|ctrs=" + ctrs + "|stop=" + a_texto(stop)
+"#,
+            ep = ep_tcp
+        );
+        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar cliente Docker v4.0");
+        assert!(caps.docker && !caps.docker_libre);
+        assert_eq!(caps.imagenes_docker, vec!["alpine:*"]);
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar cliente Docker v4.0");
+        h.join().unwrap();
+        let limpia = salida.replace(['\n', '\r'], "");
+        assert_eq!(
+            limpia,
+            r#"ping=verdadero|ok=verdadero|cod=0|id=luxctr01|out=HOLA_DESDE_CONTENEDOR_OCI|logs=HOLA_DESDE_CONTENEDOR_OCI|ctrs=[{"Id":"luxctr01","Image":"alpine:3.20","State":"running"}]|stop=verdadero"#
         );
     }
 }

@@ -3002,6 +3002,133 @@ pub(crate) fn construir_linker(
             .map_err(|e| format!("Error enlazando puente_detener: {}", e))?;
     }
 
+    if caps.docker {
+        linker
+            .func_wrap(
+                "lux",
+                "docker_ping",
+                |mut caller: Caller<'_, EstadoHost>, ep_ptr: i32| -> i32 {
+                    let ep = leer_texto_wasm(&caller, ep_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    match crate::docker::ping(&caps_act, &ep) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando docker_ping: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "docker_listar",
+                |mut caller: Caller<'_, EstadoHost>, ep_ptr: i32, todos: i32| -> i32 {
+                    let ep = leer_texto_wasm(&caller, ep_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    match crate::docker::listar_contenedores(&caps_act, &ep, todos != 0) {
+                        Ok(json) => escribir_texto_wasm(&mut caller, &json),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_texto_wasm(&mut caller, "[]")
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando docker_listar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "docker_ejecutar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 ep_ptr: i32,
+                 img_ptr: i32,
+                 cmd_ptr: i32,
+                 env_ptr: i32,
+                 timeout_ms: i64|
+                 -> i32 {
+                    let ep = leer_texto_wasm(&caller, ep_ptr);
+                    let img = leer_texto_wasm(&caller, img_ptr);
+                    let cmd = leer_lista_textos_wasm(&caller, cmd_ptr);
+                    let env = leer_lista_textos_wasm(&caller, env_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    match crate::docker::ejecutar_contenedor(
+                        &caps_act,
+                        &ep,
+                        &img,
+                        &cmd,
+                        &env,
+                        timeout_ms.max(0) as u64,
+                    ) {
+                        Ok(res) => {
+                            let ok_s = if res.ok { "verdadero" } else { "falso" };
+                            let cod_s = res.codigo.to_string();
+                            let pares = vec![
+                                ("ok", ok_s),
+                                ("id", res.id.as_str()),
+                                ("codigo", cod_s.as_str()),
+                                ("salida", res.salida.as_str()),
+                                ("error", res.error.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando docker_ejecutar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "docker_logs",
+                |mut caller: Caller<'_, EstadoHost>,
+                 ep_ptr: i32,
+                 id_ptr: i32,
+                 ultimas: i64|
+                 -> i32 {
+                    let ep = leer_texto_wasm(&caller, ep_ptr);
+                    let id = leer_texto_wasm(&caller, id_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    match crate::docker::obtener_logs(&caps_act, &ep, &id, ultimas.max(0) as u64) {
+                        Ok(logs) => escribir_texto_wasm(&mut caller, &logs),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_texto_wasm(&mut caller, "")
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando docker_logs: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "docker_detener",
+                |mut caller: Caller<'_, EstadoHost>, ep_ptr: i32, id_ptr: i32| -> i32 {
+                    let ep = leer_texto_wasm(&caller, ep_ptr);
+                    let id = leer_texto_wasm(&caller, id_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    match crate::docker::detener_contenedor(&caps_act, &ep, &id) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando docker_detener: {}", e))?;
+    }
+
     // ---- LUX HOST: base_datos (SQLite embebido) ----
     if caps.base_datos {
         linker

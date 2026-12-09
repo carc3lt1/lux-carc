@@ -250,6 +250,13 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("puente_llamar", 56, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("puente_detener", 55, Tipo::Booleano);
     }
+    if caps.docker {
+        add_host("docker_ping", 55, Tipo::Booleano);
+        add_host("docker_listar", 57, Tipo::Texto);
+        add_host("docker_ejecutar", 59, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("docker_logs", 58, Tipo::Texto);
+        add_host("docker_detener", 57, Tipo::Booleano);
+    }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);
         add_host("db_ejecutar", 29, Tipo::Entero);
@@ -797,6 +804,22 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I32, ValType::I32, ValType::I32, ValType::I64],
         [ValType::I32],
     ); // 56: puente_ejecutar / puente_llamar
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32], [ValType::I32]); // 57: docker_listar / docker_detener
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32, ValType::I64], [ValType::I32]); // 58: docker_logs
+    types.ty().function(
+        [
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I64,
+        ],
+        [ValType::I32],
+    ); // 59: docker_ejecutar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
