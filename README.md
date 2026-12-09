@@ -41,7 +41,11 @@ cargo build --release
 
 ---
 
-## Características principales (v4.0.0)
+## Características principales (v4.1.0)
+
+* **Autonomía de Red y JSON Unicode (`v4.1.0`, 0 dependencias nuevas):**
+  * Decodificación Unicode completa (`\uXXXX` y pares sustitutos UTF-16 hacia UTF-8 de 1–4 bytes) en el parser JSON WASM puro (`json_ruta`, `json_a_mapa`, `json_a_lista`).
+  * Parámetro opcional `timeout_ms` en `http_enviar(metodo, url, cabeceras, cuerpo, timeout_ms)` manteniendo 30 000 ms por defecto y compatibilidad ABI con cápsulas previas.
 
 * **Ecosistema Políglota y Contenedores OCI (`v4.0.0`, 0 dependencias nuevas):**
   * **Puente políglota auditable (`pide puente`):** lista blanca estricta por binario (`python3`, `php`, `bash`, `java`), ejecución directa sin *shell* con entorno depurado y *workers* persistentes NDJSON conectados al microkernel `NucleoLux` (`puente_disponible`, `puente_ejecutar`, `puente_lanzar`, `puente_llamar`, `puente_detener`).
@@ -383,7 +387,7 @@ lux navegar lux://demo.lux/hola
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **183 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), y el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`):
+El compilador incluye **186 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), y el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`):
 
 ```bash
 cargo test
