@@ -249,7 +249,6 @@ pub fn ejecutar_wasm_con_limites(
     Ok(())
 }
 
-#[cfg(test)]
 pub fn ejecutar_wasm_capturado(
     wasm_bytes: &[u8],
     caps: &Capacidades,

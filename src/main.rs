@@ -6,6 +6,7 @@ mod relay;
 mod vnc;
 mod puente;
 mod docker;
+mod sidecar;
 mod capsula;
 mod bd;
 mod caja_negra;
@@ -850,6 +851,62 @@ fn ejecutar_cli() -> Result<(), String> {
             println!("Construir     : docker build -t {} {}", pkg.nombre_imagen, pkg.directorio.display());
             Ok(())
         }
+        Some("puente") => {
+            let mut modo_sdk: Option<String> = None;
+            let mut dir_salida: Option<String> = None;
+            let mut ruta_socket: Option<String> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sdk" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el lenguaje para --sdk (python, php, bash, java o todos)")?;
+                        modo_sdk = Some(val.clone());
+                        i += 2;
+                    }
+                    "--salida" | "-o" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el directorio para --salida")?;
+                        dir_salida = Some(val.clone());
+                        i += 2;
+                    }
+                    "--socket" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta la ruta del socket Unix para --socket")?;
+                        ruta_socket = Some(val.clone());
+                        i += 2;
+                    }
+                    "--ayuda" | "-h" => {
+                        println!("Uso:");
+                        println!("  lux puente                                            Inicia el sidecar NDJSON en stdin/stdout");
+                        println!("  lux puente --socket <ruta.sock>                       Inicia el sidecar NDJSON en socket Unix");
+                        println!("  lux puente --sdk <python|php|bash|java|todos> [-o dir] Genera conectores de cero dependencias");
+                        return Ok(());
+                    }
+                    otro => {
+                        return Err(format!("Argumento desconocido en 'lux puente': '{}'", otro));
+                    }
+                }
+            }
+            if let Some(sdk) = modo_sdk {
+                let dir = dir_salida
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("lux_sdk"));
+                let generados = sidecar::generar_sdks(&sdk, &dir)?;
+                println!("SDKs de cero dependencias generados en '{}':", dir.display());
+                for ruta in generados {
+                    println!("  - {}", ruta.display());
+                }
+                Ok(())
+            } else if let Some(sock) = ruta_socket {
+                sidecar::ejecutar_sidecar_socket(&sock)
+            } else {
+                sidecar::ejecutar_sidecar_stdio()
+            }
+        }
         Some("navegar") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_navegar(&cli_args[2..])
@@ -976,6 +1033,12 @@ fn mostrar_ayuda() {
     println!("  lux relay [--escuchar host:puerto]                      Inicia un relay ciego E2E (LUXRLY01)");
     println!("  lux publicar <ruta> [--escuchar|--relay] [--nombre ...] Publica sitio y cápsulas WASM por LXP/1");
     println!("  lux navegar <lux://...> [--solo-auditar|--confiar]      Audita y abre sitios/cápsulas LuxNet");
+    println!();
+    println!("Ecosistema Políglota y OCI v4.0.0:");
+    println!("  lux vnc <destino>                                       Visor gráfico LVNC/1 (celdas + RGBA 24-bit)");
+    println!("  lux empaquetar --docker <app.lux> [-o dir] [-p puerto]  Genera .wasm auditable + Dockerfile OCI");
+    println!("  lux puente [--socket ruta.sock]                         Sidecar NDJSON para Python, PHP, Bash y Java");
+    println!("  lux puente --sdk <python|php|bash|java|todos> [-o dir]  Genera conectores de cero dependencias");
 }
 
 fn formatear_ruta(
