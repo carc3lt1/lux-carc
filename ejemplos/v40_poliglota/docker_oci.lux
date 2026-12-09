@@ -1,0 +1,11 @@
+pide consola
+pide docker "alpine:*"
+
+fijo ENDPOINT = "unix:///var/run/docker.sock"
+
+si docker_ping(ENDPOINT) {
+    sea res = docker_ejecutar(ENDPOINT, "alpine:3.20", ["echo", "Hola desde Lux v4.0 OCI"], ["ORIGEN=lux"], 10000)
+    muestra "OK=" + res["ok"] + " | codigo=" + res["codigo"] + " | salida=" + res["salida"]
+} sino {
+    muestra "Docker Engine no disponible en " + ENDPOINT + " (usa tcp://host:2375 o DOCKER_HOST)."
+}

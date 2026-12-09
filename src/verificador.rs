@@ -273,6 +273,55 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
         ("luxnet_sala_contar", vec![Tipo::Texto], Tipo::Entero),
+        ("puente_disponible", vec![Tipo::Texto], Tipo::Booleano),
+        (
+            "puente_ejecutar",
+            vec![
+                Tipo::Texto,
+                Tipo::Lista(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+                Tipo::Entero,
+            ],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "puente_lanzar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            Tipo::Entero,
+        ),
+        (
+            "puente_llamar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        ("puente_detener", vec![Tipo::Texto], Tipo::Booleano),
+        ("docker_ping", vec![Tipo::Texto], Tipo::Booleano),
+        (
+            "docker_listar",
+            vec![Tipo::Texto, Tipo::Booleano],
+            Tipo::Texto,
+        ),
+        (
+            "docker_ejecutar",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Lista(Box::new(Tipo::Texto)),
+                Tipo::Lista(Box::new(Tipo::Texto)),
+                Tipo::Entero,
+            ],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "docker_logs",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Entero],
+            Tipo::Texto,
+        ),
+        (
+            "docker_detener",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
         ("kernel_inspeccionar", vec![Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -475,6 +524,47 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                         v.capacidades.agregar_luxnet(Some(rt));
                     } else {
                         v.capacidades.agregar_luxnet(None);
+                    }
+                }
+                "puente" => {
+                    if let Some(r) = recurso {
+                        let rt = r.trim();
+                        if rt.is_empty()
+                            || rt.contains(',')
+                            || rt.contains(')')
+                            || rt.contains('/')
+                            || rt.contains('\\')
+                            || rt.contains("..")
+                            || rt.contains(char::is_whitespace)
+                        {
+                            return Err(format!(
+                                "Línea {}: runtime inválido en 'pide puente \"{}\"' (usa solo el nombre del binario)",
+                                linea, r
+                            ));
+                        }
+                        v.capacidades.agregar_puente(Some(rt));
+                    } else {
+                        v.capacidades.agregar_puente(None);
+                    }
+                }
+                "docker" => {
+                    if let Some(r) = recurso {
+                        let img = r.trim();
+                        if img.is_empty()
+                            || img.contains(',')
+                            || img.contains(')')
+                            || img.contains('\\')
+                            || img.contains("..")
+                            || img.contains(char::is_whitespace)
+                        {
+                            return Err(format!(
+                                "Línea {}: imagen inválida en 'pide docker \"{}\"'",
+                                linea, r
+                            ));
+                        }
+                        v.capacidades.agregar_docker(Some(img));
+                    } else {
+                        v.capacidades.agregar_docker(None);
                     }
                 }
                 "base_datos" => {
@@ -2105,6 +2195,30 @@ impl Verificador {
                     {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de LuxNet (agrega 'pide luxnet' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "puente_disponible"
+                    | "puente_ejecutar"
+                    | "puente_lanzar"
+                    | "puente_llamar"
+                    | "puente_detener"
+                        if !self.capacidades.puente =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}' requiere declarar 'pide puente' (o 'pide puente \"<runtime>\"') al inicio del archivo",
+                            linea, nombre
+                        ));
+                    }
+                    "docker_ping"
+                    | "docker_listar"
+                    | "docker_ejecutar"
+                    | "docker_logs"
+                    | "docker_detener"
+                        if !self.capacidades.docker =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}' requiere declarar 'pide docker' (o 'pide docker \"<imagen>\"') al inicio del archivo",
                             linea, nombre
                         ));
                     }

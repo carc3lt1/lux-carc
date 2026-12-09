@@ -1,0 +1,36 @@
+pide consola
+pide kernel
+pide puente "python3"
+pide puente "php"
+pide puente "bash"
+pide puente "java"
+
+// 1. Ejecución puntual sin shell bajo lista blanca estricta
+sea r_py = puente_ejecutar("python3", ["-c", "import sys,json; d=json.loads(sys.stdin.read()); print(d['n']*2)"], "{\"n\":21}", 4000)
+sea r_php = puente_ejecutar("php", ["-r", "echo strtoupper(trim(fgets(STDIN)));"], "lux_v4\n", 4000)
+sea r_bash = puente_ejecutar("bash", ["-c", "read x; printf 'BASH:%s' \"$x\""], "ok\n", 4000)
+sea hay_java = puente_disponible("java")
+
+muestra "Python -> " + r_py["salida"]
+muestra "PHP    -> " + r_php["salida"]
+muestra "Bash   -> " + r_bash["salida"]
+muestra "Java disponible -> " + a_texto(hay_java)
+
+// 2. Worker persistente Python conectado al microkernel (NucleoLux) por NDJSON
+fijo WORKER_PY = "import sys, json\ntotal = 0\nfor line in sys.stdin:\n    msg = json.loads(line)\n    asunto = msg.get('asunto', '')\n    carga = msg.get('carga', '')\n    cid = msg.get('corr_id')\n    if asunto == 'sumar':\n        total += int(carga)\n    if cid is not None:\n        print(json.dumps({'corr_id': cid, 'carga': str(total)}), flush=True)\n"
+
+sea pid = puente_lanzar("lux://proc/calc_py", "python3", ["-u", "-c", WORKER_PY])
+sea paso1 = puente_llamar("lux://proc/calc_py", "sumar", "10", 4000)
+kernel_enviar("lux://proc/calc_py", "sumar", "32")
+
+sea resultado = ""
+sea i = 0
+mientras i < 40 {
+    sea paso2 = puente_llamar("lux://proc/calc_py", "leer", "", 2000)
+    resultado = paso2["carga"]
+    si resultado == "42" { romper }
+    i = i + 1
+}
+
+sea ok_stop = puente_detener("lux://proc/calc_py")
+muestra "Worker PID=" + a_texto(pid) + " | paso1=" + paso1["carga"] + " | final=" + resultado + " | detenido=" + a_texto(ok_stop)

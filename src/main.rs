@@ -4,6 +4,9 @@ mod luxnet;
 mod lxp;
 mod relay;
 mod vnc;
+mod puente;
+mod docker;
+mod sidecar;
 mod capsula;
 mod bd;
 mod caja_negra;
@@ -772,6 +775,138 @@ fn ejecutar_cli() -> Result<(), String> {
             }
             vnc::ejecutar_visor_vnc(destino).map_err(|e| format!("Error en visor LVNC/1: {}", e))
         }
+        Some("empaquetar") => {
+            let mut usar_docker = false;
+            let mut archivo: Option<String> = None;
+            let mut dir_salida: Option<String> = None;
+            let mut puerto: Option<u16> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--docker" => {
+                        usar_docker = true;
+                        i += 1;
+                    }
+                    "--salida" | "-o" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el directorio para --salida")?;
+                        dir_salida = Some(val.clone());
+                        i += 2;
+                    }
+                    "--puerto" | "-p" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el número de puerto para --puerto")?;
+                        let p: u16 = val
+                            .parse()
+                            .map_err(|_| format!("Puerto inválido en --puerto: '{}'", val))?;
+                        puerto = Some(p);
+                        i += 2;
+                    }
+                    "--ayuda" | "-h" => {
+                        println!("Uso: lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
+                        println!("  Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
+                        return Ok(());
+                    }
+                    otro if !otro.starts_with('-') && archivo.is_none() => {
+                        archivo = Some(otro.to_string());
+                        i += 1;
+                    }
+                    otro => {
+                        return Err(format!("Argumento desconocido en 'lux empaquetar': '{}'", otro));
+                    }
+                }
+            }
+            if !usar_docker {
+                return Err("Especifica el formato de empaquetado: 'lux empaquetar --docker <archivo.lux>'".to_string());
+            }
+            let ruta_str = archivo
+                .ok_or("Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>")?;
+            let ruta_fuente = std::path::Path::new(&ruta_str);
+            let codigo = std::fs::read_to_string(ruta_fuente)
+                .map_err(|e| format!("No se pudo leer '{}': {}", ruta_str, e))?;
+            let (wasm, caps) = compilar_fuente(&codigo)?;
+            let salida_dir = dir_salida
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    let stem = ruta_fuente
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("app_lux");
+                    std::path::PathBuf::from(format!("dist-docker-{}", stem))
+                });
+            let pkg = docker::generar_paquete_docker(
+                ruta_fuente,
+                &wasm,
+                &caps,
+                &salida_dir,
+                puerto,
+            )?;
+            println!("Paquete OCI generado en: {}", pkg.directorio.display());
+            println!("  WASM        : {}", pkg.ruta_wasm.display());
+            println!("  Dockerfile  : {}", pkg.ruta_dockerfile.display());
+            println!("  .dockerignore: {}", pkg.ruta_dockerignore.display());
+            println!("  lux.permisos: {}", pkg.permisos);
+            println!("Construir     : docker build -t {} {}", pkg.nombre_imagen, pkg.directorio.display());
+            Ok(())
+        }
+        Some("puente") => {
+            let mut modo_sdk: Option<String> = None;
+            let mut dir_salida: Option<String> = None;
+            let mut ruta_socket: Option<String> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sdk" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el lenguaje para --sdk (python, php, bash, java o todos)")?;
+                        modo_sdk = Some(val.clone());
+                        i += 2;
+                    }
+                    "--salida" | "-o" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el directorio para --salida")?;
+                        dir_salida = Some(val.clone());
+                        i += 2;
+                    }
+                    "--socket" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta la ruta del socket Unix para --socket")?;
+                        ruta_socket = Some(val.clone());
+                        i += 2;
+                    }
+                    "--ayuda" | "-h" => {
+                        println!("Uso:");
+                        println!("  lux puente                                            Inicia el sidecar NDJSON en stdin/stdout");
+                        println!("  lux puente --socket <ruta.sock>                       Inicia el sidecar NDJSON en socket Unix");
+                        println!("  lux puente --sdk <python|php|bash|java|todos> [-o dir] Genera conectores de cero dependencias");
+                        return Ok(());
+                    }
+                    otro => {
+                        return Err(format!("Argumento desconocido en 'lux puente': '{}'", otro));
+                    }
+                }
+            }
+            if let Some(sdk) = modo_sdk {
+                let dir = dir_salida
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("lux_sdk"));
+                let generados = sidecar::generar_sdks(&sdk, &dir)?;
+                println!("SDKs de cero dependencias generados en '{}':", dir.display());
+                for ruta in generados {
+                    println!("  - {}", ruta.display());
+                }
+                Ok(())
+            } else if let Some(sock) = ruta_socket {
+                sidecar::ejecutar_sidecar_socket(&sock)
+            } else {
+                sidecar::ejecutar_sidecar_stdio()
+            }
+        }
         Some("navegar") => {
             let cli_args: Vec<String> = std::env::args().collect();
             ejecutar_cli_navegar(&cli_args[2..])
@@ -898,6 +1033,12 @@ fn mostrar_ayuda() {
     println!("  lux relay [--escuchar host:puerto]                      Inicia un relay ciego E2E (LUXRLY01)");
     println!("  lux publicar <ruta> [--escuchar|--relay] [--nombre ...] Publica sitio y cápsulas WASM por LXP/1");
     println!("  lux navegar <lux://...> [--solo-auditar|--confiar]      Audita y abre sitios/cápsulas LuxNet");
+    println!();
+    println!("Ecosistema Políglota y OCI v4.0.0:");
+    println!("  lux vnc <destino>                                       Visor gráfico LVNC/1 (celdas + RGBA 24-bit)");
+    println!("  lux empaquetar --docker <app.lux> [-o dir] [-p puerto]  Genera .wasm auditable + Dockerfile OCI");
+    println!("  lux puente [--socket ruta.sock]                         Sidecar NDJSON para Python, PHP, Bash y Java");
+    println!("  lux puente --sdk <python|php|bash|java|todos> [-o dir]  Genera conectores de cero dependencias");
 }
 
 fn formatear_ruta(
@@ -1355,9 +1496,15 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.luxnet_libre {
         advertencias.push("'pide luxnet' sin destino restringido permite conexiones y servidores LXP/1 hacia cualquier nodo".to_string());
     }
+    if caps.puente_libre {
+        advertencias.push("'pide puente' sin lista blanca restringida permite invocar cualquier binario del sistema".to_string());
+    }
+    if caps.docker_libre {
+        advertencias.push("'pide docker' sin lista blanca de imágenes permite ejecutar cualquier contenedor OCI".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet || caps.puente || caps.docker {
         "MEDIO"
     } else {
         "BAJO"
@@ -1657,6 +1804,26 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             "LIBRE (LXP/1 sin restricciones)".to_string()
         } else {
             format!("restringido a {:?}", caps.destinos_luxnet)
+        }
+    );
+    println!(
+        "  puente    : {}",
+        if !caps.puente {
+            "no".to_string()
+        } else if caps.puente_libre {
+            "LIBRE (cualquier runtime externo)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.runtimes_puente)
+        }
+    );
+    println!(
+        "  docker    : {}",
+        if !caps.docker {
+            "no".to_string()
+        } else if caps.docker_libre {
+            "LIBRE (cualquier imagen OCI)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.imagenes_docker)
         }
     );
     println!(
@@ -6202,6 +6369,102 @@ muestra "relay_rgba=ok|dif=" + a_texto(dif) + "|ver=" + a_texto(ver2) + "|in=" +
         assert_eq!(
             salida.trim(),
             "relay_rgba=ok|dif=2|ver=2|in=verdadero,verdadero"
+        );
+    }
+
+    #[test]
+    fn test_v40_lux_puente_poliglota_python_php_bash_java() {
+        let codigo = r#"
+pide consola
+pide puente "python3"
+pide puente "php"
+pide puente "bash"
+pide puente "java"
+
+sea r_py = puente_ejecutar("python3", ["-c", "import sys,json; d=json.loads(sys.stdin.read()); print(d['v']*2)"], "{\"v\":21}", 4000)
+sea r_php = puente_ejecutar("php", ["-r", "echo strtoupper(trim(fgets(STDIN)));"], "lux_php\n", 4000)
+sea r_bash = puente_ejecutar("bash", ["-c", "read x; printf 'B:%s' \"$x\""], "ok_bash\n", 4000)
+sea hay_java = puente_disponible("java")
+sea r_java = puente_ejecutar("java", ["-version"], "", 5000)
+
+muestra "py=" + r_py["salida"] + "|php=" + r_php["salida"] + "|bash=" + r_bash["salida"] + "|java=" + a_texto(hay_java) + "," + r_java["ok"]
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar puente políglota v4.0");
+        assert!(caps.puente && !caps.puente_libre);
+        assert_eq!(caps.runtimes_puente, vec!["python3", "php", "bash", "java"]);
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar puente políglota v4.0");
+        let limpia = salida.replace(['\n', '\r'], "");
+        assert_eq!(limpia, "py=42|php=LUX_PHP|bash=B:ok_bash|java=verdadero,verdadero");
+    }
+
+    #[test]
+    fn test_v40_lux_puente_worker_persistente_python_y_microkernel() {
+        let codigo = r#"
+pide consola
+pide kernel
+pide puente "python3"
+
+fijo SCRIPT_PY = "import sys, json\ntotal = 0\nfor line in sys.stdin:\n    msg = json.loads(line)\n    asunto = msg.get('asunto', '')\n    carga = msg.get('carga', '')\n    cid = msg.get('corr_id')\n    if asunto == 'sumar':\n        total += int(carga)\n    if cid is not None:\n        print(json.dumps({'corr_id': cid, 'carga': str(total)}), flush=True)\n"
+
+sea pid = puente_lanzar("lux://proc/py_calc", "python3", ["-u", "-c", SCRIPT_PY])
+
+// 1. Llamada RPC directa: suma 10
+sea r1 = puente_llamar("lux://proc/py_calc", "sumar", "10", 4000)
+
+// 2. Mensaje IPC nativo desde el microkernel hacia el trabajador Python: suma 32
+kernel_enviar("lux://proc/py_calc", "sumar", "32")
+
+// 3. Esperar a que el trabajador procese el mensaje del microkernel y devolver 42
+sea final = ""
+sea i = 0
+mientras i < 40 {
+    sea r2 = puente_llamar("lux://proc/py_calc", "leer", "", 2000)
+    final = r2["carga"]
+    si final == "42" { romper }
+    i = i + 1
+}
+
+sea detenido = puente_detener("lux://proc/py_calc")
+muestra "pid_ok=" + a_texto(pid > 0) + "|r1=" + r1["carga"] + "|final=" + final + "|stop=" + a_texto(detenido)
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar worker persistente v4.0");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar worker persistente v4.0");
+        assert_eq!(
+            salida.trim(),
+            "pid_ok=verdadero|r1=10|final=42|stop=verdadero"
+        );
+    }
+
+    #[test]
+    fn test_v40_lux_docker_engine_desde_wasm() {
+        let (ep_tcp, _det, h) = docker::mock_test::iniciar_mock_tcp(9);
+        let codigo = format!(
+            r#"
+pide consola
+pide docker "alpine:*"
+
+sea vivo = docker_ping("{ep}")
+sea ctrs = docker_listar("{ep}", verdadero)
+sea res = docker_ejecutar("{ep}", "alpine:3.20", ["echo", "hola"], ["A=1"], 4000)
+sea logs = docker_logs("{ep}", res["id"], 10)
+sea stop = docker_detener("{ep}", res["id"])
+
+muestra "ping=" + a_texto(vivo) + "|ok=" + res["ok"] + "|cod=" + res["codigo"] + "|id=" + res["id"] + "|out=" + res["salida"] + "|logs=" + logs + "|ctrs=" + ctrs + "|stop=" + a_texto(stop)
+"#,
+            ep = ep_tcp
+        );
+        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar cliente Docker v4.0");
+        assert!(caps.docker && !caps.docker_libre);
+        assert_eq!(caps.imagenes_docker, vec!["alpine:*"]);
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar cliente Docker v4.0");
+        h.join().unwrap();
+        let limpia = salida.replace(['\n', '\r'], "");
+        assert_eq!(
+            limpia,
+            r#"ping=verdadero|ok=verdadero|cod=0|id=luxctr01|out=HOLA_DESDE_CONTENEDOR_OCI|logs=HOLA_DESDE_CONTENEDOR_OCI|ctrs=[{"Id":"luxctr01","Image":"alpine:3.20","State":"running"}]|stop=verdadero"#
         );
     }
 }
