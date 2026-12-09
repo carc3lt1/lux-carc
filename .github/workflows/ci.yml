@@ -1,4 +1,4 @@
-name: Lux CI (v3.6.0)
+name: Lux CI (v4.0.0)
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime, Edge, Microkernel y LuxNet v3.6
+    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet y Políglota v4.0
     runs-on: ubuntu-latest
 
     steps:
@@ -152,6 +152,23 @@ jobs:
           grep -q "Portal Soberano LuxNet v3.6.0" /tmp/luxnet_idx.txt
           LUX_HOME="$TMP_LUX" ./target/release/lux navegar lux://demo.lux/hola | tee /tmp/luxnet_wasm.txt
           grep -q "Hola desde una cápsula WASM soberana (LXP/1 / Lux v3.6.0)" /tmp/luxnet_wasm.txt
+
+      - name: Smoke test Ecosistema Políglota, OCI y Sidecar (v4.0.0)
+        run: |
+          set -euo pipefail
+          ./target/release/lux --version | grep -q '4.0.0'
+          ./target/release/lux auditar ejemplos/v40_poliglota/orquestador.lux | grep -q 'puente    : restringido'
+          ./target/release/lux auditar ejemplos/v40_poliglota/docker_oci.lux | grep -q 'docker    : restringido'
+          TMP_V4=$(mktemp -d)
+          trap 'rm -rf "$TMP_V4"' EXIT
+          ./target/release/lux empaquetar --docker ejemplos/v40_poliglota/docker_oci.lux --salida "$TMP_V4/oci" --puerto 8080
+          grep -q 'USER lux' "$TMP_V4/oci/Dockerfile"
+          grep -q 'docker(alpine:\*)' "$TMP_V4/oci/Dockerfile"
+          ./target/release/lux puente --sdk todos --salida "$TMP_V4/sdk"
+          LUX_BIN="$PWD/target/release/lux" python3 "$TMP_V4/sdk/lux.py" | grep -q 'PYTHON_OK:42'
+          LUX_BIN="$PWD/target/release/lux" bash "$TMP_V4/sdk/lux.sh" | grep -q 'BASH_OK:42'
+          if command -v php >/dev/null 2>&1; then LUX_BIN="$PWD/target/release/lux" php "$TMP_V4/sdk/Lux.php" | grep -q 'PHP_OK:42'; fi
+          if command -v java >/dev/null 2>&1; then LUX_BIN="$PWD/target/release/lux" java "$TMP_V4/sdk/Lux.java" | grep -q 'JAVA_OK:42'; fi
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty

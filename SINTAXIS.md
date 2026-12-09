@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v3.6.0
+# Diccionario de Sintaxis — Lux v4.0.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -255,12 +255,19 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
 | `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, puentes, migración y `lux://red/*` |
 | `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP, puertos de escucha y nodos remotos de `enjambre_migrar` o `lux://red/*` a los `host:puerto` declarados |
+| `pide luxnet` | Red soberana LXP/1 (`v3.7.0`) | Habilita sesiones cifradas `luxnet_*`, salas multi-cliente `luxnet_sala_*` y conexiones vía *relay* ciego |
+| `pide luxnet "127.0.0.1:9443"` | **Sandbox granular** (`v3.7.0`) | Restringe las sesiones y *relays* `luxnet_*` a los destinos autorizados |
+| `pide puente` | Puente políglota abierto (`v4.0.0`) | Permite invocar cualquier binario del sistema mediante `puente_*` (riesgo ALTO) |
+| `pide puente "python3"` | **Sandbox granular** (`v4.0.0`) | Lista blanca estricta por binario (`python3`, `php`, `bash`, `java`); ejecución directa sin *shell* con entorno depurado |
+| `pide docker` | Docker Engine API libre (`v4.0.0`) | Permite gestionar cualquier imagen OCI mediante `docker_*` (riesgo ALTO) |
+| `pide docker "alpine:*"` | **Sandbox granular** (`v4.0.0`) | Restringe `docker_ejecutar` a las imágenes o patrones de prefijo declarados |
 
 > **Doble candado:**
 > * `tls_escuchar` y `https_escuchar` requieren simultáneamente `pide red` y `pide archivos`.
 > * `enjambre_migrar` requiere simultáneamente `pide estado` y `pide red`.
 > * `kernel_lanzar` al cargar un archivo `.lux` desde disco requiere simultáneamente `pide kernel` y `pide archivos` (el código *inline* solo exige `pide kernel`).
 > * `kernel_enviar` y `kernel_llamar` hacia `lux://red/<host:puerto>/*` requieren simultáneamente `pide kernel` y `pide red` autorizado para ese nodo.
+> * `puente_lanzar`, `puente_llamar` y `puente_detener` registran *workers* NDJSON sobre `NucleoLux` y respetan la atenuación estricta de capacidades.
 
 ---
 
@@ -663,7 +670,78 @@ lux navegar <lux://...> [--endpoint host:puerto|relay://...] [--solo-auditar] [-
 
 ---
 
-## 15. Ejemplos integradores
+## 15. Primitivas LuxNet, Salas Multi-cliente y LVNC/1 (`v3.7.0 – v3.8.0`)
+
+Requieren `pide luxnet` (o `pide luxnet "<destino>"`). Permiten levantar servidores/clientes `LXP/1` desde código Lux, difundir deltas gráficos `LMDF` en salas multi-cliente y conectarse con el visor `lux vnc` (celdas y TrueColor RGBA 24-bit `▀`).
+
+| Firma |
+| :--- |
+| `luxnet_mi_id() -> texto` |
+| `luxnet_escuchar(texto) -> entero` |
+| `luxnet_puerto(entero) -> entero` |
+| `luxnet_aceptar(entero, entero) -> entero` |
+| `luxnet_conectar(texto) -> entero` |
+| `luxnet_enviar(entero, texto, entero, texto, texto, bytes) -> booleano` |
+| `luxnet_recibir(entero, entero) -> mapa<texto>` |
+| `luxnet_responder(entero, entero, entero, texto, bytes) -> booleano` |
+| `luxnet_emitir(entero, entero, texto, bytes) -> booleano` |
+| `luxnet_recibir_respuesta(entero, entero) -> mapa<texto>` |
+| `luxnet_cuerpo_bytes(entero) -> bytes` |
+| `luxnet_cerrar(entero) -> booleano` |
+| `luxnet_sala_unir(texto, entero, entero) -> booleano` |
+| `luxnet_sala_salir(texto, entero) -> booleano` |
+| `luxnet_sala_difundir(texto, texto, bytes) -> entero` |
+| `luxnet_sala_recibir(texto, entero) -> mapa<texto>` |
+| `luxnet_sala_contar(texto) -> entero` |
+
+```bash
+lux vnc 127.0.0.1:9443
+lux vnc lux://carc3lt.lux/
+lux vnc relay://host:9555/@id_hex
+```
+
+---
+
+## 16. Puente Políglota y Workers NDJSON (`v4.0.0`, `pide puente`)
+
+Permite orquestar intérpretes externos (**Python 3, PHP, Bash, Java, Node.js**) desde el sandbox WASM sin pasar por un *shell* intermedio, con entorno depurado, *timeout* estricto y *workers* persistentes conectados al microkernel `NucleoLux` mediante NDJSON.
+
+| Función | Firma | Descripción |
+| :--- | :--- | :--- |
+| `puente_disponible` | `(binario: texto) -> booleano` | Comprueba si un binario autorizado existe en el `PATH` del sistema |
+| `puente_ejecutar` | `(binario: texto, args: lista<texto>, entrada: texto, timeout_ms: entero) -> mapa<texto>` | Ejecuta un proceso puntual y devuelve `ok`, `codigo`, `salida`, `error` y `timeout` |
+| `puente_lanzar` | `(uri: texto, binario: texto, args: lista<texto>) -> entero` | Inicia un *worker* persistente NDJSON y lo registra en `NucleoLux` bajo `lux://proc/...` |
+| `puente_llamar` | `(uri: texto, asunto: texto, carga: texto, timeout_ms: entero) -> mapa<texto>` | Envía una petición RPC correlacionada al *worker* y devuelve `ok`, `carga` y `error` |
+| `puente_detener` | `(uri: texto) -> booleano` | Detiene el *worker* externo y lo da de baja del microkernel |
+
+---
+
+## 17. Docker Engine API, Empaquetado OCI y Sidecar Inverso (`v4.0.0`, `pide docker`)
+
+### Primitivas Docker Engine API (HTTP/1.1 nativo sobre `unix://` o `tcp://`)
+
+| Función | Firma | Descripción |
+| :--- | :--- | :--- |
+| `docker_ping` | `(endpoint: texto) -> booleano` | Verifica disponibilidad del Docker Engine (`unix:///var/run/docker.sock` o `tcp://host:2375`) |
+| `docker_listar` | `(endpoint: texto, todos: booleano) -> texto` | Devuelve el JSON de contenedores activos (o todos si `todos = verdadero`) |
+| `docker_ejecutar` | `(endpoint: texto, imagen: texto, cmd: lista<texto>, env: lista<texto>, timeout_ms: entero) -> mapa<texto>` | Valida la imagen contra `pide docker`, crea, ejecuta, espera, recoge logs y limpia el contenedor |
+| `docker_logs` | `(endpoint: texto, contenedor_id: texto, ultimas: entero) -> texto` | Obtiene `stdout`/`stderr` desempaquetando el *framing* multiplexado de 8 bytes |
+| `docker_detener` | `(endpoint: texto, contenedor_id: texto) -> booleano` | Envía orden de detención limpia a un contenedor |
+
+### CLI de empaquetado OCI y Sidecar NDJSON (`lux puente`)
+
+```bash
+lux empaquetar --docker app.lux --salida dist-docker --puerto 8080
+lux puente                                             # Sidecar NDJSON en stdin/stdout
+lux puente --socket /tmp/lux.sock                      # Sidecar NDJSON en socket Unix
+lux puente --sdk python|php|bash|java|todos -o lux_sdk # Conectores de cero dependencias
+```
+
+Acciones NDJSON soportadas por el *sidecar*: `ping`, `auditar`, `ejecutar`, `luxnet_id` y `luxnet_enviar`.
+
+---
+
+## 18. Ejemplos integradores
 
 ### A. Microkernel incrustado (`v3.5.0`, `ejemplos/v35_microkernel.lux`)
 

@@ -188,12 +188,16 @@ pub fn ejecutar_puntual(
         }
     };
 
-    let out_bytes = stdout_h
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err_bytes = stderr_h
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let out_bytes = if expiro {
+        Vec::new()
+    } else {
+        stdout_h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let err_bytes = if expiro {
+        Vec::new()
+    } else {
+        stderr_h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
 
     let codigo = estado.and_then(|s| s.code()).unwrap_or(-1);
     let ok = !expiro && estado.map(|s| s.success()).unwrap_or(false);
