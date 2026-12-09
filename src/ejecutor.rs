@@ -5510,7 +5510,11 @@ fn validar_ruta_archivo(ruta: &str, permitidas: &[String]) -> Result<PathBuf, St
     }
     let objetivo = resolver_ruta_segura(Path::new(ruta))?;
     for base in permitidas {
-        let base_resuelta = resolver_ruta_segura(Path::new(base))?;
+        let (_, base_limpia) = crate::sandbox_fs::analizar_regla_archivo(base);
+        if base_limpia.trim().is_empty() {
+            continue;
+        }
+        let base_resuelta = resolver_ruta_segura(Path::new(base_limpia))?;
         if objetivo.starts_with(&base_resuelta) {
             return Ok(objetivo);
         }

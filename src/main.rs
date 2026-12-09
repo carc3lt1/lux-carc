@@ -6675,4 +6675,148 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         assert!(err.contains("timeout_ms"), "error inesperado: {}", err);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_wasm_archivos_enlaces_internos_e2e() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        // El verificador debe rechazar "enlaces:" sin ruta
+        let err_vacio = compilar_fuente(
+            r#"
+            pide archivos "enlaces:"
+            muestra existe_archivo("a")
+            "#,
+        )
+        .expect_err("pide archivos \"enlaces:\" vacío debe fallar");
+        assert!(err_vacio.contains("ruta inválida"), "error inesperado: {}", err_vacio);
+
+        let err_espacios = compilar_fuente(
+            r#"
+            pide archivos "enlaces:   "
+            muestra existe_archivo("a")
+            "#,
+        )
+        .expect_err("pide archivos \"enlaces:   \" debe fallar");
+        assert!(
+            err_espacios.contains("ruta inválida"),
+            "error inesperado: {}",
+            err_espacios
+        );
+
+        let raiz_raw = std::env::temp_dir().join(format!("lux_v42_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz_raw);
+        std::fs::create_dir_all(&raiz_raw).unwrap();
+        let raiz = std::fs::canonicalize(&raiz_raw).unwrap();
+
+        let caja = raiz.join("caja");
+        let externo = raiz.join("externo");
+        let sub = caja.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&externo).unwrap();
+        std::fs::write(sub.join("datos.txt"), "hola-enlace").unwrap();
+        std::fs::write(externo.join("secreto.txt"), "SECRETO").unwrap();
+
+        symlink("sub/datos.txt", caja.join("alias.txt")).unwrap();
+        symlink("sub", caja.join("sub_link")).unwrap();
+        symlink("sub/no_existe.txt", caja.join("roto.txt")).unwrap();
+        symlink("../externo/secreto.txt", caja.join("escape.txt")).unwrap();
+        symlink(sub.join("datos.txt"), caja.join("absoluto.txt")).unwrap();
+
+        let fifo = sub.join("trampa.pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        symlink("sub/trampa.pipe", caja.join("fifo_link")).unwrap();
+
+        let caja_s = caja.to_string_lossy();
+        let codigo = format!(
+            r#"
+            pide consola
+            pide archivos "enlaces:{caja}/"
+
+            muestra "leer=" + leer_archivo("{caja}/alias.txt")
+            muestra "existe_ok=" + a_texto(existe_archivo("{caja}/alias.txt"))
+            muestra "existe_roto=" + a_texto(existe_archivo("{caja}/roto.txt"))
+
+            sea entradas = listar_carpeta("{caja}/sub_link")
+            muestra "listar=" + a_texto(longitud(entradas))
+
+            intentar {{
+                sea _ = escribir_archivo("{caja}/alias.txt", "pwn")
+                muestra "ESC_ESCRITURA"
+            }} capturar err {{
+                muestra "bloq_escr=" + err
+            }}
+
+            intentar {{
+                sea _ = crear_carpeta("{caja}/sub_link/nueva")
+                muestra "ESC_CARPETA"
+            }} capturar err {{
+                muestra "bloq_carp=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/escape.txt")
+                muestra "ESC_ESCAPE"
+            }} capturar err {{
+                muestra "bloq_esc=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/absoluto.txt")
+                muestra "ESC_ABS"
+            }} capturar err {{
+                muestra "bloq_abs=" + err
+            }}
+
+            intentar {{
+                sea _ = leer_archivo("{caja}/fifo_link")
+                muestra "ESC_FIFO"
+            }} capturar err {{
+                muestra "bloq_fifo=" + err
+            }}
+
+            borrar_archivo("{caja}/alias.txt")
+            muestra "objetivo_tras_borrar=" + leer_archivo("{caja}/sub/datos.txt")
+            "#,
+            caja = caja_s
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("debería compilar E2E enlaces:");
+        let rep = inspeccionar_wasm(&bytes).expect("debería inspeccionar WASM");
+        assert_eq!(
+            rep.permisos_lux.as_deref(),
+            Some(format!("consola,archivos(enlaces:{}/)", caja_s).as_str())
+        );
+        let caps_rec = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        assert_eq!(caps_rec, caps);
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps_rec, vec![], "")
+            .expect("debería ejecutar E2E enlaces:");
+
+        assert!(salida.contains("leer=hola-enlace\n"), "salida: {}", salida);
+        assert!(salida.contains("existe_ok=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("existe_roto=falso\n"), "salida: {}", salida);
+        assert!(salida.contains("listar=2\n"), "salida: {}", salida);
+        assert!(salida.contains("bloq_escr=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_carp=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_esc=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_abs=permiso denegado:"), "salida: {}", salida);
+        assert!(salida.contains("bloq_fifo=permiso denegado:"), "salida: {}", salida);
+        assert!(
+            salida.contains("objetivo_tras_borrar=hola-enlace\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(!salida.contains("ESC_"), "salida: {}", salida);
+        assert!(std::fs::symlink_metadata(caja.join("alias.txt")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(sub.join("datos.txt")).unwrap(),
+            "hola-enlace"
+        );
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
 }

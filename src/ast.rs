@@ -96,17 +96,40 @@ impl Capacidades {
             }
         };
 
-        check_granular(
-            "archivos",
-            self.archivos,
-            self.archivos_libre,
-            &self.rutas_archivos,
-            limite.archivos,
-            limite.archivos_libre,
-            &limite.rutas_archivos,
-            false,
-            &mut violaciones,
-        );
+        if self.archivos {
+            if !limite.archivos {
+                violaciones.push("intento de escalar permiso 'pide archivos'".to_string());
+            } else if !limite.archivos_libre {
+                if self.archivos_libre {
+                    violaciones.push(
+                        "intento de ampliar 'pide archivos' a acceso sin restricciones".to_string(),
+                    );
+                } else {
+                    let norm_ruta = |s: &str| {
+                        let t = s.trim();
+                        t.strip_prefix("./").unwrap_or(t).to_string()
+                    };
+                    for r in &self.rutas_archivos {
+                        let (pol_hijo, ruta_hijo) = crate::sandbox_fs::analizar_regla_archivo(r);
+                        let rn = norm_ruta(ruta_hijo);
+                        let autorizado = limite.rutas_archivos.iter().any(|o| {
+                            let (pol_padre, ruta_padre) =
+                                crate::sandbox_fs::analizar_regla_archivo(o);
+                            let pol_ok = pol_padre
+                                == crate::sandbox_fs::PoliticaSymlinks::SoloInternos
+                                || pol_hijo == crate::sandbox_fs::PoliticaSymlinks::Bloquear;
+                            pol_ok && norm_ruta(ruta_padre) == rn
+                        });
+                        if !autorizado {
+                            violaciones.push(format!(
+                                "recurso no autorizado en 'pide archivos': '{}'",
+                                r
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         check_granular(
             "sistema",
             self.sistema,
@@ -849,4 +872,41 @@ pub enum OpUnario {
     Negar,
     No,
     BitNo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Capacidades;
+
+    #[test]
+    fn herencia_permisos_archivos_con_enlaces() {
+        let mut padre_enlaces = Capacidades::default();
+        padre_enlaces.agregar_archivos(Some("enlaces:./dir"));
+
+        let mut padre_estricto = Capacidades::default();
+        padre_estricto.agregar_archivos(Some("./dir"));
+
+        let mut hijo_enlaces = Capacidades::default();
+        hijo_enlaces.agregar_archivos(Some("enlaces:./dir"));
+
+        let mut hijo_estricto = Capacidades::default();
+        hijo_estricto.agregar_archivos(Some("./dir"));
+
+        let mut hijo_otro = Capacidades::default();
+        hijo_otro.agregar_archivos(Some("enlaces:./otro"));
+
+        // Degradar de "enlaces:./dir" a "./dir" permitido
+        assert!(hijo_estricto.es_subconjunto_de(&padre_enlaces).is_ok());
+        // Igualdad con "enlaces:./dir" permitida
+        assert!(hijo_enlaces.es_subconjunto_de(&padre_enlaces).is_ok());
+        // Escalar de "./dir" a "enlaces:./dir" bloqueado
+        assert!(hijo_enlaces.es_subconjunto_de(&padre_estricto).is_err());
+        // Otra ruta sigue bloqueada
+        assert!(hijo_otro.es_subconjunto_de(&padre_enlaces).is_err());
+
+        // Serialización y reconstrucción preserva el prefijo
+        let ser = padre_enlaces.serializar_permisos();
+        assert_eq!(ser, "archivos(enlaces:./dir)");
+        assert_eq!(Capacidades::desde_permisos(Some(&ser)), padre_enlaces);
+    }
 }

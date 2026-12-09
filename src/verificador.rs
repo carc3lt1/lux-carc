@@ -587,7 +587,8 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
                 }
                 "archivos" => {
                     if let Some(r) = recurso {
-                        if r.trim().is_empty() || r.contains(',') || r.contains(')') {
+                        let (_, ruta_limpia) = crate::sandbox_fs::analizar_regla_archivo(r);
+                        if ruta_limpia.trim().is_empty() || r.contains(',') || r.contains(')') {
                             return Err(format!(
                                 "Línea {}: ruta inválida en 'pide archivos \"{}\"'",
                                 linea, r
