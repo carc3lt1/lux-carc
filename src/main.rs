@@ -6467,4 +6467,50 @@ muestra "ping=" + a_texto(vivo) + "|ok=" + res["ok"] + "|cod=" + res["codigo"] +
             r#"ping=verdadero|ok=verdadero|cod=0|id=luxctr01|out=HOLA_DESDE_CONTENEDOR_OCI|logs=HOLA_DESDE_CONTENEDOR_OCI|ctrs=[{"Id":"luxctr01","Image":"alpine:3.20","State":"running"}]|stop=verdadero"#
         );
     }
+    #[test]
+    fn test_v41_json_unicode_y_pares_sustitutos() {
+        let codigo = r#"
+pide consola
+
+sea j = "{\"temp\":\"45.8\\u00b0C\",\"msg\":\"Energ\\u00eda: \\u00e1\\u00e9\\u00ed\\u00f3\\u00fa\\u00f1\",\"icono\":\"\\u26a1\\ud83d\\udd0b\\uD83D\\uDE80\",\"ascii\":\"\\u0041\",\"lit\":\"\\\\u00b0\",\"huerfano1\":\"\\ud83d\",\"huerfano2\":\"\\udc00\"}"
+
+sea m = json_a_mapa(j)
+sea l = json_a_lista("[\"\\u00b0\",\"\\uD83D\\uDE80\"]")
+
+sea err_inc = ""
+intentar {
+    sea _x = json_ruta("{\"a\":\"\\u00b\"}", "a")
+} capturar e {
+    err_inc = e
+}
+
+sea err_hex = ""
+intentar {
+    sea _y = json_ruta("{\"a\":\"\\u00zz\"}", "a")
+} capturar e {
+    err_hex = e
+}
+
+muestra json_ruta(j, "temp") + "|" + json_ruta(j, "msg") + "|" + json_ruta(j, "icono") + "|" + json_ruta(j, "ascii") + "|" + json_ruta(j, "lit") + "|" + m["temp"] + "|" + l[0] + l[1] + "|" + json_ruta(j, "huerfano1") + json_ruta(j, "huerfano2") + "|" + err_inc + "|" + err_hex
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar JSON Unicode v4.1");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar JSON Unicode v4.1");
+        let esperado = concat!(
+            r#"45.8°C|Energía: áéíóúñ|⚡🔋🚀|A|\u00b0|45.8°C|°🚀|"#,
+            "\u{FFFD}\u{FFFD}",
+            r#"|JSON invalido: escape \u incompleto|JSON invalido: digito hex invalido en \u"#
+        );
+        assert_eq!(salida.trim_end(), esperado);
+
+        // Garantía de caja cerrada: json_ruta sin ningún 'pide' compila con 0 imports del host
+        let puro = r#"
+sea _t = json_ruta("{\"temp\":\"45.8\\u00b0C\"}", "temp")
+"#;
+        let (wasm_puro, caps_puro) = compilar_fuente(puro).expect("debe compilar JSON puro");
+        assert!(!caps_puro.consola && !caps_puro.red && !caps_puro.archivos);
+        ejecutor::ejecutar_wasm_capturado(&wasm_puro, &caps_puro, vec![], "")
+            .expect("debe ejecutar JSON puro con 0 imports");
+    }
+
 }
