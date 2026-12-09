@@ -6437,6 +6437,69 @@ muestra "pid_ok=" + a_texto(pid > 0) + "|r1=" + r1["carga"] + "|final=" + final 
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_v42_lux_puente_estado_y_autorecuperacion_sigkill() {
+        let codigo = r#"
+pide consola
+pide tiempo
+pide puente "sh"
+pide puente "kill"
+
+fijo SCRIPT_SH = "while IFS=,: read -r _a _b _c cid _d; do echo '{\"corr_id\":'$cid',\"carga\":\"os_pid='$$'\" }'; done"
+
+sea pid = puente_lanzar("lux://proc/sh_sup", "sh", ["-c", SCRIPT_SH])
+sea e1 = puente_estado("lux://proc/sh_sup")
+sea r1 = puente_llamar("lux://proc/sh_sup", "ping", "", 1500)
+
+// Enviar SIGKILL al proceso hijo vía PATH (sin /bin/sh ni dependencias nuevas)
+sea _k = puente_ejecutar("kill", ["-9", e1["os_pid"]], "", 1500)
+
+// Esperar recuperación con backoff progresivo (< 2s)
+sea e2 = puente_estado("lux://proc/sh_sup")
+sea i = 0
+mientras i < 120 {
+    si e2["activo"] == "verdadero" y e2["reinicios"] != "0" y e2["os_pid"] != e1["os_pid"] {
+        romper
+    }
+    dormir(15)
+    e2 = puente_estado("lux://proc/sh_sup")
+    i = i + 1
+}
+
+sea r2 = puente_llamar("lux://proc/sh_sup", "ping", "", 1500)
+sea stop1 = puente_detener("lux://proc/sh_sup")
+
+// Sobrecarga ABI de 4 args con política explícita "nunca"
+sea _pid2 = puente_lanzar("lux://proc/sh_nunca", "sh", ["-c", "exit 1"], "nunca")
+sea e_nunca = puente_estado("lux://proc/sh_nunca")
+sea j = 0
+mientras j < 40 {
+    si e_nunca["estado"] == "fallido" { romper }
+    dormir(10)
+    e_nunca = puente_estado("lux://proc/sh_nunca")
+    j = j + 1
+}
+sea _stop2 = puente_detener("lux://proc/sh_nunca")
+
+muestra "pid=" + a_texto(pid > 0) + "|pol=" + e1["politica"] + "|r1=" + a_texto(r1["ok"] == "verdadero") + "|rec=" + e2["estado"] + ":" + e2["reinicios"] + "|nuevo_pid=" + a_texto(e2["os_pid"] != e1["os_pid"]) + "|r2=" + a_texto(r2["carga"] == "os_pid=" + e2["os_pid"]) + "|stop=" + a_texto(stop1) + "|nunca=" + e_nunca["estado"] + ":" + e_nunca["reinicios"]
+"#;
+        let t0 = std::time::Instant::now();
+        let (wasm, caps) =
+            compilar_fuente(codigo).expect("debe compilar puente_estado y sobrecarga v4.2");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar recuperación puente v4.2");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "ejecución tardó {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            salida.trim(),
+            "pid=verdadero|pol=si_falla|r1=verdadero|rec=activo:1|nuevo_pid=verdadero|r2=verdadero|stop=verdadero|nunca=fallido:0"
+        );
+    }
+
     #[test]
     fn test_v40_lux_docker_engine_desde_wasm() {
         let (ep_tcp, _det, h) = docker::mock_test::iniciar_mock_tcp(9);
