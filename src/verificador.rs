@@ -252,6 +252,27 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         ),
         ("luxnet_cuerpo_bytes", vec![Tipo::Entero], Tipo::Bytes),
         ("luxnet_cerrar", vec![Tipo::Entero], Tipo::Booleano),
+        (
+            "luxnet_sala_unir",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Entero],
+            Tipo::Booleano,
+        ),
+        (
+            "luxnet_sala_salir",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Booleano,
+        ),
+        (
+            "luxnet_sala_difundir",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Bytes],
+            Tipo::Entero,
+        ),
+        (
+            "luxnet_sala_recibir",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        ("luxnet_sala_contar", vec![Tipo::Texto], Tipo::Entero),
         ("kernel_inspeccionar", vec![Tipo::Texto], Tipo::Texto),
         ("http_escuchar", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -2075,6 +2096,11 @@ impl Verificador {
                     | "luxnet_recibir_respuesta"
                     | "luxnet_cuerpo_bytes"
                     | "luxnet_cerrar"
+                    | "luxnet_sala_unir"
+                    | "luxnet_sala_salir"
+                    | "luxnet_sala_difundir"
+                    | "luxnet_sala_recibir"
+                    | "luxnet_sala_contar"
                         if !self.capacidades.luxnet =>
                     {
                         return Err(format!(

@@ -6068,4 +6068,71 @@ muestra "relay_rx=" + pet["verbo"] + ":" + pet["ruta"] + ":" + pet["cuerpo"]
             .expect("debe ejecutar test relay en Lux");
         assert_eq!(salida.trim(), "relay_rx=INVOCAR:/ping:hola-nat");
     }
+
+    #[test]
+    fn test_v38_lux_vnc_multicliente_en_vivo() {
+        let codigo = r#"
+pide consola
+pide kernel
+pide luxnet
+
+kernel_mem_crear("lux://mem/vnc_multi", 128)
+kernel_mem_escribir("lux://mem/vnc_multi", 0, a_bytes("INIT"))
+sea ver = kernel_mem_presentar("lux://mem/vnc_multi")
+
+sea srv = luxnet_escuchar("127.0.0.1:0")
+sea puerto = luxnet_puerto(srv)
+sea dest = "127.0.0.1:" + a_texto(puerto)
+
+// Dos visores aislados se conectan: ambos reciben keyframe inicial + delta difundido y envían una tecla
+fijo CODIGO_VISOR = "pide kernel\npide luxnet\nsea req = kernel_recibir(3000)\nsea c = luxnet_conectar(req[\"carga\"])\nluxnet_enviar(c, \"SUSCRIBIR\", 1, \"/pantalla\", \"\", a_bytes(\"\"))\nsea ev1 = luxnet_recibir_respuesta(c, 3000)\nsea b1 = longitud(luxnet_cuerpo_bytes(c))\nluxnet_enviar(c, \"ENVIAR\", 2, \"/entrada\", \"text/plain\", a_bytes(req[\"asunto\"]))\nsea ev2 = luxnet_recibir_respuesta(c, 3000)\nsea b2 = longitud(luxnet_cuerpo_bytes(c))\nluxnet_cerrar(c)\nkernel_responder(a_entero(req[\"corr_id\"]), a_texto(b1) + \",\" + a_texto(b2))\n"
+
+fijo _V1 = kernel_lanzar("lux://proc/visor1", CODIGO_VISOR, 4000000, "nunca")
+fijo _V2 = kernel_lanzar("lux://proc/visor2", CODIGO_VISOR, 4000000, "nunca")
+
+// Visor 1 entra primero
+kernel_enviar("lux://proc/visor1", "TECLA:1", dest)
+sea c1 = luxnet_aceptar(srv, 3000)
+sea s1 = luxnet_recibir(c1, 3000)
+luxnet_emitir(c1, a_entero(s1["id_flujo"]), "application/vnd.lux.lmdf", kernel_mem_delta("lux://mem/vnc_multi", 0))
+luxnet_sala_unir("vnc", c1, a_entero(s1["id_flujo"]))
+
+// Visor 2 entra a mitad de sesión
+kernel_enviar("lux://proc/visor2", "TECLA:2", dest)
+sea c2 = luxnet_aceptar(srv, 3000)
+sea s2 = luxnet_recibir(c2, 3000)
+luxnet_emitir(c2, a_entero(s2["id_flujo"]), "application/vnd.lux.lmdf", kernel_mem_delta("lux://mem/vnc_multi", 0))
+luxnet_sala_unir("vnc", c2, a_entero(s2["id_flujo"]))
+
+sea activos = luxnet_sala_contar("vnc")
+
+// Recibir teclas de ambos visores vía sala multiplexada
+sea e1 = luxnet_sala_recibir("vnc", 3000)
+sea e2 = luxnet_sala_recibir("vnc", 3000)
+
+// Modificar framebuffer y difundir un único delta a ambos visores en paralelo
+kernel_mem_escribir("lux://mem/vnc_multi", 64, a_bytes("SYNC"))
+sea ver2 = kernel_mem_presentar("lux://mem/vnc_multi")
+sea delta = kernel_mem_delta("lux://mem/vnc_multi", ver)
+sea difundidos = luxnet_sala_difundir("vnc", "application/vnd.lux.lmdf", delta)
+
+// Esperar desconexión de ambos clientes
+sea _d1 = luxnet_sala_recibir("vnc", 3000)
+sea _d2 = luxnet_sala_recibir("vnc", 3000)
+sea restantes = luxnet_sala_contar("vnc")
+
+luxnet_cerrar(c1)
+luxnet_cerrar(c2)
+luxnet_cerrar(srv)
+
+muestra "activos=" + a_texto(activos) + "|dif=" + a_texto(difundidos) + "|rest=" + a_texto(restantes) + "|ver=" + a_texto(ver2) + "|ok=" + e1["ok"] + "," + e2["ok"]
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar test multi-cliente v3.8");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar test multi-cliente v3.8");
+        assert_eq!(
+            salida.trim(),
+            "activos=2|dif=2|rest=0|ver=2|ok=verdadero,verdadero"
+        );
+    }
 }
