@@ -4,6 +4,7 @@ mod luxnet;
 mod lxp;
 mod relay;
 mod vnc;
+mod puente;
 mod capsula;
 mod bd;
 mod caja_negra;
@@ -1355,9 +1356,12 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     if caps.luxnet_libre {
         advertencias.push("'pide luxnet' sin destino restringido permite conexiones y servidores LXP/1 hacia cualquier nodo".to_string());
     }
+    if caps.puente_libre {
+        advertencias.push("'pide puente' sin lista blanca restringida permite invocar cualquier binario del sistema".to_string());
+    }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet {
+    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet || caps.puente {
         "MEDIO"
     } else {
         "BAJO"
@@ -1657,6 +1661,16 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             "LIBRE (LXP/1 sin restricciones)".to_string()
         } else {
             format!("restringido a {:?}", caps.destinos_luxnet)
+        }
+    );
+    println!(
+        "  puente    : {}",
+        if !caps.puente {
+            "no".to_string()
+        } else if caps.puente_libre {
+            "LIBRE (cualquier runtime externo)".to_string()
+        } else {
+            format!("restringido a {:?}", caps.runtimes_puente)
         }
     );
     println!(
@@ -6202,6 +6216,71 @@ muestra "relay_rgba=ok|dif=" + a_texto(dif) + "|ver=" + a_texto(ver2) + "|in=" +
         assert_eq!(
             salida.trim(),
             "relay_rgba=ok|dif=2|ver=2|in=verdadero,verdadero"
+        );
+    }
+
+    #[test]
+    fn test_v40_lux_puente_poliglota_python_php_bash_java() {
+        let codigo = r#"
+pide consola
+pide puente "python3"
+pide puente "php"
+pide puente "bash"
+pide puente "java"
+
+sea r_py = puente_ejecutar("python3", ["-c", "import sys,json; d=json.loads(sys.stdin.read()); print(d['v']*2)"], "{\"v\":21}", 4000)
+sea r_php = puente_ejecutar("php", ["-r", "echo strtoupper(trim(fgets(STDIN)));"], "lux_php\n", 4000)
+sea r_bash = puente_ejecutar("bash", ["-c", "read x; printf 'B:%s' \"$x\""], "ok_bash\n", 4000)
+sea hay_java = puente_disponible("java")
+sea r_java = puente_ejecutar("java", ["-version"], "", 5000)
+
+muestra "py=" + r_py["salida"] + "|php=" + r_php["salida"] + "|bash=" + r_bash["salida"] + "|java=" + a_texto(hay_java) + "," + r_java["ok"]
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar puente políglota v4.0");
+        assert!(caps.puente && !caps.puente_libre);
+        assert_eq!(caps.runtimes_puente, vec!["python3", "php", "bash", "java"]);
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar puente políglota v4.0");
+        let limpia = salida.replace(['\n', '\r'], "");
+        assert_eq!(limpia, "py=42|php=LUX_PHP|bash=B:ok_bash|java=verdadero,verdadero");
+    }
+
+    #[test]
+    fn test_v40_lux_puente_worker_persistente_python_y_microkernel() {
+        let codigo = r#"
+pide consola
+pide kernel
+pide puente "python3"
+
+fijo SCRIPT_PY = "import sys, json\ntotal = 0\nfor line in sys.stdin:\n    msg = json.loads(line)\n    asunto = msg.get('asunto', '')\n    carga = msg.get('carga', '')\n    cid = msg.get('corr_id')\n    if asunto == 'sumar':\n        total += int(carga)\n    if cid is not None:\n        print(json.dumps({'corr_id': cid, 'carga': str(total)}), flush=True)\n"
+
+sea pid = puente_lanzar("lux://proc/py_calc", "python3", ["-u", "-c", SCRIPT_PY])
+
+// 1. Llamada RPC directa: suma 10
+sea r1 = puente_llamar("lux://proc/py_calc", "sumar", "10", 4000)
+
+// 2. Mensaje IPC nativo desde el microkernel hacia el trabajador Python: suma 32
+kernel_enviar("lux://proc/py_calc", "sumar", "32")
+
+// 3. Esperar a que el trabajador procese el mensaje del microkernel y devolver 42
+sea final = ""
+sea i = 0
+mientras i < 40 {
+    sea r2 = puente_llamar("lux://proc/py_calc", "leer", "", 2000)
+    final = r2["carga"]
+    si final == "42" { romper }
+    i = i + 1
+}
+
+sea detenido = puente_detener("lux://proc/py_calc")
+muestra "pid_ok=" + a_texto(pid > 0) + "|r1=" + r1["carga"] + "|final=" + final + "|stop=" + a_texto(detenido)
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar worker persistente v4.0");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("debe ejecutar worker persistente v4.0");
+        assert_eq!(
+            salida.trim(),
+            "pid_ok=verdadero|r1=10|final=42|stop=verdadero"
         );
     }
 }

@@ -112,6 +112,7 @@ pub(crate) struct EstadoHost {
     nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
     kernel_pid: u64,
     luxnet: std::sync::Arc<crate::lxp::GestorLuxNet>,
+    puente: std::sync::Arc<crate::puente::GestorPuente>,
 }
 
 fn verificar_acceso_luxnet(caller: &Caller<'_, EstadoHost>, destino: &str) -> Result<(), String> {
@@ -190,6 +191,7 @@ pub(crate) fn crear_estado_worker(
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
     }
 }
 
@@ -241,6 +243,7 @@ pub fn ejecutar_wasm_con_limites(
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
     };
     let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(())
@@ -296,6 +299,7 @@ pub fn ejecutar_wasm_capturado_con_limites(
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
     };
     let out = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -369,6 +373,7 @@ impl SesionHotSwap {
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
         };
         Self {
             estado: Some(estado),
@@ -523,6 +528,7 @@ pub fn ejecutar_wasm_desde_paquete(
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
     };
     let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -575,6 +581,7 @@ pub fn ejecutar_wasm_grabando(
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
     };
     let (estado_final, _res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
     match estado_final.caja_negra {
@@ -625,6 +632,7 @@ pub fn rebobinar_wasm(
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
     };
     let (estado_final, res) =
         ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
@@ -2862,6 +2870,136 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando luxnet_sala_contar: {}", e))?;
+    }
+
+    if caps.puente {
+        linker
+            .func_wrap(
+                "lux",
+                "puente_disponible",
+                |caller: Caller<'_, EstadoHost>, rt_ptr: i32| -> i32 {
+                    let rt = leer_texto_wasm(&caller, rt_ptr);
+                    match crate::puente::verificar_runtime_autorizado(&caller.data().caps, &rt) {
+                        Ok(limpio) if crate::puente::runtime_en_path(&limpio) => 1,
+                        _ => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_disponible: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "puente_ejecutar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 rt_ptr: i32,
+                 args_ptr: i32,
+                 entrada_ptr: i32,
+                 timeout_ms: i64|
+                 -> i32 {
+                    let rt = leer_texto_wasm(&caller, rt_ptr);
+                    let args = leer_lista_textos_wasm(&caller, args_ptr);
+                    let entrada = leer_texto_wasm(&caller, entrada_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    match crate::puente::ejecutar_puntual(
+                        &caps_act,
+                        &rt,
+                        &args,
+                        &entrada,
+                        timeout_ms.max(0) as u64,
+                    ) {
+                        Ok(res) => {
+                            let ok_s = if res.ok { "verdadero" } else { "falso" };
+                            let to_s = if res.timeout { "verdadero" } else { "falso" };
+                            let cod_s = res.codigo.to_string();
+                            let pares = vec![
+                                ("ok", ok_s),
+                                ("codigo", cod_s.as_str()),
+                                ("salida", res.salida.as_str()),
+                                ("error", res.error.as_str()),
+                                ("timeout", to_s),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_ejecutar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "puente_lanzar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 uri_ptr: i32,
+                 rt_ptr: i32,
+                 args_ptr: i32|
+                 -> i64 {
+                    let uri = leer_texto_wasm(&caller, uri_ptr);
+                    let rt = leer_texto_wasm(&caller, rt_ptr);
+                    let args = leer_lista_textos_wasm(&caller, args_ptr);
+                    let caps_act = caller.data().caps.clone();
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    let padre_pid = caller.data().kernel_pid;
+                    let gestor = std::sync::Arc::clone(&caller.data().puente);
+                    match gestor.lanzar(&caps_act, &nucleo, padre_pid, &uri, &rt, &args) {
+                        Ok(pid) => pid as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_lanzar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "puente_llamar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 uri_ptr: i32,
+                 asunto_ptr: i32,
+                 carga_ptr: i32,
+                 timeout_ms: i64|
+                 -> i32 {
+                    let uri = leer_texto_wasm(&caller, uri_ptr);
+                    let asunto = leer_texto_wasm(&caller, asunto_ptr);
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    let gestor = std::sync::Arc::clone(&caller.data().puente);
+                    match gestor.llamar(&uri, &asunto, &carga, timeout_ms.max(0) as u64) {
+                        Ok(resp) => {
+                            let ok_s = if resp.ok { "verdadero" } else { "falso" };
+                            let pares = vec![
+                                ("ok", ok_s),
+                                ("carga", resp.carga.as_str()),
+                                ("error", resp.error.as_str()),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_llamar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "puente_detener",
+                |caller: Caller<'_, EstadoHost>, uri_ptr: i32| -> i32 {
+                    let uri = leer_texto_wasm(&caller, uri_ptr);
+                    if caller.data().puente.detener(&uri) { 1 } else { 0 }
+                },
+            )
+            .map_err(|e| format!("Error enlazando puente_detener: {}", e))?;
     }
 
     // ---- LUX HOST: base_datos (SQLite embebido) ----

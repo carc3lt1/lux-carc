@@ -243,6 +243,13 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("luxnet_sala_recibir", 53, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("luxnet_sala_contar", 45, Tipo::Entero);
     }
+    if caps.puente {
+        add_host("puente_disponible", 55, Tipo::Booleano);
+        add_host("puente_ejecutar", 56, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("puente_lanzar", 54, Tipo::Entero);
+        add_host("puente_llamar", 56, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("puente_detener", 55, Tipo::Booleano);
+    }
     if caps.base_datos {
         add_host("db_abrir", 8, Tipo::Entero);
         add_host("db_ejecutar", 29, Tipo::Entero);
@@ -785,6 +792,11 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I64]); // 54: luxnet_sala_difundir
+    types.ty().function([ValType::I32], [ValType::I32]); // 55: puente_disponible / puente_detener
+    types.ty().function(
+        [ValType::I32, ValType::I32, ValType::I32, ValType::I64],
+        [ValType::I32],
+    ); // 56: puente_ejecutar / puente_llamar
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();

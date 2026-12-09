@@ -26,6 +26,9 @@ pub struct Capacidades {
     pub luxnet: bool,
     pub luxnet_libre: bool,
     pub destinos_luxnet: Vec<String>,
+    pub puente: bool,
+    pub puente_libre: bool,
+    pub runtimes_puente: Vec<String>,
 }
 
 impl Capacidades {
@@ -210,6 +213,32 @@ impl Capacidades {
             }
         }
 
+        if self.puente {
+            if !limite.puente {
+                violaciones.push("intento de escalar permiso 'pide puente'".to_string());
+            } else if !limite.puente_libre {
+                if self.puente_libre {
+                    violaciones.push(
+                        "intento de ampliar 'pide puente' a acceso sin restricciones".to_string(),
+                    );
+                } else {
+                    for r in &self.runtimes_puente {
+                        let rn = r.trim().to_ascii_lowercase();
+                        let autorizado = limite.runtimes_puente.iter().any(|o| {
+                            let on = o.trim().to_ascii_lowercase();
+                            on == "*" || on == rn
+                        });
+                        if !autorizado {
+                            violaciones.push(format!(
+                                "runtime no autorizado en 'pide puente': '{}'",
+                                r
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if violaciones.is_empty() {
             Ok(())
         } else {
@@ -218,7 +247,7 @@ impl Capacidades {
     }
 
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel || self.luxnet
+        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel || self.luxnet || self.puente
     }
 
     pub fn agregar_kernel(&mut self, recurso: Option<&str>) {
@@ -246,6 +275,21 @@ impl Capacidades {
             Some(dest) => {
                 if !self.luxnet_libre && !self.destinos_luxnet.iter().any(|d| d == dest) {
                     self.destinos_luxnet.push(dest.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn agregar_puente(&mut self, recurso: Option<&str>) {
+        self.puente = true;
+        match recurso {
+            None => {
+                self.puente_libre = true;
+                self.runtimes_puente.clear();
+            }
+            Some(rt) => {
+                if !self.puente_libre && !self.runtimes_puente.iter().any(|r| r == rt) {
+                    self.runtimes_puente.push(rt.to_string());
                 }
             }
         }
@@ -391,6 +435,15 @@ impl Capacidades {
                 }
             }
         }
+        if self.puente {
+            if self.runtimes_puente.is_empty() {
+                lista.push("puente".to_string());
+            } else {
+                for r in &self.runtimes_puente {
+                    lista.push(format!("puente({})", r));
+                }
+            }
+        }
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
@@ -475,6 +528,13 @@ impl Capacidades {
                     .and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_luxnet(Some(dest));
+                } else if it == "puente" {
+                    c.agregar_puente(None);
+                } else if let Some(rt) = it
+                    .strip_prefix("puente(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    c.agregar_puente(Some(rt));
                 }
             }
         }
