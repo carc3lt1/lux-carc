@@ -307,6 +307,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("tls_aceptar", 21, Tipo::Entero);
         add_host("http_obtener", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_enviar", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_enviar_timeout", 59, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_escuchar", 8, Tipo::Entero);
         add_host("http_puerto", 21, Tipo::Entero);
         add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
@@ -2564,7 +2565,12 @@ impl Generador {
                     ctx.instrs.push(Instruction::Call(self.rt.str_join));
                 }
                 _ => {
-                    let info = self.funciones.get(nombre).unwrap().clone();
+                    let nombre_fn = if nombre == "http_enviar" && argumentos.len() == 5 {
+                        "http_enviar_timeout"
+                    } else {
+                        nombre.as_str()
+                    };
+                    let info = self.funciones.get(nombre_fn).unwrap().clone();
                     for arg in argumentos {
                         self.emitir_expr(arg, ctx);
                     }

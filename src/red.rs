@@ -1533,6 +1533,27 @@ impl GestorRed {
         cuerpo: &str,
         permitidos: &[String],
     ) -> Result<RespuestaHttp, String> {
+        self.http_enviar_con_timeout(metodo, url, cabeceras, cuerpo, permitidos, 30_000)
+    }
+
+    pub fn http_enviar_con_timeout(
+        &mut self,
+        metodo: &str,
+        url: &str,
+        cabeceras: &[(String, String)],
+        cuerpo: &str,
+        permitidos: &[String],
+        timeout_ms: i64,
+    ) -> Result<RespuestaHttp, String> {
+        if timeout_ms < 0 {
+            return Err("timeout_ms de http_enviar no puede ser negativo".to_string());
+        }
+        let timeout_dur = if timeout_ms == 0 {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(timeout_ms as u64)
+        };
+        let timeout_connect = timeout_dur.min(Duration::from_secs(15));
         let mut metodo_actual = validar_metodo_http(metodo)?;
         for (k, v) in cabeceras {
             if k.trim().is_empty()
@@ -1563,15 +1584,15 @@ impl GestorRed {
                 origen_inicial = Some((es_tls, host.clone(), port));
             }
 
-            let tcp = conectar_tcp_con_timeout(&host, port, &url_actual)?;
+            let tcp = conectar_tcp_con_limite(&host, port, &url_actual, timeout_connect)?;
             let mut flujo = if es_tls {
-                envolver_tls_cliente(&host, tcp)?
+                envolver_tls_cliente_con_timeout(&host, tcp, timeout_dur)?
             } else {
                 Flujo::Plano(tcp)
             };
             let _ = flujo.set_nodelay(true);
-            let _ = flujo.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = flujo.set_write_timeout(Some(Duration::from_secs(15)));
+            let _ = flujo.set_read_timeout(Some(timeout_dur));
+            let _ = flujo.set_write_timeout(Some(timeout_dur));
 
             let mut tiene_ua = false;
             let mut tiene_accept = false;
@@ -2196,6 +2217,15 @@ pub(crate) fn validar_ip_resuelta_anti_rebinding(
 }
 
 fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
+    conectar_tcp_con_limite(host, port, etiqueta, Duration::from_secs(5))
+}
+
+fn conectar_tcp_con_limite(
+    host: &str,
+    port: u16,
+    etiqueta: &str,
+    limite: Duration,
+) -> Result<TcpStream, String> {
     let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("error resolviendo '{}': {}", etiqueta, e))?
@@ -2209,7 +2239,7 @@ fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<Tcp
 
     let mut ultimo_err = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        match TcpStream::connect_timeout(&addr, limite) {
             Ok(s) => return Ok(s),
             Err(e) => ultimo_err = Some(e),
         }
@@ -2222,9 +2252,18 @@ fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<Tcp
 }
 
 fn envolver_tls_cliente(host: &str, stream: TcpStream) -> Result<Flujo, String> {
+    envolver_tls_cliente_con_timeout(host, stream, Duration::from_secs(30))
+}
+
+fn envolver_tls_cliente_con_timeout(
+    host: &str,
+    stream: TcpStream,
+    timeout: Duration,
+) -> Result<Flujo, String> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let hs = timeout.min(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(Some(hs));
+    let _ = stream.set_write_timeout(Some(hs));
 
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|_| format!("nombre de servidor TLS inválido: '{}'", host))?;

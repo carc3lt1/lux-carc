@@ -4151,6 +4151,51 @@ pub(crate) fn construir_linker(
         linker
             .func_wrap(
                 "lux",
+                "http_enviar_timeout",
+                |mut caller: Caller<'_, EstadoHost>,
+                 metodo_ptr: i32,
+                 url_ptr: i32,
+                 cab_ptr: i32,
+                 cuerpo_ptr: i32,
+                 timeout_ms: i64|
+                 -> i32 {
+                    let metodo = leer_texto_wasm(&caller, metodo_ptr);
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
+                    let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().red.http_enviar_con_timeout(
+                        &metodo,
+                        &url,
+                        &cabeceras,
+                        &cuerpo,
+                        &permitidos,
+                        timeout_ms,
+                    ) {
+                        Ok(resp) => {
+                            let estado = resp.estado.to_string();
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("estado", &estado),
+                                    ("cuerpo", &resp.cuerpo),
+                                    ("cabeceras", &resp.cabeceras_json),
+                                    ("url_final", &resp.url_final),
+                                ],
+                            )
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando http_enviar_timeout: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
                 "http_escuchar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
