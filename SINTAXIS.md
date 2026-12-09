@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.1.0
+# Diccionario de Sintaxis — Lux v4.2.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -249,6 +249,7 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide entorno "API_KEY"` | **Sandbox granular** | Restringe `var_entorno` a las variables declaradas |
 | `pide archivos` | Acceso general a archivos | Funciones de archivos, bytes en disco y lectura PEM en `tls_escuchar` / `https_escuchar` |
 | `pide archivos "./datos"` | **Sandbox granular** | Restringe operaciones de disco y carga de certificados PEM a esa ruta (protección anti *path-traversal* y validación de *symlinks*) |
+| `pide archivos "enlaces:<ruta>"` | **Sandbox granular + symlinks internos** (`v4.2.0`) | Igual que el sandbox granular (p. ej. `"enlaces:./datos"`), pero permite seguir *symlinks* relativos internos únicamente en lectura e inspección (`leer_archivo`, `leer_bytes`, `listar_carpeta`, `existe_archivo`, `info_archivo`) |
 | `pide base_datos` | SQLite sin restricción | Todas las funciones `db_*` sobre cualquier ruta permitida |
 | `pide base_datos "./app.db"` / `":memory:"` | **Sandbox granular** | Restringe `db_abrir` a las bases de datos declaradas |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
@@ -357,6 +358,9 @@ Compilan directo a bytecode WASM puro (0 imports) y lanzan errores compatibles c
 | `listar_carpeta(ruta) -> lista<texto>` | Lista los nombres contenidos en un directorio |
 | `leer_bytes(ruta) -> bytes` | Lee un archivo en modo binario |
 | `escribir_bytes(ruta, datos)` | Escribe un búfer `bytes` en disco |
+| `info_archivo(ruta: texto) -> mapa<texto>` | Inspecciona metadatos de una ruta de forma Zero-TOCTOU con protección anti-FIFO (compatible con `enlaces:<ruta>`, `v4.2.0`) |
+
+**Claves del `mapa<texto>` devuelto por `info_archivo`:** `"existe"` (`"verdadero"`/`"falso"`), `"tipo"` (`"archivo"`, `"carpeta"`, `"inexistente"`), `"tamano"` (bytes), `"modificado_ms"` (Unix epoch en milisegundos) y `"solo_lectura"` (`"verdadero"`/`"falso"`).
 
 ### Tiempo (`pide tiempo`)
 
@@ -710,9 +714,10 @@ Permite orquestar intérpretes externos (**Python 3, PHP, Bash, Java, Node.js**)
 | :--- | :--- | :--- |
 | `puente_disponible` | `(binario: texto) -> booleano` | Comprueba si un binario autorizado existe en el `PATH` del sistema |
 | `puente_ejecutar` | `(binario: texto, args: lista<texto>, entrada: texto, timeout_ms: entero) -> mapa<texto>` | Ejecuta un proceso puntual y devuelve `ok`, `codigo`, `salida`, `error` y `timeout` |
-| `puente_lanzar` | `(uri: texto, binario: texto, args: lista<texto>) -> entero` | Inicia un *worker* persistente NDJSON y lo registra en `NucleoLux` bajo `lux://proc/...` |
+| `puente_lanzar` | `(uri: texto, binario: texto, args: lista<texto> [, politica: texto]) -> entero` | Inicia un *worker* persistente NDJSON y lo registra en `NucleoLux` bajo `lux://proc/...`; admite `politica` opcional (`"si_falla"` por defecto, `"nunca"` o `"siempre"`) con auto-recuperación y *backoff* exponencial cancelable (`v4.2.0`) |
 | `puente_llamar` | `(uri: texto, asunto: texto, carga: texto, timeout_ms: entero) -> mapa<texto>` | Envía una petición RPC correlacionada al *worker* y devuelve `ok`, `carga` y `error` |
 | `puente_detener` | `(uri: texto) -> booleano` | Detiene el *worker* externo y lo da de baja del microkernel |
+| `puente_estado` | `(uri: texto) -> mapa<texto>` | Devuelve el estado de supervisión del *worker* (`existe`, `uri`, `estado`, `activo`, `pid`, `os_pid`, `politica`, `reinicios`, `backoff_ms`, `ultimo_error`) (`v4.2.0`) |
 
 ---
 
