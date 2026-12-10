@@ -13,6 +13,7 @@ mod caja_negra;
 mod cargador;
 mod codegen;
 mod cripto;
+mod diagnostico;
 mod ejecutor;
 mod sandbox_fs;
 mod firewall;
@@ -46,22 +47,33 @@ use std::process;
 
 fn main() {
     if let Err(e) = ejecutar_cli() {
-        eprintln!("\x1b[31mError:\x1b[0m {}", e);
+        diagnostico::imprimir_error_stderr(&e);
         process::exit(1);
     }
 }
 
 pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
-    let programa = cargador::cargar_desde_codigo(codigo, None)?;
-    let caps = verificador::verificar(&programa)?;
+    let programa = cargador::cargar_desde_codigo(codigo, None)
+        .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(codigo), false))?;
+    let caps = verificador::verificar(&programa)
+        .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(codigo), false))?;
     let wasm_bytes = codegen::compilar(&programa, &caps)?;
     Ok((wasm_bytes, caps))
 }
 
 pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
-    let programa = cargador::cargar_desde_archivo(ruta)?;
-    let caps = verificador::verificar(&programa)?;
-    let wasm_bytes = codegen::compilar(&programa, &caps)?;
+    let cargado = cargador::cargar_desde_archivo_detallado(ruta).map_err(|e| {
+        diagnostico::formatear_error_cli(
+            &e.mensaje,
+            e.archivo.as_deref().or(Some(ruta)),
+            e.fuente.as_deref(),
+            false,
+        )
+    })?;
+    let caps = verificador::verificar(&cargado.programa).map_err(|e| {
+        diagnostico::formatear_error_cli(&e, Some(ruta), Some(&cargado.fuente_raiz), false)
+    })?;
+    let wasm_bytes = codegen::compilar(&cargado.programa, &caps)?;
     Ok((wasm_bytes, caps))
 }
 
@@ -8353,6 +8365,93 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         assert_eq!(salida_v2.trim(), "v2|desde_perfil_prod");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v44_diagnostico_funcion_mal_escrita_recorte_y_sugerencia() {
+        let codigo = "pide red\nsea c = mqtt_conectra(\"mqtt://127.0.0.1:1883\", \"a\", \"\", \"\")\n";
+        let err = compilar_fuente(codigo).expect_err("función mal escrita debe fallar");
+        assert!(!err.contains('\x1b'), "interno no debe tener ANSI: {}", err);
+        assert!(err.contains("2 |"), "debe mostrar línea 2:\n{}", err);
+        assert!(err.contains("^^^^^^^^^^^^^"), "debe subrayar mqtt_conectra:\n{}", err);
+        assert!(
+            err.contains("mqtt_conectar") && err.contains("quisiste decir"),
+            "debe sugerir mqtt_conectar:\n{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_v44_diagnostico_variable_con_tildes_y_tab_alineacion() {
+        let codigo = "pide consola\nsea numero_anio = 42\n\tmuestra \"año y número: \" + numreo_anio\n";
+        let err = compilar_fuente(codigo).expect_err("variable mal escrita debe fallar");
+        assert!(!err.contains('\x1b'), "interno no debe tener ANSI: {}", err);
+        assert!(
+            err.contains("3 |     muestra \"año y número: \" + numreo_anio"),
+            "err:\n{}",
+            err
+        );
+        assert!(
+            err.contains("numreo_anio") && err.contains("numero_anio"),
+            "err:\n{}",
+            err
+        );
+
+        // Validar alineación exacta del subrayado '^^^^^^^^^^^' con 'numreo_anio' tras tabulador y tildes
+        let lineas: Vec<&str> = err.lines().collect();
+        let linea_src = lineas.iter().find(|l| l.starts_with("3 |")).unwrap();
+        let linea_caret = lineas.iter().find(|l| l.starts_with("  |   ")).unwrap();
+        let col_src = linea_src
+            .find("numreo_anio")
+            .map(|b| linea_src[..b].chars().count())
+            .unwrap();
+        let col_caret = linea_caret
+            .find("^^^^^^^^^^^")
+            .map(|b| linea_caret[..b].chars().count())
+            .unwrap();
+        assert_eq!(col_src, col_caret, "desfase de subrayado:\n{}", err);
+    }
+
+    #[test]
+    fn test_v44_diagnostico_capacidad_estructura_campo_y_trap_runtime() {
+        let err_cap = compilar_fuente("pide consloa\nmuestra \"ok\"\n").unwrap_err();
+        assert!(err_cap.contains("consola"), "err_cap:\n{}", err_cap);
+
+        let err_campo = compilar_fuente(
+            "estructura Persona { nombre: texto }\nsea p = Persona { nombre: \"Ana\" }\nmuestra p.nombree\n",
+        )
+        .unwrap_err();
+        assert!(err_campo.contains("nombre"), "err_campo:\n{}", err_campo);
+
+        let err_sintaxis = compilar_fuente("pide consola\nsea = 1\n").unwrap_err();
+        assert!(err_sintaxis.contains("2 |") && err_sintaxis.contains('^'), "err_sintaxis:\n{}", err_sintaxis);
+
+        // Trap de división por cero formateado en español desde ejecutor
+        let (bytes, caps) = compilar_fuente("pide consola\nsea x = 10 / 0\n").expect("compila");
+        let err_trap =
+            ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "").expect_err("trap /0");
+        assert!(err_trap.contains("división") && err_trap.contains("cero"), "err_trap: {}", err_trap);
+    }
+
+    #[test]
+    fn test_v44_compilar_desde_archivo_muestra_ruta_y_recorte() {
+        let tmp = std::env::temp_dir().join(format!("lux_v44_arch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let archivo = tmp.join("fallo.lux");
+        fs::write(
+            &archivo,
+            "pide red\nsea c = mqtt_conectra(\"mqtt://127.0.0.1:1883\", \"a\", \"\", \"\")\n",
+        )
+        .unwrap();
+
+        let err = compilar_desde_archivo(&archivo.to_string_lossy())
+            .expect_err("función mal escrita debe fallar");
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(!err.contains('\x1b'), "no debe tener ANSI:\n{}", err);
+        assert!(err.contains("fallo.lux:2:"), "debe incluir archivo y línea:\n{}", err);
+        assert!(err.contains("mqtt_conectar"), "err:\n{}", err);
+        assert!(err.contains("^^^"), "err:\n{}", err);
     }
 
 }

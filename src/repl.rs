@@ -1,6 +1,6 @@
 use crate::ast::{Capacidades, Expr, Sentencia, Tipo};
 use crate::ejecutor::{self, ConfigEjecucion, LimitesEjecucion};
-use crate::{cargador, codegen, manifiesto, parser, verificador};
+use crate::{cargador, codegen, diagnostico, manifiesto, parser, verificador};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -108,8 +108,10 @@ impl SesionRepl {
 
     fn inferir_tipo_ast(&self, expr: &Expr) -> Result<(Tipo, crate::ast::Programa), String> {
         let base_src = self.codigo_completo();
-        let programa = cargador::cargar_desde_codigo(&base_src, None)?;
-        let caps = verificador::verificar(&programa)?;
+        let programa = cargador::cargar_desde_codigo(&base_src, None)
+            .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(&base_src), false))?;
+        let caps = verificador::verificar(&programa)
+            .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(&base_src), false))?;
         manifiesto::validar_permisos_contra_politica(&caps, self.permisos_permitidos.as_deref())?;
         let tipo = verificador::inferir_tipo_expresion(&programa, expr)?;
         Ok((tipo, programa))
@@ -139,7 +141,12 @@ impl SesionRepl {
             Ok(s) => s,
             Err(err_prog) => {
                 // Si parece expresión fallida y no empieza con palabra clave de sentencia, reportar error claro
-                return Err(err_prog);
+                return Err(diagnostico::formatear_error_cli(
+                    &err_prog,
+                    None,
+                    Some(trimmed),
+                    false,
+                ));
             }
         };
 
@@ -303,7 +310,8 @@ impl SesionRepl {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        let segmentos = parser::parsear_segmentos(&contenido)?;
+        let segmentos = parser::parsear_segmentos(&contenido)
+            .map_err(|e| diagnostico::formatear_error_cli(&e, Some(ruta), Some(&contenido), false))?;
         let mut candidato = self.clone();
         let mut salidas = Vec::new();
 
@@ -346,8 +354,10 @@ impl SesionRepl {
     }
 
     fn compilar_y_validar(&self, codigo: &str) -> Result<(Vec<u8>, Capacidades), String> {
-        let programa = cargador::cargar_desde_codigo(codigo, None)?;
-        let caps = verificador::verificar(&programa)?;
+        let programa = cargador::cargar_desde_codigo(codigo, None)
+            .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(codigo), false))?;
+        let caps = verificador::verificar(&programa)
+            .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(codigo), false))?;
         manifiesto::validar_permisos_contra_politica(&caps, self.permisos_permitidos.as_deref())?;
         let wasm = codegen::compilar(&programa, &caps)?;
         Ok((wasm, caps))
@@ -686,7 +696,7 @@ fn ejecutar_bucle_lector(
                             println!("{}", out);
                         }
                     }
-                    Err(e) => eprintln!("\x1b[31mError:\x1b[0m {}", e),
+                    Err(e) => diagnostico::imprimir_error_stderr(&e),
                 }
             }
             if interactivo {
@@ -708,7 +718,7 @@ fn ejecutar_bucle_lector(
                             println!("{}", msg);
                         }
                     }
-                    Err(e) => eprintln!("\x1b[31mError:\x1b[0m {}", e),
+                    Err(e) => diagnostico::imprimir_error_stderr(&e),
                 }
                 continue;
             }

@@ -5522,13 +5522,14 @@ fn ejecutar_interno_con_estado(
             format!("Error no capturado: {}", msg)
         } else {
             let detalle = e.to_string();
-            if limites.max_combustible > 0 && detalle.to_lowercase().contains("fuel") {
+            let formateado = crate::diagnostico::formatear_trap_wasm(&detalle);
+            if limites.max_combustible > 0 && detalle.to_ascii_lowercase().contains("fuel") {
                 format!(
-                    "Límite de ejecución excedido: se agotó el combustible ({} pasos WASM)",
-                    limites.max_combustible
+                    "{} (límite actual: {} pasos WASM)",
+                    formateado, limites.max_combustible
                 )
             } else {
-                format!("Error en tiempo de ejecución: {}", detalle)
+                formateado
             }
         };
         if matches!(store.data().caja_negra, ModoCajaNegra::Grabar(_)) {

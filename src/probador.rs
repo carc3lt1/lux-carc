@@ -1,4 +1,4 @@
-use crate::{ast, cargador, codegen, ejecutor, formateador, verificador};
+use crate::{ast, cargador, codegen, diagnostico, ejecutor, formateador, verificador};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -89,6 +89,7 @@ pub fn extraer_nombres_pruebas(programa: &ast::Programa) -> Result<Vec<(String, 
 fn ejecutar_pruebas_programa(
     etiqueta_archivo: &str,
     ruta_disco: Option<&Path>,
+    fuente: Option<&str>,
     programa: &ast::Programa,
     cfg: &ConfigProbar,
 ) -> Result<Vec<ResultadoPrueba>, String> {
@@ -117,11 +118,13 @@ fn ejecutar_pruebas_programa(
         let caps = match verificador::verificar(&prog_aislado) {
             Ok(c) => c,
             Err(e) => {
+                let err_fmt =
+                    diagnostico::formatear_error_cli(&e, Some(etiqueta_archivo), fuente, false);
                 resultados.push(ResultadoPrueba {
                     archivo: etiqueta_archivo.to_string(),
                     nombre,
                     ok: false,
-                    error: Some(e),
+                    error: Some(err_fmt),
                     duracion_ms: t0.elapsed().as_millis(),
                     grabacion_fallo: None,
                 });
@@ -214,8 +217,9 @@ pub fn ejecutar_pruebas_en_codigo(
     cfg: &ConfigProbar,
 ) -> Result<ResumenPruebas, String> {
     let inicio = Instant::now();
-    let programa = cargador::cargar_desde_codigo(codigo, None)?;
-    let resultados = ejecutar_pruebas_programa(etiqueta, None, &programa, cfg)?;
+    let programa = cargador::cargar_desde_codigo(codigo, None)
+        .map_err(|e| diagnostico::formatear_error_cli(&e, Some(etiqueta), Some(codigo), false))?;
+    let resultados = ejecutar_pruebas_programa(etiqueta, None, Some(codigo), &programa, cfg)?;
     let aprobadas = resultados.iter().filter(|r| r.ok).count();
     let fallidas = resultados.len() - aprobadas;
     Ok(ResumenPruebas {
@@ -239,8 +243,21 @@ pub fn ejecutar_pruebas_en_ruta(ruta: &Path, cfg: &ConfigProbar) -> Result<Resum
     let mut todos = Vec::new();
     for archivo in &archivos {
         let ruta_str = archivo.to_string_lossy().to_string();
-        let programa = cargador::cargar_desde_archivo(&ruta_str)?;
-        let res = ejecutar_pruebas_programa(&ruta_str, Some(archivo), &programa, cfg)?;
+        let cargado = cargador::cargar_desde_archivo_detallado(&ruta_str).map_err(|e| {
+            diagnostico::formatear_error_cli(
+                &e.mensaje,
+                e.archivo.as_deref().or(Some(&ruta_str)),
+                e.fuente.as_deref(),
+                false,
+            )
+        })?;
+        let res = ejecutar_pruebas_programa(
+            &ruta_str,
+            Some(archivo),
+            Some(&cargado.fuente_raiz),
+            &cargado.programa,
+            cfg,
+        )?;
         todos.extend(res);
     }
 

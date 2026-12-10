@@ -124,6 +124,73 @@ impl Drop for GuardiaProfundidad {
 #[grammar = "lux.pest"]
 struct LuxParser;
 
+fn nombre_regla_legible(regla: &Rule) -> String {
+    match regla {
+        Rule::EOI => "fin de archivo".to_string(),
+        Rule::programa => "programa".to_string(),
+        Rule::sentencia => "sentencia".to_string(),
+        Rule::bloque => "bloque '{ ... }'".to_string(),
+        Rule::expresion | Rule::primario => "expresión".to_string(),
+        Rule::identificador => "identificador".to_string(),
+        Rule::tipo | Rule::tipo_primitivo => "tipo".to_string(),
+        Rule::texto => "cadena de texto".to_string(),
+        Rule::numero | Rule::numero_hex => "número entero".to_string(),
+        Rule::decimal => "número decimal".to_string(),
+        Rule::booleano => "booleano ('verdadero' o 'falso')".to_string(),
+        Rule::lista_argumentos => "argumentos".to_string(),
+        Rule::lista_parametros => "parámetros".to_string(),
+        Rule::asignacion | Rule::asignacion_acceso => "asignación".to_string(),
+        Rule::llamada_funcion => "llamada a función".to_string(),
+        otra => format!("{:?}", otra),
+    }
+}
+
+fn formatear_error_pest(err: &pest::error::Error<Rule>, prefijo: &str) -> String {
+    let (linea, columna) = match err.line_col {
+        pest::error::LineColLocation::Pos((l, c)) => (l, c),
+        pest::error::LineColLocation::Span((l1, c1), _) => (l1, c1),
+    };
+    let detalle = match &err.variant {
+        pest::error::ErrorVariant::ParsingError {
+            positives,
+            negatives,
+        } => {
+            let mut partes = Vec::new();
+            if !positives.is_empty() {
+                let mut nombres: Vec<String> = Vec::new();
+                for r in positives.iter().map(nombre_regla_legible) {
+                    if !nombres.contains(&r) {
+                        nombres.push(r);
+                    }
+                    if nombres.len() >= 5 {
+                        break;
+                    }
+                }
+                partes.push(format!("se esperaba {}", nombres.join(", ")));
+            }
+            if !negatives.is_empty() {
+                let mut nombres: Vec<String> = Vec::new();
+                for r in negatives.iter().map(nombre_regla_legible) {
+                    if !nombres.contains(&r) {
+                        nombres.push(r);
+                    }
+                    if nombres.len() >= 4 {
+                        break;
+                    }
+                }
+                partes.push(format!("no se esperaba {}", nombres.join(", ")));
+            }
+            if partes.is_empty() {
+                "token inesperado".to_string()
+            } else {
+                partes.join("; ")
+            }
+        }
+        pest::error::ErrorVariant::CustomError { message } => message.clone(),
+    };
+    format!("{} --> {}:{} | {}", prefijo, linea, columna, detalle)
+}
+
 pub fn parsear(codigo: &str) -> Result<Programa, String> {
     let segmentos = parsear_segmentos(codigo)?;
     Ok(Programa {
@@ -136,7 +203,7 @@ pub fn parsear_segmentos(codigo: &str) -> Result<Vec<(Sentencia, String)>, Strin
     validar_limites_fuente(codigo)?;
     PROFUNDIDAD_AST.with(|p| p.set(0));
     let mut pairs = LuxParser::parse(Rule::programa, codigo)
-        .map_err(|e| format!("Error de sintaxis:\n{}", e))?;
+        .map_err(|e| formatear_error_pest(&e, "Error de sintaxis"))?;
 
     let programa_pair = pairs.next().ok_or("Programa vacío")?;
     let mut salida = Vec::new();
@@ -156,7 +223,7 @@ pub fn parsear_expresion(codigo: &str) -> Result<Expr, String> {
     validar_limites_fuente(codigo)?;
     PROFUNDIDAD_AST.with(|p| p.set(0));
     let mut pairs = LuxParser::parse(Rule::expr_completa, codigo)
-        .map_err(|e| format!("Error de sintaxis en expresión:\n{}", e))?;
+        .map_err(|e| formatear_error_pest(&e, "Error de sintaxis en expresión"))?;
     let expr_completa = pairs.next().ok_or("Expresión vacía")?;
     let expr_pair = expr_completa
         .into_inner()

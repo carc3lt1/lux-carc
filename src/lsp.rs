@@ -1,4 +1,4 @@
-use crate::{cargador, formateador, verificador};
+use crate::{cargador, diagnostico, formateador, verificador};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 
@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 struct Diagnostico {
     linea: u32,
     columna: u32,
+    longitud: u32,
     mensaje: String,
 }
 
@@ -327,13 +328,32 @@ fn escribir_mensaje_lsp<W: Write>(escritor: &mut W, cuerpo_json: &str) -> Result
 pub fn extraer_posicion_error(mensaje: &str, total_lineas: usize) -> (u32, u32) {
     let max_linea = total_lineas.saturating_sub(1) as u32;
 
-    // 1. Formato pest: " --> 3:12"
+    // 1. Formato pest/parser: " --> 3:12" o " --> 3:12 | ..."
     if let Some(pos) = mensaje.find("-->") {
         let resto = mensaje[pos + 3..].trim_start();
         let token = resto.split_whitespace().next().unwrap_or("");
+        let token = token.trim_end_matches(':');
         if let Some((l_str, c_str)) = token.split_once(':') {
-            if let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u32>()) {
+            let c_limpio = c_str.split(':').next().unwrap_or(c_str);
+            if let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_limpio.parse::<u32>()) {
                 return (l.saturating_sub(1).min(max_linea), c.saturating_sub(1));
+            }
+        }
+    }
+
+    // 1b. Formato diagnóstico "[archivo:L:C]: ..." o "[Línea L:C]: ..."
+    if let Some(sin_pref) = mensaje
+        .trim_start()
+        .strip_prefix("Error [")
+        .or_else(|| mensaje.trim_start().strip_prefix("Advertencia ["))
+    {
+        if let Some(cierre) = sin_pref.find("]:") {
+            let dentro = &sin_pref[..cierre];
+            let partes: Vec<&str> = dentro.rsplitn(3, ':').collect();
+            if partes.len() >= 2 {
+                if let (Ok(c), Ok(l)) = (partes[0].parse::<u32>(), partes[1].parse::<u32>()) {
+                    return (l.saturating_sub(1).min(max_linea), c.saturating_sub(1));
+                }
             }
         }
     }
@@ -357,24 +377,31 @@ pub fn extraer_posicion_error(mensaje: &str, total_lineas: usize) -> (u32, u32) 
 
 fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
     let total_lineas = codigo.lines().count().max(1);
-    let programa = match cargador::cargar_desde_codigo(codigo, None) {
-        Ok(p) => p,
-        Err(e) => {
-            let (linea, columna) = extraer_posicion_error(&e, total_lineas);
-            return vec![Diagnostico {
-                linea,
-                columna,
-                mensaje: e,
-            }];
-        }
-    };
-    if let Err(e) = verificador::verificar(&programa) {
-        let (linea, columna) = extraer_posicion_error(&e, total_lineas);
-        return vec![Diagnostico {
+    let max_linea = total_lineas.saturating_sub(1) as u32;
+    let construir = |e: String| {
+        let diag = diagnostico::desde_error_compilacion(&e, None, Some(codigo));
+        let (linea, columna) = if let Some(l) = diag.linea {
+            (
+                (l.saturating_sub(1) as u32).min(max_linea),
+                diag.columna.unwrap_or(1).saturating_sub(1) as u32,
+            )
+        } else {
+            extraer_posicion_error(&e, total_lineas)
+        };
+        Diagnostico {
             linea,
             columna,
+            longitud: (diag.longitud.max(1) as u32),
             mensaje: e,
-        }];
+        }
+    };
+
+    let programa = match cargador::cargar_desde_codigo(codigo, None) {
+        Ok(p) => p,
+        Err(e) => return vec![construir(e)],
+    };
+    if let Err(e) = verificador::verificar(&programa) {
+        return vec![construir(e)];
     }
     Vec::new()
 }
@@ -392,7 +419,7 @@ fn publicar_diagnosticos<W: Write>(
     };
     let mut items = Vec::with_capacity(diags.len());
     for d in diags {
-        let fin_col = d.columna.saturating_add(1);
+        let fin_col = d.columna.saturating_add(d.longitud.max(1));
         items.push(format!(
             "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"lux\",\"message\":{}}}",
             d.linea,
