@@ -784,11 +784,18 @@ pub enum Sentencia {
 }
 
 #[derive(Debug, Clone)]
+pub enum SegmentoTexto {
+    Literal(String),
+    Expresion(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub enum Expr {
     Entero(i64, usize),
     Decimal(f64, usize),
     Booleano(bool, usize),
     Texto(String, usize),
+    TextoInterpolado(Vec<SegmentoTexto>, usize),
     Variable(String, usize),
     Lista(Vec<Expr>, usize),
     Mapa(Vec<(Expr, Expr)>, usize),
@@ -832,6 +839,7 @@ impl Expr {
             | Expr::Decimal(_, l)
             | Expr::Booleano(_, l)
             | Expr::Texto(_, l)
+            | Expr::TextoInterpolado(_, l)
             | Expr::Variable(_, l)
             | Expr::Lista(_, l)
             | Expr::Mapa(_, l)

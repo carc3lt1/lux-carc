@@ -13,6 +13,7 @@ mod caja_negra;
 mod cargador;
 mod codegen;
 mod cripto;
+mod diagnostico;
 mod ejecutor;
 mod sandbox_fs;
 mod firewall;
@@ -39,6 +40,7 @@ mod runtime_texto;
 mod sello;
 mod servicio;
 mod verificador;
+mod vigilar;
 
 use std::env;
 use std::fs;
@@ -46,22 +48,33 @@ use std::process;
 
 fn main() {
     if let Err(e) = ejecutar_cli() {
-        eprintln!("\x1b[31mError:\x1b[0m {}", e);
+        diagnostico::imprimir_error_stderr(&e);
         process::exit(1);
     }
 }
 
 pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
-    let programa = cargador::cargar_desde_codigo(codigo, None)?;
-    let caps = verificador::verificar(&programa)?;
+    let programa = cargador::cargar_desde_codigo(codigo, None)
+        .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(codigo), false))?;
+    let caps = verificador::verificar(&programa)
+        .map_err(|e| diagnostico::formatear_error_cli(&e, None, Some(codigo), false))?;
     let wasm_bytes = codegen::compilar(&programa, &caps)?;
     Ok((wasm_bytes, caps))
 }
 
 pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
-    let programa = cargador::cargar_desde_archivo(ruta)?;
-    let caps = verificador::verificar(&programa)?;
-    let wasm_bytes = codegen::compilar(&programa, &caps)?;
+    let cargado = cargador::cargar_desde_archivo_detallado(ruta).map_err(|e| {
+        diagnostico::formatear_error_cli(
+            &e.mensaje,
+            e.archivo.as_deref().or(Some(ruta)),
+            e.fuente.as_deref(),
+            false,
+        )
+    })?;
+    let caps = verificador::verificar(&cargado.programa).map_err(|e| {
+        diagnostico::formatear_error_cli(&e, Some(ruta), Some(&cargado.fuente_raiz), false)
+    })?;
+    let wasm_bytes = codegen::compilar(&cargado.programa, &caps)?;
     Ok((wasm_bytes, caps))
 }
 
@@ -506,111 +519,7 @@ fn ejecutar_cli() -> Result<(), String> {
             println!("[Enjambre] Migración confirmada por {}: {}", dest, resp);
             Ok(())
         }
-        Some("vigilar") => {
-            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
-            let mut auto_sanar = false;
-            let mut max_sanaciones: usize = 3;
-            let mut cooldown_seg: u64 = 5;
-            let mut cfg_sanar = sanar::ConfigSanar::default();
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--auto-sanar" => {
-                        auto_sanar = true;
-                        i += 1;
-                    }
-                    "--max-sanaciones" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número tras --max-sanaciones")?;
-                        max_sanaciones = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-sanaciones: '{}'", val))?;
-                        i += 2;
-                    }
-                    "--cooldown" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número de segundos tras --cooldown")?;
-                        cooldown_seg = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --cooldown: '{}'", val))?;
-                        i += 2;
-                    }
-                    "--endpoint" => {
-                        cfg_sanar.endpoint = args
-                            .get(i + 1)
-                            .cloned()
-                            .ok_or("Falta la URL tras --endpoint")?;
-                        i += 2;
-                    }
-                    "--modelo" => {
-                        cfg_sanar.modelo = args
-                            .get(i + 1)
-                            .cloned()
-                            .ok_or("Falta el nombre de modelo tras --modelo")?;
-                        i += 2;
-                    }
-                    "--api-key" => {
-                        cfg_sanar.api_key = Some(
-                            args.get(i + 1)
-                                .cloned()
-                                .ok_or("Falta el valor tras --api-key")?,
-                        );
-                        i += 2;
-                    }
-                    "--intentos" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número tras --intentos")?;
-                        cfg_sanar.max_intentos = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --intentos: '{}'", val))?;
-                        i += 2;
-                    }
-                    "--max-memoria" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
-                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
-                        i += 2;
-                    }
-                    "--max-pasos" | "--max-combustible" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
-                        i += 2;
-                    }
-                    _ => break,
-                }
-            }
-            cfg_sanar.limites = limites;
-            let entrada = args
-                .get(i)
-                .cloned()
-                .ok_or("Indica un archivo .lux para vigilar (ej: lux vigilar [--auto-sanar] servidor.lux)")?;
-            let prog_args = if args.len() > i + 1 {
-                args[i + 1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            vigilar_archivo(
-                &entrada,
-                prog_args,
-                limites,
-                auto_sanar,
-                max_sanaciones,
-                cooldown_seg,
-                cfg_sanar,
-            )
-        }
+        Some("vigilar") => vigilar::ejecutar_cli_vigilar(&args[2..]),
         Some("grabar") => {
             let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
             let mut salida = "caja_negra.luxrec".to_string();
@@ -1074,6 +983,8 @@ fn mostrar_ayuda() {
                                                       Compila y valida proyecto según manifiesto lux.toml\n\
            lux servicio <iniciar|estado|detener|reiniciar|recargar|logs> [opciones]\n\
                                                       Supervisor nativo de servicios en segundo plano\n\
+           lux servicio logs <nombre> [--lineas N] [--seguir | -f]\n\
+                                                      Muestra últimas líneas o sigue en vivo el log de un servicio\n\
            lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [archivo.lux|.wasm] [args...]\n\
                                                       Ejecuta en sandbox WASM (archivo directo o desde lux.toml)\n\
            lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\
@@ -1087,7 +998,14 @@ fn mostrar_ayuda() {
                                                       Verifica sello Ed25519 e integridad SHA-256 del .wasm\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports, exports y sello del binario\n\
-           lux vigilar <archivo.lux> [args...]        Hot-Swapping en caliente (preserva sockets y estado)\n\
+           lux vigilar <archivo.lux> [--auto-sanar] [--espera-ms N] [--limpiar] [args...]\n\
+                                                      Hot-Swapping en caliente (preserva sockets/estado) e Inmunidad\n\
+           lux vigilar --reiniciar <archivo.lux> [--espera-ms N] [--limpiar] [-- args...]\n\
+                                                      Reinicio completo por subproceso (aislado en grupo Unix)\n\
+           lux vigilar --probar [ruta] [--filtro txt] [--espera-ms N] [--limpiar]\n\
+                                                      Ejecuta pruebas en vivo ante cambios en .lux\n\
+           lux vigilar --servicio [--manifiesto <ruta>] [--perfil <nombre>] [--espera-ms N]\n\
+                                                      Valida proyecto/servicios y recarga solo si pasa en verde\n\
            lux nodo <ip:puerto> --clave <sec>         Inicia nodo receptor de Enjambre (HMAC-SHA256)\n\
            lux migrar <app.lux> <ip:p> --clave <sec>  Envía programa/estado firmado a otro nodo\n\
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
@@ -1191,7 +1109,7 @@ impl Drop for ArchivoTempSanar {
     }
 }
 
-fn compilar_candidato_en_directorio(
+pub(crate) fn compilar_candidato_en_directorio(
     base_lux: &std::path::Path,
     codigo: &str,
 ) -> Result<(Vec<u8>, ast::Capacidades), String> {
@@ -1345,191 +1263,6 @@ fn iniciar_nodo_enjambre(
         }
     }
     Ok(())
-}
-
-fn vigilar_archivo(
-    entrada: &str,
-    prog_args: Vec<String>,
-    limites: ejecutor::LimitesEjecucion,
-    auto_sanar: bool,
-    max_sanaciones: usize,
-    cooldown_seg: u64,
-    cfg_sanar: sanar::ConfigSanar,
-) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    let (mut wasm_actual, mut caps_actual) = compilar_desde_archivo(entrada)?;
-    let caps_base_inmutable = caps_actual.clone();
-    let bytes_iniciales = fs::read(entrada).unwrap_or_default();
-
-    let mut sesion = ejecutor::SesionHotSwap::nueva(&caps_actual, prog_args, limites, false);
-    let senal = sesion.senal_recarga();
-    let terminar = Arc::new(AtomicBool::new(false));
-    type BytecodePendiente = Arc<Mutex<Option<(Vec<u8>, ast::Capacidades)>>>;
-    let pendiente: BytecodePendiente = Arc::new(Mutex::new(None));
-
-    let ruta_watch = entrada.to_string();
-    let senal_watch = Arc::clone(&senal);
-    let terminar_watch = Arc::clone(&terminar);
-    let pendiente_watch = Arc::clone(&pendiente);
-
-    let vigia = thread::spawn(move || {
-        let mut ultimo = bytes_iniciales;
-        while !terminar_watch.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(200));
-            let Ok(actual) = fs::read(&ruta_watch) else {
-                continue;
-            };
-            if actual == ultimo {
-                continue;
-            }
-            ultimo = actual;
-            match compilar_desde_archivo(&ruta_watch) {
-                Ok((nuevo_wasm, nuevas_caps)) => {
-                    if let Ok(mut guard) = pendiente_watch.lock() {
-                        *guard = Some((nuevo_wasm, nuevas_caps));
-                    }
-                    senal_watch.store(true, Ordering::SeqCst);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "\n[Hot-Swap] Error compilando '{}' (se mantiene la versión activa sin caídas):\n{}",
-                        ruta_watch, e
-                    );
-                }
-            }
-        }
-    });
-
-    let mut version: u64 = 1;
-    let mut sanaciones_realizadas: usize = 0;
-    let mut ultima_sanacion: Option<Instant> = None;
-
-    if auto_sanar {
-        eprintln!(
-            "[Inmunidad] Vigilando '{}' v{} con auto-sanación activa (modelo: {}, máx. {} sanaciones, cooldown {}s)...",
-            entrada, version, cfg_sanar.modelo, max_sanaciones, cooldown_seg
-        );
-    } else {
-        eprintln!(
-            "[Hot-Swap] Ejecutando '{}' v{} (guarda cambios para actualizar en caliente)...",
-            entrada, version
-        );
-    }
-
-    let base_path = std::path::Path::new(entrada);
-    let resultado = loop {
-        match sesion.ejecutar_ciclo_con_caja_negra(entrada, &wasm_actual, &caps_actual, auto_sanar)? {
-            ejecutor::ResultadoCicloHotSwap::RecargaSolicitada => {
-                if let Ok(mut guard) = pendiente.lock() {
-                    if let Some((nuevo_wasm, nuevas_caps)) = guard.take() {
-                        wasm_actual = nuevo_wasm;
-                        caps_actual = nuevas_caps;
-                        version += 1;
-                        eprintln!(
-                            "\n[Hot-Swap] Actualizado en caliente a v{} (sockets, SQLite y estado preservados).",
-                            version
-                        );
-                    }
-                }
-            }
-            ejecutor::ResultadoCicloHotSwap::Terminado => break Ok(()),
-            ejecutor::ResultadoCicloHotSwap::Fallo { error, grabacion } => {
-                if !auto_sanar {
-                    break Err(error);
-                }
-                if sanaciones_realizadas >= max_sanaciones {
-                    break Err(format!(
-                        "[Inmunidad] Cortacircuitos activado ({}/{} sanaciones). Último fallo: {}",
-                        sanaciones_realizadas, max_sanaciones, error
-                    ));
-                }
-                if let Some(prev) = ultima_sanacion {
-                    let transcurrido = prev.elapsed();
-                    let min_espera = Duration::from_secs(cooldown_seg);
-                    if transcurrido < min_espera {
-                        let restante = min_espera - transcurrido;
-                        eprintln!(
-                            "[Inmunidad] Cooldown activo ({:.1}s) antes de iniciar auto-sanación...",
-                            restante.as_secs_f32()
-                        );
-                        thread::sleep(restante);
-                    }
-                }
-
-                let Some(mut grab) = grabacion else {
-                    break Err(format!(
-                        "[Inmunidad] Sin grabación de Caja Negra disponible tras fallo: {}",
-                        error
-                    ));
-                };
-                // Anclar el límite de permisos a las capacidades originales de arranque (anti-deriva)
-                grab.caps = caps_base_inmutable.clone();
-
-                let n_crash = sanaciones_realizadas + 1;
-                let ruta_crash = format!("{}.crash_{}.luxrec", entrada, n_crash);
-                if let Err(e) = grab.guardar_archivo(std::path::Path::new(&ruta_crash)) {
-                    eprintln!("[Inmunidad] Aviso: no se pudo guardar '{}': {}", ruta_crash, e);
-                } else {
-                    eprintln!(
-                        "\n[Inmunidad] Crash #{} capturado en '{}': {}",
-                        n_crash, ruta_crash, error
-                    );
-                }
-
-                let codigo_actual = match fs::read_to_string(entrada) {
-                    Ok(c) => c,
-                    Err(e) => break Err(format!("No se pudo leer '{}': {}", entrada, e)),
-                };
-
-                eprintln!(
-                    "[Inmunidad] Iniciando auto-sanación verificada (3 candados + Replay offline)..."
-                );
-                match sanar::sanar_con_proveedor(
-                    &codigo_actual,
-                    &grab,
-                    cfg_sanar.max_intentos,
-                    limites,
-                    |src| compilar_candidato_en_directorio(base_path, src),
-                    |sys, usr| sanar::consultar_llm_http(&cfg_sanar, sys, usr),
-                ) {
-                    Ok(res) => {
-                        let bak = sanar::aplicar_parche_con_respaldo(base_path, &res.codigo_parcheado)?;
-                        let (nuevo_wasm, nuevas_caps) = compilar_desde_archivo(entrada)?;
-                        wasm_actual = nuevo_wasm;
-                        caps_actual = nuevas_caps;
-                        // Limpiar recarga pendiente del watcher porque acabamos de escribir nosotros
-                        if let Ok(mut guard) = pendiente.lock() {
-                            *guard = None;
-                        }
-                        version += 1;
-                        sanaciones_realizadas += 1;
-                        ultima_sanacion = Some(Instant::now());
-                        eprintln!(
-                            "[Inmunidad] Auto-sanado en intento {} -> v{} (respaldo '{}', sockets/SQLite/estado preservados).\n--- Diff aplicado ---\n{}",
-                            res.intentos_usados,
-                            version,
-                            bak.display(),
-                            res.diff
-                        );
-                    }
-                    Err(e) => {
-                        break Err(format!(
-                            "[Inmunidad] No se pudo auto-sanar el crash #{}: {}",
-                            n_crash, e
-                        ));
-                    }
-                }
-            }
-        }
-    };
-
-    terminar.store(true, Ordering::SeqCst);
-    let _ = vigia.join();
-    resultado
 }
 
 #[derive(Debug, Clone, Default)]
@@ -8353,6 +8086,479 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         assert_eq!(salida_v2.trim(), "v2|desde_perfil_prod");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v44_diagnostico_funcion_mal_escrita_recorte_y_sugerencia() {
+        let codigo = "pide red\nsea c = mqtt_conectra(\"mqtt://127.0.0.1:1883\", \"a\", \"\", \"\")\n";
+        let err = compilar_fuente(codigo).expect_err("función mal escrita debe fallar");
+        assert!(!err.contains('\x1b'), "interno no debe tener ANSI: {}", err);
+        assert!(err.contains("2 |"), "debe mostrar línea 2:\n{}", err);
+        assert!(err.contains("^^^^^^^^^^^^^"), "debe subrayar mqtt_conectra:\n{}", err);
+        assert!(
+            err.contains("mqtt_conectar") && err.contains("quisiste decir"),
+            "debe sugerir mqtt_conectar:\n{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_v44_diagnostico_variable_con_tildes_y_tab_alineacion() {
+        let codigo = "pide consola\nsea numero_anio = 42\n\tmuestra \"año y número: \" + numreo_anio\n";
+        let err = compilar_fuente(codigo).expect_err("variable mal escrita debe fallar");
+        assert!(!err.contains('\x1b'), "interno no debe tener ANSI: {}", err);
+        assert!(
+            err.contains("3 |     muestra \"año y número: \" + numreo_anio"),
+            "err:\n{}",
+            err
+        );
+        assert!(
+            err.contains("numreo_anio") && err.contains("numero_anio"),
+            "err:\n{}",
+            err
+        );
+
+        // Validar alineación exacta del subrayado '^^^^^^^^^^^' con 'numreo_anio' tras tabulador y tildes
+        let lineas: Vec<&str> = err.lines().collect();
+        let linea_src = lineas.iter().find(|l| l.starts_with("3 |")).unwrap();
+        let linea_caret = lineas.iter().find(|l| l.starts_with("  |   ")).unwrap();
+        let col_src = linea_src
+            .find("numreo_anio")
+            .map(|b| linea_src[..b].chars().count())
+            .unwrap();
+        let col_caret = linea_caret
+            .find("^^^^^^^^^^^")
+            .map(|b| linea_caret[..b].chars().count())
+            .unwrap();
+        assert_eq!(col_src, col_caret, "desfase de subrayado:\n{}", err);
+    }
+
+    #[test]
+    fn test_v44_diagnostico_capacidad_estructura_campo_y_trap_runtime() {
+        let err_cap = compilar_fuente("pide consloa\nmuestra \"ok\"\n").unwrap_err();
+        assert!(err_cap.contains("consola"), "err_cap:\n{}", err_cap);
+
+        let err_campo = compilar_fuente(
+            "estructura Persona { nombre: texto }\nsea p = Persona { nombre: \"Ana\" }\nmuestra p.nombree\n",
+        )
+        .unwrap_err();
+        assert!(err_campo.contains("nombre"), "err_campo:\n{}", err_campo);
+
+        let err_sintaxis = compilar_fuente("pide consola\nsea = 1\n").unwrap_err();
+        assert!(err_sintaxis.contains("2 |") && err_sintaxis.contains('^'), "err_sintaxis:\n{}", err_sintaxis);
+
+        // Trap de división por cero formateado en español desde ejecutor
+        let (bytes, caps) = compilar_fuente("pide consola\nsea x = 10 / 0\n").expect("compila");
+        let err_trap =
+            ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "").expect_err("trap /0");
+        assert!(err_trap.contains("división") && err_trap.contains("cero"), "err_trap: {}", err_trap);
+    }
+
+    #[test]
+    fn test_v44_compilar_desde_archivo_muestra_ruta_y_recorte() {
+        let tmp = std::env::temp_dir().join(format!("lux_v44_arch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let archivo = tmp.join("fallo.lux");
+        fs::write(
+            &archivo,
+            "pide red\nsea c = mqtt_conectra(\"mqtt://127.0.0.1:1883\", \"a\", \"\", \"\")\n",
+        )
+        .unwrap();
+
+        let err = compilar_desde_archivo(&archivo.to_string_lossy())
+            .expect_err("función mal escrita debe fallar");
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(!err.contains('\x1b'), "no debe tener ANSI:\n{}", err);
+        assert!(err.contains("fallo.lux:2:"), "debe incluir archivo y línea:\n{}", err);
+        assert!(err.contains("mqtt_conectar"), "err:\n{}", err);
+        assert!(err.contains("^^^"), "err:\n{}", err);
+    }
+
+    #[test]
+    fn test_v44_interpolacion_wasm_tipos_expresiones_escapes_y_unicode() {
+        let codigo = r#"
+            pide consola
+            estructura Sensor { id: texto, nivel: entero }
+            funcion doble(n: entero) -> entero { retorna n * 2 }
+
+            sea nombre = "Lux"
+            sea a = 3
+            sea b = 4
+            sea pi = 3.14
+            sea ok = verdadero
+            sea anio = 2026
+            sea s = Sensor { id: "s-01", nivel: 85 }
+            sea nums = [10, 20, 30]
+            sea dicc = {"clave": "valor_mapa"}
+
+            muestra "basico=${nombre},${a},${pi},${ok}"
+            muestra "expr=${a + b * 2},${doble(b)},${s.id}:${s.nivel}%,${nums[1]},${dicc["clave"]}"
+            muestra "anidada=a ${"b " + nombre}"
+            muestra "adyacente=${a}${b}"
+            muestra "solo=${nombre}"
+            muestra "escapes=\${x},$100,{solo},fin$"
+            muestra "año: ${anio}, señal: ${ok}"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar interpolacion completa");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar interpolacion completa");
+
+        assert_eq!(
+            out,
+            concat!(
+                "basico=Lux,3,3.14,verdadero\n",
+                "expr=11,8,s-01:85%,20,valor_mapa\n",
+                "anidada=a b Lux\n",
+                "adyacente=34\n",
+                "solo=Lux\n",
+                "escapes=${x},$100,{solo},fin$\n",
+                "año: 2026, señal: verdadero\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_v44_interpolacion_mqtt_rutas_y_logs_con_variables() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let caja = std::env::temp_dir().join(format!("lux_v44_interp_fs_{}_{}", std::process::id(), ts));
+        let _ = fs::remove_dir_all(&caja);
+        fs::create_dir_all(&caja).unwrap();
+        let caja_str = caja.to_string_lossy().replace('\\', "/");
+
+        fn leer_pkt(s: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut cab = [0u8; 1];
+            s.read_exact(&mut cab).unwrap();
+            let mut mult = 1usize;
+            let mut rem = 0usize;
+            let mut b = [0u8; 1];
+            for _ in 0..4 {
+                s.read_exact(&mut b).unwrap();
+                rem += ((b[0] & 0x7F) as usize) * mult;
+                if (b[0] & 0x80) == 0 {
+                    break;
+                }
+                mult *= 128;
+            }
+            let mut body = vec![0u8; rem];
+            if rem > 0 {
+                s.read_exact(&mut body).unwrap();
+            }
+            (cab[0], body)
+        }
+
+        fn enviar_pkt(s: &mut std::net::TcpStream, cab: u8, body: &[u8]) {
+            let rl = mqtt::codificar_remaining_length(body.len()).unwrap();
+            let mut pkt = Vec::with_capacity(1 + rl.len() + body.len());
+            pkt.push(cab);
+            pkt.extend_from_slice(&rl);
+            pkt.extend_from_slice(body);
+            s.write_all(&pkt).unwrap();
+            s.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = listener.local_addr().unwrap().port();
+        let h_broker = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (c1, _) = leer_pkt(&mut s);
+            assert_eq!(c1, 0x10);
+            enviar_pkt(&mut s, 0x20, &[0x00, 0x00]);
+
+            let (c2, body_pub) = leer_pkt(&mut s);
+            assert_eq!(c2 & 0xF0, 0x30);
+            let tlen = u16::from_be_bytes([body_pub[0], body_pub[1]]) as usize;
+            let tema = String::from_utf8(body_pub[2..2 + tlen].to_vec()).unwrap();
+            let payload = String::from_utf8(body_pub[2 + tlen..].to_vec()).unwrap();
+            assert_eq!(tema, "planta/norte/sensor/7");
+            assert_eq!(payload, "nivel=92%,ok=verdadero");
+
+            let (c3, _) = leer_pkt(&mut s);
+            assert_eq!(c3, 0xE0);
+        });
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide archivos "{caja_str}/"
+            pide red "127.0.0.1:{puerto}"
+
+            sea zona = "norte"
+            sea id = 7
+            sea nivel = 92
+            sea ok = verdadero
+            sea modulo = "telemetria"
+
+            sea c = mqtt_conectar("mqtt://127.0.0.1:{puerto}", "cli-${{id}}", "", "")
+            mqtt_publicar(c, "planta/${{zona}}/sensor/${{id}}", "nivel=${{nivel}}%,ok=${{ok}}")
+            mqtt_cerrar(c)
+
+            sea ruta = "{caja_str}/${{modulo}}_${{id}}.log"
+            escribir_archivo(ruta, "[${{zona}}] sensor=${{id}} nivel=${{nivel}}")
+            muestra leer_archivo(ruta)
+            "#
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar mqtt/ruta/log interpolado");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar mqtt/ruta/log interpolado");
+        h_broker.join().unwrap();
+        let _ = fs::remove_dir_all(&caja);
+        assert_eq!(out.trim(), "[norte] sensor=7 nivel=92");
+    }
+
+    #[test]
+    fn test_v44_interpolacion_errores_sintaxis_tipos_y_diagnostico() {
+        // 1. ${} vacío y "hola ${x" sin cerrar
+        let err_vacio = compilar_fuente("pide consola\nmuestra \"hola ${}\"\n")
+            .expect_err("interpolación vacía debe fallar");
+        assert!(err_vacio.contains("2 |") && err_vacio.contains("vacía"), "err: {}", err_vacio);
+
+        let err_abierta =
+            compilar_fuente("pide consola\nfuncion f() {\n    muestra \"hola ${x\"\n}\n")
+                .expect_err("interpolación sin cerrar debe fallar");
+        assert!(
+            err_abierta.contains("3 |") && err_abierta.contains("sin cerrar"),
+            "err: {}",
+            err_abierta
+        );
+
+        // 2. Tipos no interpolables implícitamente (lista, mapa, estructura, vacio)
+        let err_lista = compilar_fuente("pide consola\nsea xs = [1, 2]\nmuestra \"${xs}\"\n")
+            .expect_err("lista no interpolable");
+        assert!(err_lista.contains("lista<entero>"), "err: {}", err_lista);
+
+        let err_mapa = compilar_fuente("pide consola\nsea m = {\"a\": 1}\nmuestra \"${m}\"\n")
+            .expect_err("mapa no interpolable");
+        assert!(err_mapa.contains("mapa<entero>"), "err: {}", err_mapa);
+
+        let err_vacio_tipo = compilar_fuente(
+            "pide consola\nfuncion noop() -> vacio { retorna }\nmuestra \"${noop()}\"\n",
+        )
+        .expect_err("vacio no interpolable");
+        assert!(err_vacio_tipo.contains("vacio"), "err: {}", err_vacio_tipo);
+
+        let err_est = compilar_fuente(
+            "pide consola\nestructura Punto { px: entero }\nsea p = Punto { px: 1 }\nmuestra \"${p}\"\n",
+        )
+        .expect_err("estructura no interpolable");
+        assert!(err_est.contains("Punto"), "err: {}", err_est);
+
+        // 3. Permiso `pide` validado dentro de ${...}
+        let err_perm = compilar_fuente("pide consola\nmuestra \"ts=${ahora_ms()}\"\n")
+            .expect_err("ahora_ms() dentro de ${} requiere pide tiempo");
+        assert!(err_perm.contains("pide tiempo"), "err: {}", err_perm);
+
+        // 4. Variable mal escrita dentro de ${contdor} sugiere contador con diagnostico.rs
+        let err_sug = compilar_fuente(
+            "pide consola\nsea contador = 10\nmuestra \"total=${contdor}\"\n",
+        )
+        .expect_err("contdor debe fallar y sugerir contador");
+        assert!(!err_sug.contains('\x1b'));
+        assert!(err_sug.contains("3 |"), "err:\n{}", err_sug);
+        assert!(err_sug.contains("^^^^^^^"), "debe subrayar contdor:\n{}", err_sug);
+        assert!(
+            err_sug.contains("contador") && err_sug.contains("quisiste decir"),
+            "debe sugerir contador:\n{}",
+            err_sug
+        );
+    }
+
+    #[test]
+    fn test_v44_mqtt_resiliencia_lwt_y_reconectar_e2e() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::thread;
+
+        fn mock_leer_pkt(s: &mut TcpStream) -> (u8, Vec<u8>) {
+            let mut cab = [0u8; 1];
+            s.read_exact(&mut cab).expect("leer cabecera mock");
+            let mut mult = 1usize;
+            let mut rem = 0usize;
+            let mut b = [0u8; 1];
+            for _ in 0..4 {
+                s.read_exact(&mut b).expect("leer rl mock");
+                rem += ((b[0] & 0x7F) as usize) * mult;
+                if (b[0] & 0x80) == 0 {
+                    break;
+                }
+                mult *= 128;
+            }
+            let mut body = vec![0u8; rem];
+            if rem > 0 {
+                s.read_exact(&mut body).expect("leer cuerpo mock");
+            }
+            (cab[0], body)
+        }
+
+        fn mock_enviar_pkt(s: &mut TcpStream, cab: u8, body: &[u8]) {
+            let mut len = body.len();
+            let mut out = vec![cab];
+            loop {
+                let mut byte = (len % 128) as u8;
+                len /= 128;
+                if len > 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+            s.write_all(&out).expect("escribir mock");
+            s.flush().expect("flush mock");
+        }
+
+        fn leer_texto(body: &[u8], pos: &mut usize) -> String {
+            let l = u16::from_be_bytes([body[*pos], body[*pos + 1]]) as usize;
+            *pos += 2;
+            let s = String::from_utf8(body[*pos..*pos + l].to_vec()).unwrap();
+            *pos += l;
+            s
+        }
+
+        // 1. Validar que mqtt_conectar_opciones y mqtt_reconectar exigen `pide red`
+        let err_opc = compilar_fuente(
+            r#"
+            pide consola
+            sea id = mqtt_conectar_opciones("mqtt://127.0.0.1:1883", "gw", "", "", "{}")
+            "#,
+        )
+        .expect_err("mqtt_conectar_opciones sin pide red debe fallar");
+        assert!(err_opc.contains("pide red"), "err: {}", err_opc);
+
+        let err_reconn = compilar_fuente(
+            r#"
+            pide consola
+            sea ok = mqtt_reconectar(1)
+            "#,
+        )
+        .expect_err("mqtt_reconectar sin pide red debe fallar");
+        assert!(err_reconn.contains("pide red"), "err: {}", err_reconn);
+
+        // 2. Allowlist rechazada en mqtt_conectar_opciones
+        let (bytes_allow, caps_allow) = compilar_fuente(
+            r#"
+            pide red "otro.local"
+            sea _c = mqtt_conectar_opciones("mqtt://127.0.0.1:1883", "gw", "", "", "{}")
+            "#,
+        )
+        .unwrap();
+        let err_allow = ejecutor::ejecutar_wasm_capturado(&bytes_allow, &caps_allow, vec![], "")
+            .expect_err("destino no permitido debe fallar en runtime");
+        assert!(err_allow.contains("pide red"), "err: {}", err_allow);
+
+        // 3. Flujo E2E completo: CONNECT con LWT -> suscribir -> corte -> reintento false -> true -> PUBLISH -> cerrar
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock e2e");
+        let puerto = listener.local_addr().unwrap().port();
+
+        let h_broker = thread::spawn(move || {
+            // Conexión 1
+            let (mut s1, _) = listener.accept().unwrap();
+            let (cab1, body1) = mock_leer_pkt(&mut s1);
+            assert_eq!(cab1, 0x10);
+            // User(1) + Pass(1) + WillRetain(1) + WillQoS1(01) + WillFlag(1) + CleanSession(0) = 0xEC
+            assert_eq!(body1[7], 0xEC);
+            assert_eq!(&body1[8..10], &[0x00, 0x05]); // keepalive_seg = 5
+            let mut p = 10;
+            assert_eq!(leer_texto(&body1, &mut p), "gw-e2e");
+            assert_eq!(leer_texto(&body1, &mut p), "estado/gw-e2e");
+            assert_eq!(leer_texto(&body1, &mut p), "caido");
+            assert_eq!(leer_texto(&body1, &mut p), "op");
+            assert_eq!(leer_texto(&body1, &mut p), "sec");
+            mock_enviar_pkt(&mut s1, 0x20, &[0x00, 0x00]);
+
+            for (tema, qos) in [("ordenes/#", 1u8), ("estado/gw-e2e", 0u8)] {
+                let (cab_s, body_s) = mock_leer_pkt(&mut s1);
+                assert_eq!(cab_s, 0x82);
+                let mut ps = 2;
+                assert_eq!(leer_texto(&body_s, &mut ps), tema);
+                assert_eq!(body_s[ps], qos);
+                mock_enviar_pkt(&mut s1, 0x90, &[body_s[0], body_s[1], qos]);
+            }
+
+            // Simular caída abrupta del socket
+            let _ = s1.shutdown(Shutdown::Both);
+            drop(s1);
+
+            // Reintento 1: broker aún no disponible (cierra sin CONNACK -> mqtt_reconectar devuelve falso)
+            let (s2, _) = listener.accept().unwrap();
+            let _ = s2.shutdown(Shutdown::Both);
+            drop(s2);
+
+            // Reintento 2: broker recuperado
+            let (mut s3, _) = listener.accept().unwrap();
+            let (cab3, body3) = mock_leer_pkt(&mut s3);
+            assert_eq!(cab3, 0x10);
+            assert_eq!(body3, body1);
+            mock_enviar_pkt(&mut s3, 0x20, &[0x00, 0x00]);
+
+            for (tema, qos) in [("ordenes/#", 1u8), ("estado/gw-e2e", 0u8)] {
+                let (cab_s, body_s) = mock_leer_pkt(&mut s3);
+                assert_eq!(cab_s, 0x82);
+                let mut ps = 2;
+                assert_eq!(leer_texto(&body_s, &mut ps), tema);
+                assert_eq!(body_s[ps], qos);
+                mock_enviar_pkt(&mut s3, 0x90, &[body_s[0], body_s[1], qos]);
+            }
+
+            let mut pub_body = Vec::new();
+            let tema_pub = b"ordenes/arranque";
+            pub_body.extend_from_slice(&(tema_pub.len() as u16).to_be_bytes());
+            pub_body.extend_from_slice(tema_pub);
+            pub_body.extend_from_slice(b"listo");
+            mock_enviar_pkt(&mut s3, 0x30, &pub_body);
+
+            let (cab_disc, _) = mock_leer_pkt(&mut s3);
+            assert_eq!(cab_disc, 0xE0);
+        });
+
+        let codigo_e2e = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1"
+
+            sea opts = "{{\"keepalive_seg\": 5, \"sesion_limpia\": false, \"lwt_topico\": \"estado/gw-e2e\", \"lwt_mensaje\": \"caido\", \"lwt_qos\": 1, \"lwt_retenido\": true}}"
+            sea id = mqtt_conectar_opciones("mqtt://127.0.0.1:{puerto}", "gw-e2e", "op", "sec", opts)
+            afirmar(id > 0, "id válido")
+            afirmar(mqtt_suscribir(id, "ordenes/#", 1), "sub ordenes")
+            afirmar(mqtt_suscribir(id, "estado/gw-e2e", 0), "sub lwt")
+
+            sea detecto_corte = falso
+            intentar {{
+                sea _nulo = mqtt_recibir(id, 500)
+            }} capturar _err {{
+                detecto_corte = verdadero
+            }}
+            afirmar(detecto_corte, "debe detectar corte del broker")
+
+            afirmar(no mqtt_reconectar(id), "primer reintento debe devolver falso")
+            afirmar(mqtt_reconectar(id), "segundo reintento debe devolver verdadero")
+
+            sea crudo = mqtt_recibir(id, 1000)
+            afirmar(crudo != "", "debe recibir mensaje post-reconexión")
+            sea msg = json_a_mapa(crudo)
+            afirmar_igual(msg["tema"], "ordenes/arranque")
+            afirmar_igual(msg["mensaje"], "listo")
+
+            afirmar(mqtt_cerrar(id), "cerrar")
+            muestra "MQTT_M5_E2E_OK"
+            "#
+        );
+
+        let (bytes_e2e, caps_e2e) = compilar_fuente(&codigo_e2e).expect("compilar E2E M5");
+        let out_e2e = ejecutor::ejecutar_wasm_capturado(&bytes_e2e, &caps_e2e, vec![], "")
+            .expect("ejecutar E2E M5");
+        assert_eq!(out_e2e.trim(), "MQTT_M5_E2E_OK");
+
+        h_broker.join().unwrap();
     }
 
 }

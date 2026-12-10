@@ -132,8 +132,8 @@ decimal = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
 numero = @{ ASCII_DIGIT+ }
 expr_completa = { SOI ~ expresion ~ EOI }
 texto = @{ "\"" ~ ("\\" ~ ANY | texto_interp | !"\"" ~ ANY)* ~ "\"" }
-texto_interp = @{ "${" ~ (texto | texto_llaves | !"}" ~ ANY)* ~ "}" }
-texto_llaves = @{ "{" ~ (texto | texto_llaves | !"}" ~ ANY)* ~ "}" }
+texto_interp = @{ "${" ~ (texto | texto_llaves | !("\"" | "}" | "{") ~ ANY)* ~ "}" }
+texto_llaves = @{ "{" ~ (texto | texto_llaves | !("\"" | "}" | "{") ~ ANY)* ~ "}" }
 identificador = @{ !palabra_clave ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
 kw_pide      = @{ "pide"      ~ !(ASCII_ALPHANUMERIC | "_") }

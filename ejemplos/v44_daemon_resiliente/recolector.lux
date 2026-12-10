@@ -1,0 +1,38 @@
+// Lux v4.4.0 — Servicio recolector con chequeo salud_latido y logs interpolados
+pide consola
+pide entorno
+pide tiempo
+pide estado
+pide archivos ".lux"
+
+sea nodo = var_entorno("NODO_ID")
+si nodo == "" {
+    nodo = "gw-norte-01"
+}
+
+sea intervalo_txt = var_entorno("TELEMETRIA_INTERVALO_MS")
+sea intervalo_ms = 2000
+si intervalo_txt != "" {
+    intervalo_ms = a_entero(intervalo_txt)
+}
+si intervalo_ms < 200 {
+    intervalo_ms = 200
+}
+
+crear_carpeta(".lux")
+crear_carpeta(".lux/latidos")
+muestra "[recolector:${nodo}] Iniciado (intervalo=${intervalo_ms} ms)"
+
+sea ciclo = 0
+mientras verdadero {
+    sea marca = memoria_marca()
+    ciclo = ciclo + 1
+    sea ts = ahora_ms()
+    sea temp_sim = 22.0 + a_decimal(ciclo % 7) * 0.5
+    sea carga = "{\"nodo\":\"${nodo}\",\"ciclo\":${ciclo},\"temp_c\":${temp_sim},\"ts\":${ts}}"
+    estado_guardar("ultima_lectura", carga)
+    escribir_archivo(".lux/latidos/recolector.ts", "${ts}")
+    muestra "[recolector:${nodo}] Latido #${ciclo} emitido (temp=${temp_sim}C)"
+    memoria_restaurar(marca)
+    dormir(intervalo_ms)
+}

@@ -1,4 +1,4 @@
-use crate::{cargador, formateador, verificador};
+use crate::{cargador, diagnostico, formateador, verificador};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 
@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 struct Diagnostico {
     linea: u32,
     columna: u32,
+    longitud: u32,
     mensaje: String,
 }
 
@@ -327,13 +328,32 @@ fn escribir_mensaje_lsp<W: Write>(escritor: &mut W, cuerpo_json: &str) -> Result
 pub fn extraer_posicion_error(mensaje: &str, total_lineas: usize) -> (u32, u32) {
     let max_linea = total_lineas.saturating_sub(1) as u32;
 
-    // 1. Formato pest: " --> 3:12"
+    // 1. Formato pest/parser: " --> 3:12" o " --> 3:12 | ..."
     if let Some(pos) = mensaje.find("-->") {
         let resto = mensaje[pos + 3..].trim_start();
         let token = resto.split_whitespace().next().unwrap_or("");
+        let token = token.trim_end_matches(':');
         if let Some((l_str, c_str)) = token.split_once(':') {
-            if let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u32>()) {
+            let c_limpio = c_str.split(':').next().unwrap_or(c_str);
+            if let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_limpio.parse::<u32>()) {
                 return (l.saturating_sub(1).min(max_linea), c.saturating_sub(1));
+            }
+        }
+    }
+
+    // 1b. Formato diagnóstico "[archivo:L:C]: ..." o "[Línea L:C]: ..."
+    if let Some(sin_pref) = mensaje
+        .trim_start()
+        .strip_prefix("Error [")
+        .or_else(|| mensaje.trim_start().strip_prefix("Advertencia ["))
+    {
+        if let Some(cierre) = sin_pref.find("]:") {
+            let dentro = &sin_pref[..cierre];
+            let partes: Vec<&str> = dentro.rsplitn(3, ':').collect();
+            if partes.len() >= 2 {
+                if let (Ok(c), Ok(l)) = (partes[0].parse::<u32>(), partes[1].parse::<u32>()) {
+                    return (l.saturating_sub(1).min(max_linea), c.saturating_sub(1));
+                }
             }
         }
     }
@@ -357,24 +377,31 @@ pub fn extraer_posicion_error(mensaje: &str, total_lineas: usize) -> (u32, u32) 
 
 fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
     let total_lineas = codigo.lines().count().max(1);
-    let programa = match cargador::cargar_desde_codigo(codigo, None) {
-        Ok(p) => p,
-        Err(e) => {
-            let (linea, columna) = extraer_posicion_error(&e, total_lineas);
-            return vec![Diagnostico {
-                linea,
-                columna,
-                mensaje: e,
-            }];
-        }
-    };
-    if let Err(e) = verificador::verificar(&programa) {
-        let (linea, columna) = extraer_posicion_error(&e, total_lineas);
-        return vec![Diagnostico {
+    let max_linea = total_lineas.saturating_sub(1) as u32;
+    let construir = |e: String| {
+        let diag = diagnostico::desde_error_compilacion(&e, None, Some(codigo));
+        let (linea, columna) = if let Some(l) = diag.linea {
+            (
+                (l.saturating_sub(1) as u32).min(max_linea),
+                diag.columna.unwrap_or(1).saturating_sub(1) as u32,
+            )
+        } else {
+            extraer_posicion_error(&e, total_lineas)
+        };
+        Diagnostico {
             linea,
             columna,
+            longitud: (diag.longitud.max(1) as u32),
             mensaje: e,
-        }];
+        }
+    };
+
+    let programa = match cargador::cargar_desde_codigo(codigo, None) {
+        Ok(p) => p,
+        Err(e) => return vec![construir(e)],
+    };
+    if let Err(e) = verificador::verificar(&programa) {
+        return vec![construir(e)];
     }
     Vec::new()
 }
@@ -392,7 +419,7 @@ fn publicar_diagnosticos<W: Write>(
     };
     let mut items = Vec::with_capacity(diags.len());
     for d in diags {
-        let fin_col = d.columna.saturating_add(1);
+        let fin_col = d.columna.saturating_add(d.longitud.max(1));
         items.push(format!(
             "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"lux\",\"message\":{}}}",
             d.linea,
@@ -513,12 +540,14 @@ const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("http_get", 3, "http_get(url: texto) -> mapa<texto>", "Realiza una petición HTTP/HTTPS GET."),
     ("http_post", 3, "http_post(url: texto, cuerpo: texto) -> mapa<texto>", "Realiza una petición HTTP/HTTPS POST."),
     ("mqtt_conectar", 3, "mqtt_conectar(url: texto, cliente_id: texto, usuario: texto, clave: texto) -> entero", "Conecta a un broker MQTT 3.1.1 por TCP o TLS (`mqtt://`, `mqtts://`, `tls://` o `host:puerto`; requiere `pide red`)."),
+    ("mqtt_conectar_opciones", 3, "mqtt_conectar_opciones(url: texto, cliente_id: texto, usuario: texto, clave: texto, opciones_json: texto) -> entero", "Conecta a un broker MQTT 3.1.1 con opciones JSON (`keepalive_seg`, `sesion_limpia`, `lwt_topico`, `lwt_mensaje`, `lwt_qos`, `lwt_retenido`; requiere `pide red`)."),
     ("mqtt_publicar", 3, "mqtt_publicar(id: entero, tema: texto, mensaje: texto) -> booleano", "Publica un mensaje MQTT con QoS 0 y sin retención (requiere `pide red`)."),
     ("mqtt_publicar_opciones", 3, "mqtt_publicar_opciones(id: entero, tema: texto, mensaje: texto, qos: entero, retenido: booleano) -> booleano", "Publica un mensaje MQTT especificando QoS (0 o 1) y bandera `retenido` (requiere `pide red`)."),
     ("mqtt_suscribir", 3, "mqtt_suscribir(id: entero, filtro_tema: texto, qos: entero) -> booleano", "Suscribe el cliente MQTT a un filtro de tema con QoS 0 o 1 y valida el SUBACK (requiere `pide red`)."),
     ("mqtt_desuscribir", 3, "mqtt_desuscribir(id: entero, filtro_tema: texto) -> booleano", "Cancela la suscripción a un filtro de tema MQTT y espera UNSUBACK (requiere `pide red`)."),
     ("mqtt_recibir", 3, "mqtt_recibir(id: entero, timeout_ms: entero) -> texto", "Recibe el siguiente mensaje MQTT como JSON (`{\"tema\",\"mensaje\",\"qos\",\"retenido\"}`) o `\"\"` al expirar `timeout_ms` (requiere `pide red`)."),
     ("mqtt_ping", 3, "mqtt_ping(id: entero) -> booleano", "Envía PINGREQ y espera PINGRESP para verificar la sesión MQTT activa (requiere `pide red`)."),
+    ("mqtt_reconectar", 3, "mqtt_reconectar(id: entero) -> booleano", "Reabre la conexión MQTT reutilizando credenciales, opciones LWT/keepalive y re-suscribiendo tópicos activos; devuelve `falso` si el broker no está disponible temporalmente (requiere `pide red`)."),
     ("mqtt_cerrar", 3, "mqtt_cerrar(id: entero) -> booleano", "Envía DISCONNECT y cierra ordenadamente la sesión MQTT (requiere `pide red`)."),
     ("uuid_v4", 3, "uuid_v4() -> texto", "Genera un UUID v4 criptográficamente seguro (registrado en Caja Negra)."),
     ("sha256", 3, "sha256(datos: texto) -> texto", "Calcula el hash SHA-256 en hexadecimal."),
@@ -1397,5 +1426,29 @@ muestra res
         assert!(syms.contains("\"name\":\"Evento\""), "syms: {}", syms);
         assert!(syms.contains("\"name\":\"procesar\""), "syms: {}", syms);
         assert!(syms.contains("\"name\":\"res\""), "syms: {}", syms);
+    }
+
+    #[test]
+    fn test_v44_lsp_reconoce_variables_y_errores_en_interpolacion() {
+        let ok_src = "pide consola\nsea sensor_id = \"s1\"\nfuncion doble(n: entero) -> entero { retorna n * 2 }\nmuestra \"id=${sensor_id}, val=${doble(4)}\"\n";
+        let diags_ok = analizar_documento(ok_src);
+        assert!(diags_ok.is_empty(), "no debe haber errores: {:?}", diags_ok);
+
+        // Hover y definición sobre `sensor_id` dentro de `${sensor_id}` en línea 3, col 15
+        let hov = construir_hover(ok_src, 3, 15);
+        assert!(hov.contains("sensor_id"), "hover inesperado: {}", hov);
+        let def = construir_definicion("file:///sensor.lux", ok_src, 3, 15);
+        assert!(def.contains("\"line\":1"), "definición debe apuntar a línea 1: {}", def);
+
+        // Variable mal escrita dentro de `${sensro_id}` reporta diagnóstico en la línea exacta con sugerencia
+        let err_src = "pide consola\nsea sensor_id = \"s1\"\nmuestra \"id=${sensro_id}\"\n";
+        let diags_err = analizar_documento(err_src);
+        assert_eq!(diags_err.len(), 1);
+        assert_eq!(diags_err[0].linea, 2);
+        assert!(
+            diags_err[0].mensaje.contains("sensro_id") && diags_err[0].mensaje.contains("sensor_id"),
+            "diagnostico: {:?}",
+            diags_err[0]
+        );
     }
 }

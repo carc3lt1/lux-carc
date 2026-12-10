@@ -1,0 +1,51 @@
+# Manifiesto declarativo de proyecto Lux v4.4.0 — Daemons resilientes y MQTT
+# Verificar:   lux construir --verificar --manifiesto ejemplos/v44_daemon_resiliente/lux.toml
+# Perfil prod: lux construir --verificar --manifiesto ejemplos/v44_daemon_resiliente/lux.toml --perfil prod
+# Vigilar:     lux vigilar --servicio --manifiesto ejemplos/v44_daemon_resiliente/lux.toml
+# Supervisar:  lux servicio iniciar --manifiesto ejemplos/v44_daemon_resiliente/lux.toml
+
+[proyecto]
+nombre = "daemon_resiliente_v44"
+version = "4.4.0"
+entrada = "publicador.lux"
+salida = "dist/publicador.wasm"
+
+[limites]
+max_memoria_mb = 64
+max_combustible = 500_000_000
+
+[seguridad]
+permisos_permitidos = ["consola", "entorno", "red", "tiempo", "estado", "archivos"]
+
+[entorno]
+NODO_ID = "gw-norte-01"
+MQTT_BROKER = "mqtt://127.0.0.1:1883"
+TELEMETRIA_INTERVALO_MS = "2000"
+
+[perfil.prod]
+salida = "dist/prod/publicador.wasm"
+max_memoria_mb = 128
+max_combustible = 1_000_000_000
+
+[perfil.prod.entorno]
+NODO_ID = "gw-norte-prod"
+
+[[servicio]]
+nombre = "recolector"
+entrada = "recolector.lux"
+salida = "dist/recolector.wasm"
+reiniciar = "siempre"
+salud_latido = ".lux/latidos/recolector.ts"
+latido_ttl_ms = 5_000
+intervalo_ms = 1_000
+
+[[servicio]]
+nombre = "publicador"
+entrada = "publicador.lux"
+salida = "dist/publicador.wasm"
+perfil = "prod"
+reiniciar = "siempre"
+depende_de = ["recolector"]
+espera_dependencia_ms = 8_000
+salud_tcp = "127.0.0.1:9100"
+intervalo_ms = 2_000

@@ -5453,6 +5453,54 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando mqtt_cerrar: {}", e))?;
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_conectar_opciones",
+                |mut caller: Caller<'_, EstadoHost>,
+                 url_ptr: i32,
+                 cid_ptr: i32,
+                 user_ptr: i32,
+                 pass_ptr: i32,
+                 opts_ptr: i32|
+                 -> i64 {
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let cid = leer_texto_wasm(&caller, cid_ptr);
+                    let user = leer_texto_wasm(&caller, user_ptr);
+                    let pass = leer_texto_wasm(&caller, pass_ptr);
+                    let opts = leer_texto_wasm(&caller, opts_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller
+                        .data_mut()
+                        .mqtt
+                        .conectar_opciones(&url, &cid, &user, &pass, &opts, &permitidos)
+                    {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_conectar_opciones: {}", e))?;
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_reconectar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller.data_mut().mqtt.reconectar(id, &permitidos) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_reconectar: {}", e))?;
     }
 
     Ok(linker)
@@ -5522,13 +5570,14 @@ fn ejecutar_interno_con_estado(
             format!("Error no capturado: {}", msg)
         } else {
             let detalle = e.to_string();
-            if limites.max_combustible > 0 && detalle.to_lowercase().contains("fuel") {
+            let formateado = crate::diagnostico::formatear_trap_wasm(&detalle);
+            if limites.max_combustible > 0 && detalle.to_ascii_lowercase().contains("fuel") {
                 format!(
-                    "Límite de ejecución excedido: se agotó el combustible ({} pasos WASM)",
-                    limites.max_combustible
+                    "{} (límite actual: {} pasos WASM)",
+                    formateado, limites.max_combustible
                 )
             } else {
-                format!("Error en tiempo de ejecución: {}", detalle)
+                formateado
             }
         };
         if matches!(store.data().caja_negra, ModoCajaNegra::Grabar(_)) {

@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+pub const DEFAULT_LATIDO_TTL_MS: u64 = 15_000;
+pub const DEFAULT_ESPERA_DEPENDENCIA_MS: u64 = 15_000;
+
 pub const CAPACIDADES_VALIDAS: &[&str] = &[
     "consola",
     "teclado",
@@ -92,6 +95,11 @@ pub struct ServicioManifiesto {
     pub perfil: Option<String>,
     pub reiniciar: Option<PoliticaReinicioServicio>,
     pub salud_url: Option<String>,
+    pub salud_tcp: Option<String>,
+    pub salud_latido: Option<String>,
+    pub latido_ttl_ms: Option<u64>,
+    pub depende_de: Vec<String>,
+    pub espera_dependencia_ms: Option<u64>,
     pub intervalo_ms: Option<u64>,
     pub env_archivo: Option<String>,
 }
@@ -104,6 +112,235 @@ pub struct ManifiestoLux {
     pub entorno: BTreeMap<String, String>,
     pub perfiles: BTreeMap<String, PerfilManifiesto>,
     pub servicios: Vec<ServicioManifiesto>,
+    pub orden_arranque_servicios: Vec<String>,
+}
+
+/// Valida que una dirección TCP tenga formato `host:puerto` válido (IPv4/hostname o `[ipv6]:puerto`, puerto 1..=65535).
+pub fn validar_host_puerto_tcp(dir: &str) -> Result<(String, u16), String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("salud_tcp no puede estar vacío".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "salud_tcp inválido '{}': no debe contener espacios ni caracteres de control",
+            dir
+        ));
+    }
+    if trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(format!(
+            "salud_tcp inválido '{}': debe tener formato 'host:puerto' sin esquema ni ruta",
+            dir
+        ));
+    }
+
+    let (host, puerto_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, cola)) = rest.split_once(']') else {
+            return Err(format!("Host IPv6 malformado en salud_tcp '{}'", dir));
+        };
+        let Some(p_str) = cola.strip_prefix(':') else {
+            return Err(format!(
+                "salud_tcp inválido '{}': falta ':puerto' tras host IPv6",
+                dir
+            ));
+        };
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "Dirección IPv6 inválida '{}' en salud_tcp '{}'",
+                h, dir
+            ));
+        }
+        (h.to_string(), p_str)
+    } else {
+        let Some((h, p_str)) = trimmed.rsplit_once(':') else {
+            return Err(format!(
+                "salud_tcp inválido '{}': debe tener formato 'host:puerto'",
+                dir
+            ));
+        };
+        if h.is_empty() {
+            return Err(format!("Falta host en salud_tcp '{}'", dir));
+        }
+        if h.contains(':')
+            || h.contains('[')
+            || h.contains(']')
+            || h.contains('@')
+            || h.contains('?')
+            || h.contains('#')
+        {
+            return Err(format!(
+                "Host inválido '{}' en salud_tcp '{}' (usa [ipv6]:puerto para IPv6)",
+                h, dir
+            ));
+        }
+        (h.to_string(), p_str)
+    };
+
+    if puerto_str.is_empty() || !puerto_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Puerto inválido '{}' en salud_tcp '{}'",
+            puerto_str, dir
+        ));
+    }
+    let puerto: u16 = puerto_str.parse().map_err(|_| {
+        format!(
+            "Puerto fuera de rango '{}' en salud_tcp '{}'",
+            puerto_str, dir
+        )
+    })?;
+    if puerto == 0 {
+        return Err(format!("Puerto inválido 0 en salud_tcp '{}'", dir));
+    }
+
+    Ok((host, puerto))
+}
+
+fn validar_config_salud_servicio(srv: &ServicioManifiesto, etiqueta: &str) -> Result<(), String> {
+    let mecanismos = usize::from(srv.salud_url.is_some())
+        + usize::from(srv.salud_tcp.is_some())
+        + usize::from(srv.salud_latido.is_some());
+    if mecanismos > 1 {
+        return Err(format!(
+            "En {}: solo se puede definir un mecanismo de salud ('salud_url', 'salud_tcp' o 'salud_latido' son mutuamente excluyentes)",
+            etiqueta
+        ));
+    }
+    if let Some(ref url) = srv.salud_url {
+        if url.trim().is_empty() {
+            return Err(format!("En {}: 'salud_url' no puede estar vacío", etiqueta));
+        }
+    }
+    if let Some(ref tcp) = srv.salud_tcp {
+        validar_host_puerto_tcp(tcp)
+            .map_err(|e| format!("En {}: {}", etiqueta, e))?;
+    }
+    if let Some(ref latido) = srv.salud_latido {
+        if latido.trim().is_empty() || latido.contains('\0') {
+            return Err(format!(
+                "En {}: 'salud_latido' no puede estar vacío ni contener caracteres nulos",
+                etiqueta
+            ));
+        }
+    }
+    if srv.latido_ttl_ms == Some(0) {
+        return Err(format!(
+            "En {}: 'latido_ttl_ms' debe ser mayor que 0",
+            etiqueta
+        ));
+    }
+    Ok(())
+}
+
+/// Valida dependencias (`depende_de`) y configuración de salud de los servicios,
+/// devolviendo el orden de arranque topológico determinista.
+pub fn orden_arranque_servicios(servicios: &[ServicioManifiesto]) -> Result<Vec<String>, String> {
+    let n = servicios.len();
+    let mut indice_por_nombre: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, srv) in servicios.iter().enumerate() {
+        let etiqueta = format!("servicio '{}'", srv.nombre);
+        if srv.nombre.trim().is_empty() {
+            return Err(format!(
+                "El nombre del servicio #{} no puede estar vacío",
+                idx + 1
+            ));
+        }
+        if indice_por_nombre.insert(srv.nombre.as_str(), idx).is_some() {
+            return Err(format!(
+                "Nombre de servicio duplicado '{}' en el manifiesto",
+                srv.nombre
+            ));
+        }
+        validar_config_salud_servicio(srv, &etiqueta)?;
+    }
+
+    let mut dependientes: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut prereqs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut grado_entrada: Vec<usize> = vec![0; n];
+
+    for (idx, srv) in servicios.iter().enumerate() {
+        let mut deps_vistas = BTreeSet::new();
+        for dep in &srv.depende_de {
+            if dep.trim().is_empty() {
+                return Err(format!(
+                    "El servicio '{}' contiene una dependencia vacía en 'depende_de'",
+                    srv.nombre
+                ));
+            }
+            if dep == &srv.nombre {
+                return Err(format!(
+                    "Auto-dependencia detectada en servicio '{}': no puede depender de sí mismo en 'depende_de'",
+                    srv.nombre
+                ));
+            }
+            let Some(&dep_idx) = indice_por_nombre.get(dep.as_str()) else {
+                return Err(format!(
+                    "El servicio '{}' depende de '{}', que no existe en [[servicio]]",
+                    srv.nombre, dep
+                ));
+            };
+            if deps_vistas.insert(dep_idx) {
+                dependientes[dep_idx].push(idx);
+                prereqs[idx].push(dep_idx);
+                grado_entrada[idx] += 1;
+            }
+        }
+    }
+
+    let mut listos: BTreeSet<usize> = BTreeSet::new();
+    for (idx, &deg) in grado_entrada.iter().enumerate() {
+        if deg == 0 {
+            listos.insert(idx);
+        }
+    }
+
+    let mut orden_indices = Vec::with_capacity(n);
+    let mut resuelto = vec![false; n];
+    while let Some(&u) = listos.iter().next() {
+        listos.remove(&u);
+        resuelto[u] = true;
+        orden_indices.push(u);
+        for &v in &dependientes[u] {
+            grado_entrada[v] -= 1;
+            if grado_entrada[v] == 0 {
+                listos.insert(v);
+            }
+        }
+    }
+
+    if orden_indices.len() < n {
+        // Reconstruir un ciclo determinista entre los nodos no resueltos
+        let inicio = (0..n).find(|&i| !resuelto[i]).unwrap_or(0);
+        let mut ruta: Vec<usize> = Vec::new();
+        let mut actual = inicio;
+        let ciclo_nombres: Vec<String> = loop {
+            if let Some(pos) = ruta.iter().position(|&x| x == actual) {
+                let mut nombres: Vec<String> = ruta[pos..]
+                    .iter()
+                    .map(|&i| servicios[i].nombre.clone())
+                    .collect();
+                nombres.push(servicios[actual].nombre.clone());
+                break nombres;
+            }
+            ruta.push(actual);
+            if let Some(&sig) = prereqs[actual].iter().find(|&&p| !resuelto[p]) {
+                actual = sig;
+            } else {
+                let mut nombres: Vec<String> =
+                    ruta.iter().map(|&i| servicios[i].nombre.clone()).collect();
+                nombres.push(servicios[inicio].nombre.clone());
+                break nombres;
+            }
+        };
+        return Err(format!(
+            "Ciclo detectado en dependencias de servicios ('depende_de'): {}",
+            ciclo_nombres.join(" -> ")
+        ));
+    }
+
+    Ok(orden_indices
+        .into_iter()
+        .map(|i| servicios[i].nombre.clone())
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1036,6 +1273,11 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         let mut perfil_srv: Option<String> = None;
         let mut reiniciar_srv: Option<PoliticaReinicioServicio> = None;
         let mut salud_url_srv: Option<String> = None;
+        let mut salud_tcp_srv: Option<String> = None;
+        let mut salud_latido_srv: Option<String> = None;
+        let mut latido_ttl_ms_srv: Option<u64> = None;
+        let mut depende_de_srv: Vec<String> = Vec::new();
+        let mut espera_dependencia_ms_srv: Option<u64> = None;
         let mut intervalo_ms_srv: Option<u64> = None;
         let mut env_archivo_srv: Option<String> = None;
 
@@ -1052,6 +1294,45 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                     reiniciar_srv = Some(pol);
                 }
                 "salud_url" => salud_url_srv = Some(as_cadena_no_vacia(ent, k)?),
+                "salud_tcp" => {
+                    let s = as_cadena_no_vacia(ent, k)?;
+                    validar_host_puerto_tcp(&s)
+                        .map_err(|e| format!("Línea {}: {}", ent.linea, e))?;
+                    salud_tcp_srv = Some(s);
+                }
+                "salud_latido" => {
+                    let s = as_cadena_no_vacia(ent, k)?;
+                    if s.contains('\0') {
+                        return Err(format!(
+                            "Línea {}: 'salud_latido' no puede contener caracteres nulos",
+                            ent.linea
+                        ));
+                    }
+                    salud_latido_srv = Some(s);
+                }
+                "latido_ttl_ms" => {
+                    let ttl = as_u64(ent, k)?;
+                    if ttl == 0 {
+                        return Err(format!(
+                            "Línea {}: 'latido_ttl_ms' debe ser mayor que 0",
+                            ent.linea
+                        ));
+                    }
+                    latido_ttl_ms_srv = Some(ttl);
+                }
+                "depende_de" => {
+                    let lista = as_lista_cadenas(ent, k)?;
+                    for dep in &lista {
+                        if dep.trim().is_empty() {
+                            return Err(format!(
+                                "Línea {}: los nombres en 'depende_de' no pueden estar vacíos",
+                                ent.linea
+                            ));
+                        }
+                    }
+                    depende_de_srv = lista;
+                }
+                "espera_dependencia_ms" => espera_dependencia_ms_srv = Some(as_u64(ent, k)?),
                 "intervalo_ms" => intervalo_ms_srv = Some(as_u64(ent, k)?),
                 "env_archivo" => env_archivo_srv = Some(as_cadena_no_vacia(ent, k)?),
                 otro => {
@@ -1074,17 +1355,26 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         let entrada_srv = entrada_srv.ok_or_else(|| {
             format!("Falta el campo obligatorio 'entrada' en {}", sec_label)
         })?;
-        servicios.push(ServicioManifiesto {
+        let srv = ServicioManifiesto {
             nombre: nombre_srv,
             entrada: entrada_srv,
             salida: salida_srv,
             perfil: perfil_srv,
             reiniciar: reiniciar_srv,
             salud_url: salud_url_srv,
+            salud_tcp: salud_tcp_srv,
+            salud_latido: salud_latido_srv,
+            latido_ttl_ms: latido_ttl_ms_srv,
+            depende_de: depende_de_srv,
+            espera_dependencia_ms: espera_dependencia_ms_srv,
             intervalo_ms: intervalo_ms_srv,
             env_archivo: env_archivo_srv,
-        });
+        };
+        validar_config_salud_servicio(&srv, &sec_label)?;
+        servicios.push(srv);
     }
+
+    let orden_arranque_servicios = orden_arranque_servicios(&servicios)?;
 
     Ok(ManifiestoLux {
         proyecto,
@@ -1093,6 +1383,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         entorno,
         perfiles,
         servicios,
+        orden_arranque_servicios,
     })
 }
 
@@ -1746,5 +2037,174 @@ VAR_SOLO_PROD = "solo_prod"
         assert!(err.contains("red"), "err: {}", err);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn servicio_parsea_salud_tcp_latido_y_ordenamiento_topologico_determinista() {
+        let toml = r#"
+[proyecto]
+nombre = "daemons"
+
+[[servicio]]
+nombre = "api"
+entrada = "api.lux"
+salud_url = "http://127.0.0.1:8080/salud"
+depende_de = ["worker", "broker"]
+espera_dependencia_ms = 8000
+
+[[servicio]]
+nombre = "worker"
+entrada = "worker.lux"
+salud_latido = ".lux/latidos/worker.ts"
+latido_ttl_ms = 12000
+depende_de = ["broker"]
+
+[[servicio]]
+nombre = "broker"
+entrada = "broker.lux"
+salud_tcp = "127.0.0.1:1883"
+
+[[servicio]]
+nombre = "metricas"
+entrada = "metricas.lux"
+latido_ttl_ms = 5000
+"#;
+        let m = parsear_manifiesto(toml).expect("manifiesto válido con daemons no-HTTP");
+        assert_eq!(m.servicios.len(), 4);
+
+        let api = &m.servicios[0];
+        assert_eq!(api.depende_de, vec!["worker", "broker"]);
+        assert_eq!(api.espera_dependencia_ms, Some(8000));
+
+        let worker = &m.servicios[1];
+        assert_eq!(
+            worker.salud_latido.as_deref(),
+            Some(".lux/latidos/worker.ts")
+        );
+        assert_eq!(worker.latido_ttl_ms, Some(12000));
+        assert_eq!(worker.depende_de, vec!["broker"]);
+        assert_eq!(worker.espera_dependencia_ms, None);
+
+        let broker = &m.servicios[2];
+        assert_eq!(broker.salud_tcp.as_deref(), Some("127.0.0.1:1883"));
+
+        let metricas = &m.servicios[3];
+        assert_eq!(metricas.salud_latido, None);
+        assert_eq!(metricas.latido_ttl_ms, Some(5000));
+
+        // Orden determinista: broker (idx 2, deg 0) < metricas (idx 3, deg 0);
+        // al procesar broker, worker (idx 1) queda con deg 0 < metricas (idx 3);
+        // al procesar worker, api (idx 0) queda con deg 0 < metricas (idx 3).
+        assert_eq!(
+            m.orden_arranque_servicios,
+            vec!["broker", "worker", "api", "metricas"]
+        );
+
+        // También validar IPv6 entre corchetes en salud_tcp
+        let toml_v6 = r#"
+[proyecto]
+nombre = "v6"
+
+[[servicio]]
+nombre = "srv"
+entrada = "srv.lux"
+salud_tcp = "[::1]:9000"
+"#;
+        let mv6 = parsear_manifiesto(toml_v6).expect("IPv6 con corchetes válido");
+        assert_eq!(mv6.servicios[0].salud_tcp.as_deref(), Some("[::1]:9000"));
+    }
+
+    #[test]
+    fn servicio_rechaza_ciclos_autodep_inexistente_y_chequeos_invalidos() {
+        // 1. Ciclo A -> B -> A
+        let ciclo = r#"
+[proyecto]
+nombre = "ciclo"
+
+[[servicio]]
+nombre = "a"
+entrada = "a.lux"
+depende_de = ["b"]
+
+[[servicio]]
+nombre = "b"
+entrada = "b.lux"
+depende_de = ["a"]
+"#;
+        let err_ciclo = parsear_manifiesto(ciclo).expect_err("debe rechazar ciclo");
+        assert!(err_ciclo.contains("Ciclo"), "err: {}", err_ciclo);
+        assert!(err_ciclo.contains("a") && err_ciclo.contains("b"), "err: {}", err_ciclo);
+
+        // 2. Auto-dependencia
+        let autodep = r#"
+[proyecto]
+nombre = "autodep"
+
+[[servicio]]
+nombre = "a"
+entrada = "a.lux"
+depende_de = ["a"]
+"#;
+        let err_auto = parsear_manifiesto(autodep).expect_err("debe rechazar auto-dependencia");
+        assert!(err_auto.contains("Auto-dependencia") || err_auto.contains("sí mismo"), "err: {}", err_auto);
+
+        // 3. Dependencia inexistente
+        let inexistente = r#"
+[proyecto]
+nombre = "inex"
+
+[[servicio]]
+nombre = "api"
+entrada = "api.lux"
+depende_de = ["fantasma"]
+"#;
+        let err_inex =
+            parsear_manifiesto(inexistente).expect_err("debe rechazar dependencia inexistente");
+        assert!(err_inex.contains("fantasma"), "err: {}", err_inex);
+
+        // 4. Combinación de dos chequeos de salud en el mismo servicio
+        for combo in [
+            "salud_url = \"http://127.0.0.1:8080/salud\"\nsalud_tcp = \"127.0.0.1:8080\"",
+            "salud_url = \"http://127.0.0.1:8080/salud\"\nsalud_latido = \".lux/latidos/a\"",
+            "salud_tcp = \"127.0.0.1:1883\"\nsalud_latido = \".lux/latidos/a\"",
+        ] {
+            let toml = format!(
+                "[proyecto]\nnombre = \"combo\"\n\n[[servicio]]\nnombre = \"s\"\nentrada = \"s.lux\"\n{}\n",
+                combo
+            );
+            let err = parsear_manifiesto(&toml).expect_err("debe rechazar doble chequeo de salud");
+            assert!(
+                err.contains("mutuamente excluyentes"),
+                "err inesperado: {}",
+                err
+            );
+        }
+
+        // 5. salud_tcp inválido, salud_latido vacío, latido_ttl_ms == 0
+        for bad_tcp in [
+            "127.0.0.1",
+            ":1883",
+            "127.0.0.1:0",
+            "127.0.0.1:abc",
+            "http://127.0.0.1:1883",
+            "::1:1883",
+            "127.0.0.1:+80",
+        ] {
+            let toml = format!(
+                "[proyecto]\nnombre = \"tcp\"\n\n[[servicio]]\nnombre = \"s\"\nentrada = \"s.lux\"\nsalud_tcp = \"{}\"\n",
+                bad_tcp
+            );
+            assert!(
+                parsear_manifiesto(&toml).is_err(),
+                "salud_tcp '{}' debió ser rechazado",
+                bad_tcp
+            );
+        }
+
+        let lat_vacio = "[proyecto]\nnombre = \"lat\"\n\n[[servicio]]\nnombre = \"s\"\nentrada = \"s.lux\"\nsalud_latido = \"   \"\n";
+        assert!(parsear_manifiesto(lat_vacio).is_err());
+
+        let ttl_cero = "[proyecto]\nnombre = \"ttl\"\n\n[[servicio]]\nnombre = \"s\"\nentrada = \"s.lux\"\nsalud_latido = \".lux/hb\"\nlatido_ttl_ms = 0\n";
+        assert!(parsear_manifiesto(ttl_cero).is_err());
     }
 }

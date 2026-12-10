@@ -1,4 +1,4 @@
-name: Lux CI (v4.3)
+name: Lux CI (v4.4)
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v4.3
+    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v4.4
     runs-on: ubuntu-latest
 
     steps:
@@ -156,7 +156,7 @@ jobs:
       - name: Smoke test Ecosistema Políglota, OCI y Sidecar (v4.0.0)
         run: |
           set -euo pipefail
-          ./target/release/lux --version | grep -q '4.3.'
+          ./target/release/lux --version | grep -q '4.4.'
           ./target/release/lux auditar ejemplos/v40_poliglota/orquestador.lux | grep -q 'puente    : restringido'
           ./target/release/lux auditar ejemplos/v40_poliglota/docker_oci.lux | grep -q 'docker    : restringido'
           TMP_V4=$(mktemp -d)
@@ -179,6 +179,20 @@ jobs:
           ./target/release/lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
           ./target/release/lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml --perfil prod
           ./target/release/lux repl -e "21 * 2" | grep -qx '42'
+
+      - name: Smoke test v4.4.0 (daemon_resiliente, interpolación y E2E)
+        run: |
+          set -euo pipefail
+          ./target/release/lux --version | grep -qx 'lux 4.4.0'
+          ./target/release/lux formatear --verificar ejemplos/v44_daemon_resiliente
+          ./target/release/lux auditar ejemplos/v44_daemon_resiliente/recolector.lux | grep -Eq 'archivos[[:space:]]*: restringido'
+          ./target/release/lux auditar ejemplos/v44_daemon_resiliente/publicador.lux | grep -Eq 'red[[:space:]]*: restringido'
+          ./target/release/lux compilar ejemplos/v44_daemon_resiliente/recolector.lux /tmp/v44_recolector.wasm
+          test -s /tmp/v44_recolector.wasm
+          ./target/release/lux construir --verificar --manifiesto ejemplos/v44_daemon_resiliente/lux.toml
+          ./target/release/lux construir --verificar --manifiesto ejemplos/v44_daemon_resiliente/lux.toml --perfil prod
+          ./target/release/lux repl -e '"v4.4: ${20 + 22} \${lit}"' | grep -qx 'v4.4: 42 ${lit}'
+          cargo test --no-run --test diagnostico_e2e --test vigilar_e2e --test servicio_e2e --test repl_e2e
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty

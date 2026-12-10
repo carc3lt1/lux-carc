@@ -1,5 +1,47 @@
-use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo};
+use crate::diagnostico;
 use std::collections::{HashMap, HashSet};
+
+const CAPACIDADES_DISPONIBLES: &[&str] = &[
+    "consola",
+    "teclado",
+    "estado",
+    "kernel",
+    "luxnet",
+    "puente",
+    "docker",
+    "base_datos",
+    "archivos",
+    "sistema",
+    "entorno",
+    "cripto",
+    "tiempo",
+    "red",
+];
+
+const FUNCIONES_ESPECIALES: &[&str] = &[
+    "longitud",
+    "agregar",
+    "sacar",
+    "a_entero",
+    "a_decimal",
+    "a_texto",
+    "contiene",
+    "eliminar",
+    "claves",
+    "a_bytes",
+    "afirmar",
+    "afirmar_igual",
+    "red_filtrar_con",
+    "http_servir_con",
+    "red_enrutar_con",
+    "cola_consumir_con",
+    "tarea_cada",
+];
+
+const TIPOS_PRIMITIVOS: &[&str] = &[
+    "entero", "decimal", "booleano", "texto", "bytes", "vacio",
+];
 
 #[derive(Clone)]
 struct FirmaFuncion {
@@ -171,6 +213,17 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             Tipo::Entero,
         ),
         (
+            "mqtt_conectar_opciones",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+            ],
+            Tipo::Entero,
+        ),
+        (
             "mqtt_publicar",
             vec![Tipo::Entero, Tipo::Texto, Tipo::Texto],
             Tipo::Booleano,
@@ -202,6 +255,7 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             Tipo::Texto,
         ),
         ("mqtt_ping", vec![Tipo::Entero], Tipo::Booleano),
+        ("mqtt_reconectar", vec![Tipo::Entero], Tipo::Booleano),
         ("mqtt_cerrar", vec![Tipo::Entero], Tipo::Booleano),
         ("db_abrir", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -714,9 +768,10 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
                     }
                 }
                 otra => {
+                    let sug = sufijo_sugerencia(otra, CAPACIDADES_DISPONIBLES.iter().copied());
                     return Err(format!(
-                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, cripto, red)",
-                        linea, otra
+                        "Línea {}: capacidad '{}' desconocida (disponibles: consola, teclado, archivos, sistema, entorno, tiempo, cripto, red){}",
+                        linea, otra, sug
                     ));
                 }
             },
@@ -873,7 +928,47 @@ struct Verificador {
     profundidad_bucle: usize,
 }
 
+fn sufijo_sugerencia<'a>(
+    buscado: &str,
+    candidatos: impl IntoIterator<Item = &'a str>,
+) -> String {
+    match diagnostico::sugerir_cercano(buscado, candidatos) {
+        Some(c) => format!(" (¿quisiste decir '{}'?)", c),
+        None => String::new(),
+    }
+}
+
 impl Verificador {
+    fn sugerir_funcion(&self, nombre: &str) -> String {
+        let iter = self
+            .funciones
+            .keys()
+            .map(|s| s.as_str())
+            .chain(FUNCIONES_ESPECIALES.iter().copied());
+        sufijo_sugerencia(nombre, iter)
+    }
+
+    fn sugerir_variable(&self, nombre: &str) -> String {
+        let iter = self
+            .ambitos
+            .iter()
+            .flat_map(|a| a.keys().map(|s| s.as_str()));
+        sufijo_sugerencia(nombre, iter)
+    }
+
+    fn sugerir_estructura(&self, nombre: &str) -> String {
+        sufijo_sugerencia(nombre, self.estructuras.keys().map(|s| s.as_str()))
+    }
+
+    fn sugerir_tipo(&self, nombre: &str) -> String {
+        let iter = self
+            .estructuras
+            .keys()
+            .map(|s| s.as_str())
+            .chain(TIPOS_PRIMITIVOS.iter().copied());
+        sufijo_sugerencia(nombre, iter)
+    }
+
     fn validar_tipo(&self, tipo: &Tipo, linea: usize) -> Result<(), String> {
         match tipo {
             Tipo::Lista(t) | Tipo::Mapa(t) => self.validar_tipo(t, linea),
@@ -882,8 +977,10 @@ impl Verificador {
                     Ok(())
                 } else {
                     Err(format!(
-                        "Línea {}: el tipo o estructura '{}' no está definido",
-                        linea, nombre
+                        "Línea {}: el tipo o estructura '{}' no está definido{}",
+                        linea,
+                        nombre,
+                        self.sugerir_tipo(nombre)
                     ))
                 }
             }
@@ -892,18 +989,23 @@ impl Verificador {
     }
 
     fn buscar_campo(&self, estructura: &str, campo: &str, linea: usize) -> Result<Tipo, String> {
-        let campos = self
-            .estructuras
-            .get(estructura)
-            .ok_or_else(|| format!("Línea {}: estructura '{}' no definida", linea, estructura))?;
+        let campos = self.estructuras.get(estructura).ok_or_else(|| {
+            format!(
+                "Línea {}: estructura '{}' no definida{}",
+                linea,
+                estructura,
+                self.sugerir_estructura(estructura)
+            )
+        })?;
         campos
             .iter()
             .find(|(n, _)| n == campo)
             .map(|(_, t)| t.clone())
             .ok_or_else(|| {
+                let sug = sufijo_sugerencia(campo, campos.iter().map(|(n, _)| n.as_str()));
                 format!(
-                    "Línea {}: la estructura '{}' no tiene el campo '{}'",
-                    linea, estructura, campo
+                    "Línea {}: la estructura '{}' no tiene el campo '{}'{}",
+                    linea, estructura, campo, sug
                 )
             })
     }
@@ -1000,8 +1102,10 @@ impl Verificador {
             } => {
                 let esperado = self.buscar_var(nombre).ok_or_else(|| {
                     format!(
-                        "Línea {}: la variable '{}' no existe (declárala primero con 'sea')",
-                        linea, nombre
+                        "Línea {}: la variable '{}' no existe (declárala primero con 'sea'){}",
+                        linea,
+                        nombre,
+                        self.sugerir_variable(nombre)
                     )
                 })?;
                 if self.es_inmutable(nombre) {
@@ -1026,7 +1130,12 @@ impl Verificador {
                 linea,
             } => {
                 let mut tipo_actual = self.buscar_var(nombre).ok_or_else(|| {
-                    format!("Línea {}: la variable '{}' no existe", linea, nombre)
+                    format!(
+                        "Línea {}: la variable '{}' no existe{}",
+                        linea,
+                        nombre,
+                        self.sugerir_variable(nombre)
+                    )
                 })?;
                 if self.es_inmutable(nombre) {
                     return Err(format!(
@@ -1401,9 +1510,44 @@ impl Verificador {
             Expr::Decimal(_, _) => Ok(Tipo::Decimal),
             Expr::Booleano(_, _) => Ok(Tipo::Booleano),
             Expr::Texto(_, _) => Ok(Tipo::Texto),
-            Expr::Variable(nombre, linea) => self
-                .buscar_var(nombre)
-                .ok_or_else(|| format!("Línea {}: variable '{}' no declarada", linea, nombre)),
+            Expr::TextoInterpolado(segmentos, _) => {
+                for seg in segmentos {
+                    if let SegmentoTexto::Expresion(sub) = seg {
+                        let t = self.verificar_expr(sub)?;
+                        match t {
+                            Tipo::Texto | Tipo::Entero | Tipo::Decimal | Tipo::Booleano => {}
+                            Tipo::Vacio => {
+                                return Err(format!(
+                                    "Línea {}: no se puede interpolar una expresión de tipo 'vacio' dentro de '${{...}}' (se esperaba texto, entero, decimal o booleano)",
+                                    sub.linea()
+                                ));
+                            }
+                            Tipo::Bytes => {
+                                return Err(format!(
+                                    "Línea {}: no se puede interpolar un valor de tipo 'bytes' dentro de '${{...}}' (usa a_texto(...) para convertirlo explícitamente)",
+                                    sub.linea()
+                                ));
+                            }
+                            Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
+                                return Err(format!(
+                                    "Línea {}: no se puede interpolar un valor de tipo '{}' dentro de '${{...}}' (convierte o extrae un valor de tipo texto, entero, decimal o booleano)",
+                                    sub.linea(),
+                                    t
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(Tipo::Texto)
+            }
+            Expr::Variable(nombre, linea) => self.buscar_var(nombre).ok_or_else(|| {
+                format!(
+                    "Línea {}: variable '{}' no declarada{}",
+                    linea,
+                    nombre,
+                    self.sugerir_variable(nombre)
+                )
+            }),
             Expr::Lista(elementos, linea) => {
                 if elementos.is_empty() {
                     return Err(format!(
@@ -1480,7 +1624,12 @@ impl Verificador {
                 linea,
             } => {
                 let def = self.estructuras.get(nombre).ok_or_else(|| {
-                    format!("Línea {}: estructura '{}' no definida", linea, nombre)
+                    format!(
+                        "Línea {}: estructura '{}' no definida{}",
+                        linea,
+                        nombre,
+                        self.sugerir_estructura(nombre)
+                    )
                 })?;
                 let mut dados = HashSet::new();
                 for (c_nom, c_expr) in campos {
@@ -1497,11 +1646,13 @@ impl Verificador {
                         .find(|(n, _)| n == c_nom)
                         .map(|(_, t)| t)
                         .ok_or_else(|| {
+                            let sug = sufijo_sugerencia(c_nom, def.iter().map(|(n, _)| n.as_str()));
                             format!(
-                                "Línea {}: la estructura '{}' no tiene el campo '{}'",
+                                "Línea {}: la estructura '{}' no tiene el campo '{}'{}",
                                 c_expr.linea(),
                                 nombre,
-                                c_nom
+                                c_nom,
+                                sug
                             )
                         })?;
                     let actual = self.verificar_expr_con_esperado(c_expr, Some(esperado))?;
@@ -1867,8 +2018,10 @@ impl Verificador {
                         };
                         let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
                             format!(
-                                "Línea {}: la función enrutadora '{}' no está definida",
-                                linea, fn_nombre
+                                "Línea {}: la función enrutadora '{}' no está definida{}",
+                                linea,
+                                fn_nombre,
+                                self.sugerir_funcion(fn_nombre)
                             )
                         })?;
                         if firma.parametros != vec![Tipo::Texto, Tipo::Texto]
@@ -1920,8 +2073,10 @@ impl Verificador {
                         };
                         let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
                             format!(
-                                "Línea {}: la función manejadora '{}' no está definida",
-                                linea, fn_nombre
+                                "Línea {}: la función manejadora '{}' no está definida{}",
+                                linea,
+                                fn_nombre,
+                                self.sugerir_funcion(fn_nombre)
                             )
                         })?;
                         if firma.parametros != vec![Tipo::Mapa(Box::new(Tipo::Texto))]
@@ -1980,8 +2135,10 @@ impl Verificador {
                         };
                         let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
                             format!(
-                                "Línea {}: la función cron '{}' no está definida",
-                                linea, fn_nombre
+                                "Línea {}: la función cron '{}' no está definida{}",
+                                linea,
+                                fn_nombre,
+                                self.sugerir_funcion(fn_nombre)
                             )
                         })?;
                         if !firma.parametros.is_empty() || firma.retorno != Tipo::Vacio {
@@ -2024,8 +2181,10 @@ impl Verificador {
                         };
                         let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
                             format!(
-                                "Línea {}: la función manejadora '{}' no está definida",
-                                linea, fn_nombre
+                                "Línea {}: la función manejadora '{}' no está definida{}",
+                                linea,
+                                fn_nombre,
+                                self.sugerir_funcion(fn_nombre)
                             )
                         })?;
                         if firma.parametros != vec![Tipo::Mapa(Box::new(Tipo::Texto))]
@@ -2077,8 +2236,10 @@ impl Verificador {
                         };
                         let firma = self.funciones.get(fn_nombre).ok_or_else(|| {
                             format!(
-                                "Línea {}: la función de filtro '{}' no está definida",
-                                linea, fn_nombre
+                                "Línea {}: la función de filtro '{}' no está definida{}",
+                                linea,
+                                fn_nombre,
+                                self.sugerir_funcion(fn_nombre)
                             )
                         })?;
                         if firma.parametros != vec![Tipo::Texto, Tipo::Texto]
@@ -2375,9 +2536,16 @@ impl Verificador {
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
                     | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
-                    | "mqtt_conectar" | "mqtt_publicar" | "mqtt_publicar_opciones"
-                    | "mqtt_suscribir" | "mqtt_desuscribir" | "mqtt_recibir"
-                    | "mqtt_ping" | "mqtt_cerrar"
+                    | "mqtt_conectar"
+                    | "mqtt_conectar_opciones"
+                    | "mqtt_publicar"
+                    | "mqtt_publicar_opciones"
+                    | "mqtt_suscribir"
+                    | "mqtt_desuscribir"
+                    | "mqtt_recibir"
+                    | "mqtt_ping"
+                    | "mqtt_reconectar"
+                    | "mqtt_cerrar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(
@@ -2387,10 +2555,14 @@ impl Verificador {
                     }
                     _ => {}
                 }
-                let firma = self
-                    .funciones
-                    .get(nombre)
-                    .ok_or_else(|| format!("Línea {}: función '{}' no definida", linea, nombre))?;
+                let firma = self.funciones.get(nombre).ok_or_else(|| {
+                    format!(
+                        "Línea {}: función '{}' no definida{}",
+                        linea,
+                        nombre,
+                        self.sugerir_funcion(nombre)
+                    )
+                })?;
                 if nombre == "puente_lanzar" && argumentos.len() == 4 {
                     for (i, (arg, esperado)) in
                         argumentos[..3].iter().zip(&firma.parametros).enumerate()

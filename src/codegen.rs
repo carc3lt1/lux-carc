@@ -1,4 +1,4 @@
-use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo};
 use crate::runtime::{
     self, escribir_texto_estatico, mem, mem_off, ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG,
     ADDR_FALSO, ADDR_HEAP_BASE, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE,
@@ -356,12 +356,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             add_host("https_escuchar", 26, Tipo::Entero);
         }
         add_host("mqtt_conectar", 60, Tipo::Entero);
+        add_host("mqtt_conectar_opciones", 64, Tipo::Entero);
         add_host("mqtt_publicar", 30, Tipo::Booleano);
         add_host("mqtt_publicar_opciones", 61, Tipo::Booleano);
         add_host("mqtt_suscribir", 62, Tipo::Booleano);
         add_host("mqtt_desuscribir", 63, Tipo::Booleano);
         add_host("mqtt_recibir", 23, Tipo::Texto);
         add_host("mqtt_ping", 5, Tipo::Booleano);
+        add_host("mqtt_reconectar", 5, Tipo::Booleano);
         add_host("mqtt_cerrar", 5, Tipo::Booleano);
     }
 
@@ -852,6 +854,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I64, ValType::I32], [ValType::I32]); // 63: mqtt_desuscribir
+    types.ty().function(
+        [
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        [ValType::I64],
+    ); // 64: mqtt_conectar_opciones
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();
@@ -1239,7 +1251,7 @@ impl Generador {
             Expr::Entero(_, _) => Tipo::Entero,
             Expr::Decimal(_, _) => Tipo::Decimal,
             Expr::Booleano(_, _) => Tipo::Booleano,
-            Expr::Texto(_, _) => Tipo::Texto,
+            Expr::Texto(_, _) | Expr::TextoInterpolado(_, _) => Tipo::Texto,
             Expr::Variable(n, _) => self.buscar_variable(n, ctx).1,
             Expr::Lista(elems, _) => {
                 if let Some(primero) = elems.first() {
@@ -1995,6 +2007,18 @@ impl Generador {
         }
     }
 
+    fn emitir_segmento_texto(&mut self, seg: &SegmentoTexto, ctx: &mut ContextoFn) {
+        match seg {
+            SegmentoTexto::Literal(s) => {
+                let addr = self.registrar_texto(s);
+                ctx.instrs.push(Instruction::I32Const(addr as i32));
+            }
+            SegmentoTexto::Expresion(sub) => {
+                self.emitir_como_texto(sub, ctx);
+            }
+        }
+    }
+
     fn emitir_expr(&mut self, expr: &Expr, ctx: &mut ContextoFn) {
         match expr {
             Expr::Entero(n, _) => ctx.instrs.push(Instruction::I64Const(*n)),
@@ -2005,6 +2029,20 @@ impl Generador {
             Expr::Texto(s, _) => {
                 let addr = self.registrar_texto(s);
                 ctx.instrs.push(Instruction::I32Const(addr as i32));
+            }
+            Expr::TextoInterpolado(segmentos, _) => {
+                let mut activos = segmentos
+                    .iter()
+                    .filter(|s| !matches!(s, SegmentoTexto::Literal(lit) if lit.is_empty()));
+                let Some(primero) = activos.next() else {
+                    ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR));
+                    return;
+                };
+                self.emitir_segmento_texto(primero, ctx);
+                for seg in activos {
+                    self.emitir_segmento_texto(seg, ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                }
             }
             Expr::Variable(nombre, _) => {
                 let (ubic, tipo) = self.buscar_variable(nombre, ctx);
