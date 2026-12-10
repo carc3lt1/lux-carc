@@ -183,7 +183,7 @@ jobs:
       - name: Smoke test v4.4.0 (daemon_resiliente, interpolación y E2E)
         run: |
           set -euo pipefail
-          ./target/release/lux --version | grep -qx 'lux 4.4.0'
+          ./target/release/lux --version | grep -Eq '^lux 4.4.[0-9]+$'
           ./target/release/lux formatear --verificar ejemplos/v44_daemon_resiliente
           ./target/release/lux auditar ejemplos/v44_daemon_resiliente/recolector.lux | grep -Eq 'archivos[[:space:]]*: restringido'
           ./target/release/lux auditar ejemplos/v44_daemon_resiliente/publicador.lux | grep -Eq 'red[[:space:]]*: restringido'
