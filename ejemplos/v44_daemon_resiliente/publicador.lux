@@ -1,0 +1,85 @@
+// Lux v4.4.0 — Publicador MQTT resiliente (LWT + keepalive + mqtt_reconectar + salud_tcp)
+// Arranca después de 'recolector' según depende_de = ["recolector"] en lux.toml.
+pide consola
+pide entorno
+pide tiempo
+pide red "127.0.0.1"
+
+sea nodo = var_entorno("NODO_ID")
+si nodo == "" {
+    nodo = "gw-norte-01"
+}
+
+sea broker = var_entorno("MQTT_BROKER")
+si broker == "" {
+    broker = "mqtt://127.0.0.1:1883"
+}
+
+sea intervalo_txt = var_entorno("TELEMETRIA_INTERVALO_MS")
+sea intervalo_ms = 2000
+si intervalo_txt != "" {
+    intervalo_ms = a_entero(intervalo_txt)
+}
+si intervalo_ms < 200 {
+    intervalo_ms = 200
+}
+
+// Expone socket TCP local para que el supervisor valide salud_tcp = "127.0.0.1:9100"
+sea srv_salud = tcp_escuchar("127.0.0.1:9100")
+muestra "[publicador:${nodo}] Socket salud_tcp activo en 127.0.0.1:${tcp_puerto(srv_salud)}"
+
+sea topico_lwt = "estado/${nodo}/conexion"
+sea topico_tel = "telemetria/${nodo}/lectura"
+sea filtro_cmd = "comandos/${nodo}/#"
+sea cliente_id = "pub-${nodo}"
+sea opciones_mqtt = "{\"keepalive_seg\":15,\"sesion_limpia\":false,\"lwt_topico\":\"${topico_lwt}\",\"lwt_mensaje\":\"desconectado\",\"lwt_qos\":1,\"lwt_retenido\":true}"
+
+sea cli = -1
+sea conectado = falso
+sea ciclo = 0
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    si no conectado {
+        intentar {
+            cli = mqtt_conectar_opciones(broker, cliente_id, "", "", opciones_mqtt)
+            mqtt_suscribir(cli, filtro_cmd, 1)
+            mqtt_publicar_opciones(cli, topico_lwt, "en_linea", 1, verdadero)
+            conectado = verdadero
+            muestra "[publicador:${nodo}] Conectado a ${broker} (LWT='${topico_lwt}', sub='${filtro_cmd}')"
+        } capturar err_conn {
+            muestra "[publicador:${nodo}] Broker MQTT no disponible (${err_conn}); reintentando en ${intervalo_ms} ms"
+            memoria_restaurar(marca)
+            dormir(intervalo_ms)
+            continuar
+        }
+    }
+
+    ciclo = ciclo + 1
+    intentar {
+        sea payload = "{\"nodo\":\"${nodo}\",\"ciclo\":${ciclo},\"ts\":${ahora_ms()}}"
+        mqtt_publicar_opciones(cli, topico_tel, payload, 1, falso)
+        muestra "[publicador:${nodo}] Publicado ${topico_tel} -> ${payload}"
+
+        sea crudo = mqtt_recibir(cli, intervalo_ms)
+        si crudo != "" {
+            sea pkt = json_a_mapa(crudo)
+            muestra "[publicador:${nodo}] Comando recibido en ${pkt["tema"]}: ${pkt["mensaje"]}"
+        }
+    } capturar err_io {
+        muestra "[publicador:${nodo}] Desconexión detectada (${err_io}); ejecutando mqtt_reconectar()"
+        intentar {
+            si mqtt_reconectar(cli) {
+                muestra "[publicador:${nodo}] Sesión MQTT y suscripciones restauradas"
+            } sino {
+                muestra "[publicador:${nodo}] Broker aún inaccesible; esperando siguiente ciclo"
+            }
+        } capturar err_re {
+            muestra "[publicador:${nodo}] Reconexión fallida (${err_re}); reabriendo sesión"
+            mqtt_cerrar(cli)
+            cli = -1
+            conectado = falso
+        }
+    }
+    memoria_restaurar(marca)
+}

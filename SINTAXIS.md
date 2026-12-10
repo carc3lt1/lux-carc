@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.3.0
+# Diccionario de Sintaxis — Lux v4.4.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -40,14 +40,21 @@ Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.p
 | `mapa<T>` | Tabla hash $O(1)$ de claves `texto` a valores `T` | `{"clave": "valor"}` |
 | `MiEstructura` | Tipo definido con `estructura` | `Usuario { nombre: "Ana", edad: 25 }` |
 
-### Interpolación de cadenas (`${...}`)
+### Interpolación de cadenas (`${expr}`, `v4.4.0`)
 
-Cualquier cadena `texto` puede interpolar expresiones y convertirlas automáticamente a texto:
+Los literales `texto` entre comillas dobles permiten interpolar expresiones `${expr}` directamente, verificando tipos y capacidades `pide` en compilación y desazucarando a las primitivas WASM de conversión/concatenación sin cambios en la ABI:
+
+* **Tipos permitidos:** `texto`, `entero`, `decimal` y `booleano` (incluyendo expresiones compuestas, llamadas a funciones, accesos a listas/mapas/campos y comillas/llaves balanceadas dentro de `${...}`).
+* **Tipos rechazados:** `vacio`, `bytes`, `lista<T>`, `mapa<T>` y estructuras no se interpolan implícitamente; deben convertirse o extraer un campo escalar (`a_texto(...)`).
+* **Escape y `$` literal:** usa `\${` para imprimir literalmente `${` sin interpolar (por ejemplo, `"precio \${x}"` produce `precio ${x}`). Un `$` que no vaya seguido inmediatamente de `{` (como `"$100"` o `"total $"`) permanece literal al 100%.
 
 ```lux
 sea usuario = "admin"
 sea puerto = 8080
-muestra "Servidor activo para ${usuario} en http://127.0.0.1:${puerto}"
+sea ok = verdadero
+sea datos = {"clave": "gw-01"}
+muestra "Nodo ${datos["clave"]} (${usuario}) en 127.0.0.1:${puerto + 1} activo=${ok}"
+muestra "Literal: \${usuario} cuesta $100"
 ```
 
 > **Colecciones vacías:** Una lista vacía `[]` o mapa vacío `{}` **siempre** requiere anotación de tipo explícita:
@@ -479,11 +486,11 @@ El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por 
 | `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets al host Rust para reenvío bidireccional concurrente (máx. 512 puentes) |
 | `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket (`ws://` o `wss://`) con un socket TCP/TLS respondiendo pings automáticamente |
 
-### Cliente MQTT 3.1.1 nativo (`pide red`, `v4.3.0`)
+### Cliente MQTT 3.1.1 nativo (`pide red`, `v4.3.0 – v4.4.0`)
 
-Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF contra `pide red`, hasta 32 clientes simultáneos, paquetes de hasta 4 MiB, cola interna de hasta 1024 mensajes entrantes y soporte para QoS 0 y QoS 1.
+Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF contra `pide red`, hasta 32 clientes simultáneos, paquetes de hasta 4 MiB, cola interna de hasta 1024 mensajes entrantes, LWT (*Last Will & Testament*), keepalive automático en espera y reconexión con estado.
 
-**Formatos de URL aceptados por `mqtt_conectar`:**
+**Formatos de URL aceptados por `mqtt_conectar` y `mqtt_conectar_opciones`:**
 
 | Formato | Transporte | Puerto por defecto |
 | :--- | :--- | :---: |
@@ -495,14 +502,27 @@ Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF con
 
 | Función | Firma exacta (`src/verificador.rs`) | Descripción |
 | :--- | :--- | :--- |
-| `mqtt_conectar` | `(url: texto, cliente_id: texto, usuario: texto, clave: texto) -> entero` | Conecta al broker (TCP o TLS), envía `CONNECT` (Clean Session = 1, keep-alive 60 s), valida `CONNACK` y devuelve el ID del cliente |
+| `mqtt_conectar` | `(url: texto, cliente_id: texto, usuario: texto, clave: texto) -> entero` | Conecta con opciones por defecto (`keepalive_seg: 60`, `sesion_limpia: verdadero`, sin LWT), valida `CONNACK` y devuelve el ID del cliente |
+| `mqtt_conectar_opciones` | `(url: texto, cliente_id: texto, usuario: texto, clave: texto, opciones_json: texto) -> entero` | Conecta aplicando `opciones_json` (LWT, `keepalive_seg`, `sesion_limpia`) y codificación MQTT 3.1.1 §3.1.3 |
 | `mqtt_publicar` | `(id: entero, tema: texto, mensaje: texto) -> booleano` | Publica un mensaje con QoS 0 y `retenido = falso` |
 | `mqtt_publicar_opciones` | `(id: entero, tema: texto, mensaje: texto, qos: entero, retenido: booleano) -> booleano` | Publica un mensaje con `qos` (`0` o `1`, esperando `PUBACK` si es `1`) y bandera `retenido` (no admite comodines `+` ni `#` en `tema`) |
-| `mqtt_suscribir` | `(id: entero, filtro_tema: texto, qos: entero) -> booleano` | Envía `SUBSCRIBE` (`qos` `0` o `1`) y espera `SUBACK`; encola cualquier `PUBLISH` que llegue antes del `SUBACK` |
-| `mqtt_desuscribir` | `(id: entero, filtro_tema: texto) -> booleano` | Envía `UNSUBSCRIBE` y espera `UNSUBACK` |
-| `mqtt_recibir` | `(id: entero, timeout_ms: entero) -> texto` | Extrae el siguiente mensaje de la cola interna o espera hasta `timeout_ms` (si expira devuelve `""`; responde `PUBACK` automático en QoS 1) |
+| `mqtt_suscribir` | `(id: entero, filtro_tema: texto, qos: entero) -> booleano` | Envía `SUBSCRIBE` (`qos` `0` o `1`) y espera `SUBACK`; encola cualquier `PUBLISH` previo al `SUBACK` y registra la suscripción activa para `mqtt_reconectar` |
+| `mqtt_desuscribir` | `(id: entero, filtro_tema: texto) -> booleano` | Envía `UNSUBSCRIBE`, espera `UNSUBACK` y elimina el tópico de las suscripciones activas |
+| `mqtt_recibir` | `(id: entero, timeout_ms: entero) -> texto` | Extrae el siguiente mensaje o espera hasta `timeout_ms`; si `keepalive_seg > 0`, envía `PINGREQ` automáticamente al 75% de inactividad y consume `PINGRESP` sin cortar la espera |
 | `mqtt_ping` | `(id: entero) -> booleano` | Envía `PINGREQ` y espera `PINGRESP` |
+| `mqtt_reconectar` | `(id: entero) -> booleano` | Revalida `pide red`/allowlist/anti-SSRF, reabre socket + `CONNECT` (LWT/credenciales/keepalive) y re-suscribe tópicos activos; devuelve `falso` si el broker sigue caído sin perder la sesión |
 | `mqtt_cerrar` | `(id: entero) -> booleano` | Envía `DISCONNECT` limpio y cierra el socket |
+
+**Esquema de `opciones_json` en `mqtt_conectar_opciones` (`""` o `"{}"` usa valores por defecto):**
+
+| Clave | Tipo JSON | Defecto | Validación |
+| :--- | :--- | :---: | :--- |
+| `keepalive_seg` | entero | `60` | Rango `0..=65535` (`0` desactiva keepalive automático) |
+| `sesion_limpia` | booleano | `true` | Mapea al bit `Clean Session` de `CONNECT` |
+| `lwt_topico` | cadena | *(ninguno)* | Tópico no vacío y sin comodines `+`/`#` (activa `Will Flag`) |
+| `lwt_mensaje` | cadena | `""` | Requiere `lwt_topico` definido y no vacío |
+| `lwt_qos` | entero | `0` | Solo `0` o `1`; requiere `lwt_topico` |
+| `lwt_retenido` | booleano | `false` | Requiere `lwt_topico` |
 
 **JSON devuelto por `mqtt_recibir(id, timeout_ms)` cuando llega un mensaje:**
 
@@ -779,7 +799,7 @@ Acciones NDJSON soportadas por el *sidecar*: `ping`, `auditar`, `ejecutar`, `lux
 
 ---
 
-## 18. Manifiesto `lux.toml`, Supervisor `lux servicio` y REPL (`v4.3.0`)
+## 18. Manifiesto `lux.toml`, Supervisor `lux servicio`, `lux vigilar` y REPL (`v4.3.0 – v4.4.0`)
 
 ### Manifiesto declarativo `lux.toml` (`src/manifiesto.rs`)
 
@@ -792,7 +812,7 @@ Permite definir metadatos de compilación, límites de sandbox, política de cap
 | `[seguridad]` | `permisos_permitidos = [...]` | Lista blanca de capacidades permitidas (`consola`, `teclado`, `tiempo`, `cripto`, `archivos`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `sistema`, `entorno`, `red`) |
 | `[entorno]` | `CLAVE = "valor"` | Variables inyectadas al entorno del sandbox; precedencia: `env_archivo` < `[entorno]` < `[perfil.<p>.entorno]` < `servicio.env_archivo` |
 | `[perfil.<nombre>]` | `entrada`, `salida`, `env_archivo`, `max_memoria_mb`, `max_combustible`, `permisos_permitidos` (y subtablas `.limites` / `.entorno`) | Sobrescribe configuración base al pasar `--perfil <nombre>` |
-| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `intervalo_ms`, `env_archivo` | Declara cada proceso gestionado por `lux servicio` |
+| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `salud_tcp` (`"host:puerto"`), `salud_latido` (ruta archivo), `latido_ttl_ms` *(defecto `15000`, `> 0`)*, `depende_de = [...]`, `espera_dependencia_ms` *(defecto `15000`)*, `intervalo_ms`, `env_archivo` | `salud_url`, `salud_tcp` y `salud_latido` son mutuamente excluyentes; `depende_de` rechaza ciclos, auto-dependencias y nombres inexistentes calculando orden topológico determinista |
 
 ```bash
 lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]
@@ -801,7 +821,7 @@ lux ejecutar|correr [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB]
 
 ### Supervisor nativo `lux servicio` (`src/servicio.rs`)
 
-Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), con *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* HTTP `GET` 2xx (`salud_url`, reinicio tras 3 fallos consecutivos), rotación automática de logs (5 MiB y 3 respaldos por defecto) y recarga en caliente por `SIGHUP` o `recargar`.
+Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), arrancando en el orden topológico de `depende_de` (esperando que cada dependencia pase a saludable o siga viva hasta `espera_dependencia_ms`) y deteniendo en orden inverso. Incluye *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* no bloqueantes HTTP (`salud_url`), TCP (`salud_tcp`) y archivo de latido con TTL (`salud_latido` + `latido_ttl_ms`, reinicio tras 3 fallos consecutivos), rotación automática de logs (5 MiB y 3 respaldos por defecto), recarga por `SIGHUP`/`recargar` y streaming en vivo `logs --seguir | -f` resistente a truncado y rotación `.log` -> `.log.1` con salida limpia por `SIGINT`/`SIGTERM`.
 
 ```bash
 lux servicio iniciar   [--manifiesto <ruta>] [--dir-estado <ruta>] [--solo <s1,s2>] [--segundo-plano] [--max-log-bytes N]
@@ -809,8 +829,13 @@ lux servicio estado    [--manifiesto <ruta>] [--dir-estado <ruta>] [--json]
 lux servicio detener   [--manifiesto <ruta>] [--dir-estado <ruta>] [--servicio <nombre>]
 lux servicio reiniciar [--manifiesto <ruta>] [--dir-estado <ruta>] [--servicio <nombre>]
 lux servicio recargar  [--manifiesto <ruta>] [--dir-estado <ruta>]
-lux servicio logs      <nombre> [--lineas N] [--manifiesto <ruta>] [--dir-estado <ruta>]
+lux servicio logs      <nombre> [--lineas N] [--seguir | -f] [--manifiesto <ruta>] [--dir-estado <ruta>]
 ```
+
+### Vigilancia unificada (`lux vigilar`) y diagnósticos visuales (`v4.4.0`)
+
+* **Modos de `lux vigilar` (`src/vigilar.rs`):** Hot-Swap en proceso por defecto (`--auto-sanar` opcional), `--reiniciar <archivo.lux>` para reinicio limpio por subproceso Unix aislado, `--probar [ruta] [--filtro txt]` para re-ejecución continua de pruebas, y `--servicio [--manifiesto lux.toml] [--perfil nombre]` para validar proyecto/servicios antes de recargar en verde.
+* **Diagnósticos enriquecidos (`src/diagnostico.rs`):** reportes visuales con ubicación exacta, recorte de código fuente alineado en Unicode y sugerencias automáticas por distancia de Levenshtein (controlados vía `NO_COLOR`/`CLICOLOR`).
 
 ### REPL interactivo y evaluación rápida (`lux repl`, `src/repl.rs`)
 
