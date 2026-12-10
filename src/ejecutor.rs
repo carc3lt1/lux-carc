@@ -772,6 +772,17 @@ fn registrar_evento_wasm(
     }
 }
 
+fn recargar_combustible_espera(caller: &mut Caller<'_, EstadoHost>) {
+    let data = caller.data();
+    let fuel = data.max_combustible;
+    if fuel > 0
+        && !data.detenido_por_recarga
+        && !matches!(data.caja_negra, ModoCajaNegra::Reproducir(_))
+    {
+        let _ = wasmi::AsContextMut::as_context_mut(caller).set_fuel(fuel);
+    }
+}
+
 fn ejecutar_interno(
     wasm_bytes: &[u8],
     caps: &Capacidades,
@@ -1420,12 +1431,13 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "dormir",
-                |caller: Caller<'_, EstadoHost>, ms: i64| {
+                |mut caller: Caller<'_, EstadoHost>, ms: i64| {
                     if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
                         return;
                     }
                     if ms > 0 {
                         thread::sleep(Duration::from_millis(ms as u64));
+                        recargar_combustible_espera(&mut caller);
                     }
                 },
             )
@@ -2198,8 +2210,9 @@ pub(crate) fn construir_linker(
                 "kernel_recibir",
                 |mut caller: Caller<'_, EstadoHost>, timeout_ms: i64| -> i32 {
                     let pid = caller.data().kernel_pid;
+                    let t_ms = timeout_ms.max(0) as u64;
                     let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
-                    match nucleo.recibir(pid, timeout_ms.max(0) as u64) {
+                    match nucleo.recibir(pid, t_ms) {
                         Ok(Some(msg)) => {
                             let id_s = msg.id.to_string();
                             let corr_s = msg
@@ -2219,9 +2232,16 @@ pub(crate) fn construir_linker(
                                 ("carga", msg.carga.as_str()),
                                 ("marca_ms", marca_s.as_str()),
                             ];
-                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                            let ptr = escribir_mapa_textos_wasm(&mut caller, &pares);
+                            recargar_combustible_espera(&mut caller);
+                            ptr
                         }
-                        Ok(None) => escribir_mapa_textos_wasm(&mut caller, &[]),
+                        Ok(None) => {
+                            if t_ms > 0 {
+                                recargar_combustible_espera(&mut caller);
+                            }
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             escribir_mapa_textos_wasm(&mut caller, &[])
@@ -2518,13 +2538,15 @@ pub(crate) fn construir_linker(
                         return -1;
                     }
                     let pid = caller.data().kernel_pid;
-                    match caller.data().nucleo.mem_esperar(
-                        pid,
-                        &dir,
-                        version_conocida.max(0) as u64,
-                        timeout_ms.max(0) as u64,
-                    ) {
-                        Ok(ver) => ver as i64,
+                    let ver_conocida = version_conocida.max(0) as u64;
+                    let t_ms = timeout_ms.max(0) as u64;
+                    match caller.data().nucleo.mem_esperar(pid, &dir, ver_conocida, t_ms) {
+                        Ok(ver) => {
+                            if ver > ver_conocida || t_ms > 0 {
+                                recargar_combustible_espera(&mut caller);
+                            }
+                            ver as i64
+                        }
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             -1
@@ -4017,7 +4039,11 @@ pub(crate) fn construir_linker(
                 "ws_recibir",
                 |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
                     match caller.data_mut().red.recibir_texto(id) {
-                        Ok(msg) => escribir_texto_wasm(&mut caller, &msg),
+                        Ok(msg) => {
+                            let ptr = escribir_texto_wasm(&mut caller, &msg);
+                            recargar_combustible_espera(&mut caller);
+                            ptr
+                        }
                         Err(e) => {
                             if e == crate::red::SENAL_RECARGA_CALIENTE {
                                 caller.data_mut().detenido_por_recarga = true;
@@ -4051,8 +4077,17 @@ pub(crate) fn construir_linker(
                 "ws_recibir_bytes",
                 |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
                     match caller.data_mut().red.recibir_bytes(id) {
-                        Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
+                        Ok(datos) => {
+                            let ptr = escribir_bytes_wasm(&mut caller, &datos);
+                            recargar_combustible_espera(&mut caller);
+                            ptr
+                        }
                         Err(e) => {
+                            if e == crate::red::SENAL_RECARGA_CALIENTE {
+                                caller.data_mut().detenido_por_recarga = true;
+                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                return ADDR_EMPTY_STR;
+                            }
                             lanzar_error_host(&mut caller, &e);
                             ADDR_EMPTY_STR
                         }
@@ -5412,8 +5447,15 @@ pub(crate) fn construir_linker(
                 "mqtt_recibir",
                 |mut caller: Caller<'_, EstadoHost>, id: i64, timeout_ms: i64| -> i32 {
                     match caller.data_mut().mqtt.recibir(id, timeout_ms) {
-                        Ok(Some(json)) => escribir_texto_wasm(&mut caller, &json),
-                        Ok(None) => ADDR_EMPTY_STR,
+                        Ok(Some(json)) => {
+                            let ptr = escribir_texto_wasm(&mut caller, &json);
+                            recargar_combustible_espera(&mut caller);
+                            ptr
+                        }
+                        Ok(None) => {
+                            recargar_combustible_espera(&mut caller);
+                            ADDR_EMPTY_STR
+                        }
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             ADDR_EMPTY_STR

@@ -8561,4 +8561,115 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         h_broker.join().unwrap();
     }
 
+    #[test]
+    fn test_v44_recarga_combustible_espera_cooperativa_vs_bucle_activo() {
+        let limites = ejecutor::LimitesEjecucion {
+            max_memoria_bytes: 16 * 1024 * 1024,
+            max_combustible: 5_000,
+        };
+
+        // 1. Bucle con dormir(1) recarga combustible tras cada espera real (250 iteraciones > 5_000 pasos)
+        let codigo_dormir_1 = r#"
+            pide consola
+            pide tiempo
+            sea i = 0
+            sea acum = 0
+            mientras i < 250 {
+                acum = acum + (i * 3 + 1)
+                i = i + 1
+                dormir(1)
+            }
+            muestra "OK:${i}:${acum}"
+        "#;
+        let (bytes_ok, caps_ok) = compilar_fuente(codigo_dormir_1).expect("compilar dormir(1)");
+        let out_ok = ejecutor::ejecutar_wasm_capturado_con_limites(
+            &bytes_ok,
+            &caps_ok,
+            vec![],
+            "",
+            limites,
+        )
+        .expect("dormir(1) debe recargar combustible sin agotarse");
+        assert_eq!(out_ok.trim(), "OK:250:93625");
+
+        // 2. El mismo bucle con dormir(0) NO recarga combustible y debe agotarlo
+        let codigo_dormir_0 = r#"
+            pide consola
+            pide tiempo
+            sea i = 0
+            sea acum = 0
+            mientras i < 250 {
+                acum = acum + (i * 3 + 1)
+                i = i + 1
+                dormir(0)
+            }
+            muestra "OK:${i}:${acum}"
+        "#;
+        let (bytes_0, caps_0) = compilar_fuente(codigo_dormir_0).expect("compilar dormir(0)");
+        let err_0 = ejecutor::ejecutar_wasm_capturado_con_limites(
+            &bytes_0,
+            &caps_0,
+            vec![],
+            "",
+            limites,
+        )
+        .expect_err("dormir(0) no debe recargar combustible");
+        assert!(err_0.contains("combustible"), "err: {}", err_0);
+
+        // 3. Bucle infinito con dormir(0) sigue detenido por el sandbox de combustible
+        let codigo_inf_0 = r#"
+            pide tiempo
+            mientras verdadero {
+                dormir(0)
+            }
+        "#;
+        let (bytes_inf_0, caps_inf_0) =
+            compilar_fuente(codigo_inf_0).expect("compilar bucle infinito dormir(0)");
+        let err_inf_0 = ejecutor::ejecutar_wasm_capturado_con_limites(
+            &bytes_inf_0,
+            &caps_inf_0,
+            vec![],
+            "",
+            limites,
+        )
+        .expect_err("bucle infinito con dormir(0) debe detenerse por combustible");
+        assert!(err_inf_0.contains("combustible"), "err: {}", err_inf_0);
+
+        // 4. kernel_recibir(1) recarga tras espera cooperativa real; kernel_recibir(0) no recarga
+        let codigo_kernel_espera = r#"
+            pide consola
+            pide kernel
+            sea i = 0
+            mientras i < 120 {
+                sea _m = kernel_recibir(1)
+                i = i + 1
+            }
+            muestra "KERNEL_OK:${i}"
+        "#;
+        let (bytes_k1, caps_k1) =
+            compilar_fuente(codigo_kernel_espera).expect("compilar kernel_recibir(1)");
+        let out_k1 = ejecutor::ejecutar_wasm_capturado_con_limites(
+            &bytes_k1,
+            &caps_k1,
+            vec![],
+            "",
+            limites,
+        )
+        .expect("kernel_recibir(1) debe recargar combustible");
+        assert_eq!(out_k1.trim(), "KERNEL_OK:120");
+
+        let codigo_kernel_0 = r#"
+            pide kernel
+            mientras verdadero {
+                sea _m = kernel_recibir(0)
+            }
+        "#;
+        let (bytes_k0, caps_k0) =
+            compilar_fuente(codigo_kernel_0).expect("compilar kernel_recibir(0)");
+        let err_k0 =
+            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes_k0, &caps_k0, vec![], "", limites)
+                .expect_err("kernel_recibir(0) sin espera real debe detenerse por combustible");
+        assert!(err_k0.contains("combustible"), "err: {}", err_k0);
+    }
+
 }
