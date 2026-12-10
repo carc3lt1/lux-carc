@@ -356,12 +356,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             add_host("https_escuchar", 26, Tipo::Entero);
         }
         add_host("mqtt_conectar", 60, Tipo::Entero);
+        add_host("mqtt_conectar_opciones", 64, Tipo::Entero);
         add_host("mqtt_publicar", 30, Tipo::Booleano);
         add_host("mqtt_publicar_opciones", 61, Tipo::Booleano);
         add_host("mqtt_suscribir", 62, Tipo::Booleano);
         add_host("mqtt_desuscribir", 63, Tipo::Booleano);
         add_host("mqtt_recibir", 23, Tipo::Texto);
         add_host("mqtt_ping", 5, Tipo::Booleano);
+        add_host("mqtt_reconectar", 5, Tipo::Booleano);
         add_host("mqtt_cerrar", 5, Tipo::Booleano);
     }
 
@@ -852,6 +854,16 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     types
         .ty()
         .function([ValType::I64, ValType::I32], [ValType::I32]); // 63: mqtt_desuscribir
+    types.ty().function(
+        [
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        [ValType::I64],
+    ); // 64: mqtt_conectar_opciones
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();

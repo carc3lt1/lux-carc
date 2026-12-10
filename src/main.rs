@@ -8370,4 +8370,195 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         );
     }
 
+    #[test]
+    fn test_v44_mqtt_resiliencia_lwt_y_reconectar_e2e() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::thread;
+
+        fn mock_leer_pkt(s: &mut TcpStream) -> (u8, Vec<u8>) {
+            let mut cab = [0u8; 1];
+            s.read_exact(&mut cab).expect("leer cabecera mock");
+            let mut mult = 1usize;
+            let mut rem = 0usize;
+            let mut b = [0u8; 1];
+            for _ in 0..4 {
+                s.read_exact(&mut b).expect("leer rl mock");
+                rem += ((b[0] & 0x7F) as usize) * mult;
+                if (b[0] & 0x80) == 0 {
+                    break;
+                }
+                mult *= 128;
+            }
+            let mut body = vec![0u8; rem];
+            if rem > 0 {
+                s.read_exact(&mut body).expect("leer cuerpo mock");
+            }
+            (cab[0], body)
+        }
+
+        fn mock_enviar_pkt(s: &mut TcpStream, cab: u8, body: &[u8]) {
+            let mut len = body.len();
+            let mut out = vec![cab];
+            loop {
+                let mut byte = (len % 128) as u8;
+                len /= 128;
+                if len > 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+            s.write_all(&out).expect("escribir mock");
+            s.flush().expect("flush mock");
+        }
+
+        fn leer_texto(body: &[u8], pos: &mut usize) -> String {
+            let l = u16::from_be_bytes([body[*pos], body[*pos + 1]]) as usize;
+            *pos += 2;
+            let s = String::from_utf8(body[*pos..*pos + l].to_vec()).unwrap();
+            *pos += l;
+            s
+        }
+
+        // 1. Validar que mqtt_conectar_opciones y mqtt_reconectar exigen `pide red`
+        let err_opc = compilar_fuente(
+            r#"
+            pide consola
+            sea id = mqtt_conectar_opciones("mqtt://127.0.0.1:1883", "gw", "", "", "{}")
+            "#,
+        )
+        .expect_err("mqtt_conectar_opciones sin pide red debe fallar");
+        assert!(err_opc.contains("pide red"), "err: {}", err_opc);
+
+        let err_reconn = compilar_fuente(
+            r#"
+            pide consola
+            sea ok = mqtt_reconectar(1)
+            "#,
+        )
+        .expect_err("mqtt_reconectar sin pide red debe fallar");
+        assert!(err_reconn.contains("pide red"), "err: {}", err_reconn);
+
+        // 2. Allowlist rechazada en mqtt_conectar_opciones
+        let (bytes_allow, caps_allow) = compilar_fuente(
+            r#"
+            pide red "otro.local"
+            sea _c = mqtt_conectar_opciones("mqtt://127.0.0.1:1883", "gw", "", "", "{}")
+            "#,
+        )
+        .unwrap();
+        let err_allow = ejecutor::ejecutar_wasm_capturado(&bytes_allow, &caps_allow, vec![], "")
+            .expect_err("destino no permitido debe fallar en runtime");
+        assert!(err_allow.contains("pide red"), "err: {}", err_allow);
+
+        // 3. Flujo E2E completo: CONNECT con LWT -> suscribir -> corte -> reintento false -> true -> PUBLISH -> cerrar
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock e2e");
+        let puerto = listener.local_addr().unwrap().port();
+
+        let h_broker = thread::spawn(move || {
+            // Conexión 1
+            let (mut s1, _) = listener.accept().unwrap();
+            let (cab1, body1) = mock_leer_pkt(&mut s1);
+            assert_eq!(cab1, 0x10);
+            // User(1) + Pass(1) + WillRetain(1) + WillQoS1(01) + WillFlag(1) + CleanSession(0) = 0xEC
+            assert_eq!(body1[7], 0xEC);
+            assert_eq!(&body1[8..10], &[0x00, 0x05]); // keepalive_seg = 5
+            let mut p = 10;
+            assert_eq!(leer_texto(&body1, &mut p), "gw-e2e");
+            assert_eq!(leer_texto(&body1, &mut p), "estado/gw-e2e");
+            assert_eq!(leer_texto(&body1, &mut p), "caido");
+            assert_eq!(leer_texto(&body1, &mut p), "op");
+            assert_eq!(leer_texto(&body1, &mut p), "sec");
+            mock_enviar_pkt(&mut s1, 0x20, &[0x00, 0x00]);
+
+            for (tema, qos) in [("ordenes/#", 1u8), ("estado/gw-e2e", 0u8)] {
+                let (cab_s, body_s) = mock_leer_pkt(&mut s1);
+                assert_eq!(cab_s, 0x82);
+                let mut ps = 2;
+                assert_eq!(leer_texto(&body_s, &mut ps), tema);
+                assert_eq!(body_s[ps], qos);
+                mock_enviar_pkt(&mut s1, 0x90, &[body_s[0], body_s[1], qos]);
+            }
+
+            // Simular caída abrupta del socket
+            let _ = s1.shutdown(Shutdown::Both);
+            drop(s1);
+
+            // Reintento 1: broker aún no disponible (cierra sin CONNACK -> mqtt_reconectar devuelve falso)
+            let (s2, _) = listener.accept().unwrap();
+            let _ = s2.shutdown(Shutdown::Both);
+            drop(s2);
+
+            // Reintento 2: broker recuperado
+            let (mut s3, _) = listener.accept().unwrap();
+            let (cab3, body3) = mock_leer_pkt(&mut s3);
+            assert_eq!(cab3, 0x10);
+            assert_eq!(body3, body1);
+            mock_enviar_pkt(&mut s3, 0x20, &[0x00, 0x00]);
+
+            for (tema, qos) in [("ordenes/#", 1u8), ("estado/gw-e2e", 0u8)] {
+                let (cab_s, body_s) = mock_leer_pkt(&mut s3);
+                assert_eq!(cab_s, 0x82);
+                let mut ps = 2;
+                assert_eq!(leer_texto(&body_s, &mut ps), tema);
+                assert_eq!(body_s[ps], qos);
+                mock_enviar_pkt(&mut s3, 0x90, &[body_s[0], body_s[1], qos]);
+            }
+
+            let mut pub_body = Vec::new();
+            let tema_pub = b"ordenes/arranque";
+            pub_body.extend_from_slice(&(tema_pub.len() as u16).to_be_bytes());
+            pub_body.extend_from_slice(tema_pub);
+            pub_body.extend_from_slice(b"listo");
+            mock_enviar_pkt(&mut s3, 0x30, &pub_body);
+
+            let (cab_disc, _) = mock_leer_pkt(&mut s3);
+            assert_eq!(cab_disc, 0xE0);
+        });
+
+        let codigo_e2e = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1"
+
+            sea opts = "{{\"keepalive_seg\": 5, \"sesion_limpia\": false, \"lwt_topico\": \"estado/gw-e2e\", \"lwt_mensaje\": \"caido\", \"lwt_qos\": 1, \"lwt_retenido\": true}}"
+            sea id = mqtt_conectar_opciones("mqtt://127.0.0.1:{puerto}", "gw-e2e", "op", "sec", opts)
+            afirmar(id > 0, "id válido")
+            afirmar(mqtt_suscribir(id, "ordenes/#", 1), "sub ordenes")
+            afirmar(mqtt_suscribir(id, "estado/gw-e2e", 0), "sub lwt")
+
+            sea detecto_corte = falso
+            intentar {{
+                sea _nulo = mqtt_recibir(id, 500)
+            }} capturar _err {{
+                detecto_corte = verdadero
+            }}
+            afirmar(detecto_corte, "debe detectar corte del broker")
+
+            afirmar(no mqtt_reconectar(id), "primer reintento debe devolver falso")
+            afirmar(mqtt_reconectar(id), "segundo reintento debe devolver verdadero")
+
+            sea crudo = mqtt_recibir(id, 1000)
+            afirmar(crudo != "", "debe recibir mensaje post-reconexión")
+            sea msg = json_a_mapa(crudo)
+            afirmar_igual(msg["tema"], "ordenes/arranque")
+            afirmar_igual(msg["mensaje"], "listo")
+
+            afirmar(mqtt_cerrar(id), "cerrar")
+            muestra "MQTT_M5_E2E_OK"
+            "#
+        );
+
+        let (bytes_e2e, caps_e2e) = compilar_fuente(&codigo_e2e).expect("compilar E2E M5");
+        let out_e2e = ejecutor::ejecutar_wasm_capturado(&bytes_e2e, &caps_e2e, vec![], "")
+            .expect("ejecutar E2E M5");
+        assert_eq!(out_e2e.trim(), "MQTT_M5_E2E_OK");
+
+        h_broker.join().unwrap();
+    }
+
 }

@@ -213,6 +213,17 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             Tipo::Entero,
         ),
         (
+            "mqtt_conectar_opciones",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Texto,
+            ],
+            Tipo::Entero,
+        ),
+        (
             "mqtt_publicar",
             vec![Tipo::Entero, Tipo::Texto, Tipo::Texto],
             Tipo::Booleano,
@@ -244,6 +255,7 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             Tipo::Texto,
         ),
         ("mqtt_ping", vec![Tipo::Entero], Tipo::Booleano),
+        ("mqtt_reconectar", vec![Tipo::Entero], Tipo::Booleano),
         ("mqtt_cerrar", vec![Tipo::Entero], Tipo::Booleano),
         ("db_abrir", vec![Tipo::Texto], Tipo::Entero),
         (
@@ -2524,9 +2536,16 @@ impl Verificador {
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
                     | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
-                    | "mqtt_conectar" | "mqtt_publicar" | "mqtt_publicar_opciones"
-                    | "mqtt_suscribir" | "mqtt_desuscribir" | "mqtt_recibir"
-                    | "mqtt_ping" | "mqtt_cerrar"
+                    | "mqtt_conectar"
+                    | "mqtt_conectar_opciones"
+                    | "mqtt_publicar"
+                    | "mqtt_publicar_opciones"
+                    | "mqtt_suscribir"
+                    | "mqtt_desuscribir"
+                    | "mqtt_recibir"
+                    | "mqtt_ping"
+                    | "mqtt_reconectar"
+                    | "mqtt_cerrar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(
