@@ -355,6 +355,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             add_host("tls_escuchar", 26, Tipo::Entero);
             add_host("https_escuchar", 26, Tipo::Entero);
         }
+        add_host("mqtt_conectar", 60, Tipo::Entero);
+        add_host("mqtt_publicar", 30, Tipo::Booleano);
+        add_host("mqtt_publicar_opciones", 61, Tipo::Booleano);
+        add_host("mqtt_suscribir", 62, Tipo::Booleano);
+        add_host("mqtt_desuscribir", 63, Tipo::Booleano);
+        add_host("mqtt_recibir", 23, Tipo::Texto);
+        add_host("mqtt_ping", 5, Tipo::Booleano);
+        add_host("mqtt_cerrar", 5, Tipo::Booleano);
     }
 
     let alloc = siguiente_fn;
@@ -828,6 +836,22 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
         [ValType::I64],
     ); // 60: puente_lanzar_politica
+    types.ty().function(
+        [
+            ValType::I64,
+            ValType::I32,
+            ValType::I32,
+            ValType::I64,
+            ValType::I32,
+        ],
+        [ValType::I32],
+    ); // 61: mqtt_publicar_opciones
+    types
+        .ty()
+        .function([ValType::I64, ValType::I32, ValType::I64], [ValType::I32]); // 62: mqtt_suscribir
+    types
+        .ty()
+        .function([ValType::I64, ValType::I32], [ValType::I32]); // 63: mqtt_desuscribir
 
     let base_tipos_usuario = types.len();
     let mut defs_usuario = Vec::new();

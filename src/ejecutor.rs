@@ -88,6 +88,7 @@ pub(crate) struct EstadoHost {
     vars_entorno: Vec<String>,
     destinos_red: Vec<String>,
     pub(crate) red: GestorRed,
+    pub(crate) mqtt: crate::mqtt::GestorMqtt,
     rutas_base_datos: Vec<String>,
     base_datos_libre: bool,
     bd: crate::bd::GestorBd,
@@ -167,6 +168,7 @@ pub(crate) fn crear_estado_worker(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
         rutas_base_datos: caps.rutas_base_datos.clone(),
         base_datos_libre: caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
@@ -217,6 +219,7 @@ pub fn ejecutar_wasm_con_limites(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
         caps: caps.clone(),
 
         rutas_base_datos: caps.rutas_base_datos.clone(),
@@ -272,6 +275,7 @@ pub fn ejecutar_wasm_capturado_con_limites(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
         caps: caps.clone(),
 
         rutas_base_datos: caps.rutas_base_datos.clone(),
@@ -346,6 +350,7 @@ impl SesionHotSwap {
             vars_entorno: caps.vars_entorno.clone(),
             destinos_red: caps.destinos_red.clone(),
             red,
+            mqtt: crate::mqtt::GestorMqtt::default(),
             caps: caps.clone(),
 
             rutas_base_datos: caps.rutas_base_datos.clone(),
@@ -501,6 +506,7 @@ pub fn ejecutar_wasm_desde_paquete(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
         caps: caps.clone(),
 
         rutas_base_datos: caps.rutas_base_datos.clone(),
@@ -554,6 +560,7 @@ pub fn ejecutar_wasm_grabando(
         vars_entorno: caps.vars_entorno.clone(),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
         caps: caps.clone(),
 
         rutas_base_datos: caps.rutas_base_datos.clone(),
@@ -602,6 +609,7 @@ pub fn rebobinar_wasm(
         vars_entorno: grabacion.caps.vars_entorno.clone(),
         destinos_red: grabacion.caps.destinos_red.clone(),
         red: GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
         caps: grabacion.caps.clone(),
 
         rutas_base_datos: grabacion.caps.rutas_base_datos.clone(),
@@ -5212,6 +5220,176 @@ pub(crate) fn construir_linker(
                 )
                 .map_err(|e| format!("Error enlazando tls_escuchar: {}", e))?;
         }
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_conectar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 url_ptr: i32,
+                 cid_ptr: i32,
+                 user_ptr: i32,
+                 pass_ptr: i32|
+                 -> i64 {
+                    let url = leer_texto_wasm(&caller, url_ptr);
+                    let cid = leer_texto_wasm(&caller, cid_ptr);
+                    let user = leer_texto_wasm(&caller, user_ptr);
+                    let pass = leer_texto_wasm(&caller, pass_ptr);
+                    let permitidos = caller.data().destinos_red.clone();
+                    match caller
+                        .data_mut()
+                        .mqtt
+                        .conectar(&url, &cid, &user, &pass, &permitidos)
+                    {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_conectar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_publicar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 id: i64,
+                 tema_ptr: i32,
+                 msg_ptr: i32|
+                 -> i32 {
+                    let tema = leer_texto_wasm(&caller, tema_ptr);
+                    let msg = leer_texto_wasm(&caller, msg_ptr);
+                    match caller.data_mut().mqtt.publicar(id, &tema, &msg) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_publicar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_publicar_opciones",
+                |mut caller: Caller<'_, EstadoHost>,
+                 id: i64,
+                 tema_ptr: i32,
+                 msg_ptr: i32,
+                 qos: i64,
+                 retenido: i32|
+                 -> i32 {
+                    let tema = leer_texto_wasm(&caller, tema_ptr);
+                    let msg = leer_texto_wasm(&caller, msg_ptr);
+                    match caller
+                        .data_mut()
+                        .mqtt
+                        .publicar_opciones(id, &tema, &msg, qos, retenido != 0)
+                    {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_publicar_opciones: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_suscribir",
+                |mut caller: Caller<'_, EstadoHost>,
+                 id: i64,
+                 tema_ptr: i32,
+                 qos: i64|
+                 -> i32 {
+                    let tema = leer_texto_wasm(&caller, tema_ptr);
+                    match caller.data_mut().mqtt.suscribir(id, &tema, qos) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_suscribir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_desuscribir",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, tema_ptr: i32| -> i32 {
+                    let tema = leer_texto_wasm(&caller, tema_ptr);
+                    match caller.data_mut().mqtt.desuscribir(id, &tema) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_desuscribir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_recibir",
+                |mut caller: Caller<'_, EstadoHost>, id: i64, timeout_ms: i64| -> i32 {
+                    match caller.data_mut().mqtt.recibir(id, timeout_ms) {
+                        Ok(Some(json)) => escribir_texto_wasm(&mut caller, &json),
+                        Ok(None) => ADDR_EMPTY_STR,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_recibir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_ping",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
+                    match caller.data_mut().mqtt.ping(id) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_ping: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "mqtt_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
+                    if caller.data_mut().mqtt.cerrar(id) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando mqtt_cerrar: {}", e))?;
     }
 
     Ok(linker)
@@ -5325,7 +5503,8 @@ fn ejecutar_interno_con_estado(
                     .registrar_fuel(pid_actual, limites.max_combustible.saturating_sub(restante));
             }
         }
-        let estado_final = store.into_data();
+        let mut estado_final = store.into_data();
+        estado_final.mqtt.cerrar_todos();
         if es_raiz_kernel && estado_final.kernel_pid > 0 {
             estado_final
                 .nucleo
@@ -5347,7 +5526,8 @@ fn ejecutar_interno_con_estado(
                 .registrar_fuel(pid_actual, limites.max_combustible.saturating_sub(restante));
         }
     }
-    let estado_final = store.into_data();
+    let mut estado_final = store.into_data();
+    estado_final.mqtt.cerrar_todos();
     if es_raiz_kernel && estado_final.kernel_pid > 0 {
         estado_final
             .nucleo

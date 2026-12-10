@@ -65,15 +65,15 @@ impl Flujo {
         }
     }
 
-    fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+    pub(crate) fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
         self.sock_ref().set_nodelay(nodelay)
     }
 
-    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+    pub(crate) fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         self.sock_ref().set_read_timeout(dur)
     }
 
-    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+    pub(crate) fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         self.sock_ref().set_write_timeout(dur)
     }
 
@@ -81,7 +81,7 @@ impl Flujo {
         self.sock_ref().set_nonblocking(nb)
     }
 
-    fn shutdown(&mut self, how: Shutdown) {
+    pub(crate) fn shutdown(&mut self, how: Shutdown) {
         match self {
             Flujo::Plano(s) => {
                 let _ = s.shutdown(how);
@@ -2128,7 +2128,7 @@ fn leer_hasta_eof_http<R: Read>(lector: &mut R) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-fn escapar_json(s: &str) -> String {
+pub(crate) fn escapar_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -2216,7 +2216,7 @@ pub(crate) fn validar_ip_resuelta_anti_rebinding(
     Ok(())
 }
 
-fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
+pub(crate) fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
     conectar_tcp_con_limite(host, port, etiqueta, Duration::from_secs(5))
 }
 
@@ -2251,7 +2251,7 @@ fn conectar_tcp_con_limite(
     ))
 }
 
-fn envolver_tls_cliente(host: &str, stream: TcpStream) -> Result<Flujo, String> {
+pub(crate) fn envolver_tls_cliente(host: &str, stream: TcpStream) -> Result<Flujo, String> {
     envolver_tls_cliente_con_timeout(host, stream, Duration::from_secs(30))
 }
 
@@ -2481,7 +2481,7 @@ fn parsear_url_ws(url: &str) -> Result<(bool, String, u16, String, String), Stri
     Ok((es_tls, host, port, path, autoridad.to_string()))
 }
 
-fn parsear_host_puerto(dir: &str) -> Result<(String, u16), String> {
+pub(crate) fn parsear_host_puerto(dir: &str) -> Result<(String, u16), String> {
     let d = dir.trim();
     if let Some(rest_v6) = d.strip_prefix('[') {
         let cierre = rest_v6
@@ -2526,7 +2526,7 @@ fn es_host_interno_literal(host_norm: &str) -> bool {
     false
 }
 
-fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(), String> {
+pub(crate) fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(), String> {
     if permitidos.is_empty() {
         return Ok(());
     }
@@ -2538,6 +2538,9 @@ fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(
         let sin_esq = r
             .strip_prefix("ws://")
             .or_else(|| r.strip_prefix("wss://"))
+            .or_else(|| r.strip_prefix("mqtt://"))
+            .or_else(|| r.strip_prefix("mqtts://"))
+            .or_else(|| r.strip_prefix("tls://"))
             .unwrap_or(r);
         let autoridad = sin_esq.split('/').next().unwrap_or(sin_esq);
         let (r_host, r_port) = if let Some(rest_v6) = autoridad.strip_prefix('[') {

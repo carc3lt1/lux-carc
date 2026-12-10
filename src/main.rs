@@ -29,6 +29,7 @@ mod probador;
 mod sanar;
 mod parser;
 mod red;
+mod mqtt;
 mod runtime;
 mod runtime_json;
 mod runtime_mapa;
@@ -7604,6 +7605,150 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         );
 
         let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn test_v43_mqtt_e2e_capacidad_allowlist_y_flujo_completo() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Sin pide red, mqtt_conectar falla en compilación
+        let sin_red = r#"
+            sea _c = mqtt_conectar("mqtt://127.0.0.1:1883", "", "", "")
+        "#;
+        let err_sin_red = compilar_fuente(sin_red).expect_err("mqtt_conectar sin pide red debe fallar");
+        assert!(err_sin_red.contains("pide red"), "error: {}", err_sin_red);
+
+        // 2. Con pide red "permitido.local:1883", conectar a otro host queda bloqueado por allowlist
+        let bloqueo_allowlist = r#"
+            pide consola
+            pide red "permitido.local:1883"
+            intentar {
+                sea _c = mqtt_conectar("mqtt://otro.local:1883", "cli", "", "")
+                muestra "NO_DEBE_CONECTAR"
+            } capturar err {
+                muestra "BLOQ:" + err
+            }
+        "#;
+        let (bytes_bloq, caps_bloq) = compilar_fuente(bloqueo_allowlist).expect("compilar allowlist");
+        let out_bloq = ejecutor::ejecutar_wasm_capturado(&bytes_bloq, &caps_bloq, vec![], "")
+            .expect("ejecutar allowlist");
+        assert!(out_bloq.contains("BLOQ:permiso denegado"), "salida: {}", out_bloq);
+        assert!(!out_bloq.contains("NO_DEBE_CONECTAR"), "salida: {}", out_bloq);
+
+        // 3. Programa .lux completo con broker MQTT 3.1.1 mock local en 127.0.0.1:0
+        fn mock_leer_pkt(s: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut cab = [0u8; 1];
+            s.read_exact(&mut cab).unwrap();
+            let mut mult = 1usize;
+            let mut rem = 0usize;
+            let mut b = [0u8; 1];
+            for _ in 0..4 {
+                s.read_exact(&mut b).unwrap();
+                rem += ((b[0] & 0x7F) as usize) * mult;
+                if (b[0] & 0x80) == 0 {
+                    break;
+                }
+                mult *= 128;
+            }
+            let mut body = vec![0u8; rem];
+            if rem > 0 {
+                s.read_exact(&mut body).unwrap();
+            }
+            (cab[0], body)
+        }
+
+        fn mock_enviar_pkt(s: &mut std::net::TcpStream, cab: u8, body: &[u8]) {
+            let rl = mqtt::codificar_remaining_length(body.len()).unwrap();
+            let mut pkt = Vec::with_capacity(1 + rl.len() + body.len());
+            pkt.push(cab);
+            pkt.extend_from_slice(&rl);
+            pkt.extend_from_slice(body);
+            s.write_all(&pkt).unwrap();
+            s.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind broker mock E2E");
+        let puerto = listener.local_addr().unwrap().port();
+
+        let h_broker = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+
+            // CONNECT -> CONNACK
+            let (cab_conn, _) = mock_leer_pkt(&mut s);
+            assert_eq!(cab_conn, 0x10);
+            mock_enviar_pkt(&mut s, 0x20, &[0x00, 0x00]);
+
+            // SUBSCRIBE -> SUBACK
+            let (cab_sub, body_sub) = mock_leer_pkt(&mut s);
+            assert_eq!(cab_sub, 0x82);
+            mock_enviar_pkt(&mut s, 0x90, &[body_sub[0], body_sub[1], 0x01]);
+
+            // PUBLISH QoS 1 del cliente -> PUBACK + reenvío al suscriptor como PUBLISH QoS 1 RETAIN=1
+            let (cab_pub, body_pub) = mock_leer_pkt(&mut s);
+            assert_eq!(cab_pub & 0xF0, 0x30);
+            assert_eq!((cab_pub >> 1) & 0x03, 1);
+            let tlen = u16::from_be_bytes([body_pub[0], body_pub[1]]) as usize;
+            let tema = &body_pub[2..2 + tlen];
+            let pid_pub = &body_pub[2 + tlen..4 + tlen];
+            let payload = &body_pub[4 + tlen..];
+            mock_enviar_pkt(&mut s, 0x40, pid_pub);
+
+            let mut echo = Vec::new();
+            echo.extend_from_slice(&(tema.len() as u16).to_be_bytes());
+            echo.extend_from_slice(tema);
+            echo.extend_from_slice(&77u16.to_be_bytes());
+            echo.extend_from_slice(payload);
+            mock_enviar_pkt(&mut s, 0x33, &echo); // QoS 1, RETAIN = 1
+
+            // Cliente responde PUBACK(77)
+            let (cab_ack, body_ack) = mock_leer_pkt(&mut s);
+            assert_eq!(cab_ack, 0x40);
+            assert_eq!(body_ack, 77u16.to_be_bytes());
+
+            // PINGREQ -> PINGRESP
+            let (cab_ping, _) = mock_leer_pkt(&mut s);
+            assert_eq!(cab_ping, 0xC0);
+            mock_enviar_pkt(&mut s, 0xD0, &[]);
+
+            // DISCONNECT
+            let (cab_disc, _) = mock_leer_pkt(&mut s);
+            assert_eq!(cab_disc, 0xE0);
+        });
+
+        let codigo_e2e = format!(
+            r#"
+            pide consola
+            pide red "127.0.0.1"
+
+            sea id = mqtt_conectar("mqtt://127.0.0.1:{puerto}", "lux-e2e", "usuario", "clave")
+            afirmar(id > 0, "id MQTT debe ser positivo")
+            afirmar(mqtt_suscribir(id, "sensores/estado", 1), "suscribir")
+            afirmar(mqtt_publicar_opciones(id, "sensores/estado", "hola \"lux\"", 1, verdadero), "publicar QoS 1")
+
+            sea crudo = mqtt_recibir(id, 1000)
+            afirmar(crudo != "", "debe recibir JSON")
+            sea msg = json_a_mapa(crudo)
+            afirmar_igual(msg["tema"], "sensores/estado")
+            afirmar_igual(msg["mensaje"], "hola \"lux\"")
+            afirmar_igual(msg["qos"], "1")
+            afirmar_igual(msg["retenido"], "true")
+
+            sea sin_msg = mqtt_recibir(id, 40)
+            afirmar_igual(sin_msg, "")
+
+            afirmar(mqtt_ping(id), "ping")
+            afirmar(mqtt_cerrar(id), "cerrar")
+            muestra "MQTT_E2E_OK"
+            "#
+        );
+
+        let (bytes_e2e, caps_e2e) = compilar_fuente(&codigo_e2e).expect("compilar E2E MQTT");
+        let out_e2e = ejecutor::ejecutar_wasm_capturado(&bytes_e2e, &caps_e2e, vec![], "")
+            .expect("ejecutar E2E MQTT");
+        assert_eq!(out_e2e.trim(), "MQTT_E2E_OK");
+
+        h_broker.join().unwrap();
     }
 
 }
