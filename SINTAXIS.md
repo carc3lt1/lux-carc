@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.4.0
+# Diccionario de Sintaxis — Lux v4.5.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -451,8 +451,9 @@ El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por 
 | :--- | :--- |
 | `http_obtener(url: texto) -> mapa<texto>` | Realiza una petición `GET` sobre `http://` o `https://` y devuelve el mapa de respuesta |
 | `http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto [, timeout_ms: entero]) -> mapa<texto>` | Envía una petición REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) con cabeceras, cuerpo y límite opcional `timeout_ms` en milisegundos (`30000` por defecto, `v4.1.0`) |
+| `http_peticion(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto [, timeout_ms: entero]) -> mapa<texto>` | Variante resiliente para servicios continuos (`v4.5.0`): nunca aborta ante *timeouts* o errores de red; devuelve siempre un mapa estructurado con `"ok"` (`"verdadero"`/`"falso"`) y `"error"` |
 
-**Claves del `mapa<texto>` devuelto por `http_obtener` y `http_enviar`:** `"estado"`, `"cuerpo"` (soporta `chunked`, límite 16 MB), `"cabeceras"` (JSON en minúsculas) y `"url_final"` (hasta 5 redirecciones validadas contra `pide red` y limpiando `Authorization`/`Cookie` entre orígenes).
+**Claves del `mapa<texto>` devuelto por `http_obtener` y `http_enviar`:** `"estado"`, `"cuerpo"` (soporta `chunked`, límite 16 MB), `"cabeceras"` (JSON en minúsculas) y `"url_final"` (hasta 5 redirecciones validadas contra `pide red` y limpiando `Authorization`/`Cookie` entre orígenes). `http_peticion` añade `"ok"` (`"verdadero"` o `"falso"`) y `"error"` (vacío si fue exitosa o mensaje de fallo).
 
 ### WebSockets RFC 6455 (`ws://` y `wss://`, `pide red`)
 
@@ -799,7 +800,7 @@ Acciones NDJSON soportadas por el *sidecar*: `ping`, `auditar`, `ejecutar`, `lux
 
 ---
 
-## 18. Manifiesto `lux.toml`, Supervisor `lux servicio`, `lux vigilar` y REPL (`v4.3.0 – v4.4.0`)
+## 18. Manifiesto `lux.toml`, Supervisor `lux servicio`, `lux vigilar`, REPL y CLI (`v4.3.0 – v4.5.0`)
 
 ### Manifiesto declarativo `lux.toml` (`src/manifiesto.rs`)
 
@@ -809,19 +810,19 @@ Permite definir metadatos de compilación, límites de sandbox, política de cap
 | :--- | :--- | :--- |
 | `[proyecto]` | `nombre` *(obligatorio)*, `version`, `entrada` *(defecto `"main.lux"`)*, `salida` *(defecto `"<nombre>.wasm"`)*, `env_archivo` | Define el punto de entrada y artefacto principal |
 | `[limites]` | `max_memoria_mb`, `max_combustible` | Límites de memoria lineal y combustible para `wasmi` |
-| `[seguridad]` | `permisos_permitidos = [...]` | Lista blanca de capacidades permitidas (`consola`, `teclado`, `tiempo`, `cripto`, `archivos`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `sistema`, `entorno`, `red`) |
+| `[seguridad]` | `permisos_permitidos = [...]`, `firmar`, `clave_firma`, `autor_firma`, `requerir_sello` (`v4.5.0`, también vía `LUX_FIRMAR`, `LUX_CLAVE_FIRMA`, `LUX_AUTOR_FIRMA`) | Lista blanca de capacidades permitidas (`consola`, `teclado`, `tiempo`, `cripto`, `archivos`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `sistema`, `entorno`, `red`) |
 | `[entorno]` | `CLAVE = "valor"` | Variables inyectadas al entorno del sandbox; precedencia: `env_archivo` < `[entorno]` < `[perfil.<p>.entorno]` < `servicio.env_archivo` |
 | `[perfil.<nombre>]` | `entrada`, `salida`, `env_archivo`, `max_memoria_mb`, `max_combustible`, `permisos_permitidos` (y subtablas `.limites` / `.entorno`) | Sobrescribe configuración base al pasar `--perfil <nombre>` |
-| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `salud_tcp` (`"host:puerto"`), `salud_latido` (ruta archivo), `latido_ttl_ms` *(defecto `15000`, `> 0`)*, `depende_de = [...]`, `espera_dependencia_ms` *(defecto `15000`)*, `intervalo_ms`, `env_archivo` | `salud_url`, `salud_tcp` y `salud_latido` son mutuamente excluyentes; `depende_de` rechaza ciclos, auto-dependencias y nombres inexistentes calculando orden topológico determinista |
+| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `salud_tcp` (`"host:puerto"`), `salud_latido` (ruta archivo), `latido_ttl_ms` *(defecto `15000`, `> 0`)*, `depende_de = [...]`, `espera_dependencia_ms` *(defecto `15000`)*, `gracia_inicio_ms` *(v4.5.0)*, `intervalo_ms`, `env_archivo` | `salud_url`, `salud_tcp` y `salud_latido` son mutuamente excluyentes; `depende_de` rechaza ciclos, auto-dependencias y nombres inexistentes calculando orden topológico determinista |
 
 ```bash
-lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]
+lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--clave <ruta>] [--autor <texto>]
 lux ejecutar|correr [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [archivo.lux|.wasm] [args...]
 ```
 
 ### Supervisor nativo `lux servicio` (`src/servicio.rs`)
 
-Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), arrancando en el orden topológico de `depende_de` (esperando que cada dependencia pase a saludable o siga viva hasta `espera_dependencia_ms`) y deteniendo en orden inverso. Incluye *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* no bloqueantes HTTP (`salud_url`), TCP (`salud_tcp`) y archivo de latido con TTL (`salud_latido` + `latido_ttl_ms`, reinicio tras 3 fallos consecutivos), rotación automática de logs (5 MiB y 3 respaldos por defecto), recarga por `SIGHUP`/`recargar` y streaming en vivo `logs --seguir | -f` resistente a truncado y rotación `.log` -> `.log.1` con salida limpia por `SIGINT`/`SIGTERM`.
+Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), arrancando en el orden topológico de `depende_de` (esperando que cada dependencia pase a saludable o siga viva hasta `espera_dependencia_ms`) y deteniendo en orden inverso. Incluye *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* no bloqueantes HTTP (`salud_url`), TCP (`salud_tcp`) y archivo de latido con TTL (`salud_latido` + `latido_ttl_ms`, reinicio tras 3 fallos consecutivos tras vencer `gracia_inicio_ms`, limpiando `ultimo_error` al recuperarse), rotación automática de logs (5 MiB y 3 respaldos por defecto), recarga por `SIGHUP`/`recargar` y streaming en vivo `logs --seguir | -f` resistente a truncado y rotación `.log` -> `.log.1` con salida limpia por `SIGINT`/`SIGTERM`.
 
 ```bash
 lux servicio iniciar   [--manifiesto <ruta>] [--dir-estado <ruta>] [--solo <s1,s2>] [--segundo-plano] [--max-log-bytes N]
@@ -855,6 +856,20 @@ lux repl [-e "<codigo>"] [--manifiesto <ruta>] [--perfil <nombre>] [--max-memori
 | `:tipo <expr>` | Infiere e imprime el tipo estático real de una expresión sin ejecutar WASM |
 | `:cargar <ruta.lux>` | Carga y valida un archivo `.lux` (con *rollback* completo si falla) |
 | `:guardar <ruta.lux>` | Exporta el programa limpio acumulado listo para `lux ejecutar` |
+
+### Herramientas nativas de desarrollo (`lux buscar` y `lux parchar`, `v4.5.0`)
+
+Implementadas en `src/herramientas.rs` sin dependencias externas:
+
+```bash
+lux buscar <patron> [rutas...] [--ext rs,lux] [-i] [-C N] [-e <patron2>] [--contar] [--json]
+lux buscar --lineas <inicio:fin> <archivo...>
+lux parchar <archivo> --buscar <txt> --reemplazar <txt> [--esperado N|--todos] [--simular]
+lux parchar <archivo> --buscar-archivo <ruta> --reemplazar-archivo <ruta> [--simular]
+```
+
+* **`lux buscar`** ignora automáticamente `.git`, `target`, `node_modules`, `.lux` y archivos binarios, y soporta lectura directa de rangos de líneas.
+* **`lux parchar`** exige por defecto exactamente 1 coincidencia (configurable con `--esperado N` o `--todos`), escribe de forma atómica y muestra un *diff* compacto recortando prefijo y sufijo común con `--simular`.
 
 ---
 

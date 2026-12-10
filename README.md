@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v4.4.1-informational.svg" alt="Lux v4.4.1" /></a>
-  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-282%20en%20verde-brightgreen.svg" alt="282 pruebas en verde" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v4.5.0-informational.svg" alt="Lux v4.5.0" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-293%20en%20verde-brightgreen.svg" alt="293 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -42,7 +42,13 @@ cargo build --release
 
 ---
 
-## Características principales (v4.4.0)
+## Características principales (v4.5.0)
+
+* **Servicios 24/7, Firma Automática y Utilidades CLI (`v4.5.0`, 0 dependencias nuevas):**
+  * **1. Periodo de gracia y estado limpio (`lux servicio`):** nuevo campo `gracia_inicio_ms` en `[[servicio]]` para servicios de arranque lento antes de contabilizar fallos de *healthcheck* (`salud_url`, `salud_tcp`, `salud_latido`), y limpieza automática de `ultimo_error` al recuperarse.
+  * **2. Cliente HTTP estructurado (`http_peticion`):** nueva función nativa `http_peticion(metodo, url, cabeceras, cuerpo [, timeout_ms]) -> mapa<texto>` que devuelve resultado estructurado (`ok`, `estado`, `cuerpo`, `error`) sin abortar procesos continuos ante *timeouts* o fallos de red, preservando `pide red` y protección anti-SSRF.
+  * **3. Sellado criptográfico Ed25519 automático (`lux.sello`):** claves `[seguridad]` en `lux.toml` (`firmar`, `clave_firma`, `autor_firma`, `requerir_sello`), *overrides* en `lux construir` (`--firmar|--sin-firma`, `--clave`, `--autor`) y soporte CI/CD vía `LUX_FIRMAR`, `LUX_CLAVE_FIRMA` y `LUX_AUTOR_FIRMA`.
+  * **4. Herramientas nativas de desarrollo (`lux buscar`, `lux parchar`, `src/herramientas.rs`):** búsqueda recursiva con filtros `--ext`, `-C`, `--contar`, `--json` y lectura de rangos `--lineas ini:fin`, más reemplazo estricto y atómico con vista previa compacta `--simular` y soporte multilínea sin dependencias externas.
 
 * **Experiencia de Desarrollo, Daemons Resilientes y Expresividad (`v4.4.0`, 0 dependencias nuevas):**
   * **1. Diagnósticos visuales y sugerencias (`src/diagnostico.rs`):** errores de compilación y *traps* WASM con archivo, línea/columna, recorte de código alineado en Unicode y tabulaciones, subrayado (`^`), soporte `NO_COLOR`/`CLICOLOR` y sugerencias `"¿quisiste decir '...'?"` mediante distancia de Levenshtein sobre identificadores, funciones nativas, campos de estructuras y capacidades `pide`.
@@ -500,12 +506,15 @@ lux repl -e '"v4.4: ${20 + 22} \${literal}"'
 
 | Comando | Descripción |
 | :--- | :--- |
-| `lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]` | Compila y valida un proyecto según el manifiesto `lux.toml` |
-| `lux servicio <iniciar\|estado\|detener\|reiniciar\|recargar\|logs> [opciones]` | Supervisor nativo con dependencias topológicas, salud HTTP/TCP/latido y `logs --seguir \| -f` |
+| `lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar\|--sin-firma]` | Compila, valida y opcionalmente sella (Ed25519) un proyecto según `lux.toml` |
+| `lux buscar <patron> [rutas...] [--ext rs,lux] [-C N] [--contar] [--json] \| --lineas <ini:fin> <archivo>` | Busca texto en el proyecto ignorando ruido o lee rangos de líneas |
+| `lux parchar <archivo> --buscar <txt> --reemplazar <txt> [--esperado N\|--todos] [--simular]` | Reemplazo estricto y atómico con vista previa compacta y soporte multilínea |
+| `lux servicio <iniciar\|estado\|detener\|reiniciar\|recargar\|logs> [opciones]` | Supervisor nativo con dependencias topológicas, `gracia_inicio_ms`, salud HTTP/TCP/latido y `logs -f` |
 | `lux vigilar [--auto-sanar\|--reiniciar\|--probar\|--servicio] <objetivo>` | Vigilante unificado: Hot-Swap, subproceso Unix aislado, tests continuos o recarga de servicios |
 | `lux repl [-e "<codigo>"] [--manifiesto <ruta>] [--perfil <nombre>] [--pide <cap>]` | REPL interactivo con detección multilínea y evaluación rápida |
 | `lux ejecutar\|correr [--manifiesto <ruta>] [--perfil <nombre>] [archivo.lux\|.wasm] [args...]` | Compila (si es `.lux`) y ejecuta directo en sandbox WASM (archivo o `lux.toml`) |
-| `lux compilar <archivo.lux> [salida.wasm]` | Compila a WebAssembly nativo |
+| `lux compilar <archivo.lux> [salida.wasm] [--firmar] [--clave ruta] [--autor texto]` | Compila a WebAssembly nativo y opcionalmente incrusta sello Ed25519 |
+| `lux firmar\|verificar <archivo.wasm> [opciones]` | Firma criptográficamente o verifica sello Ed25519 e integridad SHA-256 (`lux.sello`) |
 | `lux nuevo <nombre> [--plantilla tipo]` | Crea un proyecto nuevo (`basico`, `api`, `enjambre`, `edge`) en formato canónico |
 | `lux formatear [ruta] [--verificar] [--stdout]` | Formatea código `.lux` de forma determinista e idempotente (incluyendo `${expr}`) |
 | `lux probar [ruta] [--filtro txt] [--json] [--grabar-fallos]` | Ejecuta pruebas en sandbox y funciones `prueba_*()` aisladas en WASM |
@@ -523,7 +532,7 @@ lux repl -e '"v4.4: ${20 + 22} \${literal}"'
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **282 pruebas automáticas** (263 unitarias y de integración en `src/` más 2 pruebas E2E en `tests/diagnostico_e2e.rs`, 4 en `tests/repl_e2e.rs`, 9 en `tests/servicio_e2e.rs` y 4 en `tests/vigilar_e2e.rs`) que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`), resiliencia políglota + sandbox Zero-TOCTOU (`v4.2.0`), la plataforma operativa de `v4.3.0` (`src/mqtt.rs`, `src/manifiesto.rs`, `src/servicio.rs`, `src/repl.rs`) y las mejoras de `v4.4.0`: diagnósticos visuales Unicode + Levenshtein (`src/diagnostico.rs`), `lux vigilar` unificado (`src/vigilar.rs`), daemons no-HTTP (`salud_tcp`, `salud_latido`, `depende_de`) + `logs --seguir` (`src/servicio.rs`), interpolación `"${expr}"` y resiliencia MQTT 3.1.1 (LWT, keepalive automático y `mqtt_reconectar`):
+El compilador incluye **293 pruebas automáticas** (274 unitarias y de integración en `src/` más 2 pruebas E2E en `tests/diagnostico_e2e.rs`, 4 en `tests/repl_e2e.rs`, 9 en `tests/servicio_e2e.rs` y 4 en `tests/vigilar_e2e.rs`) que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`), resiliencia políglota + sandbox Zero-TOCTOU (`v4.2.0`), la plataforma operativa de `v4.3.0` (`src/mqtt.rs`, `src/manifiesto.rs`, `src/servicio.rs`, `src/repl.rs`) y las mejoras de `v4.4.0`: diagnósticos visuales Unicode + Levenshtein (`src/diagnostico.rs`), `lux vigilar` unificado (`src/vigilar.rs`), daemons no-HTTP (`salud_tcp`, `salud_latido`, `depende_de`) + `logs --seguir` (`src/servicio.rs`), interpolación `"${expr}"` y resiliencia MQTT 3.1.1 (LWT, keepalive automático y `mqtt_reconectar`) y las novedades de `v4.5.0`: `gracia_inicio_ms`, cliente estructurado `http_peticion`, firma Ed25519 automática (`lux.sello`) y utilidades CLI `lux buscar` / `lux parchar` (`src/herramientas.rs`):
 
 ```bash
 cargo test -- --test-threads=4
@@ -535,14 +544,14 @@ cargo test -- --test-threads=4
 
 * **Parser, verificador y diagnósticos (`v4.4.0`):** gramática en `pest`, resolución de módulos, verificador estático con sugerencias Levenshtein y renderizador visual Unicode de errores y *traps* (`src/lux.pest`, `src/parser.rs`, `src/cargador.rs`, `src/verificador.rs`, `src/diagnostico.rs`).
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, desazucarado de interpolación `"${expr}"`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
-* **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://`, HTTP/HTTPS y cliente MQTT 3.1.1 con LWT, keepalive y `mqtt_reconectar` (`src/ejecutor.rs`, `src/red.rs`, `src/mqtt.rs`, `src/bd.rs`).
-* **Manifiestos, Supervisor, Vigilar y REPL (`v4.3.0 – v4.4.0`):** parser TOML con dependencias topológicas `depende_de` y validación `salud_tcp`/`salud_latido` (`src/manifiesto.rs`), supervisor de procesos con *healthchecks* HTTP/TCP/latido, rotación de logs y streaming `--seguir | -f` (`src/servicio.rs`), vigilante unificado con Hot-Swap, `--reiniciar`, `--probar` y `--servicio` (`src/vigilar.rs`), y REPL interactivo (`src/repl.rs`).
+* **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://`, HTTP/HTTPS (incluyendo `http_peticion` estructurado) y cliente MQTT 3.1.1 con LWT, keepalive y `mqtt_reconectar` (`src/ejecutor.rs`, `src/red.rs`, `src/mqtt.rs`, `src/bd.rs`).
+* **Manifiestos, Supervisor, Vigilar y REPL (`v4.3.0 – v4.5.0`):** parser TOML con dependencias topológicas `depende_de` y validación `salud_tcp`/`salud_latido`/`gracia_inicio_ms` y firma Ed25519 automática (`src/manifiesto.rs`), supervisor de procesos con *healthchecks* HTTP/TCP/latido, rotación de logs y streaming `--seguir | -f` (`src/servicio.rs`), vigilante unificado con Hot-Swap, `--reiniciar`, `--probar` y `--servicio` (`src/vigilar.rs`), y REPL interactivo (`src/repl.rs`).
 * **Microkernel incrustado (`v3.5`):** direccionamiento lógico `lux://`, tabla de montajes, bus IPC/RPC, memoria compartida acotada y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
 * **Ecosistema Políglota, Docker OCI y Sidecar (`v4.0.0`):** puente de runtimes externos y *workers* NDJSON sobre `NucleoLux` (`src/puente.rs`), cliente HTTP/Unix del Docker Engine API y empaquetador OCI (`src/docker.rs`), y servidor *sidecar* `lux puente` con generador de SDKs cero dependencias (`src/sidecar.rs`).
 * **Ecosistema LuxNet soberano (`v3.6`):** identidad Ed25519, handshake X25519 PFS y libreta `.luxdns` (`src/luxnet.rs`), protocolo binario multiplexado `LXP/1` (`src/lxp.rs`), *relay* ciego `LUXRLY01` y agente NAT (`src/relay.rs`), y publicador/navegador de cápsulas WASM auditadas (`src/capsula.rs`).
 * **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanar.rs`, `src/enjambre.rs`).
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
-* **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`).
+* **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado y utilidades CLI `lux buscar`/`lux parchar` (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`, `src/herramientas.rs`).
 
 ## Licencia
 
