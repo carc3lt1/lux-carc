@@ -173,7 +173,7 @@ jobs:
       - name: Smoke test v4.3.0 (MQTT, lux.toml y REPL)
         run: |
           set -euo pipefail
-          ./target/release/lux auditar ejemplos/v43_mqtt_telemetria.lux | grep -q 'red       : restringido'
+          ./target/release/lux auditar ejemplos/v43_mqtt_telemetria.lux | grep -Eq 'red[[:space:]]*: restringido'
           ./target/release/lux compilar ejemplos/v43_mqtt_telemetria.lux /tmp/v43_mqtt_telemetria.wasm
           test -s /tmp/v43_mqtt_telemetria.wasm
           ./target/release/lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
