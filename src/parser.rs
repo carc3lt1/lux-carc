@@ -125,21 +125,44 @@ impl Drop for GuardiaProfundidad {
 struct LuxParser;
 
 pub fn parsear(codigo: &str) -> Result<Programa, String> {
+    let segmentos = parsear_segmentos(codigo)?;
+    Ok(Programa {
+        sentencias: segmentos.into_iter().map(|(s, _)| s).collect(),
+    })
+}
+
+/// Parsea un programa y conserva el fragmento fuente exacto de cada sentencia principal.
+pub fn parsear_segmentos(codigo: &str) -> Result<Vec<(Sentencia, String)>, String> {
     validar_limites_fuente(codigo)?;
     PROFUNDIDAD_AST.with(|p| p.set(0));
     let mut pairs = LuxParser::parse(Rule::programa, codigo)
         .map_err(|e| format!("Error de sintaxis:\n{}", e))?;
 
     let programa_pair = pairs.next().ok_or("Programa vacío")?;
-    let mut sentencias = Vec::new();
+    let mut salida = Vec::new();
 
     for pair in programa_pair.into_inner() {
         if pair.as_rule() == Rule::sentencia {
-            sentencias.push(parsear_sentencia(pair)?);
+            let fuente = pair.as_span().as_str().to_string();
+            salida.push((parsear_sentencia(pair)?, fuente));
         }
     }
 
-    Ok(Programa { sentencias })
+    Ok(salida)
+}
+
+/// Parsea una expresión completa aislada (útil para REPL e inspección de tipos).
+pub fn parsear_expresion(codigo: &str) -> Result<Expr, String> {
+    validar_limites_fuente(codigo)?;
+    PROFUNDIDAD_AST.with(|p| p.set(0));
+    let mut pairs = LuxParser::parse(Rule::expr_completa, codigo)
+        .map_err(|e| format!("Error de sintaxis en expresión:\n{}", e))?;
+    let expr_completa = pairs.next().ok_or("Expresión vacía")?;
+    let expr_pair = expr_completa
+        .into_inner()
+        .next()
+        .ok_or("Expresión vacía")?;
+    parsear_expr(expr_pair)
 }
 
 fn linea_de(pair: &Pair<Rule>) -> usize {

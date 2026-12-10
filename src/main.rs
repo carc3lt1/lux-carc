@@ -27,6 +27,7 @@ mod lsp;
 mod manifiesto;
 mod plantillas;
 mod probador;
+mod repl;
 mod sanar;
 mod parser;
 mod red;
@@ -958,6 +959,7 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("firmar") => ejecutar_cli_firmar(&args[2..]),
         Some("verificar") => ejecutar_cli_verificar(&args[2..]),
         Some("construir") => ejecutar_cli_construir(&args[2..]),
+        Some("repl") => repl::ejecutar_cli_repl(&args[2..]),
         Some("servicio") => servicio::ejecutar_cli_servicio(&args[2..]),
         Some("ejecutar" | "correr") => {
             ejecutar_cli_ejecutar_en(&args[2..], std::path::Path::new("."))
@@ -1093,6 +1095,8 @@ fn mostrar_ayuda() {
            lux formatear [--verificar] <ruta>        Formateador oficial de código .lux\n\
            lux nuevo <nombre> [--plantilla tipo]     Crea proyecto (basico, api, enjambre, edge)\n\
            lux lsp                                   Servidor LSP JSON-RPC (diagnósticos, hover, formato)\n\
+           lux repl [-e \"<expr>\"] [--manifiesto <ruta>] [--perfil <nombre>] [--pide <cap>]\n\
+                                                      REPL interactivo o evaluación rápida en sandbox WASM\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
            lux ayuda                                  Muestra esta ayuda",

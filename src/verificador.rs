@@ -8,6 +8,16 @@ struct FirmaFuncion {
 }
 
 pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
+    verificar_interno(programa).map(|v| v.capacidades)
+}
+
+/// Infiere el tipo estático real de una expresión en el contexto de un programa ya verificado.
+pub fn inferir_tipo_expresion(programa: &Programa, expr: &Expr) -> Result<Tipo, String> {
+    let v = verificar_interno(programa)?;
+    v.verificar_expr(expr)
+}
+
+fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
     let mut v = Verificador {
         capacidades: Capacidades::default(),
         funciones: HashMap::new(),
@@ -850,7 +860,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         }
     }
 
-    Ok(v.capacidades)
+    Ok(v)
 }
 
 struct Verificador {
