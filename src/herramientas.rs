@@ -368,6 +368,77 @@ pub fn parchar_texto(
     Ok((contenido.replace(buscar, reemplazar), encontradas))
 }
 
+fn formatear_vista_previa_diff(original: &str, nuevo: &str, contexto: usize) -> Vec<String> {
+    let orig_lineas: Vec<&str> = original.lines().collect();
+    let nuevo_lineas: Vec<&str> = nuevo.lines().collect();
+
+    let min_len = orig_lineas.len().min(nuevo_lineas.len());
+    let mut prefijo = 0usize;
+    while prefijo < min_len && orig_lineas[prefijo] == nuevo_lineas[prefijo] {
+        prefijo += 1;
+    }
+
+    let restante_min = (orig_lineas.len() - prefijo).min(nuevo_lineas.len() - prefijo);
+    let mut sufijo = 0usize;
+    while sufijo < restante_min
+        && orig_lineas[orig_lineas.len() - 1 - sufijo]
+            == nuevo_lineas[nuevo_lineas.len() - 1 - sufijo]
+    {
+        sufijo += 1;
+    }
+
+    let orig_fin = orig_lineas.len() - sufijo;
+    let nuevo_fin = nuevo_lineas.len() - sufijo;
+
+    if prefijo == orig_fin && prefijo == nuevo_fin {
+        return vec![
+            "  (sin diferencias de líneas visibles; cambio solo en salto de línea final)"
+                .to_string(),
+        ];
+    }
+
+    const MAX_LINEAS_BLOQUE: usize = 60;
+    let mut out = Vec::new();
+
+    let ctx_inicio = prefijo.saturating_sub(contexto);
+    for (idx, linea) in orig_lineas.iter().enumerate().take(prefijo).skip(ctx_inicio) {
+        out.push(format!(" {:>4} | {}", idx + 1, linea));
+    }
+
+    let mut emitidas = 0usize;
+    let mut omitidas = 0usize;
+
+    for (idx, linea) in orig_lineas.iter().enumerate().take(orig_fin).skip(prefijo) {
+        if emitidas < MAX_LINEAS_BLOQUE {
+            out.push(format!("-{:>4} | {}", idx + 1, linea));
+            emitidas += 1;
+        } else {
+            omitidas += 1;
+        }
+    }
+
+    for (idx, linea) in nuevo_lineas.iter().enumerate().take(nuevo_fin).skip(prefijo) {
+        if emitidas < MAX_LINEAS_BLOQUE {
+            out.push(format!("+{:>4} | {}", idx + 1, linea));
+            emitidas += 1;
+        } else {
+            omitidas += 1;
+        }
+    }
+
+    if omitidas > 0 {
+        out.push(format!("... ({} línea(s) cambiada(s) omitidas)", omitidas));
+    }
+
+    let ctx_fin = (orig_fin + contexto).min(orig_lineas.len());
+    for (offset, linea) in orig_lineas[orig_fin..ctx_fin].iter().enumerate() {
+        let num_nuevo = nuevo_fin + offset + 1;
+        out.push(format!(" {:>4} | {}", num_nuevo, linea));
+    }
+
+    out
+}
+
 pub fn ejecutar_cli_parchar(args: &[String]) -> Result<(), String> {
     let mut archivo: Option<String> = None;
     let mut buscar: Option<String> = None;
@@ -460,26 +531,8 @@ pub fn ejecutar_cli_parchar(args: &[String]) -> Result<(), String> {
             count,
             ruta.display()
         );
-        let orig_lineas: Vec<&str> = original.lines().collect();
-        let nuevo_lineas: Vec<&str> = nuevo.lines().collect();
-        let max_l = orig_lineas.len().max(nuevo_lineas.len());
-        let mut mostradas = 0usize;
-        for idx in 0..max_l {
-            let a = orig_lineas.get(idx).copied();
-            let b = nuevo_lineas.get(idx).copied();
-            if a != b {
-                if let Some(la) = a {
-                    println!("-{:>4} | {}", idx + 1, la);
-                }
-                if let Some(lb) = b {
-                    println!("+{:>4} | {}", idx + 1, lb);
-                }
-                mostradas += 1;
-                if mostradas >= 30 {
-                    println!("... (vista previa truncada)");
-                    break;
-                }
-            }
+        for linea in formatear_vista_previa_diff(&original, &nuevo, 2) {
+            println!("{}", linea);
         }
         return Ok(());
     }
@@ -574,5 +627,38 @@ mod tests {
         assert!(parsear_rango_lineas("10:5").is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_vista_previa_recorta_prefijo_y_sufijo_comun() {
+        let orig = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n";
+        let nuevo = "l1\nl2\nl3\nl4_a\nl4_b\nl4_c\nl5\nl6\nl7\nl8\n";
+        let diff = formatear_vista_previa_diff(orig, nuevo, 2);
+
+        assert_eq!(
+            diff,
+            vec![
+                "    2 | l2",
+                "    3 | l3",
+                "-   4 | l4",
+                "+   4 | l4_a",
+                "+   5 | l4_b",
+                "+   6 | l4_c",
+                "    7 | l5",
+                "    8 | l6",
+            ]
+        );
+
+        // Inserción pura (sin líneas eliminadas)
+        let diff_ins = formatear_vista_previa_diff("a\nb\nc\n", "a\nx\ny\nb\nc\n", 1);
+        assert_eq!(
+            diff_ins,
+            vec![
+                "    1 | a",
+                "+   2 | x",
+                "+   3 | y",
+                "    4 | b",
+            ]
+        );
     }
 }
