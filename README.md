@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v4.4.0-informational.svg" alt="Lux v4.4.0" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v4.4.1-informational.svg" alt="Lux v4.4.1" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-282%20en%20verde-brightgreen.svg" alt="282 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
