@@ -1,4 +1,4 @@
-use crate::ast::{Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, SegmentoTexto, Sentencia, Tipo};
 use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
@@ -779,7 +779,10 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
             Ok(Expr::Entero(n, linea))
         }
         Rule::booleano => Ok(Expr::Booleano(pair.as_str() == "verdadero", linea)),
-        Rule::texto => parsear_texto_interpolado(pair.as_str(), linea),
+        Rule::texto => {
+            let (l, c) = pair.as_span().start_pos().line_col();
+            parsear_texto_interpolado(pair.as_str(), l, c)
+        }
         Rule::identificador => Ok(Expr::Variable(pair.as_str().to_string(), linea)),
         Rule::llamada_funcion => {
             let mut nombre = String::new();
@@ -845,9 +848,161 @@ fn parsear_binaria(pair: Pair<Rule>) -> Result<Expr, String> {
     Ok(izq)
 }
 
-fn parsear_texto_interpolado(raw: &str, linea: usize) -> Result<Expr, String> {
+/// Avanza desde la comilla de apertura `"` hasta justo después de su comilla de cierre `"`,
+/// respetando escapes `\...` e interpolaciones `${...}` (incluyendo cadenas y llaves anidadas).
+fn avanzar_cadena_lux(src: &str, pos_comilla: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(pos_comilla) != Some(&b'"') {
+        return None;
+    }
+    let mut i = pos_comilla + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            i = avanzar_interpolacion_lux(src, i + 2)?;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i + 1);
+        }
+        let ch = src[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Avanza desde el primer byte posterior a `${` hasta justo después de la `}` de cierre correspondiente.
+fn avanzar_interpolacion_lux(src: &str, inicio_expr: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = inicio_expr;
+    let mut profundidad = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = avanzar_cadena_lux(src, i)?;
+            }
+            b'{' => {
+                profundidad += 1;
+                i += 1;
+            }
+            b'}' => {
+                profundidad -= 1;
+                i += 1;
+                if profundidad == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn calcular_linea_col(
+    base_linea: usize,
+    base_col: usize,
+    texto: &str,
+    byte_offset: usize,
+) -> (usize, usize) {
+    let prefijo = &texto[..byte_offset.min(texto.len())];
+    let saltos = prefijo.bytes().filter(|&b| b == b'\n').count();
+    let linea = base_linea + saltos;
+    let col = if saltos == 0 {
+        base_col + prefijo.chars().count()
+    } else {
+        let ultimo_nl = prefijo.rfind('\n').unwrap();
+        1 + prefijo[ultimo_nl + 1..].chars().count()
+    };
+    (linea, col)
+}
+
+fn desplazar_lineas_expr(expr: &mut Expr, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    match expr {
+        Expr::Entero(_, l)
+        | Expr::Decimal(_, l)
+        | Expr::Booleano(_, l)
+        | Expr::Texto(_, l)
+        | Expr::Variable(_, l) => *l += delta,
+        Expr::TextoInterpolado(segs, l) => {
+            *l += delta;
+            for seg in segs {
+                if let SegmentoTexto::Expresion(sub) = seg {
+                    desplazar_lineas_expr(sub, delta);
+                }
+            }
+        }
+        Expr::Lista(elems, l) => {
+            *l += delta;
+            for e in elems {
+                desplazar_lineas_expr(e, delta);
+            }
+        }
+        Expr::Mapa(pares, l) => {
+            *l += delta;
+            for (k, v) in pares {
+                desplazar_lineas_expr(k, delta);
+                desplazar_lineas_expr(v, delta);
+            }
+        }
+        Expr::CrearEstructura { campos, linea, .. } => {
+            *linea += delta;
+            for (_, v) in campos {
+                desplazar_lineas_expr(v, delta);
+            }
+        }
+        Expr::Indice {
+            objetivo,
+            indice,
+            linea,
+        } => {
+            *linea += delta;
+            desplazar_lineas_expr(objetivo, delta);
+            desplazar_lineas_expr(indice, delta);
+        }
+        Expr::Campo {
+            objetivo, linea, ..
+        } => {
+            *linea += delta;
+            desplazar_lineas_expr(objetivo, delta);
+        }
+        Expr::Binaria {
+            izq, der, linea, ..
+        } => {
+            *linea += delta;
+            desplazar_lineas_expr(izq, delta);
+            desplazar_lineas_expr(der, delta);
+        }
+        Expr::Unaria { expr, linea, .. } => {
+            *linea += delta;
+            desplazar_lineas_expr(expr, delta);
+        }
+        Expr::Llamada {
+            argumentos, linea, ..
+        } => {
+            *linea += delta;
+            for a in argumentos {
+                desplazar_lineas_expr(a, delta);
+            }
+        }
+    }
+}
+
+fn parsear_texto_interpolado(raw: &str, linea: usize, col: usize) -> Result<Expr, String> {
     let contenido = &raw[1..raw.len() - 1];
-    let mut partes: Vec<Expr> = Vec::new();
+    let mut segmentos: Vec<SegmentoTexto> = Vec::new();
     let mut buf = String::new();
     let mut hubo_interp = false;
     let bytes = contenido.as_bytes();
@@ -879,55 +1034,43 @@ fn parsear_texto_interpolado(raw: &str, linea: usize) -> Result<Expr, String> {
 
         if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             if !buf.is_empty() {
-                partes.push(Expr::Texto(std::mem::take(&mut buf), linea));
+                segmentos.push(SegmentoTexto::Literal(std::mem::take(&mut buf)));
             }
-            i += 2;
-            let inicio = i;
-            let mut profundidad: usize = 1;
-            let mut en_cadena = false;
-            let mut escapado = false;
-            let mut fin: Option<usize> = None;
-
-            while i < bytes.len() {
-                let c = contenido[i..].chars().next().unwrap();
-                if en_cadena {
-                    if escapado {
-                        escapado = false;
-                    } else if c == '\\' {
-                        escapado = true;
-                    } else if c == '"' {
-                        en_cadena = false;
-                    }
-                } else if c == '"' {
-                    en_cadena = true;
-                } else if c == '{' {
-                    profundidad += 1;
-                } else if c == '}' {
-                    profundidad -= 1;
-                    if profundidad == 0 {
-                        fin = Some(i);
-                        i += 1;
-                        break;
-                    }
-                }
-                i += c.len_utf8();
-            }
-
-            let fin_idx = fin.ok_or_else(|| {
-                format!("Línea {}: interpolación '${{...}}' sin cerrar", linea)
-            })?;
-            let expr_src = contenido[inicio..fin_idx].trim();
+            let (interp_linea, interp_col) = calcular_linea_col(linea, col, raw, 1 + i);
+            let inicio_expr = i + 2;
+            let Some(fin_despues) = avanzar_interpolacion_lux(contenido, inicio_expr) else {
+                return Err(format!(
+                    "Error de sintaxis --> {}:{}: interpolación '${{' sin cerrar (falta '}}')",
+                    interp_linea, interp_col
+                ));
+            };
+            let fin_expr = fin_despues - 1;
+            let cruda = &contenido[inicio_expr..fin_expr];
+            let recorte_ini = cruda.len() - cruda.trim_start().len();
+            let expr_src = cruda.trim();
             if expr_src.is_empty() {
                 return Err(format!(
-                    "Línea {}: expresión vacía dentro de '${{}}'",
-                    linea
+                    "Error de sintaxis --> {}:{}: expresión vacía dentro de '${{}}'",
+                    interp_linea, interp_col
                 ));
             }
 
+            let (expr_linea, expr_col) =
+                calcular_linea_col(linea, col, raw, 1 + inicio_expr + recorte_ini);
             let mut pares = LuxParser::parse(Rule::expr_completa, expr_src).map_err(|e| {
+                let (sub_l, sub_c) = match e.line_col {
+                    pest::error::LineColLocation::Pos((l, c)) => (l, c),
+                    pest::error::LineColLocation::Span((l, c), _) => (l, c),
+                };
+                let err_l = expr_linea + sub_l.saturating_sub(1);
+                let err_c = if sub_l <= 1 {
+                    expr_col + sub_c.saturating_sub(1)
+                } else {
+                    sub_c
+                };
                 format!(
-                    "Línea {}: error de sintaxis dentro de interpolación '${{{}}}': {}",
-                    linea, expr_src, e
+                    "Error de sintaxis --> {}:{}: expresión inválida dentro de interpolación '${{{}}}'",
+                    err_l, err_c, expr_src
                 )
             })?;
             let inner_expr = pares
@@ -936,13 +1079,11 @@ fn parsear_texto_interpolado(raw: &str, linea: usize) -> Result<Expr, String> {
                 .into_inner()
                 .next()
                 .unwrap();
-            let expr = parsear_expr(inner_expr)?;
-            partes.push(Expr::Llamada {
-                nombre: "a_texto".to_string(),
-                argumentos: vec![expr],
-                linea,
-            });
+            let mut expr = parsear_expr(inner_expr)?;
+            desplazar_lineas_expr(&mut expr, expr_linea.saturating_sub(1));
+            segmentos.push(SegmentoTexto::Expresion(expr));
             hubo_interp = true;
+            i = fin_despues;
             continue;
         }
 
@@ -955,23 +1096,9 @@ fn parsear_texto_interpolado(raw: &str, linea: usize) -> Result<Expr, String> {
         return Ok(Expr::Texto(buf, linea));
     }
     if !buf.is_empty() {
-        partes.push(Expr::Texto(buf, linea));
+        segmentos.push(SegmentoTexto::Literal(buf));
     }
-    if partes.is_empty() {
-        return Ok(Expr::Texto(String::new(), linea));
-    }
-
-    let mut it = partes.into_iter();
-    let mut acc = it.next().unwrap();
-    for sig in it {
-        acc = Expr::Binaria {
-            izq: Box::new(acc),
-            op: OpBinario::Suma,
-            der: Box::new(sig),
-            linea,
-        };
-    }
-    Ok(acc)
+    Ok(Expr::TextoInterpolado(segmentos, linea))
 }
 
 fn desescapar(raw: &str) -> String {
@@ -998,4 +1125,60 @@ fn desescapar(raw: &str) -> String {
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_texto_sin_interpolacion_produce_expr_texto_y_con_interpolacion_segmentos() {
+        let p_simple = parsear("muestra \"hola $100 \\${x} {solo} $\"").unwrap();
+        let Sentencia::Muestra {
+            valor: Expr::Texto(txt, _),
+            ..
+        } = &p_simple.sentencias[0]
+        else {
+            panic!("texto sin interpolación debe producir Expr::Texto");
+        };
+        assert_eq!(txt, "hola $100 ${x} {solo} $");
+
+        let p_interp = parsear("muestra \"hola ${nombre}! ${a + b}\"").unwrap();
+        let Sentencia::Muestra {
+            valor: Expr::TextoInterpolado(segs, _),
+            ..
+        } = &p_interp.sentencias[0]
+        else {
+            panic!("texto con ${{...}} debe producir Expr::TextoInterpolado");
+        };
+        assert_eq!(segs.len(), 4);
+        assert!(matches!(&segs[0], SegmentoTexto::Literal(s) if s == "hola "));
+        assert!(matches!(&segs[1], SegmentoTexto::Expresion(Expr::Variable(n, _)) if n == "nombre"));
+        assert!(matches!(&segs[2], SegmentoTexto::Literal(s) if s == "! "));
+        assert!(matches!(&segs[3], SegmentoTexto::Expresion(Expr::Binaria { .. })));
+
+        // Anidación con llaves literales dentro de cadenas internas
+        let p_anidado = parsear("muestra \"a ${\"b ${\"}\"}\"}\"").unwrap();
+        assert!(matches!(
+            &p_anidado.sentencias[0],
+            Sentencia::Muestra {
+                valor: Expr::TextoInterpolado(_, _),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parser_rechaza_interpolacion_vacia_o_sin_cerrar_incluso_en_bloque() {
+        let err_vacia = parsear("muestra \"hola ${}\"").expect_err("debe fallar ${}");
+        assert!(err_vacia.contains("vacía") && err_vacia.contains("${}"), "err: {}", err_vacia);
+
+        let err_sin_cerrar =
+            parsear("funcion f() {\n    muestra \"hola ${x\"\n}\n").expect_err("debe fallar ${ sin cerrar");
+        assert!(
+            err_sin_cerrar.contains("2:") && err_sin_cerrar.contains("sin cerrar"),
+            "err: {}",
+            err_sin_cerrar
+        );
+    }
 }

@@ -376,15 +376,21 @@ impl SesionRepl {
     }
 }
 
-/// Detecta si una entrada multilínea tiene `{}`/`()`/`[]` o comentario `/* ... */` abiertos,
-/// ignorando cadenas `"..."` (con escapes) y comentarios `//` y `/* ... */`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextoCadenaRepl {
+    Cadena,
+    Interpolacion { llaves_extra: usize },
+}
+
+/// Detecta si una entrada multilínea tiene `{}`/`()`/`[]`, comentario `/* ... */`,
+/// cadena `"..."` o interpolación `${...}` abiertos, balanceando llaves y cadenas anidadas dentro de `${...}`.
 pub fn entrada_incompleta(src: &str) -> bool {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut llaves = 0usize;
     let mut parentesis = 0usize;
     let mut corchetes = 0usize;
-    let mut en_texto = false;
+    let mut pila_cadenas: Vec<ContextoCadenaRepl> = Vec::new();
     let mut escapado = false;
     let mut en_comentario_linea = false;
     let mut en_comentario_bloque = false;
@@ -410,20 +416,24 @@ pub fn entrada_incompleta(src: &str) -> bool {
             }
             continue;
         }
-        if en_texto {
+        if matches!(pila_cadenas.last(), Some(ContextoCadenaRepl::Cadena)) {
             if escapado {
                 escapado = false;
             } else if b == b'\\' {
                 escapado = true;
+            } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                pila_cadenas.push(ContextoCadenaRepl::Interpolacion { llaves_extra: 0 });
+                i += 2;
+                continue;
             } else if b == b'"' {
-                en_texto = false;
+                pila_cadenas.pop();
             }
             i += 1;
             continue;
         }
 
         match b {
-            b'"' => en_texto = true,
+            b'"' => pila_cadenas.push(ContextoCadenaRepl::Cadena),
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
                 en_comentario_linea = true;
                 i += 2;
@@ -434,8 +444,28 @@ pub fn entrada_incompleta(src: &str) -> bool {
                 i += 2;
                 continue;
             }
-            b'{' => llaves += 1,
-            b'}' => llaves = llaves.saturating_sub(1),
+            b'{' => {
+                if let Some(ContextoCadenaRepl::Interpolacion { llaves_extra }) =
+                    pila_cadenas.last_mut()
+                {
+                    *llaves_extra += 1;
+                } else {
+                    llaves += 1;
+                }
+            }
+            b'}' => {
+                if let Some(ContextoCadenaRepl::Interpolacion { llaves_extra }) =
+                    pila_cadenas.last_mut()
+                {
+                    if *llaves_extra > 0 {
+                        *llaves_extra -= 1;
+                    } else {
+                        pila_cadenas.pop();
+                    }
+                } else {
+                    llaves = llaves.saturating_sub(1);
+                }
+            }
             b'(' => parentesis += 1,
             b')' => parentesis = parentesis.saturating_sub(1),
             b'[' => corchetes += 1,
@@ -445,7 +475,11 @@ pub fn entrada_incompleta(src: &str) -> bool {
         i += 1;
     }
 
-    en_comentario_bloque || llaves > 0 || parentesis > 0 || corchetes > 0
+    en_comentario_bloque
+        || llaves > 0
+        || parentesis > 0
+        || corchetes > 0
+        || !pila_cadenas.is_empty()
 }
 
 pub fn ejecutar_cli_repl(args: &[String]) -> Result<(), String> {
@@ -1005,6 +1039,32 @@ mod tests {
         assert!(!entrada_incompleta("sea s = \"{[(\\\"}\" // {\n"));
         assert!(!entrada_incompleta("sea x = \"\\\\\" // \\\n"));
         assert!(entrada_incompleta("sea s = \"hola\" + (\n1"));
+
+        // Interpolaciones ${...} con cadenas y llaves anidadas
+        assert!(!entrada_incompleta("muestra \"hola ${mapa[\"clave\"]}\""));
+        assert!(!entrada_incompleta("muestra \"${{\"a\": 1, \"b\": 2}}\""));
+        assert!(!entrada_incompleta("muestra \"a ${\"b ${c}\"}\""));
+        assert!(!entrada_incompleta("muestra \"precio \\${x}\""));
+        assert!(entrada_incompleta("muestra \"hola ${{\n\"a\": 1\n"));
+        assert!(entrada_incompleta("muestra \"hola ${a +\n"));
+        assert!(entrada_incompleta("muestra \"hola ${\"sin cerrar"));
+    }
+
+    #[test]
+    fn repl_evalua_interpolaciones_texto() {
+        let mut s = SesionRepl::nueva();
+        s.evaluar_entrada("sea nombre = \"Lux\"").unwrap();
+        s.evaluar_entrada("sea n = 7").unwrap();
+        s.evaluar_entrada("sea m = {\"k\": \"ok\"}").unwrap();
+        assert_eq!(
+            s.evaluar_entrada("\"hola ${nombre} #${n * 2} ${m[\"k\"]} \\${x} $100\"")
+                .unwrap(),
+            "hola Lux #14 ok ${x} $100"
+        );
+        assert_eq!(
+            s.inferir_tipo_expresion("\"valor=${n}\"").unwrap(),
+            "texto"
+        );
     }
 
     #[test]

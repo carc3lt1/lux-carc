@@ -8175,4 +8175,199 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         assert!(err.contains("^^^"), "err:\n{}", err);
     }
 
+    #[test]
+    fn test_v44_interpolacion_wasm_tipos_expresiones_escapes_y_unicode() {
+        let codigo = r#"
+            pide consola
+            estructura Sensor { id: texto, nivel: entero }
+            funcion doble(n: entero) -> entero { retorna n * 2 }
+
+            sea nombre = "Lux"
+            sea a = 3
+            sea b = 4
+            sea pi = 3.14
+            sea ok = verdadero
+            sea anio = 2026
+            sea s = Sensor { id: "s-01", nivel: 85 }
+            sea nums = [10, 20, 30]
+            sea dicc = {"clave": "valor_mapa"}
+
+            muestra "basico=${nombre},${a},${pi},${ok}"
+            muestra "expr=${a + b * 2},${doble(b)},${s.id}:${s.nivel}%,${nums[1]},${dicc["clave"]}"
+            muestra "anidada=a ${"b " + nombre}"
+            muestra "adyacente=${a}${b}"
+            muestra "solo=${nombre}"
+            muestra "escapes=\${x},$100,{solo},fin$"
+            muestra "año: ${anio}, señal: ${ok}"
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("compilar interpolacion completa");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar interpolacion completa");
+
+        assert_eq!(
+            out,
+            concat!(
+                "basico=Lux,3,3.14,verdadero\n",
+                "expr=11,8,s-01:85%,20,valor_mapa\n",
+                "anidada=a b Lux\n",
+                "adyacente=34\n",
+                "solo=Lux\n",
+                "escapes=${x},$100,{solo},fin$\n",
+                "año: 2026, señal: verdadero\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_v44_interpolacion_mqtt_rutas_y_logs_con_variables() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let caja = std::env::temp_dir().join(format!("lux_v44_interp_fs_{}_{}", std::process::id(), ts));
+        let _ = fs::remove_dir_all(&caja);
+        fs::create_dir_all(&caja).unwrap();
+        let caja_str = caja.to_string_lossy().replace('\\', "/");
+
+        fn leer_pkt(s: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut cab = [0u8; 1];
+            s.read_exact(&mut cab).unwrap();
+            let mut mult = 1usize;
+            let mut rem = 0usize;
+            let mut b = [0u8; 1];
+            for _ in 0..4 {
+                s.read_exact(&mut b).unwrap();
+                rem += ((b[0] & 0x7F) as usize) * mult;
+                if (b[0] & 0x80) == 0 {
+                    break;
+                }
+                mult *= 128;
+            }
+            let mut body = vec![0u8; rem];
+            if rem > 0 {
+                s.read_exact(&mut body).unwrap();
+            }
+            (cab[0], body)
+        }
+
+        fn enviar_pkt(s: &mut std::net::TcpStream, cab: u8, body: &[u8]) {
+            let rl = mqtt::codificar_remaining_length(body.len()).unwrap();
+            let mut pkt = Vec::with_capacity(1 + rl.len() + body.len());
+            pkt.push(cab);
+            pkt.extend_from_slice(&rl);
+            pkt.extend_from_slice(body);
+            s.write_all(&pkt).unwrap();
+            s.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = listener.local_addr().unwrap().port();
+        let h_broker = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (c1, _) = leer_pkt(&mut s);
+            assert_eq!(c1, 0x10);
+            enviar_pkt(&mut s, 0x20, &[0x00, 0x00]);
+
+            let (c2, body_pub) = leer_pkt(&mut s);
+            assert_eq!(c2 & 0xF0, 0x30);
+            let tlen = u16::from_be_bytes([body_pub[0], body_pub[1]]) as usize;
+            let tema = String::from_utf8(body_pub[2..2 + tlen].to_vec()).unwrap();
+            let payload = String::from_utf8(body_pub[2 + tlen..].to_vec()).unwrap();
+            assert_eq!(tema, "planta/norte/sensor/7");
+            assert_eq!(payload, "nivel=92%,ok=verdadero");
+
+            let (c3, _) = leer_pkt(&mut s);
+            assert_eq!(c3, 0xE0);
+        });
+
+        let codigo = format!(
+            r#"
+            pide consola
+            pide archivos "{caja_str}/"
+            pide red "127.0.0.1:{puerto}"
+
+            sea zona = "norte"
+            sea id = 7
+            sea nivel = 92
+            sea ok = verdadero
+            sea modulo = "telemetria"
+
+            sea c = mqtt_conectar("mqtt://127.0.0.1:{puerto}", "cli-${{id}}", "", "")
+            mqtt_publicar(c, "planta/${{zona}}/sensor/${{id}}", "nivel=${{nivel}}%,ok=${{ok}}")
+            mqtt_cerrar(c)
+
+            sea ruta = "{caja_str}/${{modulo}}_${{id}}.log"
+            escribir_archivo(ruta, "[${{zona}}] sensor=${{id}} nivel=${{nivel}}")
+            muestra leer_archivo(ruta)
+            "#
+        );
+
+        let (bytes, caps) = compilar_fuente(&codigo).expect("compilar mqtt/ruta/log interpolado");
+        let out = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutar mqtt/ruta/log interpolado");
+        h_broker.join().unwrap();
+        let _ = fs::remove_dir_all(&caja);
+        assert_eq!(out.trim(), "[norte] sensor=7 nivel=92");
+    }
+
+    #[test]
+    fn test_v44_interpolacion_errores_sintaxis_tipos_y_diagnostico() {
+        // 1. ${} vacío y "hola ${x" sin cerrar
+        let err_vacio = compilar_fuente("pide consola\nmuestra \"hola ${}\"\n")
+            .expect_err("interpolación vacía debe fallar");
+        assert!(err_vacio.contains("2 |") && err_vacio.contains("vacía"), "err: {}", err_vacio);
+
+        let err_abierta =
+            compilar_fuente("pide consola\nfuncion f() {\n    muestra \"hola ${x\"\n}\n")
+                .expect_err("interpolación sin cerrar debe fallar");
+        assert!(
+            err_abierta.contains("3 |") && err_abierta.contains("sin cerrar"),
+            "err: {}",
+            err_abierta
+        );
+
+        // 2. Tipos no interpolables implícitamente (lista, mapa, estructura, vacio)
+        let err_lista = compilar_fuente("pide consola\nsea xs = [1, 2]\nmuestra \"${xs}\"\n")
+            .expect_err("lista no interpolable");
+        assert!(err_lista.contains("lista<entero>"), "err: {}", err_lista);
+
+        let err_mapa = compilar_fuente("pide consola\nsea m = {\"a\": 1}\nmuestra \"${m}\"\n")
+            .expect_err("mapa no interpolable");
+        assert!(err_mapa.contains("mapa<entero>"), "err: {}", err_mapa);
+
+        let err_vacio_tipo = compilar_fuente(
+            "pide consola\nfuncion noop() -> vacio { retorna }\nmuestra \"${noop()}\"\n",
+        )
+        .expect_err("vacio no interpolable");
+        assert!(err_vacio_tipo.contains("vacio"), "err: {}", err_vacio_tipo);
+
+        let err_est = compilar_fuente(
+            "pide consola\nestructura Punto { px: entero }\nsea p = Punto { px: 1 }\nmuestra \"${p}\"\n",
+        )
+        .expect_err("estructura no interpolable");
+        assert!(err_est.contains("Punto"), "err: {}", err_est);
+
+        // 3. Permiso `pide` validado dentro de ${...}
+        let err_perm = compilar_fuente("pide consola\nmuestra \"ts=${ahora_ms()}\"\n")
+            .expect_err("ahora_ms() dentro de ${} requiere pide tiempo");
+        assert!(err_perm.contains("pide tiempo"), "err: {}", err_perm);
+
+        // 4. Variable mal escrita dentro de ${contdor} sugiere contador con diagnostico.rs
+        let err_sug = compilar_fuente(
+            "pide consola\nsea contador = 10\nmuestra \"total=${contdor}\"\n",
+        )
+        .expect_err("contdor debe fallar y sugerir contador");
+        assert!(!err_sug.contains('\x1b'));
+        assert!(err_sug.contains("3 |"), "err:\n{}", err_sug);
+        assert!(err_sug.contains("^^^^^^^"), "debe subrayar contdor:\n{}", err_sug);
+        assert!(
+            err_sug.contains("contador") && err_sug.contains("quisiste decir"),
+            "debe sugerir contador:\n{}",
+            err_sug
+        );
+    }
+
 }

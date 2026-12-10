@@ -1425,4 +1425,28 @@ muestra res
         assert!(syms.contains("\"name\":\"procesar\""), "syms: {}", syms);
         assert!(syms.contains("\"name\":\"res\""), "syms: {}", syms);
     }
+
+    #[test]
+    fn test_v44_lsp_reconoce_variables_y_errores_en_interpolacion() {
+        let ok_src = "pide consola\nsea sensor_id = \"s1\"\nfuncion doble(n: entero) -> entero { retorna n * 2 }\nmuestra \"id=${sensor_id}, val=${doble(4)}\"\n";
+        let diags_ok = analizar_documento(ok_src);
+        assert!(diags_ok.is_empty(), "no debe haber errores: {:?}", diags_ok);
+
+        // Hover y definición sobre `sensor_id` dentro de `${sensor_id}` en línea 3, col 15
+        let hov = construir_hover(ok_src, 3, 15);
+        assert!(hov.contains("sensor_id"), "hover inesperado: {}", hov);
+        let def = construir_definicion("file:///sensor.lux", ok_src, 3, 15);
+        assert!(def.contains("\"line\":1"), "definición debe apuntar a línea 1: {}", def);
+
+        // Variable mal escrita dentro de `${sensro_id}` reporta diagnóstico en la línea exacta con sugerencia
+        let err_src = "pide consola\nsea sensor_id = \"s1\"\nmuestra \"id=${sensro_id}\"\n";
+        let diags_err = analizar_documento(err_src);
+        assert_eq!(diags_err.len(), 1);
+        assert_eq!(diags_err[0].linea, 2);
+        assert!(
+            diags_err[0].mensaje.contains("sensro_id") && diags_err[0].mensaje.contains("sensor_id"),
+            "diagnostico: {:?}",
+            diags_err[0]
+        );
+    }
 }

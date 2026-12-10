@@ -1,4 +1,4 @@
-use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo};
 use crate::diagnostico;
 use std::collections::{HashMap, HashSet};
 
@@ -1498,6 +1498,36 @@ impl Verificador {
             Expr::Decimal(_, _) => Ok(Tipo::Decimal),
             Expr::Booleano(_, _) => Ok(Tipo::Booleano),
             Expr::Texto(_, _) => Ok(Tipo::Texto),
+            Expr::TextoInterpolado(segmentos, _) => {
+                for seg in segmentos {
+                    if let SegmentoTexto::Expresion(sub) = seg {
+                        let t = self.verificar_expr(sub)?;
+                        match t {
+                            Tipo::Texto | Tipo::Entero | Tipo::Decimal | Tipo::Booleano => {}
+                            Tipo::Vacio => {
+                                return Err(format!(
+                                    "Línea {}: no se puede interpolar una expresión de tipo 'vacio' dentro de '${{...}}' (se esperaba texto, entero, decimal o booleano)",
+                                    sub.linea()
+                                ));
+                            }
+                            Tipo::Bytes => {
+                                return Err(format!(
+                                    "Línea {}: no se puede interpolar un valor de tipo 'bytes' dentro de '${{...}}' (usa a_texto(...) para convertirlo explícitamente)",
+                                    sub.linea()
+                                ));
+                            }
+                            Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
+                                return Err(format!(
+                                    "Línea {}: no se puede interpolar un valor de tipo '{}' dentro de '${{...}}' (convierte o extrae un valor de tipo texto, entero, decimal o booleano)",
+                                    sub.linea(),
+                                    t
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(Tipo::Texto)
+            }
             Expr::Variable(nombre, linea) => self.buscar_var(nombre).ok_or_else(|| {
                 format!(
                     "Línea {}: variable '{}' no declarada{}",

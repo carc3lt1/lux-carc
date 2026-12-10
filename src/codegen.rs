@@ -1,4 +1,4 @@
-use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, Sentencia, Tipo};
+use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo};
 use crate::runtime::{
     self, escribir_texto_estatico, mem, mem_off, ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG,
     ADDR_FALSO, ADDR_HEAP_BASE, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE,
@@ -1239,7 +1239,7 @@ impl Generador {
             Expr::Entero(_, _) => Tipo::Entero,
             Expr::Decimal(_, _) => Tipo::Decimal,
             Expr::Booleano(_, _) => Tipo::Booleano,
-            Expr::Texto(_, _) => Tipo::Texto,
+            Expr::Texto(_, _) | Expr::TextoInterpolado(_, _) => Tipo::Texto,
             Expr::Variable(n, _) => self.buscar_variable(n, ctx).1,
             Expr::Lista(elems, _) => {
                 if let Some(primero) = elems.first() {
@@ -1995,6 +1995,18 @@ impl Generador {
         }
     }
 
+    fn emitir_segmento_texto(&mut self, seg: &SegmentoTexto, ctx: &mut ContextoFn) {
+        match seg {
+            SegmentoTexto::Literal(s) => {
+                let addr = self.registrar_texto(s);
+                ctx.instrs.push(Instruction::I32Const(addr as i32));
+            }
+            SegmentoTexto::Expresion(sub) => {
+                self.emitir_como_texto(sub, ctx);
+            }
+        }
+    }
+
     fn emitir_expr(&mut self, expr: &Expr, ctx: &mut ContextoFn) {
         match expr {
             Expr::Entero(n, _) => ctx.instrs.push(Instruction::I64Const(*n)),
@@ -2005,6 +2017,20 @@ impl Generador {
             Expr::Texto(s, _) => {
                 let addr = self.registrar_texto(s);
                 ctx.instrs.push(Instruction::I32Const(addr as i32));
+            }
+            Expr::TextoInterpolado(segmentos, _) => {
+                let mut activos = segmentos
+                    .iter()
+                    .filter(|s| !matches!(s, SegmentoTexto::Literal(lit) if lit.is_empty()));
+                let Some(primero) = activos.next() else {
+                    ctx.instrs.push(Instruction::I32Const(ADDR_EMPTY_STR));
+                    return;
+                };
+                self.emitir_segmento_texto(primero, ctx);
+                for seg in activos {
+                    self.emitir_segmento_texto(seg, ctx);
+                    ctx.instrs.push(Instruction::Call(self.rt.str_concat));
+                }
             }
             Expr::Variable(nombre, _) => {
                 let (ubic, tipo) = self.buscar_variable(nombre, ctx);
