@@ -39,6 +39,7 @@ mod runtime_mapa;
 mod runtime_texto;
 mod sello;
 mod servicio;
+mod herramientas;
 mod verificador;
 mod vigilar;
 
@@ -870,6 +871,8 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("construir") => ejecutar_cli_construir(&args[2..]),
         Some("repl") => repl::ejecutar_cli_repl(&args[2..]),
         Some("servicio") => servicio::ejecutar_cli_servicio(&args[2..]),
+        Some("buscar") => herramientas::ejecutar_cli_buscar(&args[2..]),
+        Some("parchar") => herramientas::ejecutar_cli_parchar(&args[2..]),
         Some("ejecutar" | "correr") => {
             ejecutar_cli_ejecutar_en(&args[2..], std::path::Path::new("."))
         }
@@ -947,6 +950,9 @@ fn ejecutar_cli() -> Result<(), String> {
                     }
                 }
             }
+            if !firmar && env_firmar_activo() == Some(true) {
+                firmar = true;
+            }
             if !firmar && (clave.is_some() || autor.is_some()) {
                 return Err(
                     "Las opciones --clave y --autor en 'lux compilar' requieren --firmar"
@@ -979,8 +985,12 @@ fn mostrar_ayuda() {
     println!(
         "Lux v{} [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
-           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]\n\
-                                                      Compila y valida proyecto según manifiesto lux.toml\n\
+           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--clave <ruta>] [--autor <texto>]\n\
+                                                      Compila, valida y opcionalmente sella (Ed25519) según lux.toml\n\
+           lux buscar <patron> [rutas...] [--ext rs,lux] [-i] [-C N] [--contar] [--json] | --lineas <ini:fin> <archivo>\n\
+                                                      Busca texto en el proyecto o lee rangos de líneas sin ruido\n\
+           lux parchar <archivo> --buscar <txt> --reemplazar <txt> [--esperado N|--todos] [--simular]\n\
+                                                      Reemplazo estricto y atómico (o --buscar-archivo/--reemplazar-archivo)\n\
            lux servicio <iniciar|estado|detener|reiniciar|recargar|logs> [opciones]\n\
                                                       Supervisor nativo de servicios en segundo plano\n\
            lux servicio logs <nombre> [--lineas N] [--seguir | -f]\n\
@@ -1504,6 +1514,9 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let mut perfil: Option<String> = None;
     let mut salida_cli: Option<String> = None;
     let mut verificar = false;
+    let mut firmar_cli: Option<bool> = None;
+    let mut clave_cli: Option<String> = None;
+    let mut autor_cli: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1536,9 +1549,33 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
                 verificar = true;
                 i += 1;
             }
+            "--firmar" => {
+                firmar_cli = Some(true);
+                i += 1;
+            }
+            "--sin-firma" => {
+                firmar_cli = Some(false);
+                i += 1;
+            }
+            "--clave" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta de clave privada tras --clave")?;
+                clave_cli = Some(val);
+                i += 2;
+            }
+            "--autor" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta el texto de autor tras --autor")?;
+                autor_cli = Some(val);
+                i += 2;
+            }
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]"
+                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--clave <ruta>] [--autor <texto>]"
                 );
                 return Ok(());
             }
@@ -1571,8 +1608,35 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
     let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
 
-    let (wasm_bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+    let (mut wasm_bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
     manifiesto::validar_permisos_contra_politica(&caps, cfg.permisos_permitidos.as_deref())?;
+
+    let debe_firmar = firmar_cli
+        .or_else(env_firmar_activo)
+        .unwrap_or(cfg.firmar);
+    let clave_efectiva = clave_cli
+        .map(|s| {
+            let p = std::path::PathBuf::from(s);
+            if p.is_relative() {
+                dir_actual.join(p)
+            } else {
+                p
+            }
+        })
+        .or(cfg.clave_firma);
+    let autor_efectivo = autor_cli.or(cfg.autor_firma);
+
+    let info_firma = if debe_firmar {
+        let (firmado, id_firmante, autor_txt) = firmar_wasm_automatico(
+            &wasm_bytes,
+            clave_efectiva.as_deref(),
+            autor_efectivo.as_deref(),
+        )?;
+        wasm_bytes = firmado;
+        Some((id_firmante, autor_txt))
+    } else {
+        None
+    };
 
     let resumen_permisos = caps.serializar_permisos();
     let etiqueta_perfil = cfg.perfil_activo.as_deref().unwrap_or("por_defecto");
@@ -1620,6 +1684,12 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         wasm_bytes.len(),
         resumen_permisos
     );
+    if let Some((id_firmante, autor_txt)) = info_firma {
+        println!(
+            "Sello Ed25519 (lux.sello) aplicado: autor='{}' | firmante={}",
+            autor_txt, id_firmante
+        );
+    }
     Ok(())
 }
 
@@ -2402,10 +2472,13 @@ fn compilar_archivo_con_firma(
     let (mut wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
 
     let info_firma = if firmar {
-        let identidad = cargar_o_crear_identidad_cli(clave.map(|s| s.to_string()))?;
-        let autor_final = autor.unwrap_or(sello::AUTOR_POR_DEFECTO);
-        wasm_bytes = sello::firmar_wasm(&wasm_bytes, &identidad, autor_final)?;
-        Some((identidad.id(), autor_final.to_string()))
+        let (firmado, id_firmante, autor_txt) = firmar_wasm_automatico(
+            &wasm_bytes,
+            clave.map(std::path::Path::new),
+            autor,
+        )?;
+        wasm_bytes = firmado;
+        Some((id_firmante, autor_txt))
     } else {
         None
     };
@@ -2945,9 +3018,49 @@ fn ejecutar_cli_relay(args: &[String]) -> Result<(), String> {
 }
 
 
+pub(crate) fn env_firmar_activo() -> Option<bool> {
+    let val = std::env::var("LUX_FIRMAR").ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "1" | "true" | "verdadero" | "si" | "sí" => Some(true),
+        "0" | "false" | "falso" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn env_autor_firma() -> Option<String> {
+    std::env::var("LUX_AUTOR_FIRMA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn firmar_wasm_automatico(
+    wasm_bytes: &[u8],
+    clave_explicita: Option<&std::path::Path>,
+    autor_explicito: Option<&str>,
+) -> Result<(Vec<u8>, String, String), String> {
+    let clave_str = clave_explicita.map(|p| p.to_string_lossy().into_owned());
+    let identidad = cargar_o_crear_identidad_cli(clave_str)?;
+    let autor_env = env_autor_firma();
+    let autor_final = autor_explicito
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or(autor_env.as_deref())
+        .unwrap_or(sello::AUTOR_POR_DEFECTO);
+    let firmado = sello::firmar_wasm(wasm_bytes, &identidad, autor_final)?;
+    Ok((firmado, identidad.id(), autor_final.to_string()))
+}
+
 fn cargar_o_crear_identidad_cli(ruta_explicita: Option<String>) -> Result<luxnet::IdentidadLux, String> {
     if let Some(ruta) = ruta_explicita {
         return luxnet::IdentidadLux::cargar_de_archivo(std::path::Path::new(&ruta));
+    }
+    if let Ok(ruta_env) = std::env::var("LUX_CLAVE_FIRMA") {
+        let r = ruta_env.trim();
+        if !r.is_empty() {
+            return luxnet::IdentidadLux::cargar_de_archivo(std::path::Path::new(r));
+        }
     }
     let por_defecto = ruta_base_luxnet().join("identidad.key");
     if por_defecto.exists() {
@@ -8672,4 +8785,147 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         assert!(err_k0.contains("combustible"), "err: {}", err_k0);
     }
 
+    #[test]
+    fn test_v45_http_peticion_estructurada_y_sandbox() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http local");
+        let puerto = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("POST /ok ") {
+                        let tiene_ua = req.contains(&format!(
+                            "User-Agent: Lux/{}",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        let body = if tiene_ua { "ua-ok" } else { "ua-mal" };
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req.starts_with("GET /defecto ") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndef4",
+                        );
+                    } else if req.starts_with("GET /lento ") {
+                        std::thread::sleep(Duration::from_millis(450));
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ntarde",
+                        );
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let codigo = format!(
+            r#"
+pide consola
+pide red "127.0.0.1:{puerto}"
+
+sea h: mapa<texto> = {{}}
+sea r1 = http_peticion("POST", "http://127.0.0.1:{puerto}/ok", h, "hola", 3000)
+sea r0 = http_peticion("GET", "http://127.0.0.1:{puerto}/defecto", h, "")
+sea r2 = http_peticion("GET", "http://127.0.0.1:{puerto}/lento", h, "", 120)
+
+muestra r1["ok"] + "|" + r1["estado"] + "|" + r1["cuerpo"] + "|" + r1["error"]
+muestra r0["ok"] + "|" + r0["estado"] + "|" + r0["cuerpo"]
+muestra r2["ok"] + "|" + r2["estado"]
+si longitud(r2["error"]) > 0 {{
+    muestra "err-capturado"
+}}
+"#,
+            puerto = puerto
+        );
+        let (wasm, caps) =
+            compilar_fuente(&codigo).expect("http_peticion debe compilar correctamente");
+        let out = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("http_peticion debe ejecutar sin abortar en timeout");
+        let _ = srv.join();
+        assert!(out.contains("verdadero|201|ua-ok|"), "salida: {}", out);
+        assert!(out.contains("verdadero|200|def4"), "salida: {}", out);
+        assert!(out.contains("falso|0"), "salida: {}", out);
+        assert!(out.contains("err-capturado"), "salida: {}", out);
+
+        let codigo_denegado = format!(
+            r#"
+pide red "127.0.0.1:{puerto}"
+sea h: mapa<texto> = {{}}
+sea _r = http_peticion("GET", "http://127.0.0.1:9/prohibido", h, "", 500)
+"#,
+            puerto = puerto
+        );
+        let (wasm_den, caps_den) =
+            compilar_fuente(&codigo_denegado).expect("debe compilar caso denegado");
+        let err = ejecutor::ejecutar_wasm_capturado(&wasm_den, &caps_den, vec![], "")
+            .expect_err("http_peticion fuera de pide red debe fallar por sandbox");
+        assert!(err.contains("permiso denegado"), "error: {}", err);
+    }
+    #[test]
+    fn test_v45_firma_automatica_construir_y_ci() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux_v45_firma_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let id = luxnet::IdentidadLux::generar().unwrap();
+        let ruta_key = dir.join("ci_signing.key");
+        id.guardar_en_archivo(&ruta_key).unwrap();
+
+        fs::write(
+            dir.join("main.lux"),
+            "pide consola\nmuestra \"hola-firmado\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "app-sellada"
+version = "1.0.0"
+entrada = "main.lux"
+salida = "dist/app.wasm"
+
+[seguridad]
+firmar = true
+clave_firma = "ci_signing.key"
+autor_firma = "CARC3LT-V45"
+requerir_sello = true
+"#,
+        )
+        .unwrap();
+
+        ejecutar_cli_construir_en(&[], &dir).expect("lux construir debe firmar automáticamente");
+        let wasm_firmado = fs::read(dir.join("dist/app.wasm")).unwrap();
+        match sello::verificar_wasm(&wasm_firmado, Some(id.clave_publica())).unwrap() {
+            sello::EstadoSello::Valido(info) => {
+                assert_eq!(info.autor, "CARC3LT-V45");
+            }
+            sello::EstadoSello::SinSello => panic!("el .wasm construido debió tener lux.sello"),
+        }
+
+        ejecutar_cli_construir_en(&["--sin-firma".to_string()], &dir)
+            .expect("lux construir --sin-firma debe funcionar");
+        let wasm_sin = fs::read(dir.join("dist/app.wasm")).unwrap();
+        assert!(matches!(
+            sello::verificar_wasm(&wasm_sin, None).unwrap(),
+            sello::EstadoSello::SinSello
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
