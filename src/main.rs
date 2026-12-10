@@ -40,6 +40,7 @@ mod runtime_texto;
 mod sello;
 mod servicio;
 mod verificador;
+mod vigilar;
 
 use std::env;
 use std::fs;
@@ -518,111 +519,7 @@ fn ejecutar_cli() -> Result<(), String> {
             println!("[Enjambre] Migración confirmada por {}: {}", dest, resp);
             Ok(())
         }
-        Some("vigilar") => {
-            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
-            let mut auto_sanar = false;
-            let mut max_sanaciones: usize = 3;
-            let mut cooldown_seg: u64 = 5;
-            let mut cfg_sanar = sanar::ConfigSanar::default();
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--auto-sanar" => {
-                        auto_sanar = true;
-                        i += 1;
-                    }
-                    "--max-sanaciones" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número tras --max-sanaciones")?;
-                        max_sanaciones = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-sanaciones: '{}'", val))?;
-                        i += 2;
-                    }
-                    "--cooldown" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número de segundos tras --cooldown")?;
-                        cooldown_seg = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --cooldown: '{}'", val))?;
-                        i += 2;
-                    }
-                    "--endpoint" => {
-                        cfg_sanar.endpoint = args
-                            .get(i + 1)
-                            .cloned()
-                            .ok_or("Falta la URL tras --endpoint")?;
-                        i += 2;
-                    }
-                    "--modelo" => {
-                        cfg_sanar.modelo = args
-                            .get(i + 1)
-                            .cloned()
-                            .ok_or("Falta el nombre de modelo tras --modelo")?;
-                        i += 2;
-                    }
-                    "--api-key" => {
-                        cfg_sanar.api_key = Some(
-                            args.get(i + 1)
-                                .cloned()
-                                .ok_or("Falta el valor tras --api-key")?,
-                        );
-                        i += 2;
-                    }
-                    "--intentos" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número tras --intentos")?;
-                        cfg_sanar.max_intentos = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --intentos: '{}'", val))?;
-                        i += 2;
-                    }
-                    "--max-memoria" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
-                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
-                        i += 2;
-                    }
-                    "--max-pasos" | "--max-combustible" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
-                        i += 2;
-                    }
-                    _ => break,
-                }
-            }
-            cfg_sanar.limites = limites;
-            let entrada = args
-                .get(i)
-                .cloned()
-                .ok_or("Indica un archivo .lux para vigilar (ej: lux vigilar [--auto-sanar] servidor.lux)")?;
-            let prog_args = if args.len() > i + 1 {
-                args[i + 1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            vigilar_archivo(
-                &entrada,
-                prog_args,
-                limites,
-                auto_sanar,
-                max_sanaciones,
-                cooldown_seg,
-                cfg_sanar,
-            )
-        }
+        Some("vigilar") => vigilar::ejecutar_cli_vigilar(&args[2..]),
         Some("grabar") => {
             let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
             let mut salida = "caja_negra.luxrec".to_string();
@@ -1099,7 +996,14 @@ fn mostrar_ayuda() {
                                                       Verifica sello Ed25519 e integridad SHA-256 del .wasm\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm>            Audita permisos, imports, exports y sello del binario\n\
-           lux vigilar <archivo.lux> [args...]        Hot-Swapping en caliente (preserva sockets y estado)\n\
+           lux vigilar <archivo.lux> [--auto-sanar] [--espera-ms N] [--limpiar] [args...]\n\
+                                                      Hot-Swapping en caliente (preserva sockets/estado) e Inmunidad\n\
+           lux vigilar --reiniciar <archivo.lux> [--espera-ms N] [--limpiar] [-- args...]\n\
+                                                      Reinicio completo por subproceso (aislado en grupo Unix)\n\
+           lux vigilar --probar [ruta] [--filtro txt] [--espera-ms N] [--limpiar]\n\
+                                                      Ejecuta pruebas en vivo ante cambios en .lux\n\
+           lux vigilar --servicio [--manifiesto <ruta>] [--perfil <nombre>] [--espera-ms N]\n\
+                                                      Valida proyecto/servicios y recarga solo si pasa en verde\n\
            lux nodo <ip:puerto> --clave <sec>         Inicia nodo receptor de Enjambre (HMAC-SHA256)\n\
            lux migrar <app.lux> <ip:p> --clave <sec>  Envía programa/estado firmado a otro nodo\n\
            lux grabar [--salida f.luxrec] <app.lux>   Graba ejecución y snapshots WASM (Caja Negra)\n\
@@ -1203,7 +1107,7 @@ impl Drop for ArchivoTempSanar {
     }
 }
 
-fn compilar_candidato_en_directorio(
+pub(crate) fn compilar_candidato_en_directorio(
     base_lux: &std::path::Path,
     codigo: &str,
 ) -> Result<(Vec<u8>, ast::Capacidades), String> {
@@ -1357,191 +1261,6 @@ fn iniciar_nodo_enjambre(
         }
     }
     Ok(())
-}
-
-fn vigilar_archivo(
-    entrada: &str,
-    prog_args: Vec<String>,
-    limites: ejecutor::LimitesEjecucion,
-    auto_sanar: bool,
-    max_sanaciones: usize,
-    cooldown_seg: u64,
-    cfg_sanar: sanar::ConfigSanar,
-) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    let (mut wasm_actual, mut caps_actual) = compilar_desde_archivo(entrada)?;
-    let caps_base_inmutable = caps_actual.clone();
-    let bytes_iniciales = fs::read(entrada).unwrap_or_default();
-
-    let mut sesion = ejecutor::SesionHotSwap::nueva(&caps_actual, prog_args, limites, false);
-    let senal = sesion.senal_recarga();
-    let terminar = Arc::new(AtomicBool::new(false));
-    type BytecodePendiente = Arc<Mutex<Option<(Vec<u8>, ast::Capacidades)>>>;
-    let pendiente: BytecodePendiente = Arc::new(Mutex::new(None));
-
-    let ruta_watch = entrada.to_string();
-    let senal_watch = Arc::clone(&senal);
-    let terminar_watch = Arc::clone(&terminar);
-    let pendiente_watch = Arc::clone(&pendiente);
-
-    let vigia = thread::spawn(move || {
-        let mut ultimo = bytes_iniciales;
-        while !terminar_watch.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(200));
-            let Ok(actual) = fs::read(&ruta_watch) else {
-                continue;
-            };
-            if actual == ultimo {
-                continue;
-            }
-            ultimo = actual;
-            match compilar_desde_archivo(&ruta_watch) {
-                Ok((nuevo_wasm, nuevas_caps)) => {
-                    if let Ok(mut guard) = pendiente_watch.lock() {
-                        *guard = Some((nuevo_wasm, nuevas_caps));
-                    }
-                    senal_watch.store(true, Ordering::SeqCst);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "\n[Hot-Swap] Error compilando '{}' (se mantiene la versión activa sin caídas):\n{}",
-                        ruta_watch, e
-                    );
-                }
-            }
-        }
-    });
-
-    let mut version: u64 = 1;
-    let mut sanaciones_realizadas: usize = 0;
-    let mut ultima_sanacion: Option<Instant> = None;
-
-    if auto_sanar {
-        eprintln!(
-            "[Inmunidad] Vigilando '{}' v{} con auto-sanación activa (modelo: {}, máx. {} sanaciones, cooldown {}s)...",
-            entrada, version, cfg_sanar.modelo, max_sanaciones, cooldown_seg
-        );
-    } else {
-        eprintln!(
-            "[Hot-Swap] Ejecutando '{}' v{} (guarda cambios para actualizar en caliente)...",
-            entrada, version
-        );
-    }
-
-    let base_path = std::path::Path::new(entrada);
-    let resultado = loop {
-        match sesion.ejecutar_ciclo_con_caja_negra(entrada, &wasm_actual, &caps_actual, auto_sanar)? {
-            ejecutor::ResultadoCicloHotSwap::RecargaSolicitada => {
-                if let Ok(mut guard) = pendiente.lock() {
-                    if let Some((nuevo_wasm, nuevas_caps)) = guard.take() {
-                        wasm_actual = nuevo_wasm;
-                        caps_actual = nuevas_caps;
-                        version += 1;
-                        eprintln!(
-                            "\n[Hot-Swap] Actualizado en caliente a v{} (sockets, SQLite y estado preservados).",
-                            version
-                        );
-                    }
-                }
-            }
-            ejecutor::ResultadoCicloHotSwap::Terminado => break Ok(()),
-            ejecutor::ResultadoCicloHotSwap::Fallo { error, grabacion } => {
-                if !auto_sanar {
-                    break Err(error);
-                }
-                if sanaciones_realizadas >= max_sanaciones {
-                    break Err(format!(
-                        "[Inmunidad] Cortacircuitos activado ({}/{} sanaciones). Último fallo: {}",
-                        sanaciones_realizadas, max_sanaciones, error
-                    ));
-                }
-                if let Some(prev) = ultima_sanacion {
-                    let transcurrido = prev.elapsed();
-                    let min_espera = Duration::from_secs(cooldown_seg);
-                    if transcurrido < min_espera {
-                        let restante = min_espera - transcurrido;
-                        eprintln!(
-                            "[Inmunidad] Cooldown activo ({:.1}s) antes de iniciar auto-sanación...",
-                            restante.as_secs_f32()
-                        );
-                        thread::sleep(restante);
-                    }
-                }
-
-                let Some(mut grab) = grabacion else {
-                    break Err(format!(
-                        "[Inmunidad] Sin grabación de Caja Negra disponible tras fallo: {}",
-                        error
-                    ));
-                };
-                // Anclar el límite de permisos a las capacidades originales de arranque (anti-deriva)
-                grab.caps = caps_base_inmutable.clone();
-
-                let n_crash = sanaciones_realizadas + 1;
-                let ruta_crash = format!("{}.crash_{}.luxrec", entrada, n_crash);
-                if let Err(e) = grab.guardar_archivo(std::path::Path::new(&ruta_crash)) {
-                    eprintln!("[Inmunidad] Aviso: no se pudo guardar '{}': {}", ruta_crash, e);
-                } else {
-                    eprintln!(
-                        "\n[Inmunidad] Crash #{} capturado en '{}': {}",
-                        n_crash, ruta_crash, error
-                    );
-                }
-
-                let codigo_actual = match fs::read_to_string(entrada) {
-                    Ok(c) => c,
-                    Err(e) => break Err(format!("No se pudo leer '{}': {}", entrada, e)),
-                };
-
-                eprintln!(
-                    "[Inmunidad] Iniciando auto-sanación verificada (3 candados + Replay offline)..."
-                );
-                match sanar::sanar_con_proveedor(
-                    &codigo_actual,
-                    &grab,
-                    cfg_sanar.max_intentos,
-                    limites,
-                    |src| compilar_candidato_en_directorio(base_path, src),
-                    |sys, usr| sanar::consultar_llm_http(&cfg_sanar, sys, usr),
-                ) {
-                    Ok(res) => {
-                        let bak = sanar::aplicar_parche_con_respaldo(base_path, &res.codigo_parcheado)?;
-                        let (nuevo_wasm, nuevas_caps) = compilar_desde_archivo(entrada)?;
-                        wasm_actual = nuevo_wasm;
-                        caps_actual = nuevas_caps;
-                        // Limpiar recarga pendiente del watcher porque acabamos de escribir nosotros
-                        if let Ok(mut guard) = pendiente.lock() {
-                            *guard = None;
-                        }
-                        version += 1;
-                        sanaciones_realizadas += 1;
-                        ultima_sanacion = Some(Instant::now());
-                        eprintln!(
-                            "[Inmunidad] Auto-sanado en intento {} -> v{} (respaldo '{}', sockets/SQLite/estado preservados).\n--- Diff aplicado ---\n{}",
-                            res.intentos_usados,
-                            version,
-                            bak.display(),
-                            res.diff
-                        );
-                    }
-                    Err(e) => {
-                        break Err(format!(
-                            "[Inmunidad] No se pudo auto-sanar el crash #{}: {}",
-                            n_crash, e
-                        ));
-                    }
-                }
-            }
-        }
-    };
-
-    terminar.store(true, Ordering::SeqCst);
-    let _ = vigia.join();
-    resultado
 }
 
 #[derive(Debug, Clone, Default)]
