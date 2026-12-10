@@ -1,4 +1,4 @@
-name: Lux CI (v4.4)
+name: Lux CI (v4.5)
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v4.4
+    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v4.5
     runs-on: ubuntu-latest
 
     steps:
@@ -156,7 +156,7 @@ jobs:
       - name: Smoke test Ecosistema Políglota, OCI y Sidecar (v4.0.0)
         run: |
           set -euo pipefail
-          ./target/release/lux --version | grep -q '4.4.'
+          ./target/release/lux --version | grep -Eq '^lux 4\.[0-9]+\.[0-9]+$'
           ./target/release/lux auditar ejemplos/v40_poliglota/orquestador.lux | grep -q 'puente    : restringido'
           ./target/release/lux auditar ejemplos/v40_poliglota/docker_oci.lux | grep -q 'docker    : restringido'
           TMP_V4=$(mktemp -d)
@@ -183,7 +183,7 @@ jobs:
       - name: Smoke test v4.4.0 (daemon_resiliente, interpolación y E2E)
         run: |
           set -euo pipefail
-          ./target/release/lux --version | grep -Eq '^lux 4.4.[0-9]+$'
+          ./target/release/lux --version | grep -Eq '^lux 4\.[0-9]+\.[0-9]+$'
           ./target/release/lux formatear --verificar ejemplos/v44_daemon_resiliente
           ./target/release/lux auditar ejemplos/v44_daemon_resiliente/recolector.lux | grep -Eq 'archivos[[:space:]]*: restringido'
           ./target/release/lux auditar ejemplos/v44_daemon_resiliente/publicador.lux | grep -Eq 'red[[:space:]]*: restringido'
@@ -193,6 +193,23 @@ jobs:
           ./target/release/lux construir --verificar --manifiesto ejemplos/v44_daemon_resiliente/lux.toml --perfil prod
           ./target/release/lux repl -e '"v4.4: ${20 + 22} \${lit}"' | grep -qx 'v4.4: 42 ${lit}'
           cargo test --no-run --test diagnostico_e2e --test vigilar_e2e --test servicio_e2e --test repl_e2e
+
+      - name: Smoke test v4.5.0 (firma automática, buscar y parchar)
+        run: |
+          set -euo pipefail
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          ./target/release/lux --version | grep -qx "lux ${VER}"
+          ./target/release/lux buscar "http_peticion" src/ --ext rs --contar | grep -q 'src/ejecutor.rs'
+          ./target/release/lux buscar --lineas 1:5 Cargo.toml | grep -q 'lux-compiler'
+          TMP_V45=$(mktemp -d)
+          trap 'rm -rf "$TMP_V45"' EXIT
+          printf 'uno\ndos\n' > "$TMP_V45/demo.txt"
+          ./target/release/lux parchar "$TMP_V45/demo.txt" --buscar "uno" --reemplazar "tres" --simular | grep -q '+   1 | tres'
+          grep -qx 'uno' "$TMP_V45/demo.txt"
+          ./target/release/lux parchar "$TMP_V45/demo.txt" --buscar "uno" --reemplazar "tres"
+          grep -qx 'tres' "$TMP_V45/demo.txt"
+          LUX_HOME="$TMP_V45" LUX_FIRMAR=1 LUX_AUTOR_FIRMA="CI-V45" ./target/release/lux compilar ejemplos/estadisticas.lux "$TMP_V45/est_firmado.wasm"
+          ./target/release/lux verificar "$TMP_V45/est_firmado.wasm"
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty

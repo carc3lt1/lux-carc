@@ -1,6 +1,17 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+macro_rules! imprimir_o_salir {
+    ($out:expr, $($arg:tt)*) => {
+        match writeln!($out, $($arg)*) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(e) => return Err(format!("Error escribiendo salida estándar: {}", e)),
+        }
+    };
+}
 
 static CONTADOR_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -205,16 +216,17 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
         if rutas.is_empty() {
             return Err("Debes indicar al menos un archivo junto a --lineas".to_string());
         }
+        let mut out = io::stdout().lock();
         for r in &rutas {
             let contenido = fs::read_to_string(r)
                 .map_err(|e| format!("No se pudo leer '{}': {}", r, e))?;
             if rutas.len() > 1 {
-                println!("=== {} ({}:{}) ===", r, inicio, fin);
+                imprimir_o_salir!(out, "=== {} ({}:{}) ===", r, inicio, fin);
             }
             for (idx, linea) in contenido.lines().enumerate() {
                 let num = idx + 1;
                 if num >= inicio && num <= fin {
-                    println!("{:>5} | {}", num, linea);
+                    imprimir_o_salir!(out, "{:>5} | {}", num, linea);
                 }
             }
         }
@@ -235,6 +247,7 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
 
     let mut coincidencias_json: Vec<String> = Vec::new();
     let mut total_coincidencias: usize = 0;
+    let mut out = io::stdout().lock();
 
     for archivo in archivos {
         let Ok(bytes) = fs::read(&archivo) else {
@@ -262,7 +275,7 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
         let ruta_txt = archivo.display().to_string();
 
         if solo_contar {
-            println!("{}:{}", ruta_txt, hits.len());
+            imprimir_o_salir!(out, "{}:{}", ruta_txt, hits.len());
             continue;
         }
 
@@ -280,7 +293,7 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
 
         if contexto == 0 {
             for idx in hits {
-                println!("{}:{}:{}", ruta_txt, idx + 1, lineas[idx]);
+                imprimir_o_salir!(out, "{}:{}:{}", ruta_txt, idx + 1, lineas[idx]);
             }
         } else {
             let mut mostradas = vec![false; lineas.len()];
@@ -300,18 +313,18 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
                 }
                 if let Some(p) = prev {
                     if idx > p + 1 {
-                        println!("--");
+                        imprimir_o_salir!(out, "--");
                     }
                 }
                 let sep = if es_hit[idx] { ':' } else { '-' };
-                println!("{}{}{}{}{}", ruta_txt, sep, idx + 1, sep, lineas[idx]);
+                imprimir_o_salir!(out, "{}{}{}{}{}", ruta_txt, sep, idx + 1, sep, lineas[idx]);
                 prev = Some(idx);
             }
         }
     }
 
     if salida_json {
-        println!("[{}]", coincidencias_json.join(","));
+        imprimir_o_salir!(out, "[{}]", coincidencias_json.join(","));
     } else if total_coincidencias == 0 {
         eprintln!("Sin coincidencias.");
     }
@@ -525,20 +538,23 @@ pub fn ejecutar_cli_parchar(args: &[String]) -> Result<(), String> {
 
     let (nuevo, count) = parchar_texto(&original, &buscar_txt, &reemplazar_txt, esperado, todos)?;
 
+    let mut out = io::stdout().lock();
     if simular {
-        println!(
+        imprimir_o_salir!(
+            out,
             "[Simulación] {} coincidencia(s) en '{}' (archivo sin modificar):",
             count,
             ruta.display()
         );
         for linea in formatear_vista_previa_diff(&original, &nuevo, 2) {
-            println!("{}", linea);
+            imprimir_o_salir!(out, "{}", linea);
         }
         return Ok(());
     }
 
     escribir_atomico(ruta, &nuevo)?;
-    println!(
+    imprimir_o_salir!(
+        out,
         "Parche aplicado en '{}': {} reemplazo(s) atómico(s).",
         ruta.display(),
         count
