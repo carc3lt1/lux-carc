@@ -1,0 +1,33 @@
+// Lux v4.3.0 — Worker en segundo plano supervisado por lux.toml
+pide consola
+pide entorno
+pide estado
+pide tiempo
+
+sea modo = var_entorno("APP_MODO")
+si modo == "" {
+    modo = "desarrollo"
+}
+
+sea intervalo_txt = var_entorno("WORKER_INTERVALO_MS")
+sea intervalo_ms = 2000
+si intervalo_txt != "" {
+    intervalo_ms = a_entero(intervalo_txt)
+}
+si intervalo_ms < 100 {
+    intervalo_ms = 100
+}
+
+muestra "[worker] Iniciado en modo=" + modo + " (intervalo=" + a_texto(intervalo_ms) + "ms)"
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    sea ciclos = 1
+    si estado_existe("worker_ciclos") {
+        ciclos = a_entero(estado_leer("worker_ciclos")) + 1
+    }
+    estado_guardar("worker_ciclos", a_texto(ciclos))
+    muestra "[worker] Pulso #" + a_texto(ciclos) + " OK"
+    memoria_restaurar(marca)
+    dormir(intervalo_ms)
+}

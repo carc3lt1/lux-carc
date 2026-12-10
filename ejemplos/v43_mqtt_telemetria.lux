@@ -1,0 +1,46 @@
+// Lux v4.3.0 — Cliente MQTT 3.1.1 nativo con sandbox de red estricto
+// Auditar:  lux auditar ejemplos/v43_mqtt_telemetria.lux
+// Compilar: lux compilar ejemplos/v43_mqtt_telemetria.lux /tmp/v43_mqtt_telemetria.wasm
+
+pide consola
+pide red "127.0.0.1:1883"
+
+fijo BROKER_URL = "mqtt://127.0.0.1:1883"
+fijo CLIENTE_ID = "lux-telemetria-v43"
+fijo TEMA_TELEMETRIA = "sensores/sala1/temperatura"
+
+intentar {
+    sea cli = mqtt_conectar(BROKER_URL, CLIENTE_ID, "", "")
+    muestra "Conectado al broker MQTT (id=" + a_texto(cli) + ")"
+
+    // Suscripción con QoS 1
+    si mqtt_suscribir(cli, "sensores/sala1/#", 1) {
+        muestra "Suscrito a sensores/sala1/# (QoS 1)"
+    }
+
+    // Publicación con QoS 1 y bandera retenido = verdadero
+    sea carga = "{\"sensor\":\"dht22\",\"valor\":23.5,\"unidad\":\"C\"}"
+    si mqtt_publicar_opciones(cli, TEMA_TELEMETRIA, carga, 1, verdadero) {
+        muestra "Telemetría publicada (QoS 1, retenido): " + carga
+    }
+
+    // Recepción e inspección del sobre JSON devuelto por mqtt_recibir
+    sea crudo = mqtt_recibir(cli, 1000)
+    si crudo != "" {
+        sea paquete = json_a_mapa(crudo)
+        sea cuerpo = paquete["mensaje"]
+        muestra "Mensaje recibido en tema=" + paquete["tema"] + " qos=" + paquete["qos"] + " retenido=" + paquete["retenido"]
+        muestra "Sensor=" + json_ruta(cuerpo, "sensor") + " Valor=" + json_ruta(cuerpo, "valor") + json_ruta(cuerpo, "unidad")
+    } sino {
+        muestra "Sin mensajes pendientes antes del timeout"
+    }
+
+    // Latido de conexión y cierre ordenado (DISCONNECT)
+    si mqtt_ping(cli) {
+        muestra "PINGREQ/PINGRESP OK"
+    }
+    mqtt_cerrar(cli)
+    muestra "Conexión MQTT cerrada limpiamente."
+} capturar err {
+    muestra "Error MQTT: " + err
+}
