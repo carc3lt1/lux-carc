@@ -36,6 +36,7 @@ mod runtime_json;
 mod runtime_mapa;
 mod runtime_texto;
 mod sello;
+mod servicio;
 mod verificador;
 
 use std::env;
@@ -56,7 +57,7 @@ pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades
     Ok((wasm_bytes, caps))
 }
 
-fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
+pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
     let programa = cargador::cargar_desde_archivo(ruta)?;
     let caps = verificador::verificar(&programa)?;
     let wasm_bytes = codegen::compilar(&programa, &caps)?;
@@ -107,7 +108,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         cfg.limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
-                    "--max-pasos" => {
+                    "--max-pasos" | "--max-combustible" => {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -348,7 +349,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         cfg.limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
-                    "--max-pasos" => {
+                    "--max-pasos" | "--max-combustible" => {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -402,7 +403,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
-                    "--max-pasos" => {
+                    "--max-pasos" | "--max-combustible" => {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -576,7 +577,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
-                    "--max-pasos" => {
+                    "--max-pasos" | "--max-combustible" => {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -633,7 +634,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
-                    "--max-pasos" => {
+                    "--max-pasos" | "--max-combustible" => {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -738,7 +739,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
-                    "--max-pasos" => {
+                    "--max-pasos" | "--max-combustible" => {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -957,6 +958,7 @@ fn ejecutar_cli() -> Result<(), String> {
         Some("firmar") => ejecutar_cli_firmar(&args[2..]),
         Some("verificar") => ejecutar_cli_verificar(&args[2..]),
         Some("construir") => ejecutar_cli_construir(&args[2..]),
+        Some("servicio") => servicio::ejecutar_cli_servicio(&args[2..]),
         Some("ejecutar" | "correr") => {
             ejecutar_cli_ejecutar_en(&args[2..], std::path::Path::new("."))
         }
@@ -1068,6 +1070,8 @@ fn mostrar_ayuda() {
          Uso:\n\
            lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]\n\
                                                       Compila y valida proyecto según manifiesto lux.toml\n\
+           lux servicio <iniciar|estado|detener|reiniciar|recargar|logs> [opciones]\n\
+                                                      Supervisor nativo de servicios en segundo plano\n\
            lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [archivo.lux|.wasm] [args...]\n\
                                                       Ejecuta en sandbox WASM (archivo directo o desde lux.toml)\n\
            lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\
@@ -1935,7 +1939,7 @@ fn ejecutar_cli_ejecutar_capturado_en(
                 max_memoria_cli = Some(mb);
                 i += 2;
             }
-            "--max-pasos" => {
+            "--max-pasos" | "--max-combustible" => {
                 let val = args
                     .get(i + 1)
                     .ok_or("Falta el valor numérico para --max-pasos")?;
@@ -2638,7 +2642,7 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
+pub(crate) fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
     ast::Capacidades::desde_permisos(permisos)
 }
 
