@@ -1,0 +1,45 @@
+# Manifiesto declarativo de proyecto Lux v4.3.0
+# Construir:   lux construir --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+# Verificar:   lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+# Supervisar:  lux servicio iniciar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+
+[proyecto]
+nombre = "servicios_v43"
+version = "4.3.0"
+entrada = "api.lux"
+salida = "dist/api.wasm"
+
+[limites]
+max_memoria_mb = 64
+max_combustible = 500_000_000
+
+[seguridad]
+permisos_permitidos = ["consola", "entorno", "red", "tiempo", "estado"]
+
+[entorno]
+APP_MODO = "desarrollo"
+API_PUERTO = "8090"
+WORKER_INTERVALO_MS = "2000"
+
+[perfil.prod]
+salida = "dist/prod/api.wasm"
+max_memoria_mb = 128
+max_combustible = 1_000_000_000
+
+[perfil.prod.entorno]
+APP_MODO = "produccion"
+
+[[servicio]]
+nombre = "api"
+entrada = "api.lux"
+salida = "dist/api.wasm"
+perfil = "prod"
+reiniciar = "siempre"
+salud_url = "http://127.0.0.1:8090/salud"
+intervalo_ms = 3_000
+
+[[servicio]]
+nombre = "worker"
+entrada = "worker.lux"
+salida = "dist/worker.wasm"
+reiniciar = "en_fallo"

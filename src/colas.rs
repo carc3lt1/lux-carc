@@ -339,6 +339,7 @@ pub fn arrancar_consumidores_cola(
     enrutadores: EnrutadoresRed,
     tareas_cron: TareasCronMapa,
     limites: LimitesEjecucion,
+    entorno_proyecto: Arc<std::collections::BTreeMap<String, String>>,
 ) -> Result<ManejadorSegundoPlano, String> {
     let n_workers = if num_workers <= 0 {
         2
@@ -393,6 +394,7 @@ pub fn arrancar_consumidores_cola(
         let pools_w = Arc::clone(&pools_workers);
         let enr_w = Arc::clone(&enrutadores);
         let crons_w = Arc::clone(&tareas_cron);
+        let entorno_w = Arc::clone(&entorno_proyecto);
         let tx_init_w = tx_init.clone();
 
         let h = thread::spawn(move || {
@@ -409,6 +411,7 @@ pub fn arrancar_consumidores_cola(
                 enr_w,
                 None,
                 limites,
+                entorno_w,
             );
             let mut store = Store::new(&engine_w, estado);
             store.limiter(|s| &mut s.limites);
@@ -604,6 +607,7 @@ pub fn arrancar_tarea_cron(
     enrutadores: EnrutadoresRed,
     tareas_cron: TareasCronMapa,
     limites: LimitesEjecucion,
+    entorno_proyecto: Arc<std::collections::BTreeMap<String, String>>,
 ) -> Result<Arc<Mutex<ControlCron>>, String> {
     let periodo = Duration::from_millis(intervalo_ms.max(10) as u64);
 
@@ -647,6 +651,7 @@ pub fn arrancar_tarea_cron(
             enrutadores,
             None,
             limites,
+            entorno_proyecto,
         );
         let mut store = Store::new(&engine, estado);
         store.limiter(|s| &mut s.limites);

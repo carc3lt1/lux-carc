@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-199%20en%20verde-brightgreen.svg" alt="199 pruebas en verde" /></a>
+  <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-239%20en%20verde-brightgreen.svg" alt="239 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -41,7 +41,13 @@ cargo build --release
 
 ---
 
-## Características principales (v4.2.0)
+## Características principales (v4.3.0)
+
+* **Plataforma Operativa y Conectividad IoT (`v4.3.0`, 0 dependencias nuevas):**
+  * **1. Cliente MQTT 3.1.1 nativo (`mqtt_*`):** transporte TCP y TLS 1.2/1.3 (`mqtt://`, `mqtts://`, `tls://`, `host:puerto`) con cola interna acotada, soporte QoS 0/1, bandera retenido y validación anti-SSRF bajo `pide red`.
+  * **2. Manifiesto declarativo `lux.toml`:** compilación y ejecución reproducible con `lux construir`, perfiles `[perfil.*]`, políticas de capacidades `[seguridad].permisos_permitidos`, límites `[limites]` y `.env` / `[entorno]` aislado sin contaminar el proceso padre.
+  * **3. Supervisor nativo de servicios (`lux servicio`):** subcomandos `iniciar | estado | detener | reiniciar | recargar | logs` sobre `[[servicio]]` con *backoff* exponencial, *healthchecks* HTTP, rotación de logs, recarga en caliente (`SIGHUP`) y `--segundo-plano`.
+  * **4. REPL interactivo y evaluación rápida (`lux repl`):** evaluación en línea (`-e`), detección multilínea (`{}`, `()`, `[]`, `/* ... */`), meta-comandos `:tipo`, `:pide`, `:cargar`, `:guardar` y *rollback* atómico ante errores.
 
 * **Resiliencia Políglota y Sandbox de Archivos Zero-TOCTOU (`v4.2.0`, 0 dependencias nuevas):**
   * **Resiliencia en Puente Políglota (`puente`):** auto-recuperación de *workers* NDJSON con *backoff* exponencial cancelable, política opcional en `puente_lanzar` (`"si_falla"` por defecto, `"nunca"` o `"siempre"`) y observabilidad con `puente_estado(uri)`.
@@ -368,12 +374,85 @@ lux navegar lux://demo.lux/
 lux navegar lux://demo.lux/hola
 ```
 
+### 11. Flujos v4.3.0: MQTT 3.1.1, Manifiesto `lux.toml`, Supervisor y REPL
+
+**Cliente MQTT 3.1.1 (`ejemplos/v43_mqtt_telemetria.lux`):**
+
+```lux
+pide consola
+pide red "127.0.0.1:1883"
+
+sea cli = mqtt_conectar("mqtt://127.0.0.1:1883", "lux-telemetria-v43", "", "")
+mqtt_suscribir(cli, "sensores/sala1/#", 1)
+mqtt_publicar_opciones(cli, "sensores/sala1/temperatura", "{\"sensor\":\"dht22\",\"valor\":23.5}", 1, verdadero)
+
+sea crudo = mqtt_recibir(cli, 1000)
+si crudo != "" {
+    sea paquete = json_a_mapa(crudo)
+    muestra "Sensor=" + json_ruta(paquete["mensaje"], "sensor")
+}
+mqtt_ping(cli)
+mqtt_cerrar(cli)
+```
+
+```bash
+lux auditar ejemplos/v43_mqtt_telemetria.lux
+lux compilar ejemplos/v43_mqtt_telemetria.lux /tmp/v43_mqtt_telemetria.wasm
+```
+
+**Manifiesto declarativo `lux.toml` y Supervisor (`ejemplos/v43_proyecto_servicios/`):**
+
+```bash
+# Validar compilación y política [seguridad].permisos_permitidos sin escribir artefactos
+lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+lux construir --manifiesto ejemplos/v43_proyecto_servicios/lux.toml --perfil prod
+
+# Ejecutar el proyecto desde el manifiesto (con entorno aislado)
+lux ejecutar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml --perfil prod
+
+# Supervisar los servicios [[servicio]] (api + worker) en segundo plano
+lux servicio iniciar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml --segundo-plano
+lux servicio estado --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+lux servicio logs api --lineas 20 --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+lux servicio recargar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+lux servicio detener --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+```
+
+**REPL interactivo y evaluación rápida (`lux repl`):**
+
+```bash
+# Evaluación rápida de una expresión
+lux repl -e "21 * 2"
+
+# Sesión interactiva con multilínea, inspección de tipos, capacidades y rollback
+lux repl
+```
+
+```text
+lux> sea base = 10
+lux> funcion doble(n: entero) -> entero {
+...     retorna n * 2
+... }
+lux> doble(base)
+20
+lux> :tipo [base, doble(base)]
+lista<entero>
+lux> :pide tiempo
+Capacidad agregada: tiempo
+lux> :guardar sesion_demo.lux
+Guardado en 'sesion_demo.lux'
+lux> :salir
+```
+
 ---
 ## Comandos del CLI
 
 | Comando | Descripción |
 | :--- | :--- |
-| `lux ejecutar <archivo.lux\|.wasm> [args...]` | Compila (si es `.lux`) y ejecuta directo con el motor WASM integrado |
+| `lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]` | Compila y valida un proyecto según el manifiesto `lux.toml` |
+| `lux servicio <iniciar\|estado\|detener\|reiniciar\|recargar\|logs> [opciones]` | Supervisor nativo de servicios con *backoff*, *healthchecks* y rotación de logs |
+| `lux repl [-e "<codigo>"] [--manifiesto <ruta>] [--perfil <nombre>] [--pide <cap>]` | REPL interactivo con detección multilínea y evaluación rápida |
+| `lux ejecutar\|correr [--manifiesto <ruta>] [--perfil <nombre>] [archivo.lux\|.wasm] [args...]` | Compila (si es `.lux`) y ejecuta directo en sandbox WASM (archivo o `lux.toml`) |
 | `lux compilar <archivo.lux> [salida.wasm]` | Compila a WebAssembly nativo |
 | `lux nuevo <nombre> [--plantilla tipo]` | Crea un proyecto nuevo (`basico`, `api`, `enjambre`) en formato canónico |
 | `lux formatear [ruta] [--verificar] [--stdout]` | Formatea código `.lux` de forma determinista e idempotente |
@@ -392,10 +471,10 @@ lux navegar lux://demo.lux/hola
 
 ### Ejecutar la batería de pruebas
 
-El compilador incluye **199 pruebas automáticas** que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), y el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), y el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), y el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`):
+El compilador incluye **239 pruebas automáticas** (230 unitarias y de integración en `src/` más 4 pruebas E2E en `tests/repl_e2e.rs` y 5 pruebas E2E en `tests/servicio_e2e.rs`) que cubren tipos, constantes `fijo`, sandbox granular, JSON/texto en WASM puro, tabla hash, arena de memoria, WebSocket/WSS, TLS 1.2/1.3, cliente HTTP/HTTPS anti-SSRF, SQLite embebido, Caja Negra, Hot-Swap, Enjambre, auto-curación (`lux sanar`), `lux formatear`, `lux nuevo`, `lux lsp`, `lux probar`, Firewall WASM (`v2.6`), Workers Multi-Núcleo (`v2.7`), Edge Router con SNI y Circuit Breaker (`v2.8`), Edge KV/Caché Zero-WASM (`v2.9`), Colas con DLQ, Cron WASM y Prometheus/OTLP (`v3.0`), el Microkernel incrustado `lux://` con procesos WASM supervisados, memoria compartida y puente remoto cifrado ChaCha20-Poly1305 (`v3.5`), el ecosistema LuxNet (`v3.6`) con identidad Ed25519, handshake X25519 PFS, protocolo binario `LXP/1`, relay ciego `LUXRLY01` y cápsulas WASM auditadas, visor LVNC/1 TrueColor multi-cliente (`v3.7`/`v3.8`), el ecosistema políglota + Docker OCI + sidecar NDJSON (`v4.0.0`), resiliencia políglota + sandbox Zero-TOCTOU (`v4.2.0`), y los módulos de `v4.3.0`: cliente MQTT 3.1.1 (`src/mqtt.rs`), manifiesto declarativo `lux.toml` (`src/manifiesto.rs`), supervisor de servicios (`src/servicio.rs`) y REPL interactivo (`src/repl.rs`):
 
 ```bash
-cargo test
+cargo test -- --test-threads=4
 ```
 
 ---
@@ -405,7 +484,8 @@ cargo test
 * **Parser y cargador:** gramática formal en `pest` y resolución de módulos (`src/lux.pest`, `src/parser.rs`, `src/cargador.rs`).
 * **Verificador estático:** chequeo de tipos, ámbitos, inmutabilidad (`fijo`) y capacidades (`src/verificador.rs`).
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
-* **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://` y HTTP/HTTPS (`src/ejecutor.rs`, `src/red.rs`, `src/bd.rs`).
+* **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://`, HTTP/HTTPS y cliente MQTT 3.1.1 (`src/ejecutor.rs`, `src/red.rs`, `src/mqtt.rs`, `src/bd.rs`).
+* **Manifiestos, Supervisor y REPL (`v4.3.0`):** parser TOML y `.env` aislado con políticas de seguridad (`src/manifiesto.rs`), supervisor de procesos con *backoff*, *healthchecks* HTTP y rotación de logs (`src/servicio.rs`), y REPL interactivo con evaluación rápida `-e`, multilínea y *rollback* atómico (`src/repl.rs`).
 * **Microkernel incrustado (`v3.5`):** direccionamiento lógico `lux://`, tabla de montajes, bus IPC/RPC, memoria compartida acotada y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
 * **Ecosistema Políglota, Docker OCI y Sidecar (`v4.0.0`):** puente de runtimes externos y *workers* NDJSON sobre `NucleoLux` (`src/puente.rs`), cliente HTTP/Unix del Docker Engine API y empaquetador OCI (`src/docker.rs`), y servidor *sidecar* `lux puente` con generador de SDKs cero dependencias (`src/sidecar.rs`).
 * **Ecosistema LuxNet soberano (`v3.6`):** identidad Ed25519, handshake X25519 PFS y libreta `.luxdns` (`src/luxnet.rs`), protocolo binario multiplexado `LXP/1` (`src/lxp.rs`), *relay* ciego `LUXRLY01` y agente NAT (`src/relay.rs`), y publicador/navegador de cápsulas WASM auditadas (`src/capsula.rs`).

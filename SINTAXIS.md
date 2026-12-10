@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.2.0
+# Diccionario de Sintaxis — Lux v4.3.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -254,8 +254,8 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide base_datos "./app.db"` / `":memory:"` | **Sandbox granular** | Restringe `db_abrir` a las bases de datos declaradas |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
-| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, puentes, migración y `lux://red/*` |
-| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, redirecciones HTTP, puertos de escucha y nodos remotos de `enjambre_migrar` o `lux://red/*` a los `host:puerto` declarados |
+| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, `mqtt_*`, puentes, migración y `lux://red/*` |
+| `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, clientes MQTT, redirecciones HTTP, puertos de escucha y nodos remotos de `enjambre_migrar` o `lux://red/*` a los `host:puerto` declarados |
 | `pide luxnet` | Red soberana LXP/1 (`v3.7.0`) | Habilita sesiones cifradas `luxnet_*`, salas multi-cliente `luxnet_sala_*` y conexiones vía *relay* ciego |
 | `pide luxnet "127.0.0.1:9443"` | **Sandbox granular** (`v3.7.0`) | Restringe las sesiones y *relays* `luxnet_*` a los destinos autorizados |
 | `pide puente` | Puente políglota abierto (`v4.0.0`) | Permite invocar cualquier binario del sistema mediante `puente_*` (riesgo ALTO) |
@@ -478,6 +478,39 @@ El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por 
 | `tcp_cerrar(id: entero)` | Cierra un socket o servidor TCP/TLS |
 | `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets al host Rust para reenvío bidireccional concurrente (máx. 512 puentes) |
 | `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket (`ws://` o `wss://`) con un socket TCP/TLS respondiendo pings automáticamente |
+
+### Cliente MQTT 3.1.1 nativo (`pide red`, `v4.3.0`)
+
+Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF contra `pide red`, hasta 32 clientes simultáneos, paquetes de hasta 4 MiB, cola interna de hasta 1024 mensajes entrantes y soporte para QoS 0 y QoS 1.
+
+**Formatos de URL aceptados por `mqtt_conectar`:**
+
+| Formato | Transporte | Puerto por defecto |
+| :--- | :--- | :---: |
+| `mqtt://host[:puerto]` | TCP plano | `1883` |
+| `mqtts://host[:puerto]` / `tls://host[:puerto]` | TLS 1.2/1.3 nativo (`rustls` + `webpki-roots`) | `8883` |
+| `host:puerto` | TCP plano sin esquema (soporta IPv6 `[::1]:puerto`) | *(explícito)* |
+
+> **Nota:** Las URLs `mqtt://`, `mqtts://` y `tls://` no admiten rutas después del puerto (p. ej. `/ruta`). Si `cliente_id` es vacío `""`, se autogenera un identificador único `lux-...`. Si se indica `clave` sin `usuario`, la conexión se rechaza.
+
+| Función | Firma exacta (`src/verificador.rs`) | Descripción |
+| :--- | :--- | :--- |
+| `mqtt_conectar` | `(url: texto, cliente_id: texto, usuario: texto, clave: texto) -> entero` | Conecta al broker (TCP o TLS), envía `CONNECT` (Clean Session = 1, keep-alive 60 s), valida `CONNACK` y devuelve el ID del cliente |
+| `mqtt_publicar` | `(id: entero, tema: texto, mensaje: texto) -> booleano` | Publica un mensaje con QoS 0 y `retenido = falso` |
+| `mqtt_publicar_opciones` | `(id: entero, tema: texto, mensaje: texto, qos: entero, retenido: booleano) -> booleano` | Publica un mensaje con `qos` (`0` o `1`, esperando `PUBACK` si es `1`) y bandera `retenido` (no admite comodines `+` ni `#` en `tema`) |
+| `mqtt_suscribir` | `(id: entero, filtro_tema: texto, qos: entero) -> booleano` | Envía `SUBSCRIBE` (`qos` `0` o `1`) y espera `SUBACK`; encola cualquier `PUBLISH` que llegue antes del `SUBACK` |
+| `mqtt_desuscribir` | `(id: entero, filtro_tema: texto) -> booleano` | Envía `UNSUBSCRIBE` y espera `UNSUBACK` |
+| `mqtt_recibir` | `(id: entero, timeout_ms: entero) -> texto` | Extrae el siguiente mensaje de la cola interna o espera hasta `timeout_ms` (si expira devuelve `""`; responde `PUBACK` automático en QoS 1) |
+| `mqtt_ping` | `(id: entero) -> booleano` | Envía `PINGREQ` y espera `PINGRESP` |
+| `mqtt_cerrar` | `(id: entero) -> booleano` | Envía `DISCONNECT` limpio y cierra el socket |
+
+**JSON devuelto por `mqtt_recibir(id, timeout_ms)` cuando llega un mensaje:**
+
+```json
+{"tema":"sensores/sala1/temperatura","mensaje":"23.5","qos":1,"retenido":true}
+```
+
+Si vence `timeout_ms` sin mensajes disponibles, `mqtt_recibir` devuelve una cadena vacía `""`.
 
 ---
 
@@ -746,7 +779,61 @@ Acciones NDJSON soportadas por el *sidecar*: `ping`, `auditar`, `ejecutar`, `lux
 
 ---
 
-## 18. Ejemplos integradores
+## 18. Manifiesto `lux.toml`, Supervisor `lux servicio` y REPL (`v4.3.0`)
+
+### Manifiesto declarativo `lux.toml` (`src/manifiesto.rs`)
+
+Permite definir metadatos de compilación, límites de sandbox, política de capacidades, variables de entorno aisladas (sin contaminar `std::env` del proceso padre), perfiles y servicios supervisados. Todas las rutas de archivos deben ser relativas a la raíz del proyecto (se bloquean rutas absolutas y escapes `..`).
+
+| Sección | Claves soportadas | Notas |
+| :--- | :--- | :--- |
+| `[proyecto]` | `nombre` *(obligatorio)*, `version`, `entrada` *(defecto `"main.lux"`)*, `salida` *(defecto `"<nombre>.wasm"`)*, `env_archivo` | Define el punto de entrada y artefacto principal |
+| `[limites]` | `max_memoria_mb`, `max_combustible` | Límites de memoria lineal y combustible para `wasmi` |
+| `[seguridad]` | `permisos_permitidos = [...]` | Lista blanca de capacidades permitidas (`consola`, `teclado`, `tiempo`, `cripto`, `archivos`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `sistema`, `entorno`, `red`) |
+| `[entorno]` | `CLAVE = "valor"` | Variables inyectadas al entorno del sandbox; precedencia: `env_archivo` < `[entorno]` < `[perfil.<p>.entorno]` < `servicio.env_archivo` |
+| `[perfil.<nombre>]` | `entrada`, `salida`, `env_archivo`, `max_memoria_mb`, `max_combustible`, `permisos_permitidos` (y subtablas `.limites` / `.entorno`) | Sobrescribe configuración base al pasar `--perfil <nombre>` |
+| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `intervalo_ms`, `env_archivo` | Declara cada proceso gestionado por `lux servicio` |
+
+```bash
+lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]
+lux ejecutar|correr [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [archivo.lux|.wasm] [args...]
+```
+
+### Supervisor nativo `lux servicio` (`src/servicio.rs`)
+
+Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), con *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* HTTP `GET` 2xx (`salud_url`, reinicio tras 3 fallos consecutivos), rotación automática de logs (5 MiB y 3 respaldos por defecto) y recarga en caliente por `SIGHUP` o `recargar`.
+
+```bash
+lux servicio iniciar   [--manifiesto <ruta>] [--dir-estado <ruta>] [--solo <s1,s2>] [--segundo-plano] [--max-log-bytes N]
+lux servicio estado    [--manifiesto <ruta>] [--dir-estado <ruta>] [--json]
+lux servicio detener   [--manifiesto <ruta>] [--dir-estado <ruta>] [--servicio <nombre>]
+lux servicio reiniciar [--manifiesto <ruta>] [--dir-estado <ruta>] [--servicio <nombre>]
+lux servicio recargar  [--manifiesto <ruta>] [--dir-estado <ruta>]
+lux servicio logs      <nombre> [--lineas N] [--manifiesto <ruta>] [--dir-estado <ruta>]
+```
+
+### REPL interactivo y evaluación rápida (`lux repl`, `src/repl.rs`)
+
+Compila y ejecuta cada turno en el sandbox WASM con detección automática de bloques multilínea (`{}`, `()`, `[]`, `/* ... */`) y *rollback* atómico ante errores de sintaxis, tipos o ejecución.
+
+```bash
+lux repl [-e "<codigo>"] [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--pide <cap>]
+```
+
+| Meta-comando | Descripción |
+| :--- | :--- |
+| `:ayuda` / `:h` / `:?` | Muestra la lista de meta-comandos disponibles |
+| `:salir` / `:q` | Termina la sesión REPL |
+| `:limpiar` / `:reiniciar` | Reinicia definiciones, estado y permisos base de la sesión |
+| `:codigo` | Muestra el código `.lux` acumulado en la sesión |
+| `:pide <cap>` | Agrega una capacidad a la sesión (ej. `:pide tiempo` o `:pide red("127.0.0.1")`) |
+| `:tipo <expr>` | Infiere e imprime el tipo estático real de una expresión sin ejecutar WASM |
+| `:cargar <ruta.lux>` | Carga y valida un archivo `.lux` (con *rollback* completo si falla) |
+| `:guardar <ruta.lux>` | Exporta el programa limpio acumulado listo para `lux ejecutar` |
+
+---
+
+## 19. Ejemplos integradores
 
 ### A. Microkernel incrustado (`v3.5.0`, `ejemplos/v35_microkernel.lux`)
 

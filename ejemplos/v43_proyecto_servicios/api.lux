@@ -1,0 +1,39 @@
+// Lux v4.3.0 — Servicio API HTTP supervisado por lux.toml
+pide consola
+pide entorno
+pide red "127.0.0.1:8090"
+
+sea modo = var_entorno("APP_MODO")
+si modo == "" {
+    modo = "desarrollo"
+}
+
+sea puerto = var_entorno("API_PUERTO")
+si puerto == "" {
+    puerto = "8090"
+}
+
+sea direccion = "127.0.0.1:" + puerto
+sea srv = http_escuchar(direccion)
+muestra "[api] Escuchando en http://" + direccion + " (modo=" + modo + ")"
+
+mientras verdadero {
+    sea marca = memoria_marca()
+    intentar {
+        sea req = http_aceptar(srv)
+        sea id = req["id"]
+        coincidir req["ruta"] {
+            "/salud" => {
+                sea cuerpo = "{\"estado\":\"ok\",\"servicio\":\"api\",\"modo\":\"" + modo + "\"}"
+                http_responder(id, 200, {"Content-Type": "application/json"}, cuerpo)
+            }
+            "/" => {
+                http_responder(id, 200, {"Content-Type": "text/plain"}, "API Lux v4.3.0 (" + modo + ")")
+            }
+            _ => http_responder(id, 404, {"Content-Type": "text/plain"}, "Ruta no encontrada")
+        }
+    } capturar err {
+        muestra "[api] Error atendiendo petición: " + err
+    }
+    memoria_restaurar(marca)
+}

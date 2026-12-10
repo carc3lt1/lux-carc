@@ -1,4 +1,4 @@
-name: Lux CI (v4.2)
+name: Lux CI (v4.3)
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet y Políglota v4.2
+    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v4.3
     runs-on: ubuntu-latest
 
     steps:
@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Ejecutar suite completa de pruebas
-        run: cargo test --verbose
+        run: cargo test --verbose -- --test-threads=4
 
       - name: Compilar binario release
         run: cargo build --release
@@ -156,7 +156,7 @@ jobs:
       - name: Smoke test Ecosistema Políglota, OCI y Sidecar (v4.0.0)
         run: |
           set -euo pipefail
-          ./target/release/lux --version | grep -q '4.2.'
+          ./target/release/lux --version | grep -q '4.3.'
           ./target/release/lux auditar ejemplos/v40_poliglota/orquestador.lux | grep -q 'puente    : restringido'
           ./target/release/lux auditar ejemplos/v40_poliglota/docker_oci.lux | grep -q 'docker    : restringido'
           TMP_V4=$(mktemp -d)
@@ -169,6 +169,16 @@ jobs:
           LUX_BIN="$PWD/target/release/lux" bash "$TMP_V4/sdk/lux.sh" | grep -q 'BASH_OK:42'
           if command -v php >/dev/null 2>&1; then LUX_BIN="$PWD/target/release/lux" php "$TMP_V4/sdk/Lux.php" | grep -q 'PHP_OK:42'; fi
           if command -v java >/dev/null 2>&1; then LUX_BIN="$PWD/target/release/lux" java "$TMP_V4/sdk/Lux.java" | grep -q 'JAVA_OK:42'; fi
+
+      - name: Smoke test v4.3.0 (MQTT, lux.toml y REPL)
+        run: |
+          set -euo pipefail
+          ./target/release/lux auditar ejemplos/v43_mqtt_telemetria.lux | grep -q 'red       : restringido'
+          ./target/release/lux compilar ejemplos/v43_mqtt_telemetria.lux /tmp/v43_mqtt_telemetria.wasm
+          test -s /tmp/v43_mqtt_telemetria.wasm
+          ./target/release/lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml
+          ./target/release/lux construir --verificar --manifiesto ejemplos/v43_proyecto_servicios/lux.toml --perfil prod
+          ./target/release/lux repl -e "21 * 2" | grep -qx '42'
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty

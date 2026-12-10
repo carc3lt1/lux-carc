@@ -8,6 +8,16 @@ struct FirmaFuncion {
 }
 
 pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
+    verificar_interno(programa).map(|v| v.capacidades)
+}
+
+/// Infiere el tipo estático real de una expresión en el contexto de un programa ya verificado.
+pub fn inferir_tipo_expresion(programa: &Programa, expr: &Expr) -> Result<Tipo, String> {
+    let v = verificar_interno(programa)?;
+    v.verificar_expr(expr)
+}
+
+fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
     let mut v = Verificador {
         capacidades: Capacidades::default(),
         funciones: HashMap::new(),
@@ -155,6 +165,44 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
             vec![Tipo::Texto],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        (
+            "mqtt_conectar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Texto],
+            Tipo::Entero,
+        ),
+        (
+            "mqtt_publicar",
+            vec![Tipo::Entero, Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "mqtt_publicar_opciones",
+            vec![
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Entero,
+                Tipo::Booleano,
+            ],
+            Tipo::Booleano,
+        ),
+        (
+            "mqtt_suscribir",
+            vec![Tipo::Entero, Tipo::Texto, Tipo::Entero],
+            Tipo::Booleano,
+        ),
+        (
+            "mqtt_desuscribir",
+            vec![Tipo::Entero, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "mqtt_recibir",
+            vec![Tipo::Entero, Tipo::Entero],
+            Tipo::Texto,
+        ),
+        ("mqtt_ping", vec![Tipo::Entero], Tipo::Booleano),
+        ("mqtt_cerrar", vec![Tipo::Entero], Tipo::Booleano),
         ("db_abrir", vec![Tipo::Texto], Tipo::Entero),
         (
             "db_ejecutar",
@@ -812,7 +860,7 @@ pub fn verificar(programa: &Programa) -> Result<Capacidades, String> {
         }
     }
 
-    Ok(v.capacidades)
+    Ok(v)
 }
 
 struct Verificador {
@@ -2327,6 +2375,9 @@ impl Verificador {
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
                     | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
+                    | "mqtt_conectar" | "mqtt_publicar" | "mqtt_publicar_opciones"
+                    | "mqtt_suscribir" | "mqtt_desuscribir" | "mqtt_recibir"
+                    | "mqtt_ping" | "mqtt_cerrar"
                         if !self.capacidades.red =>
                     {
                         return Err(format!(
