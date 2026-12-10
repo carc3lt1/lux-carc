@@ -190,8 +190,13 @@ pub struct ServicioResuelto {
     pub depende_de: Vec<String>,
     pub espera_dependencia_ms: u64,
     pub intervalo_ms: u64,
+    pub gracia_inicio_ms: Option<u64>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
+    pub firmar: bool,
+    pub clave_firma: Option<PathBuf>,
+    pub autor_firma: Option<String>,
+    pub requerir_sello: bool,
     pub entorno: BTreeMap<String, String>,
     pub huella: String,
 }
@@ -308,7 +313,7 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         ctx.update(b"<faltante>");
     }
     let meta = format!(
-        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|mem={:?}|comb={:?}|perms={:?}|",
+        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|gracia={:?}|mem={:?}|comb={:?}|perms={:?}|firmar={}|req_sello={}|",
         srv.entrada.display(),
         srv.salida.display(),
         srv.perfil.as_deref().unwrap_or(""),
@@ -323,9 +328,12 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         srv.depende_de,
         srv.espera_dependencia_ms,
         srv.intervalo_ms,
+        srv.gracia_inicio_ms,
         srv.limites.max_memoria_mb,
         srv.limites.max_combustible,
-        srv.permisos_permitidos
+        srv.permisos_permitidos,
+        srv.firmar,
+        srv.requerir_sello
     );
     ctx.update(meta.as_bytes());
     for (k, v) in &srv.entorno {
@@ -494,8 +502,13 @@ pub fn resolver_servicios_manifiesto(
             depende_de,
             espera_dependencia_ms,
             intervalo_ms,
+            gracia_inicio_ms: srv.gracia_inicio_ms,
             limites: cfg_proy.limites,
             permisos_permitidos: cfg_proy.permisos_permitidos,
+            firmar: cfg_proy.firmar,
+            clave_firma: cfg_proy.clave_firma,
+            autor_firma: cfg_proy.autor_firma,
+            requerir_sello: cfg_proy.requerir_sello,
             entorno,
             huella: String::new(),
         };
@@ -523,6 +536,23 @@ fn necesita_recompilar(entrada: &Path, ruta_manifiesto: &Path, salida: &Path) ->
 }
 
 /// Compila el `.lux` si hace falta y valida las capacidades contra la política de seguridad.
+fn validar_sello_servicio(bytes: &[u8], srv: &ServicioResuelto) -> Result<bool, String> {
+    match crate::sello::verificar_wasm(bytes, None)? {
+        crate::sello::EstadoSello::Valido(_) => Ok(true),
+        crate::sello::EstadoSello::SinSello => {
+            if srv.requerir_sello {
+                Err(format!(
+                    "Servicio '{}' bloqueado: el módulo WASM no tiene firma criptográfica Ed25519 ('{}' ausente)",
+                    srv.nombre,
+                    crate::sello::SECCION_SELLO
+                ))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 pub fn preparar_artefacto_servicio(
     srv: &ServicioResuelto,
     ruta_manifiesto: &Path,
@@ -540,6 +570,7 @@ pub fn preparar_artefacto_servicio(
         let rep = crate::inspeccionar_wasm(&bytes)?;
         let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
         manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
+        let _ = validar_sello_servicio(&bytes, srv)?;
         return Ok(srv.entrada.clone());
     }
 
@@ -551,11 +582,11 @@ pub fn preparar_artefacto_servicio(
         ));
     }
 
-    if forzar_recompilar || necesita_recompilar(&srv.entrada, ruta_manifiesto, &srv.salida) {
-        let (wasm_bytes, caps) = crate::compilar_desde_archivo(&srv.entrada.to_string_lossy())?;
-        manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
-        escribir_atomico(&srv.salida, &wasm_bytes)?;
-    } else {
+    let debe_firmar = crate::env_firmar_activo().unwrap_or(srv.firmar);
+    let mut recompilar =
+        forzar_recompilar || necesita_recompilar(&srv.entrada, ruta_manifiesto, &srv.salida);
+
+    if !recompilar {
         let bytes = fs::read(&srv.salida).map_err(|e| {
             format!(
                 "No se pudo leer '{}' del servicio '{}': {}",
@@ -567,6 +598,35 @@ pub fn preparar_artefacto_servicio(
         let rep = crate::inspeccionar_wasm(&bytes)?;
         let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
         manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
+        let tiene_sello = match crate::sello::verificar_wasm(&bytes, None)? {
+            crate::sello::EstadoSello::Valido(_) => true,
+            crate::sello::EstadoSello::SinSello => false,
+        };
+        if !tiene_sello && debe_firmar {
+            recompilar = true;
+        } else if !tiene_sello && srv.requerir_sello {
+            return Err(format!(
+                "Servicio '{}' bloqueado: '{}' no tiene firma criptográfica Ed25519 ('{}' ausente)",
+                srv.nombre,
+                srv.salida.display(),
+                crate::sello::SECCION_SELLO
+            ));
+        }
+    }
+
+    if recompilar {
+        let (mut wasm_bytes, caps) = crate::compilar_desde_archivo(&srv.entrada.to_string_lossy())?;
+        manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
+        if debe_firmar {
+            let (firmado, _, _) = crate::firmar_wasm_automatico(
+                &wasm_bytes,
+                srv.clave_firma.as_deref(),
+                srv.autor_firma.as_deref(),
+            )?;
+            wasm_bytes = firmado;
+        }
+        let _ = validar_sello_servicio(&wasm_bytes, srv)?;
+        escribir_atomico(&srv.salida, &wasm_bytes)?;
     }
 
     Ok(srv.salida.clone())
@@ -1572,9 +1632,11 @@ fn lanzar_servicio(
     srv.salud_tipo = srv.cfg.salud_tipo_str().to_string();
     if srv.cfg.chequeo_salud().is_some() {
         srv.salud_estado = "pendiente".to_string();
-        srv.proximo_chequeo_salud = Some(
-            ahora_inst + Duration::from_millis(gracia_salud_ms.max(srv.cfg.intervalo_ms.min(50))),
-        );
+        let espera_inicial = match srv.cfg.gracia_inicio_ms {
+            Some(ms) => ms,
+            None => gracia_salud_ms.max(srv.cfg.intervalo_ms.min(50)),
+        };
+        srv.proximo_chequeo_salud = Some(ahora_inst + Duration::from_millis(espera_inicial));
     } else {
         srv.salud_estado = "sin_configurar".to_string();
         srv.proximo_chequeo_salud = None;
@@ -2584,6 +2646,10 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                             srv.salud_estado = "saludable".to_string();
                             estado_cambiado = true;
                         }
+                        if srv.ultimo_error.is_some() {
+                            srv.ultimo_error = None;
+                            estado_cambiado = true;
+                        }
                         srv.ultima_salud_ok = Some(ahora_unix_seg());
                     }
                     Err(motivo) => {
@@ -2726,11 +2792,12 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                         if let Some(chequeo) = srv.cfg.chequeo_salud() {
                             let esperando_dep = dependencias_esperadas.contains(&srv.cfg.nombre)
                                 && srv.salud_estado != "saludable";
+                            let gracia_efectiva = srv.cfg.gracia_inicio_ms.unwrap_or(cfg.gracia_salud_ms);
                             let toca_liveness = srv
                                 .proximo_chequeo_salud
                                 .is_some_and(|p| ahora >= p)
                                 && ahora.saturating_duration_since(proc.arrancado)
-                                    >= Duration::from_millis(cfg.gracia_salud_ms);
+                                    >= Duration::from_millis(gracia_efectiva);
                             let toca_sondeo_arranque = esperando_dep
                                 && srv.proximo_sondeo_arranque.is_none_or(|p| ahora >= p);
 
@@ -3359,6 +3426,7 @@ mod tests {
             depende_de: Vec::new(),
             espera_dependencia_ms: None,
             intervalo_ms: None,
+            gracia_inicio_ms: None,
             env_archivo: None,
         };
         assert!(validar_servicios(&[mk("api"), mk("worker")]).is_ok());
@@ -3914,5 +3982,111 @@ entrada = "a.lux"
         parar.store(true, Ordering::SeqCst);
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn unit_gracia_inicio_ms_en_servicio_resuelto_y_huella() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux_srv_gracia_{}",
+            CONTADOR_TMP.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let ruta_lux = dir.join("app.lux");
+        fs::write(&ruta_lux, "funcion inicio() { imprimir(\"ok\") }\n").unwrap();
+
+        let toml_a = r#"
+[proyecto]
+nombre = "demo"
+
+[[servicio]]
+nombre = "bot"
+entrada = "app.lux"
+salud_tcp = "127.0.0.1:9000"
+gracia_inicio_ms = 1000
+"#;
+        let toml_b = r#"
+[proyecto]
+nombre = "demo"
+
+[[servicio]]
+nombre = "bot"
+entrada = "app.lux"
+salud_tcp = "127.0.0.1:9000"
+gracia_inicio_ms = 3500
+"#;
+        let ruta_man = dir.join("lux.toml");
+        fs::write(&ruta_man, toml_a).unwrap();
+        let m_a = manifiesto::parsear_manifiesto(toml_a).unwrap();
+        let res_a = resolver_servicios_manifiesto(&m_a, &ruta_man, &[]).unwrap();
+        assert_eq!(res_a[0].gracia_inicio_ms, Some(1000));
+
+        fs::write(&ruta_man, toml_b).unwrap();
+        let m_b = manifiesto::parsear_manifiesto(toml_b).unwrap();
+        let res_b = resolver_servicios_manifiesto(&m_b, &ruta_man, &[]).unwrap();
+        assert_eq!(res_b[0].gracia_inicio_ms, Some(3500));
+        assert_ne!(res_a[0].huella, res_b[0].huella);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn unit_servicio_firma_automatica_y_requerir_sello() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux_srv_firma_{}",
+            CONTADOR_TMP.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let id = crate::luxnet::IdentidadLux::generar().unwrap();
+        let ruta_key = dir.join("srv.key");
+        id.guardar_en_archivo(&ruta_key).unwrap();
+
+        let ruta_lux = dir.join("worker.lux");
+        fs::write(&ruta_lux, "pide consola\nmuestra \"ok\"\n").unwrap();
+
+        let toml_firmado = r#"
+[proyecto]
+nombre = "srv-firmado"
+
+[seguridad]
+firmar = true
+clave_firma = "srv.key"
+autor_firma = "CARC3LT-SRV"
+requerir_sello = true
+
+[[servicio]]
+nombre = "worker"
+entrada = "worker.lux"
+"#;
+        let ruta_man = dir.join("lux.toml");
+        fs::write(&ruta_man, toml_firmado).unwrap();
+        let m = manifiesto::parsear_manifiesto(toml_firmado).unwrap();
+        let res = resolver_servicios_manifiesto(&m, &ruta_man, &[]).unwrap();
+        let wasm_out = preparar_artefacto_servicio(&res[0], &ruta_man, true).unwrap();
+        let bytes_firmados = fs::read(&wasm_out).unwrap();
+        match crate::sello::verificar_wasm(&bytes_firmados, Some(id.clave_publica())).unwrap() {
+            crate::sello::EstadoSello::Valido(info) => assert_eq!(info.autor, "CARC3LT-SRV"),
+            crate::sello::EstadoSello::SinSello => panic!("el artefacto del servicio debió quedar firmado"),
+        }
+
+        let wasm_sin = dir.join("crudo.wasm");
+        let (crudo, _) = crate::compilar_desde_archivo(&ruta_lux.to_string_lossy()).unwrap();
+        fs::write(&wasm_sin, &crudo).unwrap();
+        let toml_crudo = r#"
+[proyecto]
+nombre = "srv-crudo"
+
+[seguridad]
+requerir_sello = true
+
+[[servicio]]
+nombre = "crudo"
+entrada = "crudo.wasm"
+"#;
+        let m_crudo = manifiesto::parsear_manifiesto(toml_crudo).unwrap();
+        let res_crudo = resolver_servicios_manifiesto(&m_crudo, &ruta_man, &[]).unwrap();
+        let err = preparar_artefacto_servicio(&res_crudo[0], &ruta_man, false)
+            .expect_err("debe rechazar wasm sin sello cuando requerir_sello = true");
+        assert!(err.contains("lux.sello"), "error inesperado: {}", err);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

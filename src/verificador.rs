@@ -521,6 +521,16 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             ],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        (
+            "http_peticion",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Texto,
+            ],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         // sistema
         (
             "ejecutar_comando",
@@ -2535,7 +2545,7 @@ impl Verificador {
                     | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
                     | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
                     | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
+                    | "http_obtener" | "http_enviar" | "http_peticion" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
                     | "mqtt_conectar"
                     | "mqtt_conectar_opciones"
                     | "mqtt_publicar"
@@ -2590,7 +2600,7 @@ impl Verificador {
                     }
                     return Ok(firma.retorno.clone());
                 }
-                if nombre == "http_enviar" && argumentos.len() == 5 {
+                if (nombre == "http_enviar" || nombre == "http_peticion") && argumentos.len() == 5 {
                     for (i, (arg, esperado)) in
                         argumentos[..4].iter().zip(&firma.parametros).enumerate()
                     {
@@ -2610,8 +2620,9 @@ impl Verificador {
                         self.verificar_expr_con_esperado(&argumentos[4], Some(&Tipo::Entero))?;
                     if t_to != Tipo::Entero {
                         return Err(format!(
-                            "Línea {}: argumento 5 de 'http_enviar' (timeout_ms) debe ser 'entero', no '{}'",
+                            "Línea {}: argumento 5 de '{}' (timeout_ms) debe ser 'entero', no '{}'",
                             argumentos[4].linea(),
+                            nombre,
                             t_to
                         ));
                     }

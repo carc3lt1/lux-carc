@@ -1623,7 +1623,7 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str("User-Agent: Lux/3.0\r\n");
+                req.push_str(concat!("User-Agent: Lux/", env!("CARGO_PKG_VERSION"), "\r\n"));
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");

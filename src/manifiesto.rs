@@ -54,6 +54,10 @@ impl LimitesManifiesto {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeguridadManifiesto {
     pub permisos_permitidos: Option<Vec<String>>,
+    pub firmar: bool,
+    pub clave_firma: Option<String>,
+    pub autor_firma: Option<String>,
+    pub requerir_sello: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -101,6 +105,7 @@ pub struct ServicioManifiesto {
     pub depende_de: Vec<String>,
     pub espera_dependencia_ms: Option<u64>,
     pub intervalo_ms: Option<u64>,
+    pub gracia_inicio_ms: Option<u64>,
     pub env_archivo: Option<String>,
 }
 
@@ -355,6 +360,10 @@ pub struct ConfigResueltaProyecto {
     pub env_archivo: Option<PathBuf>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
+    pub firmar: bool,
+    pub clave_firma: Option<PathBuf>,
+    pub autor_firma: Option<String>,
+    pub requerir_sello: bool,
     pub entorno: BTreeMap<String, String>,
 }
 
@@ -873,6 +882,18 @@ fn as_usize(ent: &EntradaToml, clave: &str) -> Result<usize, String> {
     })
 }
 
+fn as_booleano(ent: &EntradaToml, clave: &str) -> Result<bool, String> {
+    match ent.valor {
+        ValorToml::Booleano(b) => Ok(b),
+        ref otro => Err(format!(
+            "Línea {}: '{}' debe ser booleano (true/false), se recibió {}",
+            ent.linea,
+            clave,
+            otro.tipo_nombre()
+        )),
+    }
+}
+
 fn as_lista_cadenas(ent: &EntradaToml, clave: &str) -> Result<Vec<String>, String> {
     match &ent.valor {
         ValorToml::Arreglo(items) => {
@@ -1194,6 +1215,18 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                     validar_lista_permisos(&lista, ent.linea)?;
                     seguridad.permisos_permitidos = Some(lista);
                 }
+                "firmar" => {
+                    seguridad.firmar = as_booleano(ent, k)?;
+                }
+                "clave_firma" => {
+                    seguridad.clave_firma = Some(as_cadena_no_vacia(ent, k)?);
+                }
+                "autor_firma" => {
+                    seguridad.autor_firma = Some(as_cadena_no_vacia(ent, k)?);
+                }
+                "requerir_sello" => {
+                    seguridad.requerir_sello = as_booleano(ent, k)?;
+                }
                 otro => {
                     return Err(format!(
                         "Línea {}: clave desconocida '{}' en [seguridad]",
@@ -1279,6 +1312,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         let mut depende_de_srv: Vec<String> = Vec::new();
         let mut espera_dependencia_ms_srv: Option<u64> = None;
         let mut intervalo_ms_srv: Option<u64> = None;
+        let mut gracia_inicio_ms_srv: Option<u64> = None;
         let mut env_archivo_srv: Option<String> = None;
 
         for (k, ent) in t {
@@ -1334,6 +1368,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 }
                 "espera_dependencia_ms" => espera_dependencia_ms_srv = Some(as_u64(ent, k)?),
                 "intervalo_ms" => intervalo_ms_srv = Some(as_u64(ent, k)?),
+                "gracia_inicio_ms" => gracia_inicio_ms_srv = Some(as_u64(ent, k)?),
                 "env_archivo" => env_archivo_srv = Some(as_cadena_no_vacia(ent, k)?),
                 otro => {
                     return Err(format!(
@@ -1368,6 +1403,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             depende_de: depende_de_srv,
             espera_dependencia_ms: espera_dependencia_ms_srv,
             intervalo_ms: intervalo_ms_srv,
+            gracia_inicio_ms: gracia_inicio_ms_srv,
             env_archivo: env_archivo_srv,
         };
         validar_config_salud_servicio(&srv, &sec_label)?;
@@ -1679,6 +1715,22 @@ pub fn resolver_proyecto(
         .and_then(|(_, p)| p.permisos_permitidos.clone())
         .or_else(|| manifiesto.seguridad.permisos_permitidos.clone());
 
+    let clave_firma = match manifiesto.seguridad.clave_firma.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || raw.contains('\0') {
+                return Err("La ruta 'seguridad.clave_firma' no puede estar vacía".to_string());
+            }
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                Some(p.to_path_buf())
+            } else {
+                Some(raiz_proyecto.join(p))
+            }
+        }
+        None => None,
+    };
+
     // Precedencia de entorno: env_archivo < [entorno] < [perfil.<nombre>.entorno]
     let mut entorno = BTreeMap::new();
     if let Some(ref ruta_env) = env_archivo {
@@ -1714,6 +1766,10 @@ pub fn resolver_proyecto(
         env_archivo,
         limites,
         permisos_permitidos,
+        firmar: manifiesto.seguridad.firmar,
+        clave_firma,
+        autor_firma: manifiesto.seguridad.autor_firma.clone(),
+        requerir_sello: manifiesto.seguridad.requerir_sello,
         entorno,
     })
 }
@@ -2206,5 +2262,56 @@ depende_de = ["fantasma"]
 
         let ttl_cero = "[proyecto]\nnombre = \"ttl\"\n\n[[servicio]]\nnombre = \"s\"\nentrada = \"s.lux\"\nsalud_latido = \".lux/hb\"\nlatido_ttl_ms = 0\n";
         assert!(parsear_manifiesto(ttl_cero).is_err());
+    }
+    #[test]
+    fn servicio_parsea_gracia_inicio_ms_opcional() {
+        let toml = r#"
+[proyecto]
+nombre = "demo"
+
+[[servicio]]
+nombre = "api"
+entrada = "main.lux"
+salud_tcp = "127.0.0.1:9000"
+gracia_inicio_ms = 3500
+"#;
+        let m = parsear_manifiesto(toml).expect("debe parsear gracia_inicio_ms");
+        assert_eq!(m.servicios.len(), 1);
+        assert_eq!(m.servicios[0].gracia_inicio_ms, Some(3500));
+
+        let toml_invalido = r#"
+[proyecto]
+nombre = "demo"
+
+[[servicio]]
+nombre = "api"
+entrada = "main.lux"
+gracia_inicio_ms = "rapido"
+"#;
+        assert!(parsear_manifiesto(toml_invalido).is_err());
+    }
+    #[test]
+    fn seguridad_parsea_firma_automatica_y_requerir_sello() {
+        let toml = r#"
+[proyecto]
+nombre = "firmado"
+
+[seguridad]
+firmar = true
+clave_firma = ".lux/ci.key"
+autor_firma = "CARC3LT-CI"
+requerir_sello = true
+"#;
+        let m = parsear_manifiesto(toml).expect("debe parsear [seguridad] de firma");
+        assert!(m.seguridad.firmar);
+        assert_eq!(m.seguridad.clave_firma.as_deref(), Some(".lux/ci.key"));
+        assert_eq!(m.seguridad.autor_firma.as_deref(), Some("CARC3LT-CI"));
+        assert!(m.seguridad.requerir_sello);
+
+        let cfg = resolver_proyecto(&m, Path::new("/tmp/demo/lux.toml"), None).unwrap();
+        assert!(cfg.firmar);
+        assert_eq!(cfg.clave_firma, Some(PathBuf::from("/tmp/demo/.lux/ci.key")));
+        assert_eq!(cfg.autor_firma.as_deref(), Some("CARC3LT-CI"));
+        assert!(cfg.requerir_sello);
     }
 }

@@ -311,6 +311,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("http_obtener", 2, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_enviar", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_enviar_timeout", 59, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_peticion", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host("http_peticion_timeout", 59, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_escuchar", 8, Tipo::Entero);
         add_host("http_puerto", 21, Tipo::Entero);
         add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
@@ -2636,6 +2638,8 @@ impl Generador {
                 _ => {
                     let nombre_fn = if nombre == "http_enviar" && argumentos.len() == 5 {
                         "http_enviar_timeout"
+                    } else if nombre == "http_peticion" && argumentos.len() == 5 {
+                        "http_peticion_timeout"
                     } else if nombre == "puente_lanzar" && argumentos.len() == 4 {
                         "puente_lanzar_politica"
                     } else {
