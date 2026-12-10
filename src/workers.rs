@@ -102,6 +102,7 @@ pub struct ConfigPoolWorkers {
     pub enrutadores: EnrutadoresRed,
     pub senal_recarga: Option<Arc<AtomicBool>>,
     pub limites: LimitesEjecucion,
+    pub entorno_proyecto: Arc<std::collections::BTreeMap<String, String>>,
 }
 
 fn reiniciar_arena_worker(store: &mut Store<crate::ejecutor::EstadoHost>, memory: &Memory, heap_base: u32) {
@@ -251,6 +252,7 @@ pub fn ejecutar_pool_http(
         let enr_w = Arc::clone(&cfg.enrutadores);
         let senal_w = cfg.senal_recarga.clone();
         let limites_w = cfg.limites;
+        let entorno_w = Arc::clone(&cfg.entorno_proyecto);
         let tx_init_w = tx_init.clone();
         let worker_id_str = idx.to_string();
 
@@ -268,6 +270,7 @@ pub fn ejecutar_pool_http(
                 enr_w,
                 senal_w,
                 limites_w,
+                entorno_w,
             );
             let mut store = Store::new(&engine_w, estado);
             store.limiter(|st| &mut st.limites);

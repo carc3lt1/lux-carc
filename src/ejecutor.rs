@@ -20,6 +20,12 @@ pub struct LimitesEjecucion {
     pub max_combustible: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ConfigEjecucion {
+    pub limites: LimitesEjecucion,
+    pub entorno: std::collections::BTreeMap<String, String>,
+}
+
 impl Default for LimitesEjecucion {
     fn default() -> Self {
         Self {
@@ -86,6 +92,7 @@ pub(crate) struct EstadoHost {
     rutas_archivos: Vec<String>,
     comandos_sistema: Vec<String>,
     vars_entorno: Vec<String>,
+    entorno_proyecto: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     destinos_red: Vec<String>,
     pub(crate) red: GestorRed,
     pub(crate) mqtt: crate::mqtt::GestorMqtt,
@@ -159,6 +166,7 @@ pub(crate) fn crear_estado_worker(
     enrutadores: EnrutadoresRed,
     senal_recarga: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     limites: LimitesEjecucion,
+    entorno_proyecto: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 ) -> EstadoHost {
     EstadoHost {
         caps: caps.clone(),
@@ -166,6 +174,7 @@ pub(crate) fn crear_estado_worker(
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
         vars_entorno: caps.vars_entorno.clone(),
+        entorno_proyecto,
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         mqtt: crate::mqtt::GestorMqtt::default(),
@@ -212,11 +221,30 @@ pub fn ejecutar_wasm_con_limites(
     args: Vec<String>,
     limites: LimitesEjecucion,
 ) -> Result<(), String> {
+    ejecutar_wasm_con_config(
+        wasm_bytes,
+        caps,
+        args,
+        ConfigEjecucion {
+            limites,
+            entorno: std::collections::BTreeMap::new(),
+        },
+    )
+}
+
+pub fn ejecutar_wasm_con_config(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    config: ConfigEjecucion,
+) -> Result<(), String> {
+    let limites = config.limites;
     let estado = EstadoHost {
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
         vars_entorno: caps.vars_entorno.clone(),
+        entorno_proyecto: std::sync::Arc::new(config.entorno),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         mqtt: crate::mqtt::GestorMqtt::default(),
@@ -268,11 +296,32 @@ pub fn ejecutar_wasm_capturado_con_limites(
     entrada: &str,
     limites: LimitesEjecucion,
 ) -> Result<String, String> {
+    ejecutar_wasm_capturado_con_config(
+        wasm_bytes,
+        caps,
+        args,
+        entrada,
+        ConfigEjecucion {
+            limites,
+            entorno: std::collections::BTreeMap::new(),
+        },
+    )
+}
+
+pub fn ejecutar_wasm_capturado_con_config(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    entrada: &str,
+    config: ConfigEjecucion,
+) -> Result<String, String> {
+    let limites = config.limites;
     let estado = EstadoHost {
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
         vars_entorno: caps.vars_entorno.clone(),
+        entorno_proyecto: std::sync::Arc::new(config.entorno),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         mqtt: crate::mqtt::GestorMqtt::default(),
@@ -348,6 +397,7 @@ impl SesionHotSwap {
             rutas_archivos: caps.rutas_archivos.clone(),
             comandos_sistema: caps.comandos_sistema.clone(),
             vars_entorno: caps.vars_entorno.clone(),
+            entorno_proyecto: std::sync::Arc::new(std::collections::BTreeMap::new()),
             destinos_red: caps.destinos_red.clone(),
             red,
             mqtt: crate::mqtt::GestorMqtt::default(),
@@ -504,6 +554,7 @@ pub fn ejecutar_wasm_desde_paquete(
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
         vars_entorno: caps.vars_entorno.clone(),
+        entorno_proyecto: std::sync::Arc::new(std::collections::BTreeMap::new()),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         mqtt: crate::mqtt::GestorMqtt::default(),
@@ -558,6 +609,7 @@ pub fn ejecutar_wasm_grabando(
         rutas_archivos: caps.rutas_archivos.clone(),
         comandos_sistema: caps.comandos_sistema.clone(),
         vars_entorno: caps.vars_entorno.clone(),
+        entorno_proyecto: std::sync::Arc::new(std::collections::BTreeMap::new()),
         destinos_red: caps.destinos_red.clone(),
         red: GestorRed::default(),
         mqtt: crate::mqtt::GestorMqtt::default(),
@@ -607,6 +659,7 @@ pub fn rebobinar_wasm(
         rutas_archivos: grabacion.caps.rutas_archivos.clone(),
         comandos_sistema: grabacion.caps.comandos_sistema.clone(),
         vars_entorno: grabacion.caps.vars_entorno.clone(),
+        entorno_proyecto: std::sync::Arc::new(std::collections::BTreeMap::new()),
         destinos_red: grabacion.caps.destinos_red.clone(),
         red: GestorRed::default(),
         mqtt: crate::mqtt::GestorMqtt::default(),
@@ -1216,7 +1269,13 @@ pub(crate) fn construir_linker(
                         );
                         return ADDR_EMPTY_STR;
                     }
-                    let val = env::var(&nombre).unwrap_or_default();
+                    let val = caller
+                        .data()
+                        .entorno_proyecto
+                        .get(&nombre)
+                        .cloned()
+                        .or_else(|| env::var(&nombre).ok())
+                        .unwrap_or_default();
                     escribir_texto_wasm(&mut caller, &val)
                 },
             )
@@ -1288,6 +1347,7 @@ pub(crate) fn construir_linker(
                                 max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
                                 max_combustible: d.max_combustible,
                             },
+                            std::sync::Arc::clone(&d.entorno_proyecto),
                         )
                     };
 
@@ -1692,6 +1752,7 @@ pub(crate) fn construir_linker(
                                 max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
                                 max_combustible: d.max_combustible,
                             },
+                            std::sync::Arc::clone(&d.entorno_proyecto),
                         )
                     };
 
@@ -1965,6 +2026,7 @@ pub(crate) fn construir_linker(
                     };
                     let padre_pid = caller.data().kernel_pid;
                     let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    let entorno_hijo = std::sync::Arc::clone(&caller.data().entorno_proyecto);
 
                     let pid_hijo = match nucleo.registrar_proceso(
                         if padre_pid > 0 { Some(padre_pid) } else { None },
@@ -1980,7 +2042,7 @@ pub(crate) fn construir_linker(
                         }
                     };
 
-                    lanzar_hilo_proceso_kernel(nucleo, pid_hijo, wasm_hijo, caps_hijo, fuel_hijo);
+                    lanzar_hilo_proceso_kernel(nucleo, pid_hijo, wasm_hijo, caps_hijo, fuel_hijo, entorno_hijo);
                     pid_hijo as i64
                 },
             )
@@ -4716,6 +4778,7 @@ pub(crate) fn construir_linker(
                                 max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
                                 max_combustible: d.max_combustible,
                             },
+                            entorno_proyecto: std::sync::Arc::clone(&d.entorno_proyecto),
                         }
                     };
 
@@ -5608,6 +5671,7 @@ fn lanzar_hilo_proceso_kernel(
     wasm_hijo: Vec<u8>,
     caps_hijo: Capacidades,
     max_fuel: u64,
+    entorno_proyecto: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 ) {
     let _ = std::thread::Builder::new()
         .name(format!("lux-proc-{}", pid))
@@ -5638,6 +5702,7 @@ fn lanzar_hilo_proceso_kernel(
                     std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                     None,
                     limites,
+                    std::sync::Arc::clone(&entorno_proyecto),
                 );
                 estado_hijo.nucleo = std::sync::Arc::clone(&nucleo);
                 estado_hijo.kernel_pid = pid;

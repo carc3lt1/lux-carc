@@ -24,6 +24,7 @@ mod workers;
 mod enjambre;
 mod formateador;
 mod lsp;
+mod manifiesto;
 mod plantillas;
 mod probador;
 mod sanar;
@@ -955,57 +956,9 @@ fn ejecutar_cli() -> Result<(), String> {
         }
         Some("firmar") => ejecutar_cli_firmar(&args[2..]),
         Some("verificar") => ejecutar_cli_verificar(&args[2..]),
+        Some("construir") => ejecutar_cli_construir(&args[2..]),
         Some("ejecutar" | "correr") => {
-            let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
-            let mut politica = PoliticaFirmaWasm::default();
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--max-memoria" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
-                        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
-                        i += 2;
-                    }
-                    "--max-pasos" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
-                        i += 2;
-                    }
-                    "--exigir-firma" => {
-                        politica.exigir_firma = true;
-                        i += 1;
-                    }
-                    "--clave-publica" => {
-                        let spec = args
-                            .get(i + 1)
-                            .ok_or("Falta la clave pública o ruta tras --clave-publica")?;
-                        politica.clave_publica = Some(sello::parsear_clave_publica(spec)?);
-                        politica.exigir_firma = true;
-                        i += 2;
-                    }
-                    _ => break,
-                }
-            }
-            let entrada = args
-                .get(i)
-                .cloned()
-                .ok_or("Indica un archivo .lux o .wasm (ej: lux ejecutar programa.lux)")?;
-            let prog_args = if args.len() > i + 1 {
-                args[i + 1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            ejecutar_archivo_con_politica(&entrada, prog_args, limites, &politica)
+            ejecutar_cli_ejecutar_en(&args[2..], std::path::Path::new("."))
         }
         Some("auditar") => {
             let mut en_json = false;
@@ -1113,8 +1066,11 @@ fn mostrar_ayuda() {
     println!(
         "Lux v{} [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
-           lux ejecutar [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] <archivo.lux|.wasm> [args...]\n\
-                                                      Ejecuta en sandbox WASM con límites de RAM y CPU\n\
+           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]\n\
+                                                      Compila y valida proyecto según manifiesto lux.toml\n\
+           lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [archivo.lux|.wasm] [args...]\n\
+                                                      Ejecuta en sandbox WASM (archivo directo o desde lux.toml)\n\
+           lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\
            lux auditar <archivo.lux|.wasm> [--json]   Audita permisos, riesgo y sello sin ejecutar\n\
            lux probar [ruta] [--json] [--filtro txt]  Ejecuta pruebas en sandbox y funciones prueba_*()\n\
            lux compilar <archivo.lux> [salida.wasm] [--firmar] [--clave ruta] [--autor texto]\n\
@@ -1795,6 +1751,402 @@ fn ejecutar_archivo_con_politica(
             validar_sello_antes_de_cargar_wasm(&wasm_bytes, politica, entrada)?;
         }
         ejecutor::ejecutar_wasm_con_limites(&wasm_bytes, &caps, prog_args, limites)
+    }
+}
+
+fn ejecutar_cli_construir(args: &[String]) -> Result<(), String> {
+    ejecutar_cli_construir_en(args, std::path::Path::new("."))
+}
+
+fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> Result<(), String> {
+    let mut manifiesto_ruta: Option<String> = None;
+    let mut perfil: Option<String> = None;
+    let mut salida_cli: Option<String> = None;
+    let mut verificar = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifiesto" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta tras --manifiesto")?;
+                manifiesto_ruta = Some(val);
+                i += 2;
+            }
+            "--perfil" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta el nombre de perfil tras --perfil")?;
+                perfil = Some(val);
+                i += 2;
+            }
+            "--salida" | "-o" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta de archivo tras --salida")?;
+                salida_cli = Some(val);
+                i += 2;
+            }
+            "--verificar" | "--check" => {
+                verificar = true;
+                i += 1;
+            }
+            "--ayuda" | "-h" => {
+                println!(
+                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar]"
+                );
+                return Ok(());
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("Opción desconocida para 'lux construir': '{}'", arg));
+            }
+            arg => {
+                return Err(format!(
+                    "Argumento posicional inesperado en 'lux construir': '{}' (usa --manifiesto <ruta>)",
+                    arg
+                ));
+            }
+        }
+    }
+
+    let ruta_man = match manifiesto_ruta {
+        Some(r) => {
+            let p = std::path::PathBuf::from(r);
+            if p.is_relative() {
+                dir_actual.join(p)
+            } else {
+                p
+            }
+        }
+        None => manifiesto::buscar_manifiesto(dir_actual).ok_or_else(|| {
+            "No se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)".to_string()
+        })?,
+    };
+
+    let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
+    let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
+
+    let (wasm_bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+    manifiesto::validar_permisos_contra_politica(&caps, cfg.permisos_permitidos.as_deref())?;
+
+    let resumen_permisos = caps.serializar_permisos();
+    let etiqueta_perfil = cfg.perfil_activo.as_deref().unwrap_or("por_defecto");
+
+    if verificar {
+        println!(
+            "[Construir] Verificación OK: {} v{} (perfil: {}) | entrada: {} | {} bytes WASM | Permisos: {}",
+            cfg.nombre,
+            cfg.version,
+            etiqueta_perfil,
+            cfg.entrada.display(),
+            wasm_bytes.len(),
+            resumen_permisos
+        );
+        return Ok(());
+    }
+
+    let destino = salida_cli
+        .map(|s| {
+            let p = std::path::PathBuf::from(s);
+            if p.is_relative() {
+                dir_actual.join(p)
+            } else {
+                p
+            }
+        })
+        .unwrap_or(cfg.salida);
+
+    if let Some(padre) = destino.parent() {
+        if !padre.as_os_str().is_empty() {
+            fs::create_dir_all(padre).map_err(|e| {
+                format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+            })?;
+        }
+    }
+    fs::write(&destino, &wasm_bytes)
+        .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
+
+    println!(
+        "[Construir] {} v{} (perfil: {}) -> {} ({} bytes) | Permisos: {}",
+        cfg.nombre,
+        cfg.version,
+        etiqueta_perfil,
+        destino.display(),
+        wasm_bytes.len(),
+        resumen_permisos
+    );
+    Ok(())
+}
+
+fn necesita_recompilar_manifiesto(
+    entrada: &std::path::Path,
+    ruta_manifiesto: &std::path::Path,
+    salida: &std::path::Path,
+) -> bool {
+    if !salida.is_file() {
+        return true;
+    }
+    let Ok(meta_salida) = fs::metadata(salida) else {
+        return true;
+    };
+    let Ok(mtime_salida) = meta_salida.modified() else {
+        return true;
+    };
+    let mas_reciente = |p: &std::path::Path| -> bool {
+        match fs::metadata(p).and_then(|m| m.modified()) {
+            Ok(t) => t > mtime_salida,
+            Err(_) => true,
+        }
+    };
+    mas_reciente(entrada) || mas_reciente(ruta_manifiesto)
+}
+
+fn ejecutar_cli_ejecutar_en(args: &[String], dir_actual: &std::path::Path) -> Result<(), String> {
+    let _ = ejecutar_cli_ejecutar_capturado_en(args, dir_actual, false)?;
+    Ok(())
+}
+
+fn ejecutar_cli_ejecutar_capturado_en(
+    args: &[String],
+    dir_actual: &std::path::Path,
+    capturar: bool,
+) -> Result<String, String> {
+    let mut max_memoria_cli: Option<usize> = None;
+    let mut max_pasos_cli: Option<u64> = None;
+    let mut politica = PoliticaFirmaWasm::default();
+    let mut manifiesto_ruta: Option<String> = None;
+    let mut perfil: Option<String> = None;
+    let mut fin_opciones_explicitas = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-memoria" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or("Falta el valor en MB para --max-memoria")?;
+                let mb: usize = val
+                    .parse()
+                    .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                max_memoria_cli = Some(mb);
+                i += 2;
+            }
+            "--max-pasos" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or("Falta el valor numérico para --max-pasos")?;
+                let pasos: u64 = val
+                    .parse()
+                    .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                max_pasos_cli = Some(pasos);
+                i += 2;
+            }
+            "--exigir-firma" => {
+                politica.exigir_firma = true;
+                i += 1;
+            }
+            "--clave-publica" => {
+                let spec = args
+                    .get(i + 1)
+                    .ok_or("Falta la clave pública o ruta tras --clave-publica")?;
+                politica.clave_publica = Some(sello::parsear_clave_publica(spec)?);
+                politica.exigir_firma = true;
+                i += 2;
+            }
+            "--manifiesto" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta tras --manifiesto")?;
+                manifiesto_ruta = Some(val);
+                i += 2;
+            }
+            "--perfil" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta el nombre de perfil tras --perfil")?;
+                perfil = Some(val);
+                i += 2;
+            }
+            "--" => {
+                fin_opciones_explicitas = true;
+                i += 1;
+                break;
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("Opción desconocida para 'lux ejecutar': '{}'", arg));
+            }
+            _ => break,
+        }
+    }
+
+    let (entrada_posicional, prog_args) = if fin_opciones_explicitas {
+        (None, args[i..].to_vec())
+    } else if let Some(primero) = args.get(i) {
+        (Some(primero.clone()), args[i + 1..].to_vec())
+    } else {
+        (None, Vec::new())
+    };
+
+    let ruta_man_opt = match manifiesto_ruta {
+        Some(ref r) => {
+            let p = std::path::PathBuf::from(r);
+            let p_res = if p.is_relative() {
+                dir_actual.join(p)
+            } else {
+                p
+            };
+            if !p_res.is_file() {
+                return Err(format!(
+                    "No se encontró el archivo de manifiesto '{}'",
+                    p_res.display()
+                ));
+            }
+            Some(p_res)
+        }
+        None if entrada_posicional.is_none() || perfil.is_some() => {
+            manifiesto::buscar_manifiesto(dir_actual)
+        }
+        None => None,
+    };
+
+    if perfil.is_some() && ruta_man_opt.is_none() {
+        return Err(
+            "Se especificó '--perfil', pero no se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)"
+                .to_string(),
+        );
+    }
+
+    if let Some(ruta_man) = ruta_man_opt {
+        let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
+        let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
+
+        let mut limites = cfg.limites.aplicar_a(ejecutor::LimitesEjecucion::desde_entorno());
+        if let Some(mb) = max_memoria_cli {
+            limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(pasos) = max_pasos_cli {
+            limites.max_combustible = pasos;
+        }
+
+        let (wasm_bytes, caps) = if let Some(ref archivo) = entrada_posicional {
+            if archivo.ends_with(".wasm") {
+                let bytes = fs::read(archivo)
+                    .map_err(|e| format!("No se pudo leer '{}': {}", archivo, e))?;
+                validar_sello_antes_de_cargar_wasm(&bytes, &politica, archivo)?;
+                let rep = inspeccionar_wasm(&bytes)?;
+                let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+                manifiesto::validar_permisos_contra_politica(
+                    &caps,
+                    cfg.permisos_permitidos.as_deref(),
+                )?;
+                (bytes, caps)
+            } else {
+                let (bytes, caps) = compilar_desde_archivo(archivo)?;
+                manifiesto::validar_permisos_contra_politica(
+                    &caps,
+                    cfg.permisos_permitidos.as_deref(),
+                )?;
+                if politica.requiere_firma() {
+                    validar_sello_antes_de_cargar_wasm(&bytes, &politica, archivo)?;
+                }
+                (bytes, caps)
+            }
+        } else if necesita_recompilar_manifiesto(&cfg.entrada, &cfg.ruta_manifiesto, &cfg.salida) {
+            let (bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+            manifiesto::validar_permisos_contra_politica(
+                &caps,
+                cfg.permisos_permitidos.as_deref(),
+            )?;
+            if politica.requiere_firma() {
+                validar_sello_antes_de_cargar_wasm(
+                    &bytes,
+                    &politica,
+                    &cfg.entrada.to_string_lossy(),
+                )?;
+            }
+            if let Some(padre) = cfg.salida.parent() {
+                if !padre.as_os_str().is_empty() {
+                    fs::create_dir_all(padre).map_err(|e| {
+                        format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+                    })?;
+                }
+            }
+            fs::write(&cfg.salida, &bytes).map_err(|e| {
+                format!("No se pudo escribir '{}': {}", cfg.salida.display(), e)
+            })?;
+            (bytes, caps)
+        } else {
+            let bytes = fs::read(&cfg.salida)
+                .map_err(|e| format!("No se pudo leer '{}': {}", cfg.salida.display(), e))?;
+            validar_sello_antes_de_cargar_wasm(&bytes, &politica, &cfg.salida.to_string_lossy())?;
+            let rep = inspeccionar_wasm(&bytes)?;
+            let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+            manifiesto::validar_permisos_contra_politica(
+                &caps,
+                cfg.permisos_permitidos.as_deref(),
+            )?;
+            (bytes, caps)
+        };
+
+        let cfg_exec = ejecutor::ConfigEjecucion {
+            limites,
+            entorno: cfg.entorno,
+        };
+        if capturar {
+            return ejecutor::ejecutar_wasm_capturado_con_config(
+                &wasm_bytes,
+                &caps,
+                prog_args,
+                "",
+                cfg_exec,
+            );
+        } else {
+            ejecutor::ejecutar_wasm_con_config(&wasm_bytes, &caps, prog_args, cfg_exec)?;
+            return Ok(String::new());
+        }
+    }
+
+    let entrada = entrada_posicional.ok_or(
+        "Indica un archivo .lux o .wasm (ej: lux ejecutar programa.lux), o crea un lux.toml en el directorio actual",
+    )?;
+    let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
+    if let Some(mb) = max_memoria_cli {
+        limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+    }
+    if let Some(pasos) = max_pasos_cli {
+        limites.max_combustible = pasos;
+    }
+
+    if capturar {
+        if entrada.ends_with(".wasm") {
+            let bytes = fs::read(&entrada)
+                .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
+            validar_sello_antes_de_cargar_wasm(&bytes, &politica, &entrada)?;
+            let rep = inspeccionar_wasm(&bytes)?;
+            let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes, &caps, prog_args, "", limites)
+        } else {
+            let (wasm_bytes, caps) = compilar_desde_archivo(&entrada)?;
+            if politica.requiere_firma() {
+                validar_sello_antes_de_cargar_wasm(&wasm_bytes, &politica, &entrada)?;
+            }
+            ejecutor::ejecutar_wasm_capturado_con_limites(
+                &wasm_bytes,
+                &caps,
+                prog_args,
+                "",
+                limites,
+            )
+        }
+    } else {
+        ejecutar_archivo_con_politica(&entrada, prog_args, limites, &politica)?;
+        Ok(String::new())
     }
 }
 
@@ -7749,6 +8101,250 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         assert_eq!(out_e2e.trim(), "MQTT_E2E_OK");
 
         h_broker.join().unwrap();
+    }
+
+    #[test]
+    fn test_v43_plantillas_generan_lux_toml_valido_y_coherente() {
+        let tmp = std::env::temp_dir().join(format!("lux_v43_plantillas_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let tipos = [
+            (plantillas::TipoPlantilla::Basico, "demo-basico"),
+            (plantillas::TipoPlantilla::Api, "demo-api"),
+            (plantillas::TipoPlantilla::Enjambre, "demo-enjambre"),
+            (plantillas::TipoPlantilla::Edge, "demo-edge"),
+        ];
+
+        for (tipo, nombre) in tipos {
+            let dir_proy = tmp.join(nombre);
+            let creados = plantillas::crear_proyecto_en(&dir_proy, nombre, tipo, true)
+                .expect("debe crear plantilla");
+            let ruta_toml = dir_proy.join("lux.toml");
+            assert!(ruta_toml.is_file(), "falta lux.toml en {}", nombre);
+            assert!(creados.contains(&ruta_toml));
+
+            let (man, ruta_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_toml)
+                .expect("lux.toml de plantilla debe parsearse");
+            let cfg = manifiesto::resolver_proyecto(&man, &ruta_abs, None)
+                .expect("lux.toml de plantilla debe resolverse");
+            assert!(cfg.entrada.is_file(), "falta entrada de {}", nombre);
+
+            ejecutar_cli_construir_en(&["--verificar".to_string()], &dir_proy)
+                .expect("lux construir --verificar debe aprobar la plantilla");
+            assert!(
+                !cfg.salida.exists(),
+                "--verificar no debe escribir '{}' en disco",
+                cfg.salida.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v43_seguridad_manifiesto_bloquea_permisos_no_autorizados_y_traversal() {
+        let tmp = std::env::temp_dir().join(format!("lux_v43_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(
+            tmp.join("main.lux"),
+            "pide consola\npide red \"ejemplo.com\"\nmuestra \"hola\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "app_restringida"
+entrada = "main.lux"
+salida = "dist/app.wasm"
+
+[seguridad]
+permisos_permitidos = ["consola"]
+"#,
+        )
+        .unwrap();
+
+        let err_build = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("lux construir debe bloquear 'pide red'");
+        assert!(err_build.contains("red"), "err: {}", err_build);
+        assert!(
+            !tmp.join("dist/app.wasm").exists(),
+            "no debe escribir .wasm si falla la política de seguridad"
+        );
+
+        let err_run = ejecutar_cli_ejecutar_capturado_en(&[], &tmp, true)
+            .expect_err("lux correr debe bloquear 'pide red'");
+        assert!(err_run.contains("red"), "err: {}", err_run);
+        assert!(!tmp.join("dist/app.wasm").exists());
+
+        // Path traversal en salida debe rechazarse
+        fs::write(
+            tmp.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "app_trav"
+entrada = "main.lux"
+salida = "../fuera.wasm"
+"#,
+        )
+        .unwrap();
+        let err_trav = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("debe rechazar salida con '..'");
+        assert!(
+            err_trav.contains("..") || err_trav.contains("escapar") || err_trav.contains("salir"),
+            "err: {}",
+            err_trav
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v43_e2e_construir_verificar_correr_perfil_prod_y_entorno_aislado() {
+        let tmp = std::env::temp_dir().join(format!("lux_v43_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Asegurar que estas variables no existen en el entorno global del proceso
+        assert!(env::var("LUX_V43_DOTENV").is_err());
+        assert!(env::var("LUX_V43_COMUN").is_err());
+        assert!(env::var("LUX_V43_PROD").is_err());
+
+        fs::write(
+            tmp.join(".env.prod"),
+            "export LUX_V43_DOTENV=\"valor_dotenv\"\nLUX_V43_COMUN=desde_dotenv\nLUX_V43_PROD=desde_dotenv\n",
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("main.lux"),
+            r#"
+pide consola
+pide entorno
+
+sea a = var_entorno("LUX_V43_DOTENV")
+sea b = var_entorno("LUX_V43_COMUN")
+sea c = var_entorno("LUX_V43_PROD")
+sea i = 0
+mientras i < 200 {
+    i = i + 1
+}
+muestra "v1|" + a + "|" + b + "|" + c + "|" + a_texto(i)
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "e2e_app"
+version = "1.0.0"
+entrada = "main.lux"
+salida = "dist/dev.wasm"
+
+[limites]
+max_memoria_mb = 32
+max_combustible = 5_000_000
+
+[seguridad]
+permisos_permitidos = ["consola", "entorno"]
+
+[entorno]
+LUX_V43_COMUN = "desde_entorno"
+LUX_V43_PROD = "desde_entorno"
+
+[perfil.prod]
+salida = "dist/prod/e2e_app.wasm"
+env_archivo = ".env.prod"
+max_memoria_mb = 64
+max_combustible = 10_000_000
+
+[perfil.prod.entorno]
+LUX_V43_PROD = "desde_perfil_prod"
+"#,
+        )
+        .unwrap();
+
+        // 1. Perfil inexistente debe dar error claro
+        let err_perf = ejecutar_cli_construir_en(
+            &["--perfil".to_string(), "staging".to_string()],
+            &tmp,
+        )
+        .expect_err("perfil inexistente debe fallar");
+        assert!(err_perf.contains("staging"), "err: {}", err_perf);
+
+        // 2. lux construir --verificar --perfil prod no escribe a disco
+        ejecutar_cli_construir_en(
+            &["--perfil".to_string(), "prod".to_string(), "--verificar".to_string()],
+            &tmp,
+        )
+        .expect("--verificar debe aprobar");
+        let wasm_prod = tmp.join("dist/prod/e2e_app.wasm");
+        assert!(
+            !wasm_prod.exists(),
+            "--verificar no debe escribir el archivo .wasm"
+        );
+
+        // 3. lux construir --perfil prod crea directorios padre y escribe .wasm
+        ejecutar_cli_construir_en(&["--perfil".to_string(), "prod".to_string()], &tmp)
+            .expect("lux construir --perfil prod debe compilar y escribir");
+        assert!(wasm_prod.is_file(), "debe existir dist/prod/e2e_app.wasm");
+
+        // 4. lux correr --perfil prod ejecuta leyendo entorno aislado sin mutar std::env
+        let salida = ejecutar_cli_ejecutar_capturado_en(
+            &["--perfil".to_string(), "prod".to_string()],
+            &tmp,
+            true,
+        )
+        .expect("lux correr --perfil prod debe ejecutar");
+        assert_eq!(
+            salida.trim(),
+            "v1|valor_dotenv|desde_entorno|desde_perfil_prod|200"
+        );
+        assert!(env::var("LUX_V43_DOTENV").is_err());
+        assert!(env::var("LUX_V43_COMUN").is_err());
+        assert!(env::var("LUX_V43_PROD").is_err());
+
+        // 5. CLI --max-pasos tiene prioridad sobre el manifiesto
+        let err_pasos = ejecutar_cli_ejecutar_capturado_en(
+            &[
+                "--manifiesto".to_string(),
+                tmp.join("lux.toml").to_string_lossy().to_string(),
+                "--perfil".to_string(),
+                "prod".to_string(),
+                "--max-pasos".to_string(),
+                "100".to_string(),
+            ],
+            &tmp,
+            true,
+        )
+        .expect_err("--max-pasos 100 de CLI debe prevalecer sobre el manifiesto");
+        assert!(err_pasos.contains("combustible"), "err: {}", err_pasos);
+
+        // 6. Modificar main.lux dispara recompilación automática en lux correr
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(
+            tmp.join("main.lux"),
+            r#"
+pide consola
+pide entorno
+muestra "v2|" + var_entorno("LUX_V43_PROD")
+"#,
+        )
+        .unwrap();
+        let salida_v2 = ejecutar_cli_ejecutar_capturado_en(
+            &["--perfil".to_string(), "prod".to_string()],
+            &tmp,
+            true,
+        )
+        .expect("lux correr debe recompilar automáticamente tras editar .lux");
+        assert_eq!(salida_v2.trim(), "v2|desde_perfil_prod");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
 }

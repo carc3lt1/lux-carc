@@ -314,6 +314,47 @@ jobs:
     )
 }
 
+fn permisos_plantilla(tipo: TipoPlantilla) -> &'static [&'static str] {
+    match tipo {
+        TipoPlantilla::Basico => &["consola"],
+        TipoPlantilla::Api => &["consola", "estado", "cripto", "base_datos"],
+        TipoPlantilla::Enjambre => &["consola", "estado", "cripto"],
+        TipoPlantilla::Edge => &["consola", "teclado"],
+    }
+}
+
+fn salida_plantilla(tipo: TipoPlantilla, nombre: &str) -> String {
+    match tipo {
+        TipoPlantilla::Edge => "dist/edge.wasm".to_string(),
+        _ => format!("{}.wasm", nombre),
+    }
+}
+
+pub fn manifiesto_proyecto(tipo: TipoPlantilla, nombre: &str) -> String {
+    let permisos: Vec<String> = permisos_plantilla(tipo)
+        .iter()
+        .map(|p| format!("\"{}\"", p))
+        .collect();
+    format!(
+        concat!(
+            "[proyecto]\n",
+            "nombre = \"{nombre}\"\n",
+            "version = \"0.1.0\"\n",
+            "entrada = \"{entrada}\"\n",
+            "salida = \"{salida}\"\n\n",
+            "[limites]\n",
+            "max_memoria_mb = 64\n",
+            "max_combustible = 500_000_000\n\n",
+            "[seguridad]\n",
+            "permisos_permitidos = [{permisos}]\n"
+        ),
+        nombre = nombre,
+        entrada = tipo.archivo_principal(),
+        salida = salida_plantilla(tipo, nombre),
+        permisos = permisos.join(", "),
+    )
+}
+
 fn readme_proyecto(tipo: TipoPlantilla, nombre: &str) -> String {
     let archivo = tipo.archivo_principal();
     match tipo {
@@ -377,14 +418,22 @@ pub fn crear_proyecto_en(
             .map_err(|e| format!("No se pudo crear directorio '{}': {}", padre.display(), e))?;
     }
     let archivo_readme = raiz.join("README.md");
+    let archivo_manifiesto = raiz.join("lux.toml");
     let archivo_gitignore = raiz.join(".gitignore");
 
     fs::write(&archivo_lux, codigo_principal(tipo, nombre))
         .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_lux.display(), e))?;
     fs::write(&archivo_readme, readme_proyecto(tipo, nombre))
         .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_readme.display(), e))?;
+    fs::write(&archivo_manifiesto, manifiesto_proyecto(tipo, nombre))
+        .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_manifiesto.display(), e))?;
 
-    let mut creados = vec![archivo_lux, archivo_readme, archivo_gitignore.clone()];
+    let mut creados = vec![
+        archivo_lux,
+        archivo_manifiesto,
+        archivo_readme,
+        archivo_gitignore.clone(),
+    ];
 
     if tipo == TipoPlantilla::Edge {
         fs::write(&archivo_gitignore, "dist/\n*.wasm\n*.luxrec\n*.bak\n.wrangler/\n")
