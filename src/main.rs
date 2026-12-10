@@ -983,6 +983,8 @@ fn mostrar_ayuda() {
                                                       Compila y valida proyecto según manifiesto lux.toml\n\
            lux servicio <iniciar|estado|detener|reiniciar|recargar|logs> [opciones]\n\
                                                       Supervisor nativo de servicios en segundo plano\n\
+           lux servicio logs <nombre> [--lineas N] [--seguir | -f]\n\
+                                                      Muestra últimas líneas o sigue en vivo el log de un servicio\n\
            lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [archivo.lux|.wasm] [args...]\n\
                                                       Ejecuta en sandbox WASM (archivo directo o desde lux.toml)\n\
            lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\

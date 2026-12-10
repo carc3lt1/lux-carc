@@ -1,10 +1,10 @@
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -664,6 +664,519 @@ entrada = "svc2.lux"
         String::from_utf8_lossy(&detener_out.stderr)
     );
     assert!(!dir_estado.join("supervisor.pid").exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e2e_servicio_salud_tcp_ephemeral_y_deteccion_cierre() {
+    let tmp = dir_temp_test("salud_tcp");
+    let dir_estado = tmp.join("estado_srv");
+    let ruta_man = tmp.join("lux.toml");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cerrar_tcp = Arc::new(AtomicBool::new(false));
+    let cerrar_tcp_h = Arc::clone(&cerrar_tcp);
+
+    let h_tcp = thread::spawn(move || {
+        while !cerrar_tcp_h.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => drop(stream),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(listener);
+    });
+
+    fs::write(
+        tmp.join("daemon_tcp.lux"),
+        "pide consola\npide tiempo\nmuestra \"daemon_tcp_activo\"\nmientras verdadero {\n    dormir(50)\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        &ruta_man,
+        format!(
+            r#"
+[proyecto]
+nombre = "proj_tcp"
+entrada = "daemon_tcp.lux"
+
+[[servicio]]
+nombre = "broker_tcp"
+entrada = "daemon_tcp.lux"
+reiniciar = "en_fallo"
+salud_tcp = "{}"
+intervalo_ms = 50
+"#,
+            addr
+        ),
+    )
+    .unwrap();
+
+    let child = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &ruta_man.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("debe arrancar lux servicio iniciar");
+    let mut guardia = GuardiaHijo::nuevo(child, dir_estado.clone());
+
+    let estado_ok = esperar_estado(&dir_estado, Duration::from_secs(6), |txt| {
+        extraer_campo_str_servicio(txt, "broker_tcp", "estado").as_deref() == Some("activo")
+            && extraer_campo_str_servicio(txt, "broker_tcp", "salud_tipo").as_deref() == Some("tcp")
+            && extraer_campo_str_servicio(txt, "broker_tcp", "salud_estado").as_deref()
+                == Some("saludable")
+    });
+    assert_eq!(
+        extraer_campo_num_servicio(&estado_ok, "broker_tcp", "reinicios"),
+        Some(0)
+    );
+
+    // Verificar tabla de `lux servicio estado`
+    let estado_cli = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "estado",
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux servicio estado");
+    assert!(estado_cli.status.success());
+    let tabla = String::from_utf8_lossy(&estado_cli.stdout);
+    assert!(
+        tabla.contains("tcp") && tabla.contains("saludable"),
+        "tabla:\n{}",
+        tabla
+    );
+
+    // Cerrar TcpListener efímero -> supervisor debe detectar fallo TCP y reiniciar
+    cerrar_tcp.store(true, Ordering::SeqCst);
+    h_tcp.join().unwrap();
+
+    let estado_fallo = esperar_estado(&dir_estado, Duration::from_secs(6), |txt| {
+        extraer_campo_num_servicio(txt, "broker_tcp", "reinicios").unwrap_or(0) >= 1
+    });
+    assert!(
+        extraer_campo_num_servicio(&estado_fallo, "broker_tcp", "reinicios").unwrap_or(0) >= 1,
+        "estado:\n{}",
+        estado_fallo
+    );
+
+    let log_txt = fs::read_to_string(dir_estado.join("logs/broker_tcp.log")).unwrap();
+    assert!(
+        log_txt.contains("Healthcheck (tcp)") && log_txt.contains("3/3"),
+        "log:\n{}",
+        log_txt
+    );
+
+    let detener_out = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux servicio detener");
+    assert!(detener_out.status.success());
+    let _ = guardia.esperar_fin(Duration::from_secs(4));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e2e_servicio_salud_latido_reinicia_si_se_congela() {
+    let tmp = dir_temp_test("salud_latido");
+    let dir_estado = tmp.join("estado_srv");
+    let ruta_man = tmp.join("lux.toml");
+    fs::create_dir_all(tmp.join(".lux/latidos")).unwrap();
+
+    // Emite 4 latidos frescos y luego queda congelado sin volver a actualizar el archivo
+    fs::write(
+        tmp.join("worker_latido.lux"),
+        r#"
+pide consola
+pide tiempo
+pide archivos
+muestra "latido_iniciado"
+sea i = 0
+mientras i < 4 {
+    escribir_archivo(".lux/latidos/worker.ts", "ok")
+    dormir(45)
+    i = i + 1
+}
+muestra "latido_congelado"
+mientras verdadero {
+    dormir(50)
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &ruta_man,
+        r#"
+[proyecto]
+nombre = "proj_latido"
+entrada = "worker_latido.lux"
+
+[[servicio]]
+nombre = "worker_hb"
+entrada = "worker_latido.lux"
+reiniciar = "en_fallo"
+salud_latido = ".lux/latidos/worker.ts"
+latido_ttl_ms = 220
+intervalo_ms = 50
+"#,
+    )
+    .unwrap();
+
+    let child = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &ruta_man.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("debe arrancar lux servicio iniciar");
+    let mut guardia = GuardiaHijo::nuevo(child, dir_estado.clone());
+
+    let estado_sano = esperar_estado(&dir_estado, Duration::from_secs(6), |txt| {
+        extraer_campo_str_servicio(txt, "worker_hb", "salud_tipo").as_deref() == Some("latido")
+            && extraer_campo_str_servicio(txt, "worker_hb", "salud_estado").as_deref()
+                == Some("saludable")
+    });
+    assert_eq!(
+        extraer_campo_str_servicio(&estado_sano, "worker_hb", "salud_tipo").as_deref(),
+        Some("latido")
+    );
+
+    // Tras congelarse, el supervisor detecta latido vencido y reinicia el servicio
+    let estado_reiniciado = esperar_estado(&dir_estado, Duration::from_secs(8), |txt| {
+        extraer_campo_num_servicio(txt, "worker_hb", "reinicios").unwrap_or(0) >= 1
+    });
+    assert!(
+        extraer_campo_num_servicio(&estado_reiniciado, "worker_hb", "reinicios").unwrap_or(0) >= 1
+    );
+
+    let log_limite = Instant::now() + Duration::from_secs(4);
+    let log_txt = loop {
+        if let Ok(txt) = fs::read_to_string(dir_estado.join("logs/worker_hb.log")) {
+            if txt.contains("Healthcheck (latido)")
+                && txt.contains("3/3")
+                && txt.matches("latido_iniciado").count() >= 2
+            {
+                break txt;
+            }
+            if Instant::now() >= log_limite {
+                panic!("log incompleto tras reinicio:\n{}", txt);
+            }
+        }
+        assert!(Instant::now() < log_limite, "tiempo agotado esperando log");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        log_txt.contains("Healthcheck (latido)") && log_txt.contains("3/3"),
+        "log:\n{}",
+        log_txt
+    );
+    assert!(
+        log_txt.matches("latido_iniciado").count() >= 2,
+        "log:\n{}",
+        log_txt
+    );
+
+    let detener_out = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux servicio detener");
+    assert!(detener_out.status.success());
+    let _ = guardia.esperar_fin(Duration::from_secs(4));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e2e_servicio_depende_de_espera_salud_antes_de_arrancar() {
+    let tmp = dir_temp_test("depende_de");
+    let dir_estado = tmp.join("estado_srv");
+    let ruta_man = tmp.join("lux.toml");
+
+    let l_tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let puerto = l_tmp.local_addr().unwrap().port();
+    drop(l_tmp);
+
+    // Servicio A tarda 250ms antes de marcar orden y abrir puerto TCP
+    fs::write(
+        tmp.join("srv_a.lux"),
+        format!(
+            r#"
+pide consola
+pide tiempo
+pide archivos
+pide red "127.0.0.1:{puerto}"
+dormir(250)
+agregar_archivo("orden.txt", "A_listo\n")
+sea srv = tcp_escuchar("127.0.0.1:{puerto}")
+muestra "A_escuchando"
+mientras verdadero {{
+    dormir(50)
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    // Servicio B depende de A: al iniciar conecta al puerto de A y registra su inicio
+    fs::write(
+        tmp.join("srv_b.lux"),
+        format!(
+            r#"
+pide consola
+pide tiempo
+pide archivos
+pide red "127.0.0.1:{puerto}"
+sea conn = tcp_conectar("127.0.0.1:{puerto}")
+tcp_cerrar(conn)
+agregar_archivo("orden.txt", "B_inicio\n")
+muestra "B_conectado_ok"
+mientras verdadero {{
+    dormir(50)
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    // Declarar B antes que A en lux.toml para verificar también el orden topológico
+    fs::write(
+        &ruta_man,
+        format!(
+            r#"
+[proyecto]
+nombre = "proj_deps"
+entrada = "srv_a.lux"
+
+[[servicio]]
+nombre = "servicio_b"
+entrada = "srv_b.lux"
+depende_de = ["servicio_a"]
+espera_dependencia_ms = 8000
+
+[[servicio]]
+nombre = "servicio_a"
+entrada = "srv_a.lux"
+salud_tcp = "127.0.0.1:{puerto}"
+intervalo_ms = 50
+"#
+        ),
+    )
+    .unwrap();
+
+    let child = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &ruta_man.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("debe arrancar lux servicio iniciar");
+    let mut guardia = GuardiaHijo::nuevo(child, dir_estado.clone());
+
+    let estado = esperar_estado(&dir_estado, Duration::from_secs(8), |txt| {
+        extraer_campo_str_servicio(txt, "servicio_a", "estado").as_deref() == Some("activo")
+            && extraer_campo_str_servicio(txt, "servicio_a", "salud_estado").as_deref()
+                == Some("saludable")
+            && extraer_campo_str_servicio(txt, "servicio_b", "estado").as_deref() == Some("activo")
+    });
+    assert_eq!(
+        extraer_campo_num_servicio(&estado, "servicio_b", "reinicios"),
+        Some(0)
+    );
+
+    let limite_orden = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(orden) = fs::read_to_string(tmp.join("orden.txt")) {
+            if orden.contains("B_inicio") {
+                assert_eq!(
+                    orden, "A_listo\nB_inicio\n",
+                    "B debió iniciar estrictamente después de A"
+                );
+                break;
+            }
+        }
+        assert!(Instant::now() < limite_orden, "No se escribió orden.txt a tiempo");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let limite_log = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(log_b) = fs::read_to_string(dir_estado.join("logs/servicio_b.log")) {
+            if log_b.contains("B_conectado_ok") {
+                break;
+            }
+        }
+        assert!(Instant::now() < limite_log, "B no registró B_conectado_ok");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let detener_out = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux servicio detener");
+    assert!(detener_out.status.success());
+    let st = guardia
+        .esperar_fin(Duration::from_secs(5))
+        .expect("supervisor debe finalizar limpio");
+    assert!(st.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_servicio_logs_seguir_rotacion_y_sigterm() {
+    let tmp = dir_temp_test("logs_seguir");
+    let dir_estado = tmp.join("estado_srv");
+    let logs_dir = dir_estado.join("logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+
+    let ruta_log = logs_dir.join("streamer.log");
+    fs::write(
+        &ruta_log,
+        "linea_01_antigua\nlinea_02_antigua\nlinea_03_cola\nlinea_04_cola\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "logs",
+            "streamer",
+            "--lineas",
+            "2",
+            "-f",
+            "--dir-estado",
+            &dir_estado.to_string_lossy(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("debe iniciar lux servicio logs -f");
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    let h_lector = thread::spawn(move || {
+        let br = BufReader::new(stdout);
+        for l in br.lines().map_while(Result::ok) {
+            let _ = tx.send(l);
+        }
+    });
+
+    let recibir = |esperada: &str| {
+        let limite = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < limite {
+            if let Ok(l) = rx.recv_timeout(Duration::from_millis(100)) {
+                if l == esperada {
+                    return;
+                }
+            }
+        }
+        panic!("Tiempo agotado esperando línea '{}'", esperada);
+    };
+
+    // Primeras 2 líneas de cola (no debe emitir linea_01/02)
+    let p1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(p1, "linea_03_cola");
+    let p2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(p2, "linea_04_cola");
+
+    // Escritura en vivo
+    {
+        let mut f = OpenOptions::new().append(true).open(&ruta_log).unwrap();
+        writeln!(f, "linea_05_vivo").unwrap();
+        f.flush().unwrap();
+    }
+    recibir("linea_05_vivo");
+
+    // Rotación real (rename + archivo nuevo con distinto inodo)
+    fs::rename(&ruta_log, logs_dir.join("streamer.log.1")).unwrap();
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&ruta_log)
+            .unwrap();
+        writeln!(f, "linea_06_rotada_con_longitud_suficiente_para_probar_truncado").unwrap();
+        f.flush().unwrap();
+    }
+    recibir("linea_06_rotada_con_longitud_suficiente_para_probar_truncado");
+
+    // Truncado in-place (tamaño nuevo < offset anterior)
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&ruta_log)
+            .unwrap();
+        writeln!(f, "linea_07_truncada").unwrap();
+        f.flush().unwrap();
+    }
+    recibir("linea_07_truncada");
+
+    // Terminar limpio con SIGTERM
+    let pid = child.id() as libc::pid_t;
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(rc, 0);
+
+    let limite = Instant::now() + Duration::from_secs(4);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                assert!(Instant::now() < limite, "lux servicio logs -f no salió con SIGTERM");
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("error esperando fin de logs -f: {}", e),
+        }
+    };
+    assert!(status.success(), "código salida tras SIGTERM: {:?}", status);
+    h_lector.join().unwrap();
 
     let _ = fs::remove_dir_all(&tmp);
 }

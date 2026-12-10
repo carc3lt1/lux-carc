@@ -48,12 +48,12 @@ extern "C" fn manejador_recargar(_sig: libc::c_int) {
 struct GuardiaSenales {
     prev_int: libc::sigaction,
     prev_term: libc::sigaction,
-    prev_hup: libc::sigaction,
+    prev_hup: Option<libc::sigaction>,
 }
 
 #[cfg(unix)]
 impl GuardiaSenales {
-    fn instalar() -> Result<Self, String> {
+    fn instalar_interno(con_sighup: bool) -> Result<Self, String> {
         SENAL_TERMINAR.store(false, Ordering::SeqCst);
         SENAL_RECARGAR.store(false, Ordering::SeqCst);
 
@@ -63,14 +63,8 @@ impl GuardiaSenales {
             libc::sigemptyset(&mut sa_term.sa_mask);
             sa_term.sa_flags = libc::SA_RESTART;
 
-            let mut sa_hup: libc::sigaction = std::mem::zeroed();
-            sa_hup.sa_sigaction = manejador_recargar as *const () as usize;
-            libc::sigemptyset(&mut sa_hup.sa_mask);
-            sa_hup.sa_flags = libc::SA_RESTART;
-
             let mut prev_int: libc::sigaction = std::mem::zeroed();
             let mut prev_term: libc::sigaction = std::mem::zeroed();
-            let mut prev_hup: libc::sigaction = std::mem::zeroed();
 
             if libc::sigaction(libc::SIGINT, &sa_term, &mut prev_int) != 0 {
                 return Err(format!(
@@ -85,14 +79,25 @@ impl GuardiaSenales {
                     std::io::Error::last_os_error()
                 ));
             }
-            if libc::sigaction(libc::SIGHUP, &sa_hup, &mut prev_hup) != 0 {
-                let _ = libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
-                let _ = libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
-                return Err(format!(
-                    "No se pudo instalar manejador SIGHUP: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
+
+            let prev_hup = if con_sighup {
+                let mut sa_hup: libc::sigaction = std::mem::zeroed();
+                sa_hup.sa_sigaction = manejador_recargar as *const () as usize;
+                libc::sigemptyset(&mut sa_hup.sa_mask);
+                sa_hup.sa_flags = libc::SA_RESTART;
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGHUP, &sa_hup, &mut prev) != 0 {
+                    let _ = libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
+                    let _ = libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
+                    return Err(format!(
+                        "No se pudo instalar manejador SIGHUP: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                Some(prev)
+            } else {
+                None
+            };
 
             Ok(Self {
                 prev_int,
@@ -100,6 +105,14 @@ impl GuardiaSenales {
                 prev_hup,
             })
         }
+    }
+
+    fn instalar() -> Result<Self, String> {
+        Self::instalar_interno(true)
+    }
+
+    fn instalar_solo_terminar() -> Result<Self, String> {
+        Self::instalar_interno(false)
     }
 }
 
@@ -109,7 +122,9 @@ impl Drop for GuardiaSenales {
         unsafe {
             let _ = libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
             let _ = libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
-            let _ = libc::sigaction(libc::SIGHUP, &self.prev_hup, std::ptr::null_mut());
+            if let Some(ref prev_hup) = self.prev_hup {
+                let _ = libc::sigaction(libc::SIGHUP, prev_hup, std::ptr::null_mut());
+            }
         }
     }
 }
@@ -154,6 +169,13 @@ impl Default for ConfigSupervisor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChequeoSalud {
+    Http(String),
+    Tcp(String),
+    Latido { ruta: PathBuf, ttl_ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicioResuelto {
     pub nombre: String,
     pub entrada: PathBuf,
@@ -162,11 +184,43 @@ pub struct ServicioResuelto {
     pub perfil: Option<String>,
     pub politica_reinicio: PoliticaReinicioServicio,
     pub salud_url: Option<String>,
+    pub salud_tcp: Option<String>,
+    pub salud_latido: Option<PathBuf>,
+    pub latido_ttl_ms: u64,
+    pub depende_de: Vec<String>,
+    pub espera_dependencia_ms: u64,
     pub intervalo_ms: u64,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
     pub entorno: BTreeMap<String, String>,
     pub huella: String,
+}
+
+impl ServicioResuelto {
+    pub fn chequeo_salud(&self) -> Option<ChequeoSalud> {
+        if let Some(ref url) = self.salud_url {
+            Some(ChequeoSalud::Http(url.clone()))
+        } else if let Some(ref tcp) = self.salud_tcp {
+            Some(ChequeoSalud::Tcp(tcp.clone()))
+        } else {
+            self.salud_latido.as_ref().map(|ruta| ChequeoSalud::Latido {
+                ruta: ruta.clone(),
+                ttl_ms: self.latido_ttl_ms,
+            })
+        }
+    }
+
+    pub fn salud_tipo_str(&self) -> &'static str {
+        if self.salud_url.is_some() {
+            "http"
+        } else if self.salud_tcp.is_some() {
+            "tcp"
+        } else if self.salud_latido.is_some() {
+            "latido"
+        } else {
+            "ninguno"
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +232,7 @@ pub struct InfoEstadoServicio {
     pub reinicios: u64,
     pub ultimo_codigo_salida: Option<i32>,
     pub ultimo_error: Option<String>,
+    pub salud_tipo: String,
     pub salud_estado: String,
     pub ultima_salud_ok: Option<u64>,
     pub iniciado_en: Option<u64>,
@@ -210,18 +265,13 @@ pub fn validar_nombre_servicio(nombre: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Valida que todos los servicios tengan nombres seguros y no repetidos.
+/// Valida que todos los servicios tengan nombres seguros, no repetidos,
+/// configuración de salud válida y dependencias sin ciclos.
 pub fn validar_servicios(servicios: &[ServicioManifiesto]) -> Result<(), String> {
-    let mut vistos = BTreeSet::new();
     for srv in servicios {
         validar_nombre_servicio(&srv.nombre)?;
-        if !vistos.insert(srv.nombre.as_str()) {
-            return Err(format!(
-                "Nombre de servicio duplicado '{}' en el manifiesto",
-                srv.nombre
-            ));
-        }
     }
+    let _ = manifiesto::orden_arranque_servicios(servicios)?;
     Ok(())
 }
 
@@ -258,12 +308,20 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         ctx.update(b"<faltante>");
     }
     let meta = format!(
-        "|in={}|out={}|perf={}|pol={}|salud={}|int={}|mem={:?}|comb={:?}|perms={:?}|",
+        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|mem={:?}|comb={:?}|perms={:?}|",
         srv.entrada.display(),
         srv.salida.display(),
         srv.perfil.as_deref().unwrap_or(""),
         politica_como_str(srv.politica_reinicio),
         srv.salud_url.as_deref().unwrap_or(""),
+        srv.salud_tcp.as_deref().unwrap_or(""),
+        srv.salud_latido
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        srv.latido_ttl_ms,
+        srv.depende_de,
+        srv.espera_dependencia_ms,
         srv.intervalo_ms,
         srv.limites.max_memoria_mb,
         srv.limites.max_combustible,
@@ -279,7 +337,28 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
     a_hex(ctx.finish().as_ref())
 }
 
-/// Resuelve todos los servicios del manifiesto (validando nombres, rutas, entorno y salud_url).
+fn resolver_ruta_latido(raiz_proyecto: &Path, ruta_raw: &str) -> Result<PathBuf, String> {
+    let trimmed = ruta_raw.trim();
+    if trimmed.is_empty() || ruta_raw.contains('\0') {
+        return Err("La ruta 'salud_latido' no puede estar vacía ni contener caracteres nulos".to_string());
+    }
+    let p = Path::new(ruta_raw);
+    if p.is_absolute() {
+        for comp in p.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(format!(
+                    "Ruta insegura en 'servicio.salud_latido': '{}' no puede contener '..'",
+                    ruta_raw
+                ));
+            }
+        }
+        return Ok(p.to_path_buf());
+    }
+    manifiesto::resolver_ruta_segura(raiz_proyecto, ruta_raw, "servicio.salud_latido")
+}
+
+/// Resuelve todos los servicios del manifiesto en orden topológico determinista
+/// (validando nombres, rutas, entorno, salud_url, salud_tcp, salud_latido y depende_de).
 pub fn resolver_servicios_manifiesto(
     manifiesto: &ManifiestoLux,
     ruta_manifiesto: &Path,
@@ -304,13 +383,19 @@ pub fn resolver_servicios_manifiesto(
         }
     }
 
+    let orden_topologico = manifiesto::orden_arranque_servicios(&manifiesto.servicios)?;
     let raiz_proyecto = raiz_desde_manifiesto(ruta_manifiesto);
     let mut resueltos = Vec::new();
 
-    for srv in &manifiesto.servicios {
-        if !solo.is_empty() && !solo.iter().any(|n| n == &srv.nombre) {
+    for nombre_srv in orden_topologico {
+        if !solo.is_empty() && !solo.iter().any(|n| n == &nombre_srv) {
             continue;
         }
+        let srv = manifiesto
+            .servicios
+            .iter()
+            .find(|s| s.nombre == nombre_srv)
+            .ok_or_else(|| format!("Servicio '{}' faltante tras ordenar", nombre_srv))?;
 
         let cfg_proy =
             manifiesto::resolver_proyecto(manifiesto, ruta_manifiesto, srv.perfil.as_deref())?;
@@ -356,9 +441,44 @@ pub fn resolver_servicios_manifiesto(
                 )
             })?;
         }
+        if let Some(ref tcp) = srv.salud_tcp {
+            let _ = manifiesto::validar_host_puerto_tcp(tcp).map_err(|e| {
+                format!(
+                    "Dirección TCP de salud inválida en servicio '{}': {}",
+                    srv.nombre, e
+                )
+            })?;
+        }
+        let salud_latido = match srv.salud_latido {
+            Some(ref raw) => Some(resolver_ruta_latido(&raiz_proyecto, raw)?),
+            None => None,
+        };
+        if srv.latido_ttl_ms == Some(0) {
+            return Err(format!(
+                "latido_ttl_ms debe ser mayor que 0 en servicio '{}'",
+                srv.nombre
+            ));
+        }
+
+        let mut deps_vistas = BTreeSet::new();
+        let mut depende_de = Vec::new();
+        for dep in &srv.depende_de {
+            if !solo.is_empty() && !solo.iter().any(|n| n == dep) {
+                continue;
+            }
+            if deps_vistas.insert(dep.clone()) {
+                depende_de.push(dep.clone());
+            }
+        }
 
         let politica_reinicio = srv.reiniciar.unwrap_or(PoliticaReinicioServicio::EnFallo);
         let intervalo_ms = srv.intervalo_ms.unwrap_or(DEFAULT_INTERVALO_SALUD_MS).max(10);
+        let latido_ttl_ms = srv
+            .latido_ttl_ms
+            .unwrap_or(manifiesto::DEFAULT_LATIDO_TTL_MS);
+        let espera_dependencia_ms = srv
+            .espera_dependencia_ms
+            .unwrap_or(manifiesto::DEFAULT_ESPERA_DEPENDENCIA_MS);
 
         let mut srv_res = ServicioResuelto {
             nombre: srv.nombre.clone(),
@@ -368,6 +488,11 @@ pub fn resolver_servicios_manifiesto(
             perfil: srv.perfil.clone(),
             politica_reinicio,
             salud_url: srv.salud_url.clone(),
+            salud_tcp: srv.salud_tcp.clone(),
+            salud_latido,
+            latido_ttl_ms,
+            depende_de,
+            espera_dependencia_ms,
             intervalo_ms,
             limites: cfg_proy.limites,
             permisos_permitidos: cfg_proy.permisos_permitidos,
@@ -655,22 +780,13 @@ impl EscritorLogRotativo {
     }
 }
 
-/// Lee eficientemente las últimas `n` líneas de un archivo de log leyendo desde el final.
-pub fn leer_ultimas_lineas(ruta: &Path, n: usize) -> Result<Vec<String>, String> {
-    if !ruta.is_file() {
-        return Err(format!("No existe el archivo de log '{}'", ruta.display()));
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut file = File::open(ruta)
-        .map_err(|e| format!("No se pudo abrir log '{}': {}", ruta.display(), e))?;
-    let tamano = file
-        .metadata()
-        .map_err(|e| format!("No se pudo inspeccionar log '{}': {}", ruta.display(), e))?
-        .len();
-    if tamano == 0 {
+fn leer_ultimas_lineas_desde_archivo(
+    file: &mut File,
+    tamano: u64,
+    ruta: &Path,
+    n: usize,
+) -> Result<Vec<String>, String> {
+    if n == 0 || tamano == 0 {
         return Ok(Vec::new());
     }
 
@@ -710,8 +826,11 @@ pub fn leer_ultimas_lineas(ruta: &Path, n: usize) -> Result<Vec<String>, String>
 
     file.seek(SeekFrom::Start(inicio_corte))
         .map_err(|e| format!("Error posicionando en log '{}': {}", ruta.display(), e))?;
-    let mut cola = Vec::new();
-    file.read_to_end(&mut cola)
+    let mut cola = Vec::with_capacity(tamano.saturating_sub(inicio_corte) as usize);
+    let restante = tamano.saturating_sub(inicio_corte);
+    let mut tomado = file.take(restante);
+    tomado
+        .read_to_end(&mut cola)
         .map_err(|e| format!("Error leyendo cola de log '{}': {}", ruta.display(), e))?;
 
     let texto = String::from_utf8_lossy(&cola);
@@ -721,6 +840,214 @@ pub fn leer_ultimas_lineas(ruta: &Path, n: usize) -> Result<Vec<String>, String>
         lineas.drain(0..sobrantes);
     }
     Ok(lineas)
+}
+
+/// Lee eficientemente las últimas `n` líneas de un archivo de log leyendo desde el final.
+pub fn leer_ultimas_lineas(ruta: &Path, n: usize) -> Result<Vec<String>, String> {
+    if !ruta.is_file() {
+        return Err(format!("No existe el archivo de log '{}'", ruta.display()));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut file = File::open(ruta)
+        .map_err(|e| format!("No se pudo abrir log '{}': {}", ruta.display(), e))?;
+    let tamano = file
+        .metadata()
+        .map_err(|e| format!("No se pudo inspeccionar log '{}': {}", ruta.display(), e))?
+        .len();
+    leer_ultimas_lineas_desde_archivo(&mut file, tamano, ruta, n)
+}
+
+#[cfg(unix)]
+fn identidad_archivo(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn identidad_archivo(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+fn escribir_linea_stream(salida: &mut dyn Write, linea: &str) -> Result<bool, String> {
+    match writeln!(salida, "{}", linea) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(format!("Error escribiendo logs en streaming: {}", e)),
+    }
+}
+
+fn vaciar_salida_stream(salida: &mut dyn Write) -> Result<bool, String> {
+    match salida.flush() {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(format!("Error vaciando salida de logs: {}", e)),
+    }
+}
+
+fn leer_y_emitir_incremental(
+    file: &mut File,
+    offset: &mut u64,
+    pendiente: &mut Vec<u8>,
+    ruta_log: &Path,
+    salida: &mut dyn Write,
+) -> Result<(bool, bool), String> {
+    let mut chunk = [0u8; 4096];
+    let mut leyo_algo = false;
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("Error leyendo log '{}': {}", ruta_log.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        leyo_algo = true;
+        *offset = offset.saturating_add(n as u64);
+        pendiente.extend_from_slice(&chunk[..n]);
+        if let Some(pos_ultimo_nl) = pendiente.iter().rposition(|&b| b == b'\n') {
+            let bloque: Vec<u8> = pendiente.drain(..=pos_ultimo_nl).collect();
+            let sin_salto_final = &bloque[..bloque.len() - 1];
+            let texto = String::from_utf8_lossy(sin_salto_final);
+            for linea in texto.split('\n') {
+                let limpia = linea.trim_end_matches('\r');
+                if !escribir_linea_stream(salida, limpia)? {
+                    return Ok((leyo_algo, false));
+                }
+            }
+            if !vaciar_salida_stream(salida)? {
+                return Ok((leyo_algo, false));
+            }
+        }
+    }
+    Ok((leyo_algo, true))
+}
+
+fn emitir_pendiente_parcial(
+    pendiente: &mut Vec<u8>,
+    salida: &mut dyn Write,
+) -> Result<bool, String> {
+    if pendiente.is_empty() {
+        return Ok(true);
+    }
+    let texto = String::from_utf8_lossy(pendiente);
+    let limpia = texto.trim_end_matches(&['\r', '\n'][..]);
+    let seguir = escribir_linea_stream(salida, limpia)? && vaciar_salida_stream(salida)?;
+    pendiente.clear();
+    Ok(seguir)
+}
+
+/// Emite las últimas `lineas_iniciales` líneas de `ruta_log` y continúa leyendo
+/// incrementalmente nuevas escrituras, soportando truncado y rotación de archivo.
+pub fn seguir_logs(
+    ruta_log: &Path,
+    lineas_iniciales: usize,
+    salida: &mut dyn Write,
+    bandera_parada: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if !ruta_log.is_file() {
+        return Err(format!("No existe el archivo de log '{}'", ruta_log.display()));
+    }
+
+    let mut file = File::open(ruta_log)
+        .map_err(|e| format!("No se pudo abrir log '{}': {}", ruta_log.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("No se pudo inspeccionar log '{}': {}", ruta_log.display(), e))?;
+    let mut offset = meta.len();
+    let mut id_actual = identidad_archivo(&meta);
+
+    let iniciales = leer_ultimas_lineas_desde_archivo(&mut file, offset, ruta_log, lineas_iniciales)?;
+    for l in iniciales {
+        if !escribir_linea_stream(salida, &l)? {
+            return Ok(());
+        }
+    }
+    if !vaciar_salida_stream(salida)? {
+        return Ok(());
+    }
+
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Error posicionando al final de '{}': {}", ruta_log.display(), e))?;
+
+    let mut pendiente: Vec<u8> = Vec::new();
+    let mut faltaba_en_ruta = false;
+
+    loop {
+        if bandera_parada.is_some_and(|b| b.load(Ordering::SeqCst)) {
+            break;
+        }
+
+        let (leyo_algo, continuar) =
+            leer_y_emitir_incremental(&mut file, &mut offset, &mut pendiente, ruta_log, salida)?;
+        if !continuar {
+            break;
+        }
+
+        match fs::metadata(ruta_log) {
+            Ok(meta_ruta) => {
+                let id_ruta = identidad_archivo(&meta_ruta);
+                let cambio_inodo = cfg!(unix) && id_ruta != id_actual;
+                let truncado = meta_ruta.len() < offset;
+
+                if cambio_inodo || faltaba_en_ruta {
+                    // Drenar cualquier byte remanente del descriptor viejo antes de reabrir el nuevo
+                    let (_, cont_drenado) = leer_y_emitir_incremental(
+                        &mut file,
+                        &mut offset,
+                        &mut pendiente,
+                        ruta_log,
+                        salida,
+                    )?;
+                    if !cont_drenado || !emitir_pendiente_parcial(&mut pendiente, salida)? {
+                        break;
+                    }
+                    let nuevo_file = File::open(ruta_log).map_err(|e| {
+                        format!("No se pudo reabrir log '{}': {}", ruta_log.display(), e)
+                    })?;
+                    let nueva_meta = nuevo_file.metadata().map_err(|e| {
+                        format!("No se pudo inspeccionar log '{}': {}", ruta_log.display(), e)
+                    })?;
+                    file = nuevo_file;
+                    id_actual = identidad_archivo(&nueva_meta);
+                    offset = 0;
+                    faltaba_en_ruta = false;
+                    continue;
+                } else if truncado {
+                    if !emitir_pendiente_parcial(&mut pendiente, salida)? {
+                        break;
+                    }
+                    file.seek(SeekFrom::Start(0)).map_err(|e| {
+                        format!("Error reposicionando log '{}': {}", ruta_log.display(), e)
+                    })?;
+                    offset = 0;
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (_, cont_drenado) = leer_y_emitir_incremental(
+                    &mut file,
+                    &mut offset,
+                    &mut pendiente,
+                    ruta_log,
+                    salida,
+                )?;
+                if !cont_drenado {
+                    break;
+                }
+                faltaba_en_ruta = true;
+            }
+            Err(_) => {}
+        }
+
+        if !leyo_algo {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let _ = emitir_pendiente_parcial(&mut pendiente, salida);
+    Ok(())
 }
 
 /// Parsea una URL HTTP ligera `http://host[:puerto][/ruta]`.
@@ -785,9 +1112,11 @@ pub fn parsear_url_http(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, puerto, ruta.to_string()))
 }
 
-/// Realiza un GET HTTP/1.1 ligero sobre `TcpStream` con timeout corto y valida código 2xx.
-pub fn verificar_salud_http(url: &str, timeout: Duration) -> Result<u16, String> {
-    let (host, puerto, ruta) = parsear_url_http(url)?;
+fn conectar_tcp_con_timeout(
+    host: &str,
+    puerto: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
     let destino = if host.contains(':') {
         format!("[{}]:{}", host, puerto)
     } else {
@@ -801,19 +1130,30 @@ pub fn verificar_salud_http(url: &str, timeout: Duration) -> Result<u16, String>
         return Err(format!("Sin direcciones para '{}'", destino));
     }
 
+    let inicio = Instant::now();
     let mut ultimo_err = String::new();
-    let mut stream_opt = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(s) => {
-                stream_opt = Some(s);
-                break;
-            }
+        let restante = timeout.saturating_sub(inicio.elapsed());
+        if restante.is_zero() && !ultimo_err.is_empty() {
+            break;
+        }
+        let t = if restante.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            restante
+        };
+        match TcpStream::connect_timeout(&addr, t) {
+            Ok(s) => return Ok(s),
             Err(e) => ultimo_err = e.to_string(),
         }
     }
-    let mut stream = stream_opt
-        .ok_or_else(|| format!("Error conectando a '{}': {}", destino, ultimo_err))?;
+    Err(format!("Error conectando a '{}': {}", destino, ultimo_err))
+}
+
+/// Realiza un GET HTTP/1.1 ligero sobre `TcpStream` con timeout corto y valida código 2xx.
+pub fn verificar_salud_http(url: &str, timeout: Duration) -> Result<u16, String> {
+    let (host, puerto, ruta) = parsear_url_http(url)?;
+    let mut stream = conectar_tcp_con_timeout(&host, puerto, timeout)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -871,6 +1211,55 @@ pub fn verificar_salud_http(url: &str, timeout: Duration) -> Result<u16, String>
         Ok(codigo)
     } else {
         Err(format!("Estado HTTP no saludable {} en '{}'", codigo, url))
+    }
+}
+
+/// Realiza un chequeo de salud TCP conectando a `host:puerto` con timeout corto.
+pub fn verificar_salud_tcp(dir: &str, timeout: Duration) -> Result<(), String> {
+    let (host, puerto) = manifiesto::validar_host_puerto_tcp(dir)?;
+    let stream = conectar_tcp_con_timeout(&host, puerto, timeout)?;
+    drop(stream);
+    Ok(())
+}
+
+/// Verifica que el archivo de latido exista y que su `mtime` no sea más antiguo que `ttl_ms`.
+pub fn verificar_salud_latido(ruta: &Path, ttl_ms: u64) -> Result<(), String> {
+    if ttl_ms == 0 {
+        return Err("latido_ttl_ms debe ser mayor que 0".to_string());
+    }
+    let meta = fs::metadata(ruta)
+        .map_err(|e| format!("No se encontró archivo de latido '{}': {}", ruta.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "La ruta de latido '{}' no es un archivo regular",
+            ruta.display()
+        ));
+    }
+    let mtime = meta.modified().map_err(|e| {
+        format!(
+            "No se pudo leer fecha de modificación del latido '{}': {}",
+            ruta.display(),
+            e
+        )
+    })?;
+    let edad = SystemTime::now().duration_since(mtime).unwrap_or(Duration::ZERO);
+    let limite = Duration::from_millis(ttl_ms);
+    if edad > limite {
+        return Err(format!(
+            "Latido expirado en '{}': antigüedad {}ms supera TTL de {}ms",
+            ruta.display(),
+            edad.as_millis(),
+            ttl_ms
+        ));
+    }
+    Ok(())
+}
+
+fn ejecutar_chequeo_salud(chequeo: &ChequeoSalud, timeout: Duration) -> Result<(), String> {
+    match chequeo {
+        ChequeoSalud::Http(url) => verificar_salud_http(url, timeout).map(|_| ()),
+        ChequeoSalud::Tcp(dir) => verificar_salud_tcp(dir, timeout),
+        ChequeoSalud::Latido { ruta, ttl_ms } => verificar_salud_latido(ruta, *ttl_ms),
     }
 }
 
@@ -960,6 +1349,7 @@ struct ServicioSupervisado {
     reinicios: u64,
     ultimo_codigo_salida: Option<i32>,
     ultimo_error: Option<String>,
+    salud_tipo: String,
     salud_estado: String,
     ultima_salud_ok: Option<u64>,
     iniciado_en: Option<u64>,
@@ -969,6 +1359,9 @@ struct ServicioSupervisado {
     fallos_salud_consecutivos: u32,
     salud_en_progreso: bool,
     proximo_chequeo_salud: Option<Instant>,
+    proximo_sondeo_arranque: Option<Instant>,
+    espera_dependencia_desde: Option<Instant>,
+    forzar_recompilar_pendiente: bool,
     generacion: u64,
 }
 
@@ -980,20 +1373,27 @@ impl ServicioSupervisado {
             max_log_bytes,
             max_respaldos,
         )?));
-        let salud_estado = if cfg.salud_url.is_some() {
+        let salud_tipo = cfg.salud_tipo_str().to_string();
+        let salud_estado = if cfg.chequeo_salud().is_some() {
             "pendiente".to_string()
         } else {
             "sin_configurar".to_string()
+        };
+        let estado = if cfg.depende_de.is_empty() {
+            "arrancando".to_string()
+        } else {
+            "esperando_dependencia".to_string()
         };
         Ok(Self {
             cfg,
             ruta_log,
             log,
             proceso: None,
-            estado: "arrancando".to_string(),
+            estado,
             reinicios: 0,
             ultimo_codigo_salida: None,
             ultimo_error: None,
+            salud_tipo,
             salud_estado,
             ultima_salud_ok: None,
             iniciado_en: None,
@@ -1003,6 +1403,9 @@ impl ServicioSupervisado {
             fallos_salud_consecutivos: 0,
             salud_en_progreso: false,
             proximo_chequeo_salud: None,
+            proximo_sondeo_arranque: None,
+            espera_dependencia_desde: None,
+            forzar_recompilar_pendiente: false,
             generacion: 0,
         })
     }
@@ -1022,6 +1425,7 @@ impl ServicioSupervisado {
             reinicios: self.reinicios,
             ultimo_codigo_salida: self.ultimo_codigo_salida,
             ultimo_error: self.ultimo_error.clone(),
+            salud_tipo: self.salud_tipo.clone(),
             salud_estado: self.salud_estado.clone(),
             ultima_salud_ok: self.ultima_salud_ok,
             iniciado_en: self.iniciado_en,
@@ -1160,9 +1564,13 @@ fn lanzar_servicio(
     srv.iniciado_en = Some(ahora_unix_seg());
     srv.detenido_manualmente = false;
     srv.proximo_reinicio = None;
+    srv.espera_dependencia_desde = None;
+    srv.forzar_recompilar_pendiente = false;
     srv.fallos_salud_consecutivos = 0;
     srv.salud_en_progreso = false;
-    if srv.cfg.salud_url.is_some() {
+    srv.proximo_sondeo_arranque = None;
+    srv.salud_tipo = srv.cfg.salud_tipo_str().to_string();
+    if srv.cfg.chequeo_salud().is_some() {
         srv.salud_estado = "pendiente".to_string();
         srv.proximo_chequeo_salud = Some(
             ahora_inst + Duration::from_millis(gracia_salud_ms.max(srv.cfg.intervalo_ms.min(50))),
@@ -1218,6 +1626,10 @@ fn serializar_estado_json(rep: &ReporteEstadoSupervisor) -> String {
             )),
             None => out.push_str("      \"ultimo_error\": null,\n"),
         }
+        out.push_str(&format!(
+            "      \"salud_tipo\": {},\n",
+            escapar_json(&s.salud_tipo)
+        ));
         out.push_str(&format!(
             "      \"salud_estado\": {},\n",
             escapar_json(&s.salud_estado)
@@ -1548,6 +1960,11 @@ fn deserializar_estado_json(contenido: &str) -> Result<ReporteEstadoSupervisor, 
             .get("ultimo_error")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let salud_tipo = m
+            .get("salud_tipo")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ninguno")
+            .to_string();
         let salud_estado = m
             .get("salud_estado")
             .and_then(|v| v.as_str())
@@ -1575,6 +1992,7 @@ fn deserializar_estado_json(contenido: &str) -> Result<ReporteEstadoSupervisor, 
             reinicios,
             ultimo_codigo_salida,
             ultimo_error,
+            salud_tipo,
             salud_estado,
             ultima_salud_ok,
             iniciado_en,
@@ -1634,11 +2052,18 @@ pub fn leer_estado(dir_estado: &Path) -> Result<ReporteEstadoSupervisor, String>
 
     for srv in &mut rep.servicios {
         if let Some(p) = srv.pid {
-            if !proceso_vivo(p) && matches!(srv.estado.as_str(), "activo" | "arrancando") {
+            if !proceso_vivo(p)
+                && matches!(
+                    srv.estado.as_str(),
+                    "activo" | "arrancando" | "esperando_dependencia"
+                )
+            {
                 srv.estado = "caido".to_string();
                 srv.pid = None;
             }
-        } else if !rep.supervisor_activo && srv.estado == "activo" {
+        } else if !rep.supervisor_activo
+            && matches!(srv.estado.as_str(), "activo" | "esperando_dependencia")
+        {
             srv.estado = "caido".to_string();
         }
     }
@@ -1709,6 +2134,181 @@ pub fn dir_estado_desde_raiz(raiz_proyecto: &Path, override_dir: Option<&Path>) 
     }
 }
 
+struct EstadoDepSnapshot {
+    estado: String,
+    salud_estado: String,
+    tiene_proceso: bool,
+    tiene_chequeo: bool,
+    arrancado: Option<Instant>,
+}
+
+fn capturar_snapshots_servicios(
+    servicios: &[ServicioSupervisado],
+) -> BTreeMap<String, EstadoDepSnapshot> {
+    servicios
+        .iter()
+        .map(|s| {
+            (
+                s.cfg.nombre.clone(),
+                EstadoDepSnapshot {
+                    estado: s.estado.clone(),
+                    salud_estado: s.salud_estado.clone(),
+                    tiene_proceso: s.proceso.is_some(),
+                    tiene_chequeo: s.cfg.chequeo_salud().is_some(),
+                    arrancado: s.proceso.as_ref().map(|p| p.arrancado),
+                },
+            )
+        })
+        .collect()
+}
+
+fn iniciar_o_esperar_dependencias(
+    srv: &mut ServicioSupervisado,
+    ruta_manifiesto: &Path,
+    raiz_proyecto: &Path,
+    ejecutable: &Path,
+    gracia_salud_ms: u64,
+    forzar_recompilar: bool,
+) {
+    if srv.cfg.depende_de.is_empty() {
+        let _ = lanzar_servicio(
+            srv,
+            ruta_manifiesto,
+            raiz_proyecto,
+            ejecutable,
+            gracia_salud_ms,
+            forzar_recompilar,
+        );
+    } else {
+        srv.estado = "esperando_dependencia".to_string();
+        srv.espera_dependencia_desde = None;
+        srv.proximo_reinicio = None;
+        srv.proximo_sondeo_arranque = None;
+        srv.forzar_recompilar_pendiente = forzar_recompilar;
+        srv.registrar_log(&format!(
+            "[supervisor] Servicio '{}' esperando dependencias: {}",
+            srv.cfg.nombre,
+            srv.cfg.depende_de.join(", ")
+        ));
+    }
+}
+
+fn evaluar_dependencias_pendientes(
+    servicios: &mut [ServicioSupervisado],
+    ruta_man_abs: &Path,
+    raiz_proyecto: &Path,
+    ejecutable: &Path,
+    gracia_salud_ms: u64,
+    ahora: Instant,
+) -> (bool, BTreeSet<String>) {
+    let snapshots = capturar_snapshots_servicios(servicios);
+    let mut estado_cambiado = false;
+    let mut dependencias_esperadas = BTreeSet::new();
+
+    for srv in servicios.iter_mut() {
+        if srv.estado != "esperando_dependencia" || srv.detenido_manualmente {
+            continue;
+        }
+        let mut fallo_dep: Option<String> = None;
+        let mut pendientes: Vec<String> = Vec::new();
+        let mut alguna_esperando_su_propia_dep = false;
+
+        for dep_nombre in &srv.cfg.depende_de {
+            let Some(snap) = snapshots.get(dep_nombre) else {
+                fallo_dep = Some(format!("La dependencia '{}' no está supervisada", dep_nombre));
+                break;
+            };
+            if matches!(snap.estado.as_str(), "rechazado" | "fallido" | "detenido") {
+                fallo_dep = Some(format!(
+                    "La dependencia '{}' terminó en estado '{}'",
+                    dep_nombre, snap.estado
+                ));
+                break;
+            }
+            if snap.estado == "esperando_dependencia" {
+                alguna_esperando_su_propia_dep = true;
+                pendientes.push(dep_nombre.clone());
+                continue;
+            }
+            let listo = if snap.tiene_chequeo {
+                snap.tiene_proceso && snap.salud_estado == "saludable"
+            } else {
+                snap.tiene_proceso
+                    && snap.estado == "activo"
+                    && snap.arrancado.is_some_and(|t| {
+                        ahora.saturating_duration_since(t) >= Duration::from_millis(gracia_salud_ms)
+                    })
+            };
+            if !listo {
+                pendientes.push(dep_nombre.clone());
+            }
+        }
+
+        if let Some(motivo) = fallo_dep {
+            srv.estado = "fallido".to_string();
+            srv.espera_dependencia_desde = None;
+            srv.ultimo_error = Some(motivo.clone());
+            srv.registrar_log(&format!(
+                "[supervisor] No se pudo iniciar '{}': {}",
+                srv.cfg.nombre, motivo
+            ));
+            estado_cambiado = true;
+            continue;
+        }
+
+        if pendientes.is_empty() {
+            let recomp = srv.forzar_recompilar_pendiente;
+            srv.registrar_log(&format!(
+                "[supervisor] Dependencias listas para '{}', iniciando...",
+                srv.cfg.nombre
+            ));
+            let _ = lanzar_servicio(
+                srv,
+                ruta_man_abs,
+                raiz_proyecto,
+                ejecutable,
+                gracia_salud_ms,
+                recomp,
+            );
+            estado_cambiado = true;
+            continue;
+        }
+
+        if !alguna_esperando_su_propia_dep {
+            let desde = *srv.espera_dependencia_desde.get_or_insert(ahora);
+            if ahora.saturating_duration_since(desde)
+                >= Duration::from_millis(srv.cfg.espera_dependencia_ms)
+            {
+                let detalle: Vec<String> = pendientes
+                    .iter()
+                    .map(|d| match snapshots.get(d) {
+                        Some(s) => format!("{}(estado={}, salud={})", d, s.estado, s.salud_estado),
+                        None => d.clone(),
+                    })
+                    .collect();
+                let msg = format!(
+                    "Tiempo agotado ({}ms) esperando dependencias de '{}': {}",
+                    srv.cfg.espera_dependencia_ms,
+                    srv.cfg.nombre,
+                    detalle.join(", ")
+                );
+                srv.estado = "fallido".to_string();
+                srv.espera_dependencia_desde = None;
+                srv.ultimo_error = Some(msg.clone());
+                srv.registrar_log(&format!("[supervisor] {}", msg));
+                estado_cambiado = true;
+                continue;
+            }
+        }
+
+        for p in pendientes {
+            dependencias_esperadas.insert(p);
+        }
+    }
+
+    (estado_cambiado, dependencias_esperadas)
+}
+
 /// Ejecuta el bucle principal del supervisor nativo en primer plano.
 pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Result<(), String> {
     let (manifiesto_inicial, ruta_man_abs) =
@@ -1742,9 +2342,6 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
     let servicios_resueltos =
         resolver_servicios_manifiesto(&manifiesto_inicial, &ruta_man_abs, &cfg.solo_servicios)?;
 
-    // Validar y preparar todos los artefactos antes de registrar el PID del supervisor
-    // Si todos son rechazados? Permitimos que el bucle arranque si al menos se validó el manifiesto,
-    // pero si un servicio falla preparación al inicio, queda registrado con estado "rechazado" y su error.
     let mut servicios: Vec<ServicioSupervisado> = Vec::with_capacity(servicios_resueltos.len());
     for srv_res in servicios_resueltos {
         servicios.push(ServicioSupervisado::nuevo(
@@ -1765,7 +2362,7 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
     let _ = fs::remove_file(dir_estado.join("control.cmd"));
 
     for srv in &mut servicios {
-        let _ = lanzar_servicio(
+        iniciar_o_esperar_dependencias(
             srv,
             &ruta_man_abs,
             &raiz_proyecto,
@@ -1776,7 +2373,7 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
     }
     escribir_estado_atomico(&dir_estado, &ruta_man_abs, true, &servicios)?;
 
-    type RespuestaSalud = (String, u64, Result<u16, String>);
+    type RespuestaSalud = (String, u64, bool, Result<(), String>);
     let (tx_salud, rx_salud): (Sender<RespuestaSalud>, Receiver<RespuestaSalud>) = mpsc::channel();
 
     let mut terminar = false;
@@ -1812,6 +2409,7 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                 if let Some(srv) = servicios.iter_mut().find(|s| s.cfg.nombre == nombre) {
                     srv.detenido_manualmente = true;
                     srv.proximo_reinicio = None;
+                    srv.espera_dependencia_desde = None;
                     if let Some(mut proc) = srv.proceso.take() {
                         srv.registrar_log(&format!(
                             "[supervisor] Deteniendo servicio '{}' por comando",
@@ -1823,7 +2421,7 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                     estado_cambiado = true;
                 }
             } else if cmd == "reiniciar" {
-                for srv in &mut servicios {
+                for srv in servicios.iter_mut().rev() {
                     if let Some(mut proc) = srv.proceso.take() {
                         srv.registrar_log(&format!(
                             "[supervisor] Reiniciando servicio '{}' por comando",
@@ -1831,9 +2429,13 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                         ));
                         detener_proceso_activo(&mut proc, cfg.gracia_apagado_ms);
                     }
+                }
+                for srv in &mut servicios {
                     srv.backoff_actual_ms = 0;
+                    srv.ultimo_error = None;
+                    srv.detenido_manualmente = false;
                     srv.reinicios = srv.reinicios.saturating_add(1);
-                    let _ = lanzar_servicio(
+                    iniciar_o_esperar_dependencias(
                         srv,
                         &ruta_man_abs,
                         &raiz_proyecto,
@@ -1853,8 +2455,10 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                         detener_proceso_activo(&mut proc, cfg.gracia_apagado_ms);
                     }
                     srv.backoff_actual_ms = 0;
+                    srv.ultimo_error = None;
+                    srv.detenido_manualmente = false;
                     srv.reinicios = srv.reinicios.saturating_add(1);
-                    let _ = lanzar_servicio(
+                    iniciar_o_esperar_dependencias(
                         srv,
                         &ruta_man_abs,
                         &raiz_proyecto,
@@ -1882,9 +2486,8 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                     let nombres_nuevos: BTreeSet<String> =
                         nuevos.iter().map(|s| s.nombre.clone()).collect();
 
-                    // Detener y eliminar servicios que ya no están
-                    let mut i = 0;
-                    while i < servicios.len() {
+                    // Detener y eliminar servicios que ya no están (en orden inverso al topológico)
+                    for i in (0..servicios.len()).rev() {
                         if !nombres_nuevos.contains(&servicios[i].cfg.nombre) {
                             let mut eliminado = servicios.remove(i);
                             if let Some(mut proc) = eliminado.proceso.take() {
@@ -1895,19 +2498,20 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                                 detener_proceso_activo(&mut proc, cfg.gracia_apagado_ms);
                             }
                             estado_cambiado = true;
-                        } else {
-                            i += 1;
                         }
                     }
 
-                    // Actualizar modificados o arrancar nuevos
+                    // Reconstruir lista en el nuevo orden topológico, preservando intactos los sin cambios
+                    let mut existentes_por_nombre: BTreeMap<String, ServicioSupervisado> = servicios
+                        .drain(..)
+                        .map(|s| (s.cfg.nombre.clone(), s))
+                        .collect();
+
                     for nuevo_cfg in nuevos {
-                        if let Some(existente) = servicios
-                            .iter_mut()
-                            .find(|s| s.cfg.nombre == nuevo_cfg.nombre)
+                        if let Some(mut existente) = existentes_por_nombre.remove(&nuevo_cfg.nombre)
                         {
                             if existente.cfg.huella == nuevo_cfg.huella {
-                                // Sin cambios: mantener intacto
+                                servicios.push(existente);
                                 continue;
                             }
                             existente.registrar_log(&format!(
@@ -1918,16 +2522,19 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                                 detener_proceso_activo(&mut proc, cfg.gracia_apagado_ms);
                             }
                             existente.cfg = nuevo_cfg;
+                            existente.salud_tipo = existente.cfg.salud_tipo_str().to_string();
                             existente.backoff_actual_ms = 0;
                             existente.ultimo_error = None;
-                            let _ = lanzar_servicio(
-                                existente,
+                            existente.detenido_manualmente = false;
+                            iniciar_o_esperar_dependencias(
+                                &mut existente,
                                 &nueva_ruta_abs,
                                 &raiz_proyecto,
                                 &ejecutable,
                                 cfg.gracia_salud_ms,
                                 true,
                             );
+                            servicios.push(existente);
                             estado_cambiado = true;
                         } else {
                             let mut nuevo_srv = ServicioSupervisado::nuevo(
@@ -1936,7 +2543,7 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                                 cfg.max_log_bytes,
                                 cfg.max_respaldos_log,
                             )?;
-                            let _ = lanzar_servicio(
+                            iniciar_o_esperar_dependencias(
                                 &mut nuevo_srv,
                                 &nueva_ruta_abs,
                                 &raiz_proyecto,
@@ -1960,18 +2567,19 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
             }
         }
 
-        // 3. Procesar resultados de healthcheck HTTP
-        while let Ok((nombre, gen, res_salud)) = rx_salud.try_recv() {
+        // 3. Procesar resultados de healthchecks (HTTP, TCP, latido)
+        while let Ok((nombre, gen, es_sondeo_arranque, res_salud)) = rx_salud.try_recv() {
             if let Some(srv) = servicios.iter_mut().find(|s| s.cfg.nombre == nombre) {
                 if srv.generacion != gen {
                     continue;
                 }
                 srv.salud_en_progreso = false;
-                srv.proximo_chequeo_salud =
-                    Some(Instant::now() + Duration::from_millis(srv.cfg.intervalo_ms));
                 match res_salud {
-                    Ok(_) => {
+                    Ok(()) => {
                         srv.fallos_salud_consecutivos = 0;
+                        srv.proximo_sondeo_arranque = None;
+                        srv.proximo_chequeo_salud =
+                            Some(Instant::now() + Duration::from_millis(srv.cfg.intervalo_ms));
                         if srv.salud_estado != "saludable" {
                             srv.salud_estado = "saludable".to_string();
                             estado_cambiado = true;
@@ -1979,6 +2587,13 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                         srv.ultima_salud_ok = Some(ahora_unix_seg());
                     }
                     Err(motivo) => {
+                        if es_sondeo_arranque {
+                            srv.proximo_sondeo_arranque =
+                                Some(Instant::now() + Duration::from_millis(40));
+                            continue;
+                        }
+                        srv.proximo_chequeo_salud =
+                            Some(Instant::now() + Duration::from_millis(srv.cfg.intervalo_ms));
                         srv.fallos_salud_consecutivos =
                             srv.fallos_salud_consecutivos.saturating_add(1);
                         srv.ultimo_error = Some(format!(
@@ -1986,7 +2601,8 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                             srv.fallos_salud_consecutivos, cfg.max_fallos_salud, motivo
                         ));
                         srv.registrar_log(&format!(
-                            "[supervisor] Healthcheck de '{}' falló ({}/{}): {}",
+                            "[supervisor] Healthcheck ({}) de '{}' falló ({}/{}): {}",
+                            srv.salud_tipo,
                             srv.cfg.nombre,
                             srv.fallos_salud_consecutivos,
                             cfg.max_fallos_salud,
@@ -2019,7 +2635,21 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
             }
         }
 
-        // 4. Supervisar hijos activos, salud y reinicios con backoff
+        // 4. Evaluar servicios en espera de dependencias (depende_de)
+        let ahora = Instant::now();
+        let (cambio_deps, dependencias_esperadas) = evaluar_dependencias_pendientes(
+            &mut servicios,
+            &ruta_man_abs,
+            &raiz_proyecto,
+            &ejecutable,
+            cfg.gracia_salud_ms,
+            ahora,
+        );
+        if cambio_deps {
+            estado_cambiado = true;
+        }
+
+        // 5. Supervisar hijos activos, salud y reinicios con backoff
         let ahora = Instant::now();
         for srv in &mut servicios {
             if let Some(mut proc) = srv.proceso.take() {
@@ -2093,23 +2723,31 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                             srv.backoff_actual_ms = 0;
                         }
 
-                        if let (Some(url), Some(prox)) =
-                            (&srv.cfg.salud_url, srv.proximo_chequeo_salud)
-                        {
-                            if !srv.salud_en_progreso
-                                && ahora >= prox
+                        if let Some(chequeo) = srv.cfg.chequeo_salud() {
+                            let esperando_dep = dependencias_esperadas.contains(&srv.cfg.nombre)
+                                && srv.salud_estado != "saludable";
+                            let toca_liveness = srv
+                                .proximo_chequeo_salud
+                                .is_some_and(|p| ahora >= p)
                                 && ahora.saturating_duration_since(proc.arrancado)
-                                    >= Duration::from_millis(cfg.gracia_salud_ms)
-                            {
+                                    >= Duration::from_millis(cfg.gracia_salud_ms);
+                            let toca_sondeo_arranque = esperando_dep
+                                && srv.proximo_sondeo_arranque.is_none_or(|p| ahora >= p);
+
+                            if !srv.salud_en_progreso && (toca_liveness || toca_sondeo_arranque) {
+                                let es_liveness = toca_liveness;
                                 srv.salud_en_progreso = true;
-                                let url_clon = url.clone();
+                                if !es_liveness {
+                                    srv.proximo_sondeo_arranque =
+                                        Some(ahora + Duration::from_millis(40));
+                                }
                                 let nombre_clon = srv.cfg.nombre.clone();
                                 let gen = srv.generacion;
                                 let tx = tx_salud.clone();
                                 let timeout = Duration::from_millis(cfg.timeout_salud_ms);
                                 thread::spawn(move || {
-                                    let res = verificar_salud_http(&url_clon, timeout);
-                                    let _ = tx.send((nombre_clon, gen, res));
+                                    let res = ejecutar_chequeo_salud(&chequeo, timeout);
+                                    let _ = tx.send((nombre_clon, gen, !es_liveness, res));
                                 });
                             }
                         }
@@ -2146,8 +2784,8 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
         thread::sleep(Duration::from_millis(cfg.intervalo_bucle_ms.max(5)));
     }
 
-    // Apagado ordenado de todos los hijos
-    for srv in &mut servicios {
+    // Apagado ordenado de todos los hijos en orden inverso al topológico
+    for srv in servicios.iter_mut().rev() {
         if let Some(mut proc) = srv.proceso.take() {
             srv.registrar_log(&format!(
                 "[supervisor] Apagado ordenado de '{}'",
@@ -2299,7 +2937,7 @@ pub fn detener_control(
                 if let Some(srv) = rep.servicios.iter().find(|s| s.nombre == nombre) {
                     if !matches!(
                         srv.estado.as_str(),
-                        "activo" | "arrancando" | "esperando_reinicio"
+                        "activo" | "arrancando" | "esperando_dependencia" | "esperando_reinicio"
                     ) {
                         return Ok(());
                     }
@@ -2409,8 +3047,8 @@ fn imprimir_tabla_estado(rep: &ReporteEstadoSupervisor) {
         return;
     }
     println!(
-        "{:<18} {:<8} {:<19} {:<10} {:<9} {:<14} ERROR",
-        "SERVICIO", "PID", "ESTADO", "POLÍTICA", "REINICIOS", "SALUD"
+        "{:<18} {:<8} {:<19} {:<10} {:<9} {:<8} {:<14} ERROR",
+        "SERVICIO", "PID", "ESTADO", "POLÍTICA", "REINICIOS", "CHEQUEO", "SALUD"
     );
     for s in &rep.servicios {
         let pid_txt = s
@@ -2419,12 +3057,13 @@ fn imprimir_tabla_estado(rep: &ReporteEstadoSupervisor) {
             .unwrap_or_else(|| "-".to_string());
         let err_txt = s.ultimo_error.as_deref().unwrap_or("-");
         println!(
-            "{:<18} {:<8} {:<19} {:<10} {:<9} {:<14} {}",
+            "{:<18} {:<8} {:<19} {:<10} {:<9} {:<8} {:<14} {}",
             s.nombre,
             pid_txt,
             s.estado,
             s.politica_reinicio,
             s.reinicios,
+            s.salud_tipo,
             s.salud_estado,
             err_txt
         );
@@ -2440,7 +3079,7 @@ fn mostrar_ayuda_servicio() {
            detener   [--manifiesto <ruta>] [--dir-estado <ruta>] [--servicio <nombre>]\n\
            reiniciar [--manifiesto <ruta>] [--dir-estado <ruta>] [--servicio <nombre>]\n\
            recargar  [--manifiesto <ruta>] [--dir-estado <ruta>]\n\
-           logs      <nombre> [--lineas N] [--manifiesto <ruta>] [--dir-estado <ruta>]"
+           logs      <nombre> [--lineas N] [--seguir | -f] [--manifiesto <ruta>] [--dir-estado <ruta>]"
     );
 }
 
@@ -2461,6 +3100,7 @@ pub fn ejecutar_cli_servicio(args: &[String]) -> Result<(), String> {
     let mut segundo_plano = false;
     let mut servicio_obj: Option<String> = None;
     let mut en_json = false;
+    let mut seguir = false;
     let mut lineas = DEFAULT_LINEAS_LOGS;
     let mut max_log_bytes = DEFAULT_MAX_LOG_BYTES;
     let mut posicionales: Vec<String> = Vec::new();
@@ -2507,6 +3147,10 @@ pub fn ejecutar_cli_servicio(args: &[String]) -> Result<(), String> {
             }
             "--json" => {
                 en_json = true;
+                i += 1;
+            }
+            "--seguir" | "-f" => {
+                seguir = true;
                 i += 1;
             }
             "--lineas" => {
@@ -2629,12 +3273,24 @@ pub fn ejecutar_cli_servicio(args: &[String]) -> Result<(), String> {
             let nombre = servicio_obj
                 .as_deref()
                 .or_else(|| posicionales.first().map(|s| s.as_str()))
-                .ok_or("Uso: lux servicio logs <nombre> [--lineas N]")?;
+                .ok_or("Uso: lux servicio logs <nombre> [--lineas N] [--seguir | -f]")?;
             validar_nombre_servicio(nombre)?;
             let ruta_log = dir_est.join("logs").join(format!("{}.log", nombre));
-            let ultimas = leer_ultimas_lineas(&ruta_log, lineas)?;
-            for l in ultimas {
-                println!("{}", l);
+            if seguir {
+                #[cfg(unix)]
+                let _guardia = GuardiaSenales::instalar_solo_terminar()?;
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                #[cfg(unix)]
+                let bandera = Some(&SENAL_TERMINAR);
+                #[cfg(not(unix))]
+                let bandera: Option<&AtomicBool> = None;
+                seguir_logs(&ruta_log, lineas, &mut out, bandera)?;
+            } else {
+                let ultimas = leer_ultimas_lineas(&ruta_log, lineas)?;
+                for l in ultimas {
+                    println!("{}", l);
+                }
             }
             Ok(())
         }
@@ -2697,6 +3353,11 @@ mod tests {
             perfil: None,
             reiniciar: None,
             salud_url: None,
+            salud_tcp: None,
+            salud_latido: None,
+            latido_ttl_ms: None,
+            depende_de: Vec::new(),
+            espera_dependencia_ms: None,
             intervalo_ms: None,
             env_archivo: None,
         };
@@ -2870,6 +3531,7 @@ env_archivo = ".env.srv"
                 reinicios: 2,
                 ultimo_codigo_salida: Some(1),
                 ultimo_error: Some("fallo \"previo\"\nlinea2".to_string()),
+                salud_tipo: "http".to_string(),
                 salud_estado: "saludable".to_string(),
                 ultima_salud_ok: Some(1_700_000_010),
                 iniciado_en: Some(1_700_000_000),
@@ -2880,5 +3542,377 @@ env_archivo = ".env.srv"
         let json = serializar_estado_json(&rep);
         let parsed = deserializar_estado_json(&json).unwrap();
         assert_eq!(parsed, rep);
+    }
+
+    #[test]
+    fn unit_cliente_healthcheck_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let addr_str = addr.to_string();
+
+        assert!(verificar_salud_tcp(&addr_str, Duration::from_millis(500)).is_ok());
+
+        drop(listener);
+        assert!(verificar_salud_tcp(&addr_str, Duration::from_millis(300)).is_err());
+        assert!(verificar_salud_tcp("sin_puerto", Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn unit_chequeo_salud_latido_ttl() {
+        let tmp = std::env::temp_dir().join(format!("lux_v44_latido_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ruta_hb = tmp.join("worker.ts");
+        assert!(verificar_salud_latido(&ruta_hb, 200).is_err());
+
+        fs::write(&ruta_hb, "1").unwrap();
+        assert!(verificar_salud_latido(&ruta_hb, 2000).is_ok());
+        assert!(verificar_salud_latido(&ruta_hb, 0).is_err());
+        assert!(verificar_salud_latido(&tmp, 2000).is_err());
+
+        thread::sleep(Duration::from_millis(45));
+        let err = verificar_salud_latido(&ruta_hb, 15).expect_err("latido antiguo debe fallar");
+        assert!(err.contains("expirado"), "err: {}", err);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unit_resolver_servicios_orden_topologico_y_ruta_latido() {
+        let tmp = std::env::temp_dir().join(format!("lux_v44_topo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(tmp.join("a.lux"), "pide consola\nmuestra \"a\"\n").unwrap();
+        fs::write(tmp.join("b.lux"), "pide consola\nmuestra \"b\"\n").unwrap();
+
+        let abs_hb = tmp.join("abs.hb");
+        let toml = format!(
+            r#"
+[proyecto]
+nombre = "topo"
+entrada = "a.lux"
+
+[[servicio]]
+nombre = "b"
+entrada = "b.lux"
+depende_de = ["a"]
+espera_dependencia_ms = 4500
+salud_latido = "{}"
+
+[[servicio]]
+nombre = "a"
+entrada = "a.lux"
+salud_latido = ".lux/latidos/a.ts"
+latido_ttl_ms = 9000
+"#,
+            abs_hb.display()
+        );
+        let ruta_man = tmp.join("lux.toml");
+        fs::write(&ruta_man, toml).unwrap();
+
+        let (man, ruta_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man).unwrap();
+        let resueltos = resolver_servicios_manifiesto(&man, &ruta_abs, &[]).unwrap();
+        assert_eq!(resueltos.len(), 2);
+        assert_eq!(resueltos[0].nombre, "a");
+        assert_eq!(resueltos[1].nombre, "b");
+        assert!(resueltos[0]
+            .salud_latido
+            .as_ref()
+            .unwrap()
+            .ends_with(".lux/latidos/a.ts"));
+        assert_eq!(resueltos[0].latido_ttl_ms, 9000);
+        assert_eq!(resueltos[1].salud_latido.as_ref(), Some(&abs_hb));
+        assert_eq!(resueltos[1].espera_dependencia_ms, 4500);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit_depende_de_timeout_y_apagado_orden_inverso() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("lux_v44_deps_sup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let script = tmp.join("fake_lux.sh");
+        let eventos = tmp.join("eventos.log");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nwasm=\"$2\"\nbase=$(basename \"$wasm\" .wasm)\ntrap 'echo \"stop:$base\" >> \"{}\"; exit 0' TERM INT\necho \"start:$base\" >> \"{}\"\nwhile :; do sleep 0.02; done\n",
+                eventos.display(),
+                eventos.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        fs::write(tmp.join("a.lux"), "pide consola\nmuestra \"a\"\n").unwrap();
+        fs::write(tmp.join("b.lux"), "pide consola\nmuestra \"b\"\n").unwrap();
+        fs::write(tmp.join("c.lux"), "pide consola\nmuestra \"c\"\n").unwrap();
+
+        // 1) Dependencia que nunca queda saludable -> B falla por timeout sin bloquear
+        let l_cerrado = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto_cerrado = l_cerrado.local_addr().unwrap().port();
+        drop(l_cerrado);
+
+        let dir_est_to = tmp.join("est_timeout");
+        let ruta_man_to = tmp.join("lux_timeout.toml");
+        fs::write(
+            &ruta_man_to,
+            format!(
+                r#"
+[proyecto]
+nombre = "deps_to"
+entrada = "a.lux"
+
+[[servicio]]
+nombre = "b"
+entrada = "b.lux"
+depende_de = ["a"]
+espera_dependencia_ms = 120
+
+[[servicio]]
+nombre = "a"
+entrada = "a.lux"
+salud_tcp = "127.0.0.1:{}"
+intervalo_ms = 5000
+"#,
+                puerto_cerrado
+            ),
+        )
+        .unwrap();
+
+        let parar_to = Arc::new(AtomicBool::new(false));
+        let parar_to_h = Arc::clone(&parar_to);
+        let dir_est_to_h = dir_est_to.clone();
+        let h_parar_to = thread::spawn(move || {
+            let limite = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < limite {
+                if let Ok(rep) = leer_estado(&dir_est_to_h) {
+                    if rep
+                        .servicios
+                        .iter()
+                        .any(|s| s.nombre == "b" && s.estado == "fallido")
+                    {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            parar_to_h.store(true, Ordering::SeqCst);
+        });
+
+        let cfg_to = ConfigSupervisor {
+            dir_estado: Some(dir_est_to.clone()),
+            gracia_salud_ms: 40,
+            gracia_apagado_ms: 400,
+            intervalo_bucle_ms: 15,
+            ejecutable: Some(script.clone()),
+            bandera_parada: Some(parar_to),
+            ..ConfigSupervisor::default()
+        };
+        ejecutar_supervisor(&ruta_man_to, &cfg_to).unwrap();
+        h_parar_to.join().unwrap();
+
+        let rep_to = leer_estado(&dir_est_to).unwrap();
+        let b_to = rep_to.servicios.iter().find(|s| s.nombre == "b").unwrap();
+        assert_eq!(b_to.estado, "fallido");
+        assert!(
+            b_to.ultimo_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Tiempo agotado"),
+            "error esperado de timeout en B: {:?}",
+            b_to.ultimo_error
+        );
+        let ev_to = fs::read_to_string(&eventos).unwrap_or_default();
+        assert!(!ev_to.contains("start:b"), "B no debió arrancar: {}", ev_to);
+
+        // 2) Arranque en orden topológico (a -> b -> c) y apagado inverso (c -> b -> a)
+        let _ = fs::remove_file(&eventos);
+        let dir_est_ord = tmp.join("est_orden");
+        let ruta_man_ord = tmp.join("lux_orden.toml");
+        fs::write(
+            &ruta_man_ord,
+            r#"
+[proyecto]
+nombre = "deps_orden"
+entrada = "a.lux"
+
+[[servicio]]
+nombre = "c"
+entrada = "c.lux"
+depende_de = ["b"]
+
+[[servicio]]
+nombre = "b"
+entrada = "b.lux"
+depende_de = ["a"]
+
+[[servicio]]
+nombre = "a"
+entrada = "a.lux"
+"#,
+        )
+        .unwrap();
+
+        let parar_ord = Arc::new(AtomicBool::new(false));
+        let parar_ord_h = Arc::clone(&parar_ord);
+        let dir_est_ord_h = dir_est_ord.clone();
+        let eventos_h = eventos.clone();
+        let h_parar_ord = thread::spawn(move || {
+            let limite = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < limite {
+                if let Ok(rep) = leer_estado(&dir_est_ord_h) {
+                    let todos_activos = rep.servicios.len() == 3
+                        && rep.servicios.iter().all(|s| s.estado == "activo");
+                    let c_listo = fs::read_to_string(&eventos_h)
+                        .is_ok_and(|t| t.contains("start:c"));
+                    if todos_activos && c_listo {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            parar_ord_h.store(true, Ordering::SeqCst);
+        });
+
+        let cfg_ord = ConfigSupervisor {
+            dir_estado: Some(dir_est_ord.clone()),
+            gracia_salud_ms: 50,
+            gracia_apagado_ms: 800,
+            intervalo_bucle_ms: 15,
+            ejecutable: Some(script),
+            bandera_parada: Some(parar_ord),
+            ..ConfigSupervisor::default()
+        };
+        ejecutar_supervisor(&ruta_man_ord, &cfg_ord).unwrap();
+        h_parar_ord.join().unwrap();
+
+        let ev_txt = fs::read_to_string(&eventos).unwrap();
+        let lineas: Vec<&str> = ev_txt.lines().collect();
+        assert_eq!(
+            lineas,
+            vec![
+                "start:a",
+                "start:b",
+                "start:c",
+                "stop:c",
+                "stop:b",
+                "stop:a",
+            ],
+            "orden inesperado:\n{}",
+            ev_txt
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unit_seguir_logs_en_vivo_rotacion_y_truncado() {
+        struct EmisorCanal {
+            tx: Sender<String>,
+            buf: Vec<u8>,
+        }
+        impl Write for EmisorCanal {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                    let linea: Vec<u8> = self.buf.drain(..=pos).collect();
+                    let s = String::from_utf8_lossy(&linea[..linea.len() - 1]).to_string();
+                    let _ = self.tx.send(s);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("lux_v44_seguir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ruta_log = tmp.join("srv.log");
+        let mut escritor = EscritorLogRotativo::nuevo(ruta_log.clone(), 280, 3).unwrap();
+        for i in 1..=3 {
+            escritor.escribir_linea(&format!("inicial_{:02}", i)).unwrap();
+        }
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let parar = Arc::new(AtomicBool::new(false));
+        let parar_h = Arc::clone(&parar);
+        let ruta_h = ruta_log.clone();
+        let handle = thread::spawn(move || {
+            let mut emisor = EmisorCanal { tx, buf: Vec::new() };
+            seguir_logs(&ruta_h, 2, &mut emisor, Some(&parar_h)).unwrap();
+        });
+
+        let esperar_contiene = |patron: &str| {
+            let limite = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < limite {
+                if let Ok(l) = rx.recv_timeout(Duration::from_millis(100)) {
+                    if l.contains(patron) {
+                        return l;
+                    }
+                }
+            }
+            panic!("No se recibió línea con '{}'", patron);
+        };
+
+        let primero = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            primero.contains("inicial_02"),
+            "debe iniciar en inicial_02 (sin inicial_01), recibido: {}",
+            primero
+        );
+        let segundo = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            segundo.contains("inicial_03"),
+            "debe continuar en inicial_03, recibido: {}",
+            segundo
+        );
+
+        // Escritura en vivo antes de rotar
+        escritor
+            .escribir_linea("vivo_04_antes_de_rotar_relleno_1234567890")
+            .unwrap();
+        esperar_contiene("vivo_04_");
+
+        // Escrituras que disparan rotación real por tamaño (crea .log.1 y nuevo .log)
+        for i in 5..=8 {
+            escritor
+                .escribir_linea(&format!("vivo_{:02}_relleno_rotacion_1234567890", i))
+                .unwrap();
+        }
+        for i in 5..=8 {
+            let tag = format!("vivo_{:02}_", i);
+            esperar_contiene(&tag);
+        }
+        assert!(tmp.join("srv.log.1").is_file(), "debe haber rotado a srv.log.1");
+
+        // Truncado in-place del archivo actual
+        drop(escritor);
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&ruta_log)
+                .unwrap();
+            writeln!(f, "despues_de_truncar_ok").unwrap();
+            f.flush().unwrap();
+        }
+        esperar_contiene("despues_de_truncar_ok");
+
+        parar.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
