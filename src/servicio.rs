@@ -209,6 +209,10 @@ pub struct ServicioResuelto {
     pub llave_archivo: Option<PathBuf>,
     pub llave_env: Option<String>,
     pub frase_env: Option<String>,
+    pub llave_remota: Option<String>,
+    pub servidor_boveda_pub: Option<String>,
+    pub identidad_nodo: Option<PathBuf>,
+    pub relay_boveda: Option<String>,
     pub entorno: BTreeMap<String, String>,
     pub huella: String,
 }
@@ -325,7 +329,7 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         ctx.update(b"<faltante>");
     }
     let meta = format!(
-        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|gracia={:?}|mem={:?}|comb={:?}|perms={:?}|bloq={:?}|firmar={}|req_sello={}|blindar={}|ll_arch={:?}|ll_env={:?}|fr_env={:?}|",
+        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|gracia={:?}|mem={:?}|comb={:?}|perms={:?}|bloq={:?}|firmar={}|req_sello={}|blindar={}|ll_arch={:?}|ll_env={:?}|fr_env={:?}|ll_rem={:?}|rem_pub={:?}|id_nodo={:?}|relay_bov={:?}|",
         srv.entrada.display(),
         srv.salida.display(),
         srv.perfil.as_deref().unwrap_or(""),
@@ -350,7 +354,11 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         srv.blindar,
         srv.llave_archivo,
         srv.llave_env,
-        srv.frase_env
+        srv.frase_env,
+        srv.llave_remota,
+        srv.servidor_boveda_pub,
+        srv.identidad_nodo,
+        srv.relay_boveda
     );
     ctx.update(meta.as_bytes());
     for (k, v) in &srv.entorno {
@@ -436,23 +444,54 @@ pub fn resolver_servicios_manifiesto(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
 
-        let blindar = srv.boveda.blindar.unwrap_or(cfg_proy.blindar);
-        let (llave_archivo, llave_env, frase_env) = if srv.boveda.llave_archivo.is_some()
-            || srv.boveda.llave_env.is_some()
-            || srv.boveda.frase_env.is_some()
-        {
-            let la = match srv.boveda.llave_archivo.as_deref() {
-                Some(raw) => Some(manifiesto::resolver_ruta_llave(
-                    &raiz_proyecto,
-                    raw,
-                    "servicio.llave_archivo",
-                )?),
-                None => None,
-            };
-            (la, srv.boveda.llave_env.clone(), srv.boveda.frase_env.clone())
-        } else {
-            (cfg_proy.llave_archivo, cfg_proy.llave_env, cfg_proy.frase_env)
+        let mut srv_boveda_fusionada = manifiesto::BovedaManifiesto {
+            blindar: Some(cfg_proy.blindar),
+            llave_archivo: cfg_proy
+                .llave_archivo
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            llave_env: cfg_proy.llave_env.clone(),
+            frase_env: cfg_proy.frase_env.clone(),
+            llave_remota: cfg_proy.llave_remota.clone(),
+            servidor_boveda_pub: cfg_proy.servidor_boveda_pub.clone(),
+            identidad_nodo: cfg_proy
+                .identidad_nodo
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            relay_boveda: cfg_proy.relay_boveda.clone(),
         };
+        manifiesto::fusionar_boveda_manifiesto(&mut srv_boveda_fusionada, &srv.boveda);
+        let seccion_srv = format!("[[servicio]] ('{}')", srv.nombre);
+        manifiesto::validar_boveda_resuelta_remota(&srv_boveda_fusionada, &seccion_srv)?;
+        let blindar = srv_boveda_fusionada.blindar.unwrap_or(false);
+        let llave_archivo = match srv_boveda_fusionada.llave_archivo.as_deref() {
+            Some(raw) => Some(manifiesto::resolver_ruta_llave(
+                &raiz_proyecto,
+                raw,
+                "servicio.llave_archivo",
+            )?),
+            None => None,
+        };
+        let servidor_boveda_pub = match srv_boveda_fusionada.servidor_boveda_pub.as_deref() {
+            Some(raw) => Some(manifiesto::resolver_spec_pub_servidor(
+                &raiz_proyecto,
+                raw,
+                "servicio.servidor_boveda_pub",
+            )?),
+            None => None,
+        };
+        let identidad_nodo = match srv_boveda_fusionada.identidad_nodo.as_deref() {
+            Some(raw) => Some(manifiesto::resolver_ruta_llave(
+                &raiz_proyecto,
+                raw,
+                "servicio.identidad_nodo",
+            )?),
+            None => None,
+        };
+        let llave_env = srv_boveda_fusionada.llave_env;
+        let frase_env = srv_boveda_fusionada.frase_env;
+        let llave_remota = srv_boveda_fusionada.llave_remota;
+        let relay_boveda = srv_boveda_fusionada.relay_boveda;
 
         let permisos_permitidos = srv
             .permisos_permitidos
@@ -572,6 +611,10 @@ pub fn resolver_servicios_manifiesto(
             llave_archivo,
             llave_env,
             frase_env,
+            llave_remota,
+            servidor_boveda_pub,
+            identidad_nodo,
+            relay_boveda,
             entorno,
             huella: String::new(),
         };
@@ -653,6 +696,11 @@ fn fuente_credencial_servicio(
         Ok(crate::boveda::FuenteCredencial::LlaveEnv(var.clone()))
     } else if let Some(ref var) = srv.frase_env {
         Ok(crate::boveda::FuenteCredencial::FraseEnv(var.clone()))
+    } else if srv.llave_remota.is_some() || srv.relay_boveda.is_some() {
+        Err(format!(
+            "El servicio '{}' usa desbloqueo remoto ('llave_remota'/'relay_boveda'), lo cual requiere un archivo .luxb ya sellado en 'entrada'",
+            srv.nombre
+        ))
     } else {
         Err(format!(
             "El servicio '{}' requiere credenciales de bóveda (configura 'llave_archivo', 'llave_env' o 'frase_env' en lux.toml)",
@@ -2105,6 +2153,19 @@ fn lanzar_servicio(
             cmd.arg("--llave-env").arg(var);
         } else if let Some(ref var) = srv.cfg.frase_env {
             cmd.arg("--frase-env").arg(var);
+        } else if srv.cfg.llave_remota.is_some() || srv.cfg.relay_boveda.is_some() {
+            if let Some(ref ep) = srv.cfg.llave_remota {
+                cmd.arg("--llave-remota").arg(ep);
+            }
+            if let Some(ref pub_k) = srv.cfg.servidor_boveda_pub {
+                cmd.arg("--servidor-pub").arg(pub_k);
+            }
+            if let Some(ref nodo) = srv.cfg.identidad_nodo {
+                cmd.arg("--identidad-nodo").arg(nodo);
+            }
+            if let Some(ref relay) = srv.cfg.relay_boveda {
+                cmd.arg("--relay-boveda").arg(relay);
+            }
         }
     }
     cmd.arg(&ruta_wasm);

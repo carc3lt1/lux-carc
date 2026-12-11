@@ -232,6 +232,11 @@ pub fn es_boveda_lux(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC_BOVEDA)
 }
 
+/// Calcula la huella SHA-256 hexadecimal (64 chars minúsculas) de un artefacto `.luxb`.
+pub fn huella_boveda_sha256(bytes: &[u8]) -> String {
+    crate::cripto::sha256_hex(bytes)
+}
+
 pub fn generar_llave_256() -> Result<BufferSecreto, String> {
     let mut llave = BufferSecreto::con_ceros(TAM_LLAVE_256);
     SystemRandom::new()
@@ -245,6 +250,12 @@ pub enum FuenteCredencial {
     LlaveArchivo(PathBuf),
     LlaveEnv(String),
     FraseEnv(String),
+    RemotaLxp {
+        endpoint: String,
+        servidor_pub: [u8; TAM_CLAVE_PUB],
+        identidad_nodo: Option<PathBuf>,
+        relay: Option<String>,
+    },
 }
 
 pub enum CredencialCargada {
@@ -612,6 +623,14 @@ pub fn cargar_credencial_desde_fuente(
     fuente: &FuenteCredencial,
     entorno_extra: Option<&BTreeMap<String, String>>,
 ) -> Result<CredencialCargada, String> {
+    cargar_credencial_para_boveda(fuente, None, entorno_extra)
+}
+
+pub fn cargar_credencial_para_boveda(
+    fuente: &FuenteCredencial,
+    huella_boveda: Option<&str>,
+    entorno_extra: Option<&BTreeMap<String, String>>,
+) -> Result<CredencialCargada, String> {
     match fuente {
         FuenteCredencial::LlaveArchivo(ruta) => {
             Ok(CredencialCargada::Llave256(leer_archivo_llave_seguro(ruta)?))
@@ -631,6 +650,30 @@ pub fn cargar_credencial_desde_fuente(
                 ));
             }
             Ok(CredencialCargada::FrasePbkdf2(raw_sec))
+        }
+        FuenteCredencial::RemotaLxp {
+            endpoint,
+            servidor_pub,
+            identidad_nodo,
+            relay,
+        } => {
+            let huella = huella_boveda.ok_or_else(|| {
+                "El desbloqueo remoto LXP/2 requiere la huella SHA-256 de la bóveda .luxb"
+                    .to_string()
+            })?;
+            let id_str = identidad_nodo
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let identidad = crate::cargar_o_crear_identidad_cli(id_str)?;
+            let llave = crate::boveda_remota::solicitar_llave_remota_lxp(
+                endpoint,
+                relay.as_deref(),
+                servidor_pub,
+                &identidad,
+                huella,
+                crate::boveda_remota::DEFAULT_TIMEOUT_BOVEDA_REMOTA,
+            )?;
+            Ok(CredencialCargada::Llave256(llave))
         }
     }
 }

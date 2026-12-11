@@ -1,7 +1,12 @@
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn lux_bin() -> &'static str {
     env!("CARGO_BIN_EXE_lux")
@@ -400,5 +405,276 @@ permisos_permitidos = ["consola"]
         err_bloq
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct GuardiaServidorRemoto(Option<Child>);
+
+impl Drop for GuardiaServidorRemoto {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn crear_identidad_cli(ruta: &Path, home: &Path) -> String {
+    let out = Command::new(lux_bin())
+        .args(["identidad", "crear", "--archivo", &ruta.to_string_lossy()])
+        .env("HOME", home)
+        .output()
+        .expect("lux identidad crear");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for linea in txt.lines() {
+        if let Some(id) = linea.strip_prefix("ID completo :") {
+            return id.trim().to_string();
+        }
+    }
+    panic!("No se encontró 'ID completo :' en salida: {}", txt);
+}
+
+#[test]
+fn e2e_boveda_desbloqueo_remoto_lxp2_cli() {
+    let dir = dir_temp("remoto_lxp2");
+    let home_aislado = dir.join("home_lux");
+    fs::create_dir_all(&home_aislado).unwrap();
+
+    let ruta_llave = dir.join("vault.key");
+    let out_key = Command::new(lux_bin())
+        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(out_key.status.success());
+
+    let id_srv = dir.join("srv.key");
+    let id_nodo_ok = dir.join("nodo_ok.key");
+    let id_nodo_mal = dir.join("nodo_mal.key");
+    let id_mitm = dir.join("mitm.key");
+    let pub_srv = crear_identidad_cli(&id_srv, &home_aislado);
+    let pub_nodo_ok = crear_identidad_cli(&id_nodo_ok, &home_aislado);
+    let _pub_nodo_mal = crear_identidad_cli(&id_nodo_mal, &home_aislado);
+    let pub_mitm = crear_identidad_cli(&id_mitm, &home_aislado);
+
+    let lux_a = dir.join("app_a.lux");
+    let luxb_a = dir.join("app_a.luxb");
+    fs::write(
+        &lux_a,
+        "pide consola\nmuestra \"remoto_ram_ok:\" + a_texto(6 * 7)\n",
+    )
+    .unwrap();
+    let out_a = Command::new(lux_bin())
+        .args([
+            "compilar",
+            &lux_a.to_string_lossy(),
+            "--blindar",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "-o",
+            &luxb_a.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(
+        out_a.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    let lux_b = dir.join("app_b.lux");
+    let luxb_b = dir.join("app_b.luxb");
+    fs::write(&lux_b, "pide consola\nmuestra \"app_b_distinta\"\n").unwrap();
+    let out_b = Command::new(lux_bin())
+        .args([
+            "compilar",
+            &lux_b.to_string_lossy(),
+            "--blindar",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "-o",
+            &luxb_b.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(out_b.status.success());
+
+    // Servidor de bóveda atado a la huella de app_a.luxb y lista blanca pub_nodo_ok
+    let mut srv_child = Command::new(lux_bin())
+        .args([
+            "boveda",
+            "servir",
+            "--escuchar",
+            "127.0.0.1:0",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "--permitir",
+            &pub_nodo_ok,
+            "--boveda",
+            &luxb_a.to_string_lossy(),
+            "--clave",
+            &id_srv.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lux boveda servir");
+
+    let stdout_srv = srv_child.stdout.take().unwrap();
+    let _guardia_srv = GuardiaServidorRemoto(Some(srv_child));
+    let mut reader = BufReader::new(stdout_srv);
+    let mut addr_srv: Option<String> = None;
+    let mut pub_srv_impreso: Option<String> = None;
+    let mut linea = String::new();
+    while reader.read_line(&mut linea).unwrap() > 0 {
+        if let Some(ep) = linea.trim().strip_prefix("Escuchando en    :") {
+            addr_srv = Some(ep.trim().to_string());
+        } else if let Some(pk) = linea.trim().strip_prefix("Identidad pub    :") {
+            pub_srv_impreso = Some(pk.trim().to_string());
+        } else if linea.trim().starts_with("Nodos permitidos :") {
+            break;
+        }
+        linea.clear();
+    }
+    let addr_srv = addr_srv.expect("no se obtuvo dirección de escucha");
+    assert_eq!(pub_srv_impreso.as_deref(), Some(pub_srv.as_str()));
+
+    // Eliminar vault.key del disco para demostrar que lux correr desbloquea solo en RAM
+    fs::remove_file(&ruta_llave).unwrap();
+
+    // 1. Éxito en RAM sin archivo llave local
+    let out_ok = Command::new(lux_bin())
+        .args([
+            "correr",
+            &luxb_a.to_string_lossy(),
+            "--llave-remota",
+            &addr_srv,
+            "--servidor-pub",
+            &pub_srv,
+            "--identidad-nodo",
+            &id_nodo_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_ok.stdout), "remoto_ram_ok:42\n");
+
+    // 2. Nodo no autorizado recibe rechazo 403
+    let out_no_auth = Command::new(lux_bin())
+        .args([
+            "correr",
+            &luxb_a.to_string_lossy(),
+            "--llave-remota",
+            &addr_srv,
+            "--servidor-pub",
+            &pub_srv,
+            "--identidad-nodo",
+            &id_nodo_mal.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(!out_no_auth.status.success());
+    let err_no_auth = String::from_utf8_lossy(&out_no_auth.stderr);
+    assert!(
+        err_no_auth.contains("403") || err_no_auth.to_lowercase().contains("autorizado"),
+        "se esperaba rechazo 403, stderr: {}",
+        err_no_auth
+    );
+
+    // 3. Anti-MITM: clave pública esperada del servidor incorrecta
+    let out_mitm = Command::new(lux_bin())
+        .args([
+            "correr",
+            &luxb_a.to_string_lossy(),
+            "--llave-remota",
+            &addr_srv,
+            "--servidor-pub",
+            &pub_mitm,
+            "--identidad-nodo",
+            &id_nodo_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(!out_mitm.status.success());
+
+    // 4. Huella distinta: app_b.luxb no corresponde a app_a.luxb
+    let out_huella = Command::new(lux_bin())
+        .args([
+            "correr",
+            &luxb_b.to_string_lossy(),
+            "--llave-remota",
+            &addr_srv,
+            "--servidor-pub",
+            &pub_srv,
+            "--identidad-nodo",
+            &id_nodo_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(!out_huella.status.success());
+
+    // 5. Validación local previa a red: 1 bit alterado debe fallar sin intentar conectar
+    let mut corrupta = fs::read(&luxb_a).unwrap();
+    let idx = corrupta.len() - 10;
+    corrupta[idx] ^= 0x01;
+    let ruta_corrupta = dir.join("corrupta.luxb");
+    fs::write(&ruta_corrupta, &corrupta).unwrap();
+
+    let dummy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    dummy_listener.set_nonblocking(true).unwrap();
+    let dummy_addr = dummy_listener.local_addr().unwrap();
+    let aceptados = Arc::new(AtomicUsize::new(0));
+    let aceptados_c = Arc::clone(&aceptados);
+    let stop_dummy = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop_dummy);
+    let h_dummy = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            if let Ok((_s, _)) = dummy_listener.accept() {
+                aceptados_c.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let out_corrupta = Command::new(lux_bin())
+        .args([
+            "correr",
+            &ruta_corrupta.to_string_lossy(),
+            "--llave-remota",
+            &dummy_addr.to_string(),
+            "--servidor-pub",
+            &pub_srv,
+            "--identidad-nodo",
+            &id_nodo_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    stop_dummy.store(true, Ordering::Relaxed);
+    let _ = h_dummy.join();
+    assert!(!out_corrupta.status.success());
+    assert_eq!(
+        aceptados.load(Ordering::SeqCst),
+        0,
+        "bóveda alterada no debe abrir conexión TCP hacia el servidor remoto"
+    );
+
+    drop(_guardia_srv);
     let _ = fs::remove_dir_all(&dir);
 }

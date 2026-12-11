@@ -95,6 +95,7 @@ pub enum EstadoLxp {
     FinFlujo = 22,
     PeticionInvalida = 40,
     NoAutorizado = 41,
+    Prohibido = 43,
     NoEncontrado = 44,
     ErrorInterno = 50,
 }
@@ -107,6 +108,7 @@ impl EstadoLxp {
             22 => Ok(Self::FinFlujo),
             40 => Ok(Self::PeticionInvalida),
             41 => Ok(Self::NoAutorizado),
+            43 => Ok(Self::Prohibido),
             44 => Ok(Self::NoEncontrado),
             50 => Ok(Self::ErrorInterno),
             _ => Err(format!("Código de estado LXP/1 desconocido: {}", v)),

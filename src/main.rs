@@ -1,5 +1,6 @@
 mod ast;
 mod boveda;
+mod boveda_remota;
 mod kernel;
 mod luxnet;
 mod lxp;
@@ -941,6 +942,8 @@ fn mostrar_ayuda() {
            lux boveda generar-llave [-o <ruta>]       Genera llave simétrica de 256 bits (stdout hex o archivo 0600)\n\
            lux boveda sellar <app.wasm> -o <app.luxb> (--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>) [--clave <key>] [--autor <txt>]\n\
                                                       Empaqueta un .wasm en bóveda binaria .luxb cifrada y firmada\n\
+           lux boveda servir [--escuchar <host:p>] [--relay <host:p>] --llave-archivo <ruta> (--permitir <@hex|ruta>)+ [--huella <sha256>|--boveda <app.luxb>] [--clave <key>]\n\
+                                                      Sirve llaves de bóveda en RAM por LXP/2 (X25519 + Ed25519 mutuo)\n\
            lux buscar <patron> [rutas...] [--ext rs,lux] [-i] [-C N] [--contar] [--json] | --lineas <ini:fin> <archivo>\n\
                                                       Busca texto en el proyecto o lee rangos de líneas sin ruido\n\
            lux parchar <archivo> --buscar <txt> --reemplazar <txt> [--esperado N|--todos] [--simular]\n\
@@ -949,7 +952,7 @@ fn mostrar_ayuda() {
                                                       Supervisor nativo de servicios en segundo plano\n\
            lux servicio logs <nombre> [--lineas N] [--seguir | -f]\n\
                                                       Muestra últimas líneas o sigue en vivo el log de un servicio\n\
-           lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [archivo.lux|.wasm|.luxb] [args...]\n\
+           lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>|--llave-remota <h:p> --servidor-pub <@hex|ruta> [--identidad-nodo <key>] [--relay-boveda <h:p>]] [archivo.lux|.wasm|.luxb] [args...]\n\
                                                       Ejecuta en sandbox WASM (archivo .lux/.wasm/.luxb o desde lux.toml)\n\
            lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\
            lux auditar <archivo.lux|.wasm|.luxb> [--json]\n\
@@ -1256,63 +1259,104 @@ struct SelectorCredencialCli {
     llave_archivo: Option<String>,
     llave_env: Option<String>,
     frase_env: Option<String>,
+    llave_remota: Option<String>,
+    servidor_pub: Option<String>,
+    identidad_nodo: Option<String>,
+    relay_boveda: Option<String>,
+}
+
+fn consumir_valor_unico(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    slot: &mut Option<String>,
+) -> Result<(), String> {
+    let val = args
+        .get(*i + 1)
+        .cloned()
+        .ok_or_else(|| format!("Falta el valor tras {}", flag))?;
+    if slot.is_some() {
+        return Err(format!("Opción '{}' duplicada", flag));
+    }
+    *slot = Some(val);
+    *i += 2;
+    Ok(())
+}
+
+fn parsear_spec_pub_cli(spec: &str, dir_actual: &std::path::Path) -> Result<[u8; 32], String> {
+    let trimmed = spec.trim();
+    let sin_arroba = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if trimmed.starts_with('@')
+        || (sin_arroba.len() == 64 && sin_arroba.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return sello::parsear_clave_publica(trimmed);
+    }
+    let ruta = resolver_ruta_cli_en(trimmed, dir_actual);
+    sello::parsear_clave_publica(&ruta.to_string_lossy())
 }
 
 impl SelectorCredencialCli {
+    fn es_modo_remoto(&self) -> bool {
+        self.llave_remota.is_some()
+            || self.servidor_pub.is_some()
+            || self.identidad_nodo.is_some()
+            || self.relay_boveda.is_some()
+    }
+
     fn intentar_consumir(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
-        match args[*i].as_str() {
-            "--llave-archivo" => {
-                let val = args
-                    .get(*i + 1)
-                    .cloned()
-                    .ok_or("Falta la ruta tras --llave-archivo")?;
-                if self.llave_archivo.is_some() {
-                    return Err("Opción '--llave-archivo' duplicada".to_string());
-                }
-                self.llave_archivo = Some(val);
-                *i += 2;
-                Ok(true)
-            }
-            "--llave-env" => {
-                let val = args
-                    .get(*i + 1)
-                    .cloned()
-                    .ok_or("Falta el nombre de variable tras --llave-env")?;
-                if self.llave_env.is_some() {
-                    return Err("Opción '--llave-env' duplicada".to_string());
-                }
-                self.llave_env = Some(val);
-                *i += 2;
-                Ok(true)
-            }
-            "--frase-env" => {
-                let val = args
-                    .get(*i + 1)
-                    .cloned()
-                    .ok_or("Falta el nombre de variable tras --frase-env")?;
-                if self.frase_env.is_some() {
-                    return Err("Opción '--frase-env' duplicada".to_string());
-                }
-                self.frase_env = Some(val);
-                *i += 2;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        let flag = args[*i].as_str();
+        let slot = match flag {
+            "--llave-archivo" => &mut self.llave_archivo,
+            "--llave-env" => &mut self.llave_env,
+            "--frase-env" => &mut self.frase_env,
+            "--llave-remota" => &mut self.llave_remota,
+            "--servidor-pub" => &mut self.servidor_pub,
+            "--identidad-nodo" => &mut self.identidad_nodo,
+            "--relay-boveda" => &mut self.relay_boveda,
+            _ => return Ok(false),
+        };
+        consumir_valor_unico(args, i, flag, slot)?;
+        Ok(true)
     }
 
     fn a_fuente_en(
         &self,
         dir_actual: &std::path::Path,
     ) -> Result<Option<boveda::FuenteCredencial>, String> {
-        let cuenta = usize::from(self.llave_archivo.is_some())
+        let locales = usize::from(self.llave_archivo.is_some())
             + usize::from(self.llave_env.is_some())
             + usize::from(self.frase_env.is_some());
-        if cuenta > 1 {
+        let hay_transporte_remoto =
+            self.llave_remota.is_some() || self.relay_boveda.is_some();
+        let hay_meta_remota =
+            self.servidor_pub.is_some() || self.identidad_nodo.is_some();
+        if locales > 1 || (locales > 0 && (hay_transporte_remoto || hay_meta_remota)) {
             return Err(
-                "Especifica solo una credencial (--llave-archivo, --llave-env o --frase-env)"
+                "Especifica solo una credencial (--llave-archivo, --llave-env, --frase-env o modo remoto --llave-remota/--relay-boveda)"
                     .to_string(),
             );
+        }
+        if hay_transporte_remoto || hay_meta_remota {
+            if !hay_transporte_remoto {
+                return Err(
+                    "Las opciones --servidor-pub / --identidad-nodo requieren --llave-remota o --relay-boveda"
+                        .to_string(),
+                );
+            }
+            let spec_pub = self.servidor_pub.as_deref().ok_or(
+                "El desbloqueo remoto (--llave-remota / --relay-boveda) requiere --servidor-pub <@hex|ruta> para prevenir MITM",
+            )?;
+            let servidor_pub = parsear_spec_pub_cli(spec_pub, dir_actual)?;
+            let identidad_nodo = self
+                .identidad_nodo
+                .as_deref()
+                .map(|r| resolver_ruta_cli_en(r, dir_actual));
+            return Ok(Some(boveda::FuenteCredencial::RemotaLxp {
+                endpoint: self.llave_remota.clone().unwrap_or_default(),
+                servidor_pub,
+                identidad_nodo,
+                relay: self.relay_boveda.clone(),
+            }));
         }
         if let Some(ref ruta) = self.llave_archivo {
             Ok(Some(boveda::FuenteCredencial::LlaveArchivo(
@@ -1330,20 +1374,29 @@ impl SelectorCredencialCli {
 
 fn fuente_credencial_manifiesto(
     cfg: &manifiesto::ConfigResueltaProyecto,
-) -> Option<boveda::FuenteCredencial> {
-    cfg.llave_archivo
-        .clone()
-        .map(boveda::FuenteCredencial::LlaveArchivo)
-        .or_else(|| {
-            cfg.llave_env
-                .clone()
-                .map(boveda::FuenteCredencial::LlaveEnv)
-        })
-        .or_else(|| {
-            cfg.frase_env
-                .clone()
-                .map(boveda::FuenteCredencial::FraseEnv)
-        })
+) -> Result<Option<boveda::FuenteCredencial>, String> {
+    if let Some(ref ruta) = cfg.llave_archivo {
+        return Ok(Some(boveda::FuenteCredencial::LlaveArchivo(ruta.clone())));
+    }
+    if let Some(ref var) = cfg.llave_env {
+        return Ok(Some(boveda::FuenteCredencial::LlaveEnv(var.clone())));
+    }
+    if let Some(ref var) = cfg.frase_env {
+        return Ok(Some(boveda::FuenteCredencial::FraseEnv(var.clone())));
+    }
+    if cfg.llave_remota.is_some() || cfg.relay_boveda.is_some() {
+        let spec_pub = cfg.servidor_boveda_pub.as_deref().ok_or(
+            "El desbloqueo remoto en lux.toml requiere 'servidor_boveda_pub'",
+        )?;
+        let servidor_pub = parsear_spec_pub_cli(spec_pub, &cfg.raiz_proyecto)?;
+        return Ok(Some(boveda::FuenteCredencial::RemotaLxp {
+            endpoint: cfg.llave_remota.clone().unwrap_or_default(),
+            servidor_pub,
+            identidad_nodo: cfg.identidad_nodo.clone(),
+            relay: cfg.relay_boveda.clone(),
+        }));
+    }
+    Ok(None)
 }
 
 fn modo_boveda_str(modo: boveda::ModoBoveda) -> &'static str {
@@ -1416,14 +1469,14 @@ fn ejecutar_cli_boveda(args: &[String]) -> Result<(), String> {
 
     let Some(sub) = args.first().map(|s| s.as_str()) else {
         return Err(
-            "Uso: lux boveda <generar-llave|sellar|inspeccionar> [opciones]".to_string(),
+            "Uso: lux boveda <generar-llave|sellar|servir|inspeccionar> [opciones]".to_string(),
         );
     };
     let resto = &args[1..];
     match sub {
         "--ayuda" | "-h" | "ayuda" => {
             println!(
-                "Uso:\n  lux boveda generar-llave [-o <ruta>]\n  lux boveda sellar <entrada.wasm> -o <salida.luxb> (--llave-archivo <ruta> | --llave-env <VAR> | --frase-env <VAR>) [--clave <identidad.key>] [--autor <texto>]\n  lux boveda inspeccionar <archivo.luxb> [--clave-publica <@hex|ruta>]"
+                "Uso:\n  lux boveda generar-llave [-o <ruta>]\n  lux boveda sellar <entrada.wasm> -o <salida.luxb> (--llave-archivo <ruta> | --llave-env <VAR> | --frase-env <VAR>) [--clave <identidad.key>] [--autor <txt>]\n  lux boveda servir [--escuchar <host:p>] [--relay <host:p>] --llave-archivo <ruta> (--permitir <@hex|ruta>)+ [--huella <sha256> | --boveda <app.luxb>] [--clave <identidad.key>]\n  lux boveda inspeccionar <archivo.luxb> [--clave-publica <@hex|ruta>]"
             );
             Ok(())
         }
@@ -1536,6 +1589,12 @@ fn ejecutar_cli_boveda(args: &[String]) -> Result<(), String> {
             let ruta_entrada = entrada.ok_or(
                 "Falta <entrada.wasm>. Uso: lux boveda sellar <entrada.wasm> -o <salida.luxb> (--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>)",
             )?;
+            if selector.es_modo_remoto() {
+                return Err(
+                    "No se puede sellar un archivo nuevo con opciones de desbloqueo remoto; usa --llave-archivo, --llave-env o --frase-env"
+                        .to_string(),
+                );
+            }
             let fuente = selector
                 .a_fuente_en(std::path::Path::new("."))?
                 .ok_or("Falta credencial para sellar bóveda (--llave-archivo, --llave-env o --frase-env)")?;
@@ -1566,9 +1625,118 @@ fn ejecutar_cli_boveda(args: &[String]) -> Result<(), String> {
             imprimir_reporte_boveda_texto(&destino, &rep, None);
             Ok(())
         }
+        "servir" => {
+            let mut escuchar: Option<String> = None;
+            let mut relay: Option<String> = None;
+            let mut llave_archivo: Option<String> = None;
+            let mut huella_hex: Option<String> = None;
+            let mut boveda_path: Option<String> = None;
+            let mut clave_srv: Option<String> = None;
+            let mut permitidos_raw: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < resto.len() {
+                match resto[i].as_str() {
+                    "--ayuda" | "-h" => {
+                        println!(
+                            "Uso: lux boveda servir [--escuchar <host:puerto>] [--relay <host:puerto>] --llave-archivo <ruta> (--permitir <@hex|ruta>)+ [--huella <sha256_hex> | --boveda <app.luxb>] [--clave <identidad_servidor.key>]"
+                        );
+                        return Ok(());
+                    }
+                    "--escuchar" => consumir_valor_unico(resto, &mut i, "--escuchar", &mut escuchar)?,
+                    "--relay" => consumir_valor_unico(resto, &mut i, "--relay", &mut relay)?,
+                    "--llave-archivo" => {
+                        consumir_valor_unico(resto, &mut i, "--llave-archivo", &mut llave_archivo)?
+                    }
+                    "--huella" => consumir_valor_unico(resto, &mut i, "--huella", &mut huella_hex)?,
+                    "--boveda" => consumir_valor_unico(resto, &mut i, "--boveda", &mut boveda_path)?,
+                    "--clave" => consumir_valor_unico(resto, &mut i, "--clave", &mut clave_srv)?,
+                    "--permitir" => {
+                        let val = resto
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta clave pública o ruta tras --permitir")?;
+                        permitidos_raw.push(val);
+                        i += 2;
+                    }
+                    otro => {
+                        return Err(format!(
+                            "Opción desconocida en 'lux boveda servir': '{}'",
+                            otro
+                        ));
+                    }
+                }
+            }
+            if escuchar.is_none() && relay.is_none() {
+                return Err(
+                    "Uso: lux boveda servir requiere --escuchar <host:puerto> y/o --relay <host:puerto>"
+                        .to_string(),
+                );
+            }
+            let ruta_llave = llave_archivo
+                .ok_or("Falta '--llave-archivo <ruta>' en 'lux boveda servir'")?;
+            if permitidos_raw.is_empty() {
+                return Err(
+                    "Política deny-by-default: 'lux boveda servir' requiere al menos un '--permitir <pub_ed25519_hex|ruta>'"
+                        .to_string(),
+                );
+            }
+            if huella_hex.is_some() && boveda_path.is_some() {
+                return Err("Especifica '--huella' o '--boveda', no ambos".to_string());
+            }
+
+            let mut permitidos = std::collections::HashSet::new();
+            for spec in &permitidos_raw {
+                let pk = parsear_spec_pub_cli(spec, std::path::Path::new("."))?;
+                permitidos.insert(pk);
+            }
+
+            let huella_efectiva: Option<String> = if let Some(ref ruta_bov) = boveda_path {
+                let bytes_bov = fs::read(ruta_bov).map_err(|e| {
+                    format!(
+                        "No se pudo leer la bóveda '{}' para calcular huella: {}",
+                        ruta_bov, e
+                    )
+                })?;
+                let _ = boveda::inspeccionar_boveda(&bytes_bov, None)?;
+                Some(boveda::huella_boveda_sha256(&bytes_bov))
+            } else if let Some(ref h) = huella_hex {
+                Some(boveda_remota::normalizar_huella_sha256(h)?)
+            } else {
+                None
+            };
+
+            let llave = boveda::leer_archivo_llave_seguro(std::path::Path::new(&ruta_llave))?;
+            let identidad = std::sync::Arc::new(cargar_o_crear_identidad_cli(clave_srv)?);
+            let mut registro = boveda_remota::RegistroBovedaRemota::nuevo();
+            let huella_registrada =
+                registro.registrar(huella_efectiva.as_deref(), llave, permitidos)?;
+
+            let srv = boveda_remota::ServidorBovedaLxp::iniciar_con_opciones(
+                escuchar.as_deref(),
+                relay.as_deref(),
+                std::sync::Arc::clone(&identidad),
+                registro,
+                boveda_remota::ConfigServidorBovedaLxp::default(),
+            )?;
+
+            println!("=== Servidor Soberano de Bóveda Lux LXP/2 ===");
+            if let Some(addr) = srv.direccion_local() {
+                println!("Escuchando en    : {}", addr);
+            }
+            if let Some(ref r) = relay {
+                println!("Relay conectado  : {}", r);
+            }
+            println!("Identidad pub    : {}", identidad.id());
+            println!("Huella vinculada : {}", huella_registrada);
+            println!("Nodos permitidos : {}", permitidos_raw.len());
+            let _ = std::io::stdout().flush();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
         "inspeccionar" => ejecutar_cli_verificar(resto),
         otro => Err(format!(
-            "Subcomando desconocido en 'lux boveda': '{}' (usa generar-llave, sellar o inspeccionar)",
+            "Subcomando desconocido en 'lux boveda': '{}' (usa generar-llave, sellar, servir o inspeccionar)",
             otro
         )),
     }
@@ -1628,6 +1796,12 @@ fn ejecutar_cli_compilar(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
         }
+    }
+    if selector.es_modo_remoto() {
+        return Err(
+            "Las opciones de desbloqueo remoto (--llave-remota, --servidor-pub, --identidad-nodo, --relay-boveda) son solo para ejecutar/correr bóvedas .luxb"
+                .to_string(),
+        );
     }
     let fuente_cred = selector.a_fuente_en(std::path::Path::new("."))?;
     if !blindar && fuente_cred.is_some() {
@@ -1960,11 +2134,16 @@ fn ejecutar_binario_desde_bytes(
         // 3. Cargar credencial segura y abrir bóveda en BufferSecreto.
         let fuente = fuente_cred.ok_or_else(|| {
             format!(
-                "Se requiere credencial para descifrar '{}' (usa --llave-archivo, --llave-env o --frase-env)",
+                "Se requiere credencial para descifrar '{}' (usa --llave-archivo, --llave-env, --frase-env o --llave-remota)",
                 ruta_display
             )
         })?;
-        let cred = boveda::cargar_credencial_desde_fuente(fuente, entorno.as_ref())?;
+        let huella_boveda = boveda::huella_boveda_sha256(&bytes);
+        let cred = boveda::cargar_credencial_para_boveda(
+            fuente,
+            Some(&huella_boveda),
+            entorno.as_ref(),
+        )?;
         let descifrado =
             boveda::abrir_boveda(&bytes, cred.como_credencial()?, politica.clave_publica.as_ref())?;
         drop(cred);
@@ -2155,6 +2334,12 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         }
     }
 
+    if selector.es_modo_remoto() {
+        return Err(
+            "Las opciones de desbloqueo remoto (--llave-remota, --servidor-pub, --identidad-nodo, --relay-boveda) son solo para 'lux ejecutar'/'lux correr'"
+                .to_string(),
+        );
+    }
     let cli_cred = selector.a_fuente_en(dir_actual)?;
     let ruta_man = match manifiesto_ruta {
         Some(r) => resolver_ruta_cli_en(&r, dir_actual),
@@ -2188,7 +2373,10 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         .map(|s| resolver_ruta_cli_en(&s, dir_actual))
         .or_else(|| cfg.clave_firma.clone());
     let autor_efectivo = autor_cli.or_else(|| cfg.autor_firma.clone());
-    let fuente_efectiva = cli_cred.or_else(|| fuente_credencial_manifiesto(&cfg));
+    let fuente_efectiva = match cli_cred {
+        Some(f) => Some(f),
+        None => fuente_credencial_manifiesto(&cfg)?,
+    };
 
     let info_firma = if debe_firmar {
         let (firmado, id_firmante, autor_txt) = firmar_wasm_automatico(
@@ -2452,7 +2640,10 @@ fn ejecutar_cli_ejecutar_capturado_en(
             limites.max_combustible = pasos;
         }
 
-        let fuente_efectiva = cred_cli.or_else(|| fuente_credencial_manifiesto(&cfg));
+        let fuente_efectiva = match cred_cli {
+            Some(f) => Some(f),
+            None => fuente_credencial_manifiesto(&cfg)?,
+        };
         let salida_objetivo = destino_salida_construir(&cfg, cfg.blindar, None);
 
         if let Some(ref archivo) = entrada_posicional {

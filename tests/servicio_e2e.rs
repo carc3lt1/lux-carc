@@ -1459,3 +1459,267 @@ llave_env = "LUX_E2E_SRV_LLAVE"
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn e2e_servicio_luxb_llave_remota_y_validacion_previa_a_red() {
+    let tmp = dir_temp_test("luxb_remota");
+    let home_aislado = tmp.join("home_lux");
+    let dir_estado_ok = tmp.join("estado_ok");
+    let dir_estado_bad = tmp.join("estado_bad");
+    fs::create_dir_all(&home_aislado).unwrap();
+
+    let crear_id = |ruta: &Path| -> String {
+        let out = Command::new(lux_bin())
+            .args(["identidad", "crear", "--archivo", &ruta.to_string_lossy()])
+            .env("HOME", &home_aislado)
+            .output()
+            .expect("identidad crear");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("ID completo :").map(|s| s.trim().to_string()))
+            .expect("ID completo en stdout")
+    };
+
+    let ruta_llave = tmp.join("srv_remoto.key");
+    let out_k = Command::new(lux_bin())
+        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(out_k.status.success());
+
+    let id_srv = tmp.join("vault_srv.key");
+    let id_nodo = tmp.join("nodo.key");
+    let pub_srv = crear_id(&id_srv);
+    let pub_nodo = crear_id(&id_nodo);
+
+    let src_rem = tmp.join("api_remota.lux");
+    let luxb_rem = tmp.join("api_remota.luxb");
+    fs::write(
+        &src_rem,
+        "pide consola\npide tiempo\nmuestra \"srv_luxb_remoto_ok\"\nmientras verdadero {\n    dormir(40)\n}\n",
+    )
+    .unwrap();
+    let out_comp = Command::new(lux_bin())
+        .args([
+            "compilar",
+            &src_rem.to_string_lossy(),
+            "--blindar",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "-o",
+            &luxb_rem.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .unwrap();
+    assert!(
+        out_comp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_comp.stderr)
+    );
+    fs::remove_file(&src_rem).unwrap();
+
+    // Arrancar servidor LXP/2 de bóveda
+    struct GuardiaSimple(Option<Child>);
+    impl Drop for GuardiaSimple {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let mut srv_proc = Command::new(lux_bin())
+        .args([
+            "boveda",
+            "servir",
+            "--escuchar",
+            "127.0.0.1:0",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "--permitir",
+            &pub_nodo,
+            "--boveda",
+            &luxb_rem.to_string_lossy(),
+            "--clave",
+            &id_srv.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lux boveda servir");
+    let stdout_srv = srv_proc.stdout.take().unwrap();
+    let _guardia_srv = GuardiaSimple(Some(srv_proc));
+
+    let mut reader = BufReader::new(stdout_srv);
+    let mut addr_srv: Option<String> = None;
+    let mut linea = String::new();
+    while reader.read_line(&mut linea).unwrap() > 0 {
+        if let Some(ep) = linea.trim().strip_prefix("Escuchando en    :") {
+            addr_srv = Some(ep.trim().to_string());
+        } else if linea.trim().starts_with("Nodos permitidos :") {
+            break;
+        }
+        linea.clear();
+    }
+    let addr_srv = addr_srv.expect("puerto del servidor de bóveda");
+
+    // Borrar llave del disco: el servicio solo puede arrancar pidiéndola en RAM por LXP/2
+    fs::remove_file(&ruta_llave).unwrap();
+
+    let man_ok = tmp.join("lux.toml");
+    fs::write(
+        &man_ok,
+        format!(
+            r#"
+[proyecto]
+nombre = "srv_remoto_boveda"
+
+[[servicio]]
+nombre = "api_remota"
+entrada = "api_remota.luxb"
+llave_remota = "{}"
+servidor_boveda_pub = "{}"
+identidad_nodo = "nodo.key"
+reiniciar = "en_fallo"
+"#,
+            addr_srv, pub_srv
+        ),
+    )
+    .unwrap();
+
+    let child_ok = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &man_ok.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("arrancar servicio con llave_remota");
+    let mut guardia_ok = GuardiaHijo::nuevo(child_ok, dir_estado_ok.clone());
+
+    let estado_ok = esperar_estado(&dir_estado_ok, Duration::from_secs(6), |txt| {
+        extraer_campo_str_servicio(txt, "api_remota", "estado").as_deref() == Some("activo")
+    });
+    assert!(extraer_campo_num_servicio(&estado_ok, "api_remota", "pid").is_some());
+
+    let limite_log = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Ok(log) = fs::read_to_string(dir_estado_ok.join("logs/api_remota.log")) {
+            if log.contains("srv_luxb_remoto_ok") {
+                break;
+            }
+        }
+        assert!(Instant::now() < limite_log, "el servicio remoto no escribió salida esperada");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let det = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado_ok.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(det.status.success());
+    let _ = guardia_ok.esperar_fin(Duration::from_secs(4));
+
+    // Validar que .luxb alterado se rechaza localmente ANTES de abrir conexión TCP remota
+    let mut corrupta = fs::read(&luxb_rem).unwrap();
+    let idx = corrupta.len() - 12;
+    corrupta[idx] ^= 0xFF;
+    fs::write(tmp.join("corrupta.luxb"), &corrupta).unwrap();
+
+    let dummy = TcpListener::bind("127.0.0.1:0").unwrap();
+    dummy.set_nonblocking(true).unwrap();
+    let dummy_addr = dummy.local_addr().unwrap();
+    let aceptados = Arc::new(AtomicUsize::new(0));
+    let aceptados_c = Arc::clone(&aceptados);
+    let stop_dummy = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop_dummy);
+    let h_dummy = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            if let Ok((_s, _)) = dummy.accept() {
+                aceptados_c.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let man_bad = tmp.join("lux_bad.toml");
+    fs::write(
+        &man_bad,
+        format!(
+            r#"
+[proyecto]
+nombre = "srv_remoto_corrupto"
+
+[[servicio]]
+nombre = "api_corrupta"
+entrada = "corrupta.luxb"
+llave_remota = "{}"
+servidor_boveda_pub = "{}"
+identidad_nodo = "nodo.key"
+reiniciar = "nunca"
+"#,
+            dummy_addr, pub_srv
+        ),
+    )
+    .unwrap();
+
+    let child_bad = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &man_bad.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado_bad.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("arrancar servicio con corrupta.luxb");
+    let mut guardia_bad = GuardiaHijo::nuevo(child_bad, dir_estado_bad.clone());
+
+    let estado_bad = esperar_estado(&dir_estado_bad, Duration::from_secs(5), |txt| {
+        extraer_campo_str_servicio(txt, "api_corrupta", "estado").as_deref() == Some("rechazado")
+    });
+    assert_eq!(
+        extraer_campo_str_servicio(&estado_bad, "api_corrupta", "estado").as_deref(),
+        Some("rechazado")
+    );
+    let _ = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado_bad.to_string_lossy(),
+        ])
+        .output();
+    let _ = guardia_bad.esperar_fin(Duration::from_secs(3));
+
+    stop_dummy.store(true, Ordering::Relaxed);
+    let _ = h_dummy.join();
+    assert_eq!(
+        aceptados.load(Ordering::SeqCst),
+        0,
+        "servicio con .luxb adulterado no debe contactar la red"
+    );
+
+    drop(_guardia_srv);
+    let _ = fs::remove_dir_all(&tmp);
+}

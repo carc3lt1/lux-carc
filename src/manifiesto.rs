@@ -30,6 +30,10 @@ pub struct BovedaManifiesto {
     pub llave_archivo: Option<String>,
     pub llave_env: Option<String>,
     pub frase_env: Option<String>,
+    pub llave_remota: Option<String>,
+    pub servidor_boveda_pub: Option<String>,
+    pub identidad_nodo: Option<String>,
+    pub relay_boveda: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +390,10 @@ pub struct ConfigResueltaProyecto {
     pub llave_archivo: Option<PathBuf>,
     pub llave_env: Option<String>,
     pub frase_env: Option<String>,
+    pub llave_remota: Option<String>,
+    pub servidor_boveda_pub: Option<String>,
+    pub identidad_nodo: Option<PathBuf>,
+    pub relay_boveda: Option<String>,
     pub entorno: BTreeMap<String, String>,
 }
 
@@ -1041,17 +1049,65 @@ fn aplicar_campo_boveda(
             boveda.frase_env = Some(s);
             Ok(true)
         }
+        "llave_remota" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if s.contains('\0') {
+                return Err(format!(
+                    "Línea {}: 'llave_remota' no puede contener carácter nulo",
+                    ent.linea
+                ));
+            }
+            boveda.llave_remota = Some(s);
+            Ok(true)
+        }
+        "servidor_boveda_pub" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if s.contains('\0') {
+                return Err(format!(
+                    "Línea {}: 'servidor_boveda_pub' no puede contener carácter nulo",
+                    ent.linea
+                ));
+            }
+            boveda.servidor_boveda_pub = Some(s);
+            Ok(true)
+        }
+        "identidad_nodo" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if s.contains('\0') {
+                return Err(format!(
+                    "Línea {}: 'identidad_nodo' no puede contener carácter nulo",
+                    ent.linea
+                ));
+            }
+            boveda.identidad_nodo = Some(s);
+            Ok(true)
+        }
+        "relay_boveda" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if s.contains('\0') {
+                return Err(format!(
+                    "Línea {}: 'relay_boveda' no puede contener carácter nulo",
+                    ent.linea
+                ));
+            }
+            boveda.relay_boveda = Some(s);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
 
 fn validar_boveda_manifiesto(boveda: &BovedaManifiesto, seccion: &str) -> Result<(), String> {
-    let fuentes = usize::from(boveda.llave_archivo.is_some())
+    let locales = usize::from(boveda.llave_archivo.is_some())
         + usize::from(boveda.llave_env.is_some())
         + usize::from(boveda.frase_env.is_some());
-    if fuentes > 1 {
+    let hay_remota = boveda.llave_remota.is_some()
+        || boveda.servidor_boveda_pub.is_some()
+        || boveda.identidad_nodo.is_some()
+        || boveda.relay_boveda.is_some();
+    if locales > 1 || (locales > 0 && hay_remota) {
         return Err(format!(
-            "En {}: solo se puede especificar una fuente de credencial ('llave_archivo', 'llave_env' o 'frase_env')",
+            "En {}: solo se puede especificar una fuente de credencial ('llave_archivo', 'llave_env', 'frase_env' o modo remoto 'llave_remota'/'relay_boveda')",
             seccion
         ));
     }
@@ -1062,14 +1118,79 @@ pub fn fusionar_boveda_manifiesto(base: &mut BovedaManifiesto, overlay: &BovedaM
     if let Some(b) = overlay.blindar {
         base.blindar = Some(b);
     }
-    if overlay.llave_archivo.is_some()
+    let overlay_local = overlay.llave_archivo.is_some()
         || overlay.llave_env.is_some()
-        || overlay.frase_env.is_some()
-    {
+        || overlay.frase_env.is_some();
+    let overlay_remota = overlay.llave_remota.is_some()
+        || overlay.servidor_boveda_pub.is_some()
+        || overlay.identidad_nodo.is_some()
+        || overlay.relay_boveda.is_some();
+    if overlay_local {
         base.llave_archivo = overlay.llave_archivo.clone();
         base.llave_env = overlay.llave_env.clone();
         base.frase_env = overlay.frase_env.clone();
+        base.llave_remota = None;
+        base.servidor_boveda_pub = None;
+        base.identidad_nodo = None;
+        base.relay_boveda = None;
+    } else if overlay_remota {
+        base.llave_archivo = None;
+        base.llave_env = None;
+        base.frase_env = None;
+        if let Some(ref ep) = overlay.llave_remota {
+            base.llave_remota = Some(ep.clone());
+        }
+        if let Some(ref pub_k) = overlay.servidor_boveda_pub {
+            base.servidor_boveda_pub = Some(pub_k.clone());
+        }
+        if let Some(ref id_nodo) = overlay.identidad_nodo {
+            base.identidad_nodo = Some(id_nodo.clone());
+        }
+        if let Some(ref relay) = overlay.relay_boveda {
+            base.relay_boveda = Some(relay.clone());
+        }
     }
+}
+
+pub fn resolver_spec_pub_servidor(
+    raiz_proyecto: &Path,
+    raw: &str,
+    campo: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.contains('\0') {
+        return Err(format!("El campo '{}' no puede estar vacío ni contener NUL", campo));
+    }
+    let sin_arroba = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if trimmed.starts_with('@')
+        || (sin_arroba.len() == 64 && sin_arroba.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(trimmed.to_string());
+    }
+    Ok(resolver_ruta_llave(raiz_proyecto, trimmed, campo)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+pub fn validar_boveda_resuelta_remota(
+    boveda: &BovedaManifiesto,
+    seccion: &str,
+) -> Result<(), String> {
+    let tiene_transporte = boveda.llave_remota.is_some() || boveda.relay_boveda.is_some();
+    let tiene_meta_remota = boveda.servidor_boveda_pub.is_some() || boveda.identidad_nodo.is_some();
+    if tiene_transporte && boveda.servidor_boveda_pub.is_none() {
+        return Err(format!(
+            "En {}: el desbloqueo remoto ('llave_remota' / 'relay_boveda') requiere 'servidor_boveda_pub' para prevenir MITM",
+            seccion
+        ));
+    }
+    if !tiene_transporte && tiene_meta_remota {
+        return Err(format!(
+            "En {}: 'servidor_boveda_pub' / 'identidad_nodo' requieren 'llave_remota' o 'relay_boveda'",
+            seccion
+        ));
+    }
+    Ok(())
 }
 
 pub fn resolver_ruta_llave(raiz_proyecto: &Path, raw: &str, campo: &str) -> Result<PathBuf, String> {
@@ -1896,11 +2017,28 @@ pub fn resolver_proyecto(
     if let Some((_, p)) = &perf_opt {
         fusionar_boveda_manifiesto(&mut boveda_resuelta, &p.boveda);
     }
+    validar_boveda_resuelta_remota(&boveda_resuelta, "boveda")?;
     let llave_archivo = match boveda_resuelta.llave_archivo.as_deref() {
         Some(raw) => Some(resolver_ruta_llave(
             &raiz_proyecto,
             raw,
             "boveda.llave_archivo",
+        )?),
+        None => None,
+    };
+    let servidor_boveda_pub = match boveda_resuelta.servidor_boveda_pub.as_deref() {
+        Some(raw) => Some(resolver_spec_pub_servidor(
+            &raiz_proyecto,
+            raw,
+            "boveda.servidor_boveda_pub",
+        )?),
+        None => None,
+    };
+    let identidad_nodo = match boveda_resuelta.identidad_nodo.as_deref() {
+        Some(raw) => Some(resolver_ruta_llave(
+            &raiz_proyecto,
+            raw,
+            "boveda.identidad_nodo",
         )?),
         None => None,
     };
@@ -1954,6 +2092,10 @@ pub fn resolver_proyecto(
         llave_archivo,
         llave_env: boveda_resuelta.llave_env,
         frase_env: boveda_resuelta.frase_env,
+        llave_remota: boveda_resuelta.llave_remota,
+        servidor_boveda_pub,
+        identidad_nodo,
+        relay_boveda: boveda_resuelta.relay_boveda,
         entorno,
     })
 }
@@ -2598,5 +2740,56 @@ nombre = "mal_var"
 frase_env = "123NO"
 "#;
         assert!(parsear_manifiesto(toml_var_invalida).is_err());
+
+        // Soporte remoto en [proyecto], [perfil.*] y [[servicio]]
+        let toml_remoto = r#"
+[proyecto]
+nombre = "boveda_remota"
+entrada = "main.luxb"
+
+[construccion]
+blindar = true
+llave_archivo = "local_compilar.key"
+
+[seguridad]
+llave_remota = "127.0.0.1:7443"
+servidor_boveda_pub = "@0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+identidad_nodo = ".lux/nodo.key"
+
+[[servicio]]
+nombre = "api"
+entrada = "api.luxb"
+llave_remota = "10.0.0.5:7443"
+servidor_boveda_pub = "@fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+relay_boveda = "127.0.0.1:7000"
+"#;
+        let m_rem = parsear_manifiesto(toml_remoto).expect("debe parsear configuracion remota");
+        assert_eq!(
+            m_rem.seguridad.boveda.llave_remota.as_deref(),
+            Some("127.0.0.1:7443")
+        );
+        assert_eq!(
+            m_rem.servicios[0].boveda.relay_boveda.as_deref(),
+            Some("127.0.0.1:7000")
+        );
+        let cfg_rem = resolver_proyecto(&m_rem, Path::new("/tmp/demo/lux.toml"), None).unwrap();
+        assert_eq!(cfg_rem.llave_archivo.as_deref(), Some(Path::new("/tmp/demo/local_compilar.key")));
+        assert!(cfg_rem.llave_remota.is_none());
+
+        let toml_remoto_sin_pub = r#"
+[proyecto]
+nombre = "rem_invalido"
+llave_remota = "127.0.0.1:7443"
+"#;
+        let m_sin_pub = parsear_manifiesto(toml_remoto_sin_pub).unwrap();
+        assert!(resolver_proyecto(&m_sin_pub, Path::new("/tmp/demo/lux.toml"), None).is_err());
+
+        let toml_mezcla = r#"
+[proyecto]
+nombre = "mezcla"
+llave_archivo = "a.key"
+llave_remota = "127.0.0.1:7443"
+"#;
+        assert!(parsear_manifiesto(toml_mezcla).is_err());
     }
 }
