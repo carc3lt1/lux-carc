@@ -35,6 +35,7 @@ pub enum EstadoSello {
 struct WasmAnalizado<'a> {
     contenido_sin_sello: Vec<u8>,
     payload_sello: Option<&'a [u8]>,
+    payload_permisos: Option<&'a [u8]>,
 }
 
 fn validar_autor(autor: &str) -> Result<&[u8], String> {
@@ -84,6 +85,7 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
 
     let mut pos = 8usize;
     let mut payload_sello: Option<&[u8]> = None;
+    let mut payload_permisos: Option<&[u8]> = None;
     let mut vio_sello = false;
     let mut vio_permisos = false;
     let mut vio_firma = false;
@@ -137,6 +139,7 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
                         ));
                     }
                     vio_permisos = true;
+                    payload_permisos = Some(&bytes[name_fin..sec_fin]);
                     contenido_sin_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
                 }
                 SECCION_FIRMA => {
@@ -167,7 +170,20 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
     Ok(WasmAnalizado {
         contenido_sin_sello,
         payload_sello,
+        payload_permisos,
     })
+}
+
+pub(crate) fn extraer_permisos_wasm(wasm: &[u8]) -> Result<String, String> {
+    let analizado = parsear_wasm_estricto(wasm)?;
+    match analizado.payload_permisos {
+        Some(raw) => std::str::from_utf8(raw)
+            .map(|s| s.to_string())
+            .map_err(|_| {
+                "La sección 'lux.permisos' del binario WASM no es UTF-8 válido".to_string()
+            }),
+        None => Ok(String::new()),
+    }
 }
 
 fn calcular_sha256(datos: &[u8]) -> [u8; 32] {

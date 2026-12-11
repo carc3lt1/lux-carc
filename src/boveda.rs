@@ -1,0 +1,1290 @@
+#![allow(dead_code)]
+
+use crate::cripto::comparar_constante;
+use crate::luxnet::{self, IdentidadLux, TAM_CLAVE_PUB, TAM_FIRMA};
+use crate::sello::{self, AUTOR_POR_DEFECTO};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+use ring::digest;
+use ring::hkdf;
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::ops::Deref;
+use std::sync::atomic::{compiler_fence, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cabecera mágica de Bóveda Binaria `.luxb`: "LUX" + UTF-8 'π' (0xCF 0x80) + versión 0x01.
+pub const MAGIC_BOVEDA: &[u8; 6] = b"LUX\xCF\x80\x01";
+pub const VERSION_BOVEDA: u8 = 0x01;
+pub const MAX_BOVEDA_BYTES: usize = 64 * 1024 * 1024;
+pub const TAM_BLOQUE_PADDING_DEFECTO: u16 = 4096;
+pub const ITERACIONES_PBKDF2_DEFECTO: u32 = 600_000;
+pub const MIN_ITERACIONES_PBKDF2: u32 = 100_000;
+pub const MAX_ITERACIONES_PBKDF2: u32 = 20_000_000;
+pub const TAM_SALT_BOVEDA: usize = 32;
+pub const TAM_LLAVE_256: usize = 32;
+pub const TAM_CLAVE_AEAD: usize = 32;
+pub const MAX_AUTOR_BYTES: usize = sello::MAX_AUTOR_BYTES;
+pub const MAX_PERMISOS_AAD_BYTES: usize = 64 * 1024;
+
+pub const DOMINIO_KDF_BOVEDA: &[u8] = b"LUX-BOVEDA-V1-KEY";
+pub const DOMINIO_FIRMA_BOVEDA: &[u8] = b"LUX-BOVEDA-FIRMA-V1\0";
+
+/// Primeros 64 bytes exactos de la expansión hexadecimal fraccionaria de π (Nothing-Up-My-Sleeve).
+pub const PI_DOMINIO_64: [u8; 64] = [
+    0x24, 0x3F, 0x6A, 0x88, 0x85, 0xA3, 0x08, 0xD3,
+    0x13, 0x19, 0x8A, 0x2E, 0x03, 0x70, 0x73, 0x44,
+    0xA4, 0x09, 0x38, 0x22, 0x29, 0x9F, 0x31, 0xD0,
+    0x08, 0x2E, 0xFA, 0x98, 0xEC, 0x4E, 0x6C, 0x89,
+    0x45, 0x28, 0x21, 0xE6, 0x38, 0xD0, 0x13, 0x77,
+    0xBE, 0x54, 0x66, 0xCF, 0x34, 0xE9, 0x0C, 0x6C,
+    0xC0, 0xAC, 0x29, 0xB7, 0xC9, 0x7C, 0x50, 0xDD,
+    0x3F, 0x84, 0xD5, 0xB5, 0xB5, 0x47, 0x09, 0x17,
+];
+
+const CABECERA_FIJA_BYTES: usize = 6 + 1 + 4 + 2 + 8 + TAM_SALT_BOVEDA + TAM_CLAVE_PUB;
+const TAG_AEAD_BYTES: usize = 16;
+const MIN_CIPHERTEXT_BYTES: usize = 4 + 8 + TAG_AEAD_BYTES;
+const MATERIAL_AEAD_BYTES: usize = TAM_CLAVE_AEAD + NONCE_LEN;
+
+struct LongitudHkdfBoveda(usize);
+
+impl hkdf::KeyType for LongitudHkdfBoveda {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// Sobrescribe un slice con ceros usando escritura volátil y barrera de compilador.
+pub fn limpiar_memoria_volatil(datos: &mut [u8]) {
+    for byte in datos.iter_mut() {
+        // SAFETY: `byte` apunta a un byte válido e inicializado dentro de `&mut [u8]`.
+        unsafe {
+            std::ptr::write_volatile(byte as *mut u8, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Wrapper RAII para material secreto o binarios descifrados en RAM; limpia con `write_volatile` en `Drop`.
+pub struct BufferSecreto<B: AsRef<[u8]> + AsMut<[u8]> = Vec<u8>> {
+    datos: B,
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> BufferSecreto<B> {
+    pub fn envolver(datos: B) -> Self {
+        Self { datos }
+    }
+
+    pub fn como_slice(&self) -> &[u8] {
+        self.datos.as_ref()
+    }
+
+    pub fn como_mut_slice(&mut self) -> &mut [u8] {
+        self.datos.as_mut()
+    }
+
+    pub fn len(&self) -> usize {
+        self.datos.as_ref().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.datos.as_ref().is_empty()
+    }
+}
+
+impl BufferSecreto<Vec<u8>> {
+    pub fn desde_vec(datos: Vec<u8>) -> Self {
+        Self { datos }
+    }
+
+    pub fn con_ceros(len: usize) -> Self {
+        Self {
+            datos: vec![0u8; len],
+        }
+    }
+}
+
+impl<const N: usize> BufferSecreto<[u8; N]> {
+    pub fn arreglo_ceros() -> Self {
+        Self { datos: [0u8; N] }
+    }
+}
+
+impl<'a> BufferSecreto<&'a mut [u8]> {
+    pub fn sobre_slice(datos: &'a mut [u8]) -> Self {
+        Self { datos }
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Deref for BufferSecreto<B> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.datos.as_ref()
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> PartialEq for BufferSecreto<B> {
+    fn eq(&self, other: &Self) -> bool {
+        comparar_constante(self.datos.as_ref(), other.datos.as_ref())
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Eq for BufferSecreto<B> {}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> fmt::Debug for BufferSecreto<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BufferSecreto")
+            .field("len", &self.datos.as_ref().len())
+            .field("datos", &"[REDACTADO]")
+            .finish()
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Drop for BufferSecreto<B> {
+    fn drop(&mut self) {
+        limpiar_memoria_volatil(self.datos.as_mut());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ModoBoveda {
+    Llave256 = 0x01,
+    FrasePbkdf2 = 0x02,
+}
+
+impl ModoBoveda {
+    fn desde_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0x01 => Ok(Self::Llave256),
+            0x02 => Ok(Self::FrasePbkdf2),
+            otro => Err(format!("Modo de bóveda no soportado: 0x{:02x}", otro)),
+        }
+    }
+}
+
+pub enum CredencialBoveda<'a> {
+    Llave256(&'a [u8]),
+    FrasePbkdf2(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpcionesBoveda {
+    pub autor: String,
+    pub iteraciones_pbkdf2: u32,
+    pub tamano_bloque_padding: u16,
+    pub timestamp_unix: Option<u64>,
+}
+
+impl Default for OpcionesBoveda {
+    fn default() -> Self {
+        Self {
+            autor: AUTOR_POR_DEFECTO.to_string(),
+            iteraciones_pbkdf2: ITERACIONES_PBKDF2_DEFECTO,
+            tamano_bloque_padding: TAM_BLOQUE_PADDING_DEFECTO,
+            timestamp_unix: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReporteBoveda {
+    pub version: u8,
+    pub modo: ModoBoveda,
+    pub iteraciones_pbkdf2: u32,
+    pub tamano_bloque_padding: u16,
+    pub timestamp_unix: u64,
+    pub clave_pub_ed25519: [u8; TAM_CLAVE_PUB],
+    pub id_firmante: String,
+    pub autor: String,
+    pub permisos_aad: String,
+    pub tamano_ciphertext: usize,
+    pub tamano_total_boveda: usize,
+}
+
+#[derive(Debug)]
+pub struct WasmDescifrado {
+    pub wasm: BufferSecreto,
+    pub reporte: ReporteBoveda,
+}
+
+struct BovedaParseada<'a> {
+    reporte: ReporteBoveda,
+    salt: [u8; TAM_SALT_BOVEDA],
+    cabecera_bytes: &'a [u8],
+    ciphertext: &'a [u8],
+    datos_firmados: &'a [u8],
+    firma: [u8; TAM_FIRMA],
+}
+
+pub fn es_boveda_lux(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC_BOVEDA)
+}
+
+pub fn generar_llave_256() -> Result<BufferSecreto, String> {
+    let mut llave = BufferSecreto::con_ceros(TAM_LLAVE_256);
+    SystemRandom::new()
+        .fill(llave.como_mut_slice())
+        .map_err(|_| "No se pudo obtener entropía del sistema para generar llave de 256 bits".to_string())?;
+    Ok(llave)
+}
+
+fn validar_autor_boveda(autor: &str) -> Result<&[u8], String> {
+    if autor.trim().is_empty() {
+        return Err("El autor de la bóveda no puede estar vacío".to_string());
+    }
+    let bytes = autor.as_bytes();
+    if bytes.len() > MAX_AUTOR_BYTES {
+        return Err(format!(
+            "El autor excede el máximo de {} bytes UTF-8 (recibidos: {})",
+            MAX_AUTOR_BYTES,
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn validar_iteraciones_para_modo(modo: ModoBoveda, iteraciones: u32) -> Result<(), String> {
+    match modo {
+        ModoBoveda::Llave256 => {
+            if iteraciones != 0 {
+                return Err(format!(
+                    "Modo Llave256 requiere iteraciones_pbkdf2 = 0 (recibido: {})",
+                    iteraciones
+                ));
+            }
+        }
+        ModoBoveda::FrasePbkdf2 => {
+            if iteraciones < MIN_ITERACIONES_PBKDF2 {
+                return Err(format!(
+                    "Modo FrasePbkdf2 requiere al menos {} iteraciones PBKDF2 (recibido: {})",
+                    MIN_ITERACIONES_PBKDF2, iteraciones
+                ));
+            }
+            if iteraciones > MAX_ITERACIONES_PBKDF2 {
+                return Err(format!(
+                    "iteraciones_pbkdf2 excede el límite seguro de {} (recibido: {})",
+                    MAX_ITERACIONES_PBKDF2, iteraciones
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn construir_mensaje_firma(datos_antes_de_firma: &[u8]) -> Vec<u8> {
+    let mut msg =
+        Vec::with_capacity(DOMINIO_FIRMA_BOVEDA.len() + PI_DOMINIO_64.len() + datos_antes_de_firma.len());
+    msg.extend_from_slice(DOMINIO_FIRMA_BOVEDA);
+    msg.extend_from_slice(&PI_DOMINIO_64);
+    msg.extend_from_slice(datos_antes_de_firma);
+    msg
+}
+
+fn construir_aad_boveda(cabecera_bytes: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(cabecera_bytes.len() + PI_DOMINIO_64.len());
+    aad.extend_from_slice(cabecera_bytes);
+    aad.extend_from_slice(&PI_DOMINIO_64);
+    aad
+}
+
+fn derivar_clave_y_nonce(
+    credencial: CredencialBoveda<'_>,
+    salt: &[u8; TAM_SALT_BOVEDA],
+    modo: ModoBoveda,
+    iteraciones_pbkdf2: u32,
+) -> Result<(LessSafeKey, Nonce), String> {
+    let mut ikm = BufferSecreto::<[u8; TAM_LLAVE_256]>::arreglo_ceros();
+
+    match (modo, credencial) {
+        (ModoBoveda::Llave256, CredencialBoveda::Llave256(llave)) => {
+            if llave.len() != TAM_LLAVE_256 {
+                return Err(format!(
+                    "La llave simétrica debe medir exactamente {} bytes (recibidos: {})",
+                    TAM_LLAVE_256,
+                    llave.len()
+                ));
+            }
+            ikm.como_mut_slice().copy_from_slice(llave);
+        }
+        (ModoBoveda::FrasePbkdf2, CredencialBoveda::FrasePbkdf2(frase)) => {
+            if frase.is_empty() {
+                return Err("La frase de paso no puede estar vacía".to_string());
+            }
+            let n_iter = NonZeroU32::new(iteraciones_pbkdf2)
+                .ok_or_else(|| "iteraciones_pbkdf2 debe ser mayor que 0".to_string())?;
+            let mut ctx = digest::Context::new(&digest::SHA256);
+            ctx.update(&PI_DOMINIO_64);
+            ctx.update(salt);
+            let salt_pbkdf2 = ctx.finish();
+
+            pbkdf2::derive(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                n_iter,
+                salt_pbkdf2.as_ref(),
+                frase.as_bytes(),
+                ikm.como_mut_slice(),
+            );
+        }
+        (ModoBoveda::Llave256, CredencialBoveda::FrasePbkdf2(_)) => {
+            return Err("La bóveda está sellada en modo Llave256, no con frase PBKDF2".to_string());
+        }
+        (ModoBoveda::FrasePbkdf2, CredencialBoveda::Llave256(_)) => {
+            return Err("La bóveda está sellada con frase PBKDF2, no con Llave256".to_string());
+        }
+    }
+
+    let mut info = Vec::with_capacity(DOMINIO_KDF_BOVEDA.len() + PI_DOMINIO_64.len() + 1 + 4);
+    info.extend_from_slice(DOMINIO_KDF_BOVEDA);
+    info.extend_from_slice(&PI_DOMINIO_64);
+    info.push(modo as u8);
+    info.extend_from_slice(&iteraciones_pbkdf2.to_le_bytes());
+
+    let hkdf_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, salt);
+    let prk = hkdf_salt.extract(ikm.como_slice());
+    let info_slices = [info.as_slice()];
+    let okm = prk
+        .expand(&info_slices, LongitudHkdfBoveda(MATERIAL_AEAD_BYTES))
+        .map_err(|_| "Error expandiendo material de claves HKDF-SHA256 en bóveda".to_string())?;
+
+    let mut material = BufferSecreto::<[u8; MATERIAL_AEAD_BYTES]>::arreglo_ceros();
+    okm.fill(material.como_mut_slice())
+        .map_err(|_| "Error leyendo clave y nonce HKDF-SHA256 en bóveda".to_string())?;
+
+    let mut clave_bytes = BufferSecreto::<[u8; TAM_CLAVE_AEAD]>::arreglo_ceros();
+    let mut nonce_bytes = BufferSecreto::<[u8; NONCE_LEN]>::arreglo_ceros();
+    clave_bytes
+        .como_mut_slice()
+        .copy_from_slice(&material[0..TAM_CLAVE_AEAD]);
+    nonce_bytes
+        .como_mut_slice()
+        .copy_from_slice(&material[TAM_CLAVE_AEAD..MATERIAL_AEAD_BYTES]);
+
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, clave_bytes.como_slice())
+        .map_err(|_| "Error creando clave ChaCha20-Poly1305".to_string())?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes.datos);
+    Ok((LessSafeKey::new(unbound), nonce))
+}
+
+pub fn sellar_boveda(
+    wasm: &[u8],
+    identidad: &IdentidadLux,
+    credencial: CredencialBoveda<'_>,
+    opciones: &OpcionesBoveda,
+) -> Result<Vec<u8>, String> {
+    let permisos = sello::extraer_permisos_wasm(wasm)?;
+    let permisos_bytes = permisos.as_bytes();
+    if permisos_bytes.len() > MAX_PERMISOS_AAD_BYTES {
+        return Err(format!(
+            "La sección 'lux.permisos' excede el máximo de {} bytes (recibidos: {})",
+            MAX_PERMISOS_AAD_BYTES,
+            permisos_bytes.len()
+        ));
+    }
+
+    let autor_bytes = validar_autor_boveda(&opciones.autor)?;
+    if opciones.tamano_bloque_padding == 0 {
+        return Err("tamano_bloque_padding debe ser mayor que 0".to_string());
+    }
+
+    let (modo, iteraciones_pbkdf2) = match &credencial {
+        CredencialBoveda::Llave256(llave) => {
+            if llave.len() != TAM_LLAVE_256 {
+                return Err(format!(
+                    "La llave simétrica debe medir exactamente {} bytes (recibidos: {})",
+                    TAM_LLAVE_256,
+                    llave.len()
+                ));
+            }
+            (ModoBoveda::Llave256, 0)
+        }
+        CredencialBoveda::FrasePbkdf2(frase) => {
+            if frase.is_empty() {
+                return Err("La frase de paso no puede estar vacía".to_string());
+            }
+            let iters = opciones.iteraciones_pbkdf2;
+            validar_iteraciones_para_modo(ModoBoveda::FrasePbkdf2, iters)?;
+            (ModoBoveda::FrasePbkdf2, iters)
+        }
+    };
+
+    let wasm_len_u32 = u32::try_from(wasm.len())
+        .map_err(|_| "El binario WASM excede el tamaño máximo representable (u32)".to_string())?;
+    let bloque = opciones.tamano_bloque_padding as usize;
+    let payload_min = 4usize
+        .checked_add(wasm.len())
+        .ok_or_else(|| "Desbordamiento calculando tamaño con padding".to_string())?;
+    let padded_len = payload_min
+        .div_ceil(bloque)
+        .checked_mul(bloque)
+        .ok_or_else(|| "Desbordamiento alineando payload al bloque de padding".to_string())?;
+    let ciphertext_len = padded_len
+        .checked_add(TAG_AEAD_BYTES)
+        .ok_or_else(|| "Desbordamiento calculando tamaño de ciphertext".to_string())?;
+
+    let cabecera_len = CABECERA_FIJA_BYTES + 2 + autor_bytes.len() + 4 + permisos_bytes.len();
+    let total_estimado = cabecera_len
+        .checked_add(4)
+        .and_then(|n| n.checked_add(ciphertext_len))
+        .and_then(|n| n.checked_add(TAM_FIRMA))
+        .ok_or_else(|| "Desbordamiento calculando tamaño total de bóveda".to_string())?;
+    if total_estimado > MAX_BOVEDA_BYTES {
+        return Err(format!(
+            "La bóveda resultante ({} bytes) excede MAX_BOVEDA_BYTES ({} bytes)",
+            total_estimado, MAX_BOVEDA_BYTES
+        ));
+    }
+
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; TAM_SALT_BOVEDA];
+    rng.fill(&mut salt)
+        .map_err(|_| "Error generando salt aleatorio para la bóveda".to_string())?;
+
+    let timestamp_unix = opciones.timestamp_unix.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+
+    let mut salida = Vec::with_capacity(total_estimado);
+    salida.extend_from_slice(MAGIC_BOVEDA);
+    salida.push(modo as u8);
+    salida.extend_from_slice(&iteraciones_pbkdf2.to_le_bytes());
+    salida.extend_from_slice(&opciones.tamano_bloque_padding.to_le_bytes());
+    salida.extend_from_slice(&timestamp_unix.to_le_bytes());
+    salida.extend_from_slice(&salt);
+    salida.extend_from_slice(identidad.clave_publica());
+    salida.extend_from_slice(&(autor_bytes.len() as u16).to_le_bytes());
+    salida.extend_from_slice(autor_bytes);
+    salida.extend_from_slice(&(permisos_bytes.len() as u32).to_le_bytes());
+    salida.extend_from_slice(permisos_bytes);
+
+    let aad = construir_aad_boveda(&salida);
+    let (clave_aead, nonce) = derivar_clave_y_nonce(credencial, &salt, modo, iteraciones_pbkdf2)?;
+
+    let mut trabajo = Vec::with_capacity(ciphertext_len);
+    trabajo.resize(padded_len, 0);
+    trabajo[0..4].copy_from_slice(&wasm_len_u32.to_le_bytes());
+    trabajo[4..4 + wasm.len()].copy_from_slice(wasm);
+    rng.fill(&mut trabajo[4 + wasm.len()..padded_len])
+        .map_err(|_| "Error generando padding CSPRNG para la bóveda".to_string())?;
+
+    let mut buf_trabajo = BufferSecreto::desde_vec(trabajo);
+    clave_aead
+        .seal_in_place_append_tag(nonce, Aad::from(aad.as_slice()), &mut buf_trabajo.datos)
+        .map_err(|_| "Error cifrando payload WASM con ChaCha20-Poly1305".to_string())?;
+
+    let ct_len_u32 = u32::try_from(buf_trabajo.len())
+        .map_err(|_| "Ciphertext excede límite u32".to_string())?;
+    salida.extend_from_slice(&ct_len_u32.to_le_bytes());
+    salida.extend_from_slice(buf_trabajo.como_slice());
+    drop(buf_trabajo);
+
+    let msg_firma = construir_mensaje_firma(&salida);
+    let firma = identidad.firmar(&msg_firma);
+    salida.extend_from_slice(&firma);
+
+    Ok(salida)
+}
+
+fn leer_u16_le(bytes: &[u8], pos: &mut usize) -> Result<u16, String> {
+    let fin = pos
+        .checked_add(2)
+        .ok_or_else(|| "Desbordamiento leyendo u16 en bóveda".to_string())?;
+    let slice = bytes
+        .get(*pos..fin)
+        .ok_or_else(|| "Bóveda truncada al leer u16".to_string())?;
+    *pos = fin;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn leer_u32_le(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let fin = pos
+        .checked_add(4)
+        .ok_or_else(|| "Desbordamiento leyendo u32 en bóveda".to_string())?;
+    let slice = bytes
+        .get(*pos..fin)
+        .ok_or_else(|| "Bóveda truncada al leer u32".to_string())?;
+    *pos = fin;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn leer_u64_le(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let fin = pos
+        .checked_add(8)
+        .ok_or_else(|| "Desbordamiento leyendo u64 en bóveda".to_string())?;
+    let slice = bytes
+        .get(*pos..fin)
+        .ok_or_else(|| "Bóveda truncada al leer u64".to_string())?;
+    *pos = fin;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(slice);
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn parsear_boveda(bytes: &[u8]) -> Result<BovedaParseada<'_>, String> {
+    if bytes.len() > MAX_BOVEDA_BYTES {
+        return Err(format!(
+            "La bóveda ({} bytes) excede MAX_BOVEDA_BYTES ({} bytes)",
+            bytes.len(),
+            MAX_BOVEDA_BYTES
+        ));
+    }
+    let min_total = CABECERA_FIJA_BYTES + 2 + 1 + 4 + 4 + MIN_CIPHERTEXT_BYTES + TAM_FIRMA;
+    if bytes.len() < min_total {
+        return Err("Archivo .luxb truncado o demasiado corto".to_string());
+    }
+    if &bytes[0..MAGIC_BOVEDA.len()] != MAGIC_BOVEDA {
+        return Err("Cabecera mágica .luxb inválida o versión no soportada".to_string());
+    }
+
+    let mut pos = MAGIC_BOVEDA.len();
+    let modo = ModoBoveda::desde_u8(bytes[pos])?;
+    pos += 1;
+
+    let iteraciones_pbkdf2 = leer_u32_le(bytes, &mut pos)?;
+    validar_iteraciones_para_modo(modo, iteraciones_pbkdf2)?;
+
+    let tamano_bloque_padding = leer_u16_le(bytes, &mut pos)?;
+    if tamano_bloque_padding == 0 {
+        return Err("tamano_bloque_padding inválido (0) en cabecera .luxb".to_string());
+    }
+
+    let timestamp_unix = leer_u64_le(bytes, &mut pos)?;
+
+    let mut salt = [0u8; TAM_SALT_BOVEDA];
+    salt.copy_from_slice(&bytes[pos..pos + TAM_SALT_BOVEDA]);
+    pos += TAM_SALT_BOVEDA;
+
+    let mut clave_pub_ed25519 = [0u8; TAM_CLAVE_PUB];
+    clave_pub_ed25519.copy_from_slice(&bytes[pos..pos + TAM_CLAVE_PUB]);
+    pos += TAM_CLAVE_PUB;
+
+    let autor_len = leer_u16_le(bytes, &mut pos)? as usize;
+    if autor_len == 0 || autor_len > MAX_AUTOR_BYTES {
+        return Err(format!(
+            "Longitud de autor inválida en bóveda: {}",
+            autor_len
+        ));
+    }
+    let autor_fin = pos
+        .checked_add(autor_len)
+        .ok_or_else(|| "Desbordamiento leyendo autor en bóveda".to_string())?;
+    let autor_slice = bytes
+        .get(pos..autor_fin)
+        .ok_or_else(|| "Bóveda truncada en campo autor".to_string())?;
+    let autor = std::str::from_utf8(autor_slice)
+        .map_err(|_| "Campo autor en bóveda no es UTF-8 válido".to_string())?
+        .to_string();
+    let _ = validar_autor_boveda(&autor)?;
+    pos = autor_fin;
+
+    let permisos_len = leer_u32_le(bytes, &mut pos)? as usize;
+    if permisos_len > MAX_PERMISOS_AAD_BYTES {
+        return Err(format!(
+            "Longitud de permisos_aad ({}) excede el máximo permitido ({})",
+            permisos_len, MAX_PERMISOS_AAD_BYTES
+        ));
+    }
+    let permisos_fin = pos
+        .checked_add(permisos_len)
+        .ok_or_else(|| "Desbordamiento leyendo permisos_aad en bóveda".to_string())?;
+    let permisos_slice = bytes
+        .get(pos..permisos_fin)
+        .ok_or_else(|| "Bóveda truncada en campo permisos_aad".to_string())?;
+    let permisos_aad = std::str::from_utf8(permisos_slice)
+        .map_err(|_| "Campo permisos_aad en bóveda no es UTF-8 válido".to_string())?
+        .to_string();
+    pos = permisos_fin;
+
+    let cabecera_bytes = &bytes[0..pos];
+
+    let len_ciphertext = leer_u32_le(bytes, &mut pos)? as usize;
+    if !(MIN_CIPHERTEXT_BYTES..=MAX_BOVEDA_BYTES).contains(&len_ciphertext) {
+        return Err(format!(
+            "Longitud de ciphertext inválida en bóveda: {}",
+            len_ciphertext
+        ));
+    }
+    let bloque = tamano_bloque_padding as usize;
+    if !(len_ciphertext - TAG_AEAD_BYTES).is_multiple_of(bloque) {
+        return Err("Longitud de ciphertext inconsistente con tamano_bloque_padding".to_string());
+    }
+
+    let ct_fin = pos
+        .checked_add(len_ciphertext)
+        .ok_or_else(|| "Desbordamiento leyendo ciphertext en bóveda".to_string())?;
+    let esperado_total = ct_fin
+        .checked_add(TAM_FIRMA)
+        .ok_or_else(|| "Desbordamiento calculando fin de bóveda".to_string())?;
+    if bytes.len() < esperado_total {
+        return Err("Bóveda truncada en ciphertext o firma Ed25519".to_string());
+    }
+    if bytes.len() > esperado_total {
+        return Err("Bytes sobrantes después de la firma Ed25519 en la bóveda".to_string());
+    }
+
+    let ciphertext = &bytes[pos..ct_fin];
+    let datos_firmados = &bytes[0..ct_fin];
+    let mut firma = [0u8; TAM_FIRMA];
+    firma.copy_from_slice(&bytes[ct_fin..esperado_total]);
+
+    let reporte = ReporteBoveda {
+        version: VERSION_BOVEDA,
+        modo,
+        iteraciones_pbkdf2,
+        tamano_bloque_padding,
+        timestamp_unix,
+        clave_pub_ed25519,
+        id_firmante: format!("@{}", luxnet::a_hex(&clave_pub_ed25519)),
+        autor,
+        permisos_aad,
+        tamano_ciphertext: len_ciphertext,
+        tamano_total_boveda: bytes.len(),
+    };
+
+    Ok(BovedaParseada {
+        reporte,
+        salt,
+        cabecera_bytes,
+        ciphertext,
+        datos_firmados,
+        firma,
+    })
+}
+
+fn verificar_firma_parseada(
+    parseada: &BovedaParseada<'_>,
+    clave_esperada: Option<&[u8; TAM_CLAVE_PUB]>,
+) -> Result<(), String> {
+    if let Some(esperada) = clave_esperada {
+        if !comparar_constante(&parseada.reporte.clave_pub_ed25519, esperada) {
+            return Err(format!(
+                "Firmante de bóveda no confiable: pertenece a {}, se esperaba @{}",
+                parseada.reporte.id_firmante,
+                luxnet::a_hex(esperada)
+            ));
+        }
+    }
+
+    let msg_firma = construir_mensaje_firma(parseada.datos_firmados);
+    IdentidadLux::verificar_firma(
+        &parseada.reporte.clave_pub_ed25519,
+        &msg_firma,
+        &parseada.firma,
+    )
+    .map_err(|_| {
+        "Firma Ed25519 inválida en bóveda .luxb: cabecera o ciphertext alterados".to_string()
+    })
+}
+
+pub fn inspeccionar_boveda(
+    bytes: &[u8],
+    clave_esperada: Option<&[u8; 32]>,
+) -> Result<ReporteBoveda, String> {
+    let parseada = parsear_boveda(bytes)?;
+    verificar_firma_parseada(&parseada, clave_esperada)?;
+    Ok(parseada.reporte)
+}
+
+pub fn abrir_boveda(
+    bytes: &[u8],
+    credencial: CredencialBoveda<'_>,
+    clave_esperada: Option<&[u8; 32]>,
+) -> Result<WasmDescifrado, String> {
+    let parseada = parsear_boveda(bytes)?;
+    // Encrypt-then-Sign: verificar firma primero antes de derivar claves o tocar AEAD.
+    verificar_firma_parseada(&parseada, clave_esperada)?;
+
+    let (clave_aead, nonce) = derivar_clave_y_nonce(
+        credencial,
+        &parseada.salt,
+        parseada.reporte.modo,
+        parseada.reporte.iteraciones_pbkdf2,
+    )?;
+
+    let aad = construir_aad_boveda(parseada.cabecera_bytes);
+    let mut buf_descifrado = BufferSecreto::desde_vec(parseada.ciphertext.to_vec());
+    let plano = clave_aead
+        .open_in_place(nonce, Aad::from(aad.as_slice()), buf_descifrado.como_mut_slice())
+        .map_err(|_| {
+            "Error descifrando bóveda .luxb: credencial incorrecta o AAD/ciphertext corrupto"
+                .to_string()
+        })?;
+
+    if plano.len() < 4 {
+        return Err("Payload descifrado demasiado corto en bóveda .luxb".to_string());
+    }
+    let real_len = u32::from_le_bytes([plano[0], plano[1], plano[2], plano[3]]) as usize;
+    let bloque = parseada.reporte.tamano_bloque_padding as usize;
+    let payload_necesario = 4usize
+        .checked_add(real_len)
+        .ok_or_else(|| "Desbordamiento en tamaño real WASM".to_string())?;
+    if real_len < 8 || payload_necesario > plano.len() {
+        return Err("Longitud real WASM inválida dentro de la bóveda .luxb".to_string());
+    }
+    let alineado_esperado = payload_necesario
+        .div_ceil(bloque)
+        .checked_mul(bloque)
+        .ok_or_else(|| "Desbordamiento verificando alineación de padding".to_string())?;
+    if alineado_esperado != plano.len() {
+        return Err("Padding inválido o inconsistente dentro de la bóveda .luxb".to_string());
+    }
+
+    let wasm_slice = &plano[4..payload_necesario];
+    let permisos_reales = sello::extraer_permisos_wasm(wasm_slice)?;
+    if permisos_reales != parseada.reporte.permisos_aad {
+        return Err(format!(
+            "Inconsistencia de permisos: AAD declara '{}' pero el WASM descifrado declara '{}'",
+            parseada.reporte.permisos_aad, permisos_reales
+        ));
+    }
+
+    let wasm_seguro = BufferSecreto::desde_vec(wasm_slice.to_vec());
+    drop(buf_descifrado);
+
+    Ok(WasmDescifrado {
+        wasm: wasm_seguro,
+        reporte: parseada.reporte,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ejecutor;
+    use std::borrow::Cow;
+    use std::time::Instant;
+    use wasm_encoder::{CustomSection, Section};
+
+    fn mod_pow_u128(base: u128, mut exp: u32, modulus: u128) -> u128 {
+        if modulus <= 1 {
+            return 0;
+        }
+        let mut res = 1u128;
+        let mut b = base % modulus;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                res = (res * b) % modulus;
+            }
+            b = (b * b) % modulus;
+            exp >>= 1;
+        }
+        res
+    }
+
+    fn serie_bbp_q64(d: usize, j: u64) -> u64 {
+        let mut suma: u64 = 0;
+        for k in 0..=d {
+            let m = 8 * (k as u128) + (j as u128);
+            let r = mod_pow_u128(16, (d - k) as u32, m);
+            let frac = ((r << 64) / m) as u64;
+            suma = suma.wrapping_add(frac);
+        }
+        for k in (d + 1)..=(d + 15) {
+            let m = 8 * (k as u128) + (j as u128);
+            let shift = 64 - 4 * (k - d);
+            let num = 1u128 << shift;
+            let frac = (num / m) as u64;
+            if frac == 0 {
+                break;
+            }
+            suma = suma.wrapping_add(frac);
+        }
+        suma
+    }
+
+    fn bbp_hex_digito_pi(d: usize) -> u8 {
+        let s1 = serie_bbp_q64(d, 1);
+        let s4 = serie_bbp_q64(d, 4);
+        let s5 = serie_bbp_q64(d, 5);
+        let s6 = serie_bbp_q64(d, 6);
+        let x = s1
+            .wrapping_mul(4)
+            .wrapping_sub(s4.wrapping_mul(2))
+            .wrapping_sub(s5)
+            .wrapping_sub(s6);
+        (x >> 60) as u8
+    }
+
+    fn compilar_wasm_consola(extra_mensaje: &str) -> Vec<u8> {
+        let codigo = format!(
+            r#"
+            pide consola
+            muestra "{}"
+            "#,
+            extra_mensaje
+        );
+        let (wasm, _) = crate::compilar_fuente(&codigo).expect("debe compilar wasm con consola");
+        wasm
+    }
+
+    #[test]
+    fn test_v47_pi_dominio_64_verificacion_bbp() {
+        for (idx, &esperado) in PI_DOMINIO_64.iter().enumerate() {
+            let hi = bbp_hex_digito_pi(idx * 2);
+            let lo = bbp_hex_digito_pi(idx * 2 + 1);
+            let calculado = (hi << 4) | lo;
+            assert_eq!(
+                calculado, esperado,
+                "BBP no coincide en el byte {}: esperado 0x{:02X}, calculado 0x{:02X}",
+                idx, esperado, calculado
+            );
+        }
+    }
+
+    #[test]
+    fn test_v47_boveda_roundtrip_llave256_y_pbkdf2_con_wasm_real() {
+        let wasm = compilar_wasm_consola("hola boveda v47");
+        assert!(!es_boveda_lux(&wasm));
+
+        let id = IdentidadLux::generar().expect("identidad Ed25519");
+        let llave = generar_llave_256().expect("generar llave 256");
+        assert_eq!(llave.len(), 32);
+
+        // 1. Modo Llave256
+        let opts_llave = OpcionesBoveda {
+            autor: "EquipoLux".to_string(),
+            timestamp_unix: Some(1_760_000_123),
+            ..OpcionesBoveda::default()
+        };
+        let boveda_k = sellar_boveda(
+            &wasm,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts_llave,
+        )
+        .expect("sellar bóveda con Llave256");
+        assert!(es_boveda_lux(&boveda_k));
+
+        let rep_k = inspeccionar_boveda(&boveda_k, Some(id.clave_publica()))
+            .expect("inspeccionar bóveda Llave256");
+        assert_eq!(rep_k.version, VERSION_BOVEDA);
+        assert_eq!(rep_k.modo, ModoBoveda::Llave256);
+        assert_eq!(rep_k.iteraciones_pbkdf2, 0);
+        assert_eq!(rep_k.tamano_bloque_padding, 4096);
+        assert_eq!(rep_k.timestamp_unix, 1_760_000_123);
+        assert_eq!(rep_k.autor, "EquipoLux");
+        assert_eq!(rep_k.permisos_aad, "consola");
+        assert_eq!(rep_k.id_firmante, id.id());
+
+        let desc_k = abrir_boveda(
+            &boveda_k,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            Some(id.clave_publica()),
+        )
+        .expect("abrir bóveda Llave256");
+        assert_eq!(desc_k.wasm.como_slice(), wasm.as_slice());
+        assert_eq!(desc_k.reporte, rep_k);
+
+        let caps_aad = crate::ast::Capacidades::desde_permisos(Some(&desc_k.reporte.permisos_aad));
+        let salida = ejecutor::ejecutar_wasm_capturado(
+            desc_k.wasm.como_slice(),
+            &caps_aad,
+            vec![],
+            "",
+        )
+        .expect("ejecutar wasm descifrado con permisos de AAD");
+        assert_eq!(salida, "hola boveda v47\n");
+
+        // 2. Modo FrasePbkdf2 con iteraciones por defecto (600_000)
+        let opts_frase = OpcionesBoveda::default();
+        let boveda_f = sellar_boveda(
+            &wasm,
+            &id,
+            CredencialBoveda::FrasePbkdf2("clave-maestra-soberana-v47!"),
+            &opts_frase,
+        )
+        .expect("sellar bóveda con FrasePbkdf2");
+        assert!(es_boveda_lux(&boveda_f));
+
+        let rep_f = inspeccionar_boveda(&boveda_f, None).expect("inspeccionar bóveda PBKDF2");
+        assert_eq!(rep_f.modo, ModoBoveda::FrasePbkdf2);
+        assert_eq!(rep_f.iteraciones_pbkdf2, ITERACIONES_PBKDF2_DEFECTO);
+        assert_eq!(rep_f.permisos_aad, "consola");
+
+        let desc_f = abrir_boveda(
+            &boveda_f,
+            CredencialBoveda::FrasePbkdf2("clave-maestra-soberana-v47!"),
+            Some(id.clave_publica()),
+        )
+        .expect("abrir bóveda PBKDF2");
+        assert_eq!(desc_f.wasm.como_slice(), wasm.as_slice());
+    }
+
+    #[test]
+    fn test_v47_boveda_rechaza_manipulaciones_credenciales_y_truncamientos() {
+        let wasm = compilar_wasm_consola("integridad");
+        let id = IdentidadLux::generar().expect("identidad A");
+        let otra_id = IdentidadLux::generar().expect("identidad B");
+        let llave = generar_llave_256().expect("llave A");
+        let otra_llave = generar_llave_256().expect("llave B");
+
+        let boveda = sellar_boveda(
+            &wasm,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &OpcionesBoveda::default(),
+        )
+        .expect("sellar bóveda");
+
+        // (a) 1 bit alterado en el ciphertext
+        {
+            let mut mutada = boveda.clone();
+            let pos_ct = mutada.len() - TAM_FIRMA - 10;
+            mutada[pos_ct] ^= 0x01;
+            assert!(inspeccionar_boveda(&mutada, None).is_err());
+            assert!(
+                abrir_boveda(&mutada, CredencialBoveda::Llave256(llave.como_slice()), None)
+                    .is_err(),
+                "(a) debió rechazar 1 bit alterado en ciphertext"
+            );
+        }
+
+        // Verificar que un fallo de firma aborta ANTES de PBKDF2 incluso con cabecera de 15M rondas
+        {
+            let mut boveda_cara = boveda.clone();
+            boveda_cara[MAGIC_BOVEDA.len()] = ModoBoveda::FrasePbkdf2 as u8;
+            boveda_cara[MAGIC_BOVEDA.len() + 1..MAGIC_BOVEDA.len() + 5]
+                .copy_from_slice(&15_000_000u32.to_le_bytes());
+
+            let inicio = Instant::now();
+            let err = abrir_boveda(&boveda_cara, CredencialBoveda::FrasePbkdf2("secreto"), None)
+                .expect_err("firma alterada debe fallar rápido");
+            assert!(err.contains("Firma Ed25519"), "error: {}", err);
+            assert!(
+                inicio.elapsed().as_millis() < 200,
+                "no debió ejecutar 15M PBKDF2 tras fallo de firma ({:?})",
+                inicio.elapsed()
+            );
+        }
+
+        // (b) 1 bit alterado en permisos_aad y en cabecera (autor, magic, salt)
+        {
+            let pos_perm = boveda
+                .windows(b"consola".len())
+                .position(|w| w == b"consola")
+                .expect("encontrar consola en cabecera");
+            let mut mut_perm = boveda.clone();
+            mut_perm[pos_perm] ^= 0x01;
+            assert!(
+                abrir_boveda(&mut_perm, CredencialBoveda::Llave256(llave.como_slice()), None)
+                    .is_err(),
+                "(b1) debió rechazar 1 bit alterado en permisos_aad"
+            );
+
+            let pos_autor = boveda
+                .windows(AUTOR_POR_DEFECTO.len())
+                .position(|w| w == AUTOR_POR_DEFECTO.as_bytes())
+                .expect("encontrar autor");
+            let mut mut_autor = boveda.clone();
+            mut_autor[pos_autor] ^= 0x01;
+            assert!(
+                abrir_boveda(&mut_autor, CredencialBoveda::Llave256(llave.como_slice()), None)
+                    .is_err(),
+                "(b2) debió rechazar alteración en autor"
+            );
+
+            let mut mut_magic = boveda.clone();
+            mut_magic[0] ^= 0x01;
+            assert!(
+                abrir_boveda(&mut_magic, CredencialBoveda::Llave256(llave.como_slice()), None)
+                    .is_err(),
+                "(b3) debió rechazar alteración en magic"
+            );
+        }
+
+        // (b4) AEAD rechaza AAD alterado incluso si se recalculase firma externa y
+        // chequeo de permisos detecta discrepancia entre permisos_aad y WASM interno.
+        {
+            let parsed = parsear_boveda(&boveda).expect("parsear");
+            let (clave, nonce) = derivar_clave_y_nonce(
+                CredencialBoveda::Llave256(llave.como_slice()),
+                &parsed.salt,
+                parsed.reporte.modo,
+                parsed.reporte.iteraciones_pbkdf2,
+            )
+            .expect("derivar");
+            let mut aad_alterado = construir_aad_boveda(parsed.cabecera_bytes);
+            let idx_aad = aad_alterado.len() - 65;
+            aad_alterado[idx_aad] ^= 0x01;
+            let mut ct_copy = parsed.ciphertext.to_vec();
+            assert!(
+                clave
+                    .open_in_place(nonce, Aad::from(aad_alterado.as_slice()), &mut ct_copy)
+                    .is_err(),
+                "ChaCha20-Poly1305 debe fallar si cambia el AAD"
+            );
+
+            // Discrepancia entre permisos_aad de cabecera y lux.permisos del WASM descifrado
+            let (wasm_puro, _) =
+                crate::compilar_fuente("sea x = 42\n").expect("compilar wasm puro");
+            let bloque = parsed.reporte.tamano_bloque_padding as usize;
+            let min_len = 4 + wasm_puro.len();
+            let padded_len = min_len.div_ceil(bloque) * bloque;
+            let mut payload = vec![0u8; padded_len];
+            payload[0..4].copy_from_slice(&(wasm_puro.len() as u32).to_le_bytes());
+            payload[4..4 + wasm_puro.len()].copy_from_slice(&wasm_puro);
+            let (clave2, nonce2) = derivar_clave_y_nonce(
+                CredencialBoveda::Llave256(llave.como_slice()),
+                &parsed.salt,
+                parsed.reporte.modo,
+                parsed.reporte.iteraciones_pbkdf2,
+            )
+            .expect("derivar 2");
+            let aad_ok = construir_aad_boveda(parsed.cabecera_bytes);
+            clave2
+                .seal_in_place_append_tag(nonce2, Aad::from(aad_ok.as_slice()), &mut payload)
+                .expect("cifrar");
+            let mut forged = parsed.cabecera_bytes.to_vec();
+            forged.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            forged.extend_from_slice(&payload);
+            let firma_f = id.firmar(&construir_mensaje_firma(&forged));
+            forged.extend_from_slice(&firma_f);
+
+            let err_perm = abrir_boveda(
+                &forged,
+                CredencialBoveda::Llave256(llave.como_slice()),
+                Some(id.clave_publica()),
+            )
+            .expect_err("debe detectar discrepancia entre permisos_aad y WASM descifrado");
+            assert!(err_perm.contains("Inconsistencia de permisos"), "{}", err_perm);
+        }
+
+        // (c) Firma de otra identidad cuando se exige clave esperada
+        {
+            let err_insp = inspeccionar_boveda(&boveda, Some(otra_id.clave_publica()))
+                .expect_err("inspeccionar debe rechazar firmante no confiable");
+            assert!(err_insp.contains("Firmante de bóveda no confiable"), "{}", err_insp);
+            assert!(
+                abrir_boveda(
+                    &boveda,
+                    CredencialBoveda::Llave256(llave.como_slice()),
+                    Some(otra_id.clave_publica())
+                )
+                .is_err(),
+                "(c) abrir debe rechazar clave esperada distinta"
+            );
+        }
+
+        // (d) Llave incorrecta, frase incorrecta o credencial de modo distinto
+        {
+            assert!(
+                abrir_boveda(
+                    &boveda,
+                    CredencialBoveda::Llave256(otra_llave.como_slice()),
+                    None
+                )
+                .is_err(),
+                "(d1) llave incorrecta debe fallar"
+            );
+            assert!(
+                abrir_boveda(&boveda, CredencialBoveda::Llave256(&[1u8; 16]), None).is_err(),
+                "(d2) llave de longitud != 32 debe fallar"
+            );
+            assert!(
+                abrir_boveda(&boveda, CredencialBoveda::FrasePbkdf2("otra"), None).is_err(),
+                "(d3) frase en bóveda Llave256 debe fallar"
+            );
+
+            let opts_fast = OpcionesBoveda {
+                iteraciones_pbkdf2: MIN_ITERACIONES_PBKDF2,
+                ..OpcionesBoveda::default()
+            };
+            let boveda_f = sellar_boveda(
+                &wasm,
+                &id,
+                CredencialBoveda::FrasePbkdf2("frase-correcta"),
+                &opts_fast,
+            )
+            .expect("sellar pbkdf2");
+            assert!(
+                abrir_boveda(&boveda_f, CredencialBoveda::FrasePbkdf2("frase-mala"), None).is_err(),
+                "(d4) frase incorrecta debe fallar"
+            );
+            assert!(
+                abrir_boveda(&boveda_f, CredencialBoveda::Llave256(llave.como_slice()), None)
+                    .is_err(),
+                "(d5) llave en bóveda FrasePbkdf2 debe fallar"
+            );
+        }
+
+        // (e) Truncamiento, bytes extra y longitudes gigantes anti-OOM
+        {
+            for &corte in &[0usize, 5, 40, boveda.len() - 65, boveda.len() - 1] {
+                assert!(
+                    parsear_boveda(&boveda[..corte]).is_err(),
+                    "(e1) truncado a {} bytes debió fallar",
+                    corte
+                );
+            }
+
+            let mut con_cola = boveda.clone();
+            con_cola.extend_from_slice(&[0u8; 4]);
+            assert!(parsear_boveda(&con_cola).is_err(), "(e2) bytes sobrantes");
+
+            // Longitud gigante en len_autor (offset 6 + 1 + 4 + 2 + 8 + 32 + 32 = 85)
+            let mut giant_autor = boveda.clone();
+            giant_autor[85..87].copy_from_slice(&u16::MAX.to_le_bytes());
+            assert!(parsear_boveda(&giant_autor).is_err(), "(e3) autor gigante");
+
+            // Longitud gigante en len_permisos
+            let mut giant_perm = boveda.clone();
+            let pos_plen = CABECERA_FIJA_BYTES + 2 + AUTOR_POR_DEFECTO.len();
+            giant_perm[pos_plen..pos_plen + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(parsear_boveda(&giant_perm).is_err(), "(e4) permisos gigantes");
+
+            // Longitud gigante en len_ciphertext
+            let mut giant_ct = boveda.clone();
+            let pos_ctlen = CABECERA_FIJA_BYTES
+                + 2
+                + AUTOR_POR_DEFECTO.len()
+                + 4
+                + b"consola".len();
+            giant_ct[pos_ctlen..pos_ctlen + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(parsear_boveda(&giant_ct).is_err(), "(e5) ciphertext gigante");
+
+            // Entrada que no es WASM válido debe rechazarse al sellar
+            assert!(sellar_boveda(
+                b"no es wasm",
+                &id,
+                CredencialBoveda::Llave256(llave.como_slice()),
+                &OpcionesBoveda::default()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn test_v47_boveda_padding_4kib_y_salts_aleatorios() {
+        let mut mod_chico = wasm_encoder::Module::new();
+        mod_chico.section(&CustomSection {
+            name: Cow::Borrowed("lux.permisos"),
+            data: Cow::Borrowed(b"consola"),
+        });
+        let wasm_chico = mod_chico.finish();
+
+        let mut mod_mediano = wasm_encoder::Module::new();
+        mod_mediano.section(&CustomSection {
+            name: Cow::Borrowed("lux.permisos"),
+            data: Cow::Borrowed(b"consola"),
+        });
+        let relleno_mediano = vec![0x33u8; 1800];
+        mod_mediano.section(&CustomSection {
+            name: Cow::Borrowed("lux.datos_extra"),
+            data: Cow::Borrowed(&relleno_mediano),
+        });
+        let wasm_mediano = mod_mediano.finish();
+
+        assert_ne!(wasm_chico.len(), wasm_mediano.len());
+        assert!(4 + wasm_chico.len() < 4096);
+        assert!(4 + wasm_mediano.len() < 4096);
+
+        let id = IdentidadLux::generar().expect("id");
+        let llave = generar_llave_256().expect("llave");
+        let opts = OpcionesBoveda {
+            timestamp_unix: Some(1_760_000_000),
+            ..OpcionesBoveda::default()
+        };
+
+        let bov_a1 = sellar_boveda(
+            &wasm_chico,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts,
+        )
+        .expect("sellar a1");
+        let bov_a2 = sellar_boveda(
+            &wasm_chico,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts,
+        )
+        .expect("sellar a2");
+        let bov_b = sellar_boveda(
+            &wasm_mediano,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts,
+        )
+        .expect("sellar b");
+
+        let rep_a = inspeccionar_boveda(&bov_a1, None).expect("inspeccionar a1");
+        let rep_b = inspeccionar_boveda(&bov_b, None).expect("inspeccionar b");
+
+        assert_eq!(rep_a.tamano_ciphertext, 4096 + TAG_AEAD_BYTES);
+        assert_eq!(rep_b.tamano_ciphertext, 4096 + TAG_AEAD_BYTES);
+        assert_eq!(rep_a.tamano_total_boveda, rep_b.tamano_total_boveda);
+
+        // Dos cifrados del mismo .wasm con misma llave/autor/timestamp deben diferir en salt y ciphertext
+        assert_ne!(bov_a1, bov_a2);
+
+        // Cruzar frontera 4 KiB -> 8 KiB
+        let mut wasm_grande = wasm_chico.clone();
+        let relleno = vec![0x42u8; 4500];
+        CustomSection {
+            name: Cow::Borrowed("lux.datos_extra"),
+            data: Cow::Borrowed(&relleno),
+        }
+        .append_to(&mut wasm_grande);
+        assert!(4 + wasm_grande.len() > 4096 && 4 + wasm_grande.len() <= 8192);
+        let bov_g = sellar_boveda(
+            &wasm_grande,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts,
+        )
+        .expect("sellar grande");
+        let rep_g = inspeccionar_boveda(&bov_g, None).expect("inspeccionar grande");
+        assert_eq!(rep_g.tamano_ciphertext, 8192 + TAG_AEAD_BYTES);
+        let desc_g = abrir_boveda(&bov_g, CredencialBoveda::Llave256(llave.como_slice()), None)
+            .expect("abrir grande");
+        assert_eq!(desc_g.wasm.como_slice(), wasm_grande.as_slice());
+
+        // También con módulos compilados por Lux de distinto tamaño dentro del mismo bloque 4 KiB
+        let lux_1 = compilar_wasm_consola("x");
+        let lux_2 = compilar_wasm_consola("mensaje un poco distinto");
+        assert_ne!(lux_1.len(), lux_2.len());
+        let bov_l1 = sellar_boveda(&lux_1, &id, CredencialBoveda::Llave256(llave.como_slice()), &opts)
+            .expect("sellar lux 1");
+        let bov_l2 = sellar_boveda(&lux_2, &id, CredencialBoveda::Llave256(llave.como_slice()), &opts)
+            .expect("sellar lux 2");
+        let rep_l1 = inspeccionar_boveda(&bov_l1, None).expect("rep l1");
+        let rep_l2 = inspeccionar_boveda(&bov_l2, None).expect("rep l2");
+        assert_eq!(
+            (rep_l1.tamano_ciphertext - TAG_AEAD_BYTES) % 4096,
+            0
+        );
+        if (4 + lux_1.len()).div_ceil(4096) == (4 + lux_2.len()).div_ceil(4096) {
+            assert_eq!(rep_l1.tamano_ciphertext, rep_l2.tamano_ciphertext);
+        }
+    }
+
+    #[test]
+    fn test_v47_buffer_secreto_limpia_ram_en_drop() {
+        let mut respaldo = [0xA5u8; 64];
+        {
+            let mut guardia = BufferSecreto::sobre_slice(&mut respaldo[..]);
+            assert_eq!(guardia.len(), 64);
+            assert!(guardia.como_slice().iter().all(|&b| b == 0xA5));
+            guardia.como_mut_slice()[0] = 0x5A;
+            let debug = format!("{:?}", guardia);
+            assert!(debug.contains("[REDACTADO]"));
+            assert!(!debug.contains("90") && !debug.contains("165"));
+        }
+        assert!(
+            respaldo.iter().all(|&b| b == 0),
+            "BufferSecreto::drop debe poner toda la memoria en 0"
+        );
+
+        let b1 = BufferSecreto::desde_vec(vec![1, 2, 3, 4]);
+        let b2 = BufferSecreto::desde_vec(vec![1, 2, 3, 4]);
+        let b3 = BufferSecreto::desde_vec(vec![1, 2, 3, 9]);
+        assert_eq!(b1, b2);
+        assert_ne!(b1, b3);
+    }
+}

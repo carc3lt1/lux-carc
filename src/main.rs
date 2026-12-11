@@ -1,4 +1,5 @@
 mod ast;
+mod boveda;
 mod kernel;
 mod luxnet;
 mod lxp;
