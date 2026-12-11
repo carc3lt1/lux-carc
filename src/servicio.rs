@@ -14,6 +14,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::ffi::{CString, OsStr, OsString};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_MAX_RESPALDOS_LOG: usize = 3;
@@ -721,6 +727,273 @@ fn escribir_atomico(ruta: &Path, datos: &[u8]) -> Result<(), String> {
     res
 }
 
+#[cfg(unix)]
+fn os_str_a_cstring(s: &OsStr, contexto: &Path) -> Result<CString, String> {
+    CString::new(s.as_bytes()).map_err(|_| {
+        format!(
+            "Ruta de log inválida con byte nulo en '{}'",
+            contexto.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+struct GuardiaFlock<'a> {
+    fd: BorrowedFd<'a>,
+}
+
+#[cfg(unix)]
+impl<'a> GuardiaFlock<'a> {
+    fn adquirir(fd: &'a OwnedFd) -> Result<Self, String> {
+        let bfd = fd.as_fd();
+        loop {
+            let rc = unsafe { libc::flock(bfd.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { fd: bfd });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("Error adquiriendo flock para rotación de log: {}", err));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GuardiaFlock<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.fd.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn abrir_dir_contenedor(dir: &Path) -> Result<OwnedFd, String> {
+    let c_dir = os_str_a_cstring(dir.as_os_str(), dir)?;
+    let raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(format!(
+            "No se pudo abrir directorio de logs '{}': {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(unix)]
+fn verificar_archivo_regular_fd(file: &File, ruta: &Path) -> Result<u64, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "No se pudo inspeccionar log '{}': {}",
+            ruta.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let tipo = st.st_mode & libc::S_IFMT;
+    if tipo != libc::S_IFREG {
+        return Err(format!(
+            "Rechazado log '{}': no es un archivo regular (posible FIFO o tipo especial)",
+            ruta.display()
+        ));
+    }
+    Ok(u64::try_from(st.st_size).unwrap_or(0))
+}
+
+#[cfg(unix)]
+fn abrir_archivo_log_en_dir(
+    dir_fd: &OwnedFd,
+    nombre: &OsStr,
+    ruta_display: &Path,
+) -> Result<(File, u64), String> {
+    let c_nombre = os_str_a_cstring(nombre, ruta_display)?;
+    let flags = libc::O_NOFOLLOW
+        | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
+        | libc::O_CREAT
+        | libc::O_APPEND
+        | libc::O_WRONLY;
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_nombre.as_ptr(),
+            flags,
+            0o644 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ELOOP) => format!(
+                "Rechazado log '{}': es un enlace simbólico (O_NOFOLLOW)",
+                ruta_display.display()
+            ),
+            Some(libc::ENXIO) => format!(
+                "Rechazado log '{}': FIFO o dispositivo especial no permitido",
+                ruta_display.display()
+            ),
+            _ => format!("No se pudo abrir log '{}': {}", ruta_display.display(), err),
+        });
+    }
+    let file = unsafe { File::from_raw_fd(raw) };
+    let tamano = verificar_archivo_regular_fd(&file, ruta_display)?;
+    Ok((file, tamano))
+}
+
+#[cfg(unix)]
+fn validar_entrada_regular_en_dir(
+    dir_fd: &OwnedFd,
+    nombre: &OsStr,
+    ruta_display: &Path,
+) -> Result<bool, String> {
+    let c_nombre = os_str_a_cstring(nombre, ruta_display)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_nombre.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
+        return Err(format!(
+            "Error inspeccionando '{}' en '{}': {}",
+            nombre.to_string_lossy(),
+            ruta_display.display(),
+            err
+        ));
+    }
+    let tipo = st.st_mode & libc::S_IFMT;
+    if tipo == libc::S_IFLNK {
+        return Err(format!(
+            "Rechazado '{}': enlace simbólico detectado durante rotación",
+            nombre.to_string_lossy()
+        ));
+    }
+    if tipo == libc::S_IFIFO {
+        return Err(format!(
+            "Rechazado '{}': FIFO detectado durante rotación",
+            nombre.to_string_lossy()
+        ));
+    }
+    if tipo != libc::S_IFREG {
+        return Err(format!(
+            "Rechazado '{}': entrada no es archivo regular",
+            nombre.to_string_lossy()
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn nombre_respaldo_os(base: &OsStr, indice: usize) -> OsString {
+    let mut s = base.to_os_string();
+    s.push(format!(".{}", indice));
+    s
+}
+
+#[cfg(unix)]
+fn unlink_en_dir(dir_fd: &OwnedFd, nombre: &OsStr, ruta_display: &Path) -> Result<(), String> {
+    let c_nombre = os_str_a_cstring(nombre, ruta_display)?;
+    let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_nombre.as_ptr(), 0) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(format!(
+                "Error eliminando respaldo '{}' en '{}': {}",
+                nombre.to_string_lossy(),
+                ruta_display.display(),
+                err
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rename_en_dir(
+    dir_fd: &OwnedFd,
+    origen: &OsStr,
+    destino: &OsStr,
+    ruta_display: &Path,
+) -> Result<(), String> {
+    let c_origen = os_str_a_cstring(origen, ruta_display)?;
+    let c_destino = os_str_a_cstring(destino, ruta_display)?;
+    let rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            c_origen.as_ptr(),
+            dir_fd.as_raw_fd(),
+            c_destino.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "Error rotando log '{}' -> '{}': {}",
+            origen.to_string_lossy(),
+            destino.to_string_lossy(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rotar_en_dir(
+    dir_fd: &OwnedFd,
+    nombre: &OsStr,
+    ruta_display: &Path,
+    max_respaldos: usize,
+) -> Result<(), String> {
+    // Validar todos los archivos implicados antes de ejecutar unlinkat/renameat.
+    let _ = validar_entrada_regular_en_dir(dir_fd, nombre, ruta_display)?;
+    for idx in 1..=max_respaldos {
+        let resp = nombre_respaldo_os(nombre, idx);
+        let _ = validar_entrada_regular_en_dir(dir_fd, &resp, ruta_display)?;
+    }
+
+    if max_respaldos == 0 {
+        if validar_entrada_regular_en_dir(dir_fd, nombre, ruta_display)? {
+            unlink_en_dir(dir_fd, nombre, ruta_display)?;
+        }
+        return Ok(());
+    }
+
+    let ultimo = nombre_respaldo_os(nombre, max_respaldos);
+    if validar_entrada_regular_en_dir(dir_fd, &ultimo, ruta_display)? {
+        unlink_en_dir(dir_fd, &ultimo, ruta_display)?;
+    }
+
+    for idx in (1..max_respaldos).rev() {
+        let origen = nombre_respaldo_os(nombre, idx);
+        let destino = nombre_respaldo_os(nombre, idx + 1);
+        let _ = validar_entrada_regular_en_dir(dir_fd, &destino, ruta_display)?;
+        if validar_entrada_regular_en_dir(dir_fd, &origen, ruta_display)? {
+            rename_en_dir(dir_fd, &origen, &destino, ruta_display)?;
+        }
+    }
+
+    let primero = nombre_respaldo_os(nombre, 1);
+    let _ = validar_entrada_regular_en_dir(dir_fd, &primero, ruta_display)?;
+    if validar_entrada_regular_en_dir(dir_fd, nombre, ruta_display)? {
+        rename_en_dir(dir_fd, nombre, &primero, ruta_display)?;
+    }
+    Ok(())
+}
+
 /// Escritor de logs con rotación automática por tamaño (`ruta`, `.1`, `.2`, ...).
 pub struct EscritorLogRotativo {
     ruta: PathBuf,
@@ -728,10 +1001,20 @@ pub struct EscritorLogRotativo {
     max_respaldos: usize,
     tamano_actual: u64,
     archivo: Option<File>,
+    #[cfg(unix)]
+    dir_fd: OwnedFd,
+    #[cfg(unix)]
+    nombre_archivo: OsString,
 }
 
 impl EscritorLogRotativo {
     pub fn nuevo(ruta: PathBuf, max_bytes: u64, max_respaldos: usize) -> Result<Self, String> {
+        let nombre_archivo = ruta
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("Ruta de log inválida '{}'", ruta.display()))?
+            .to_os_string();
+
         if let Some(padre) = ruta.parent() {
             if !padre.as_os_str().is_empty() {
                 fs::create_dir_all(padre).map_err(|e| {
@@ -743,71 +1026,114 @@ impl EscritorLogRotativo {
                 })?;
             }
         }
-        let tamano_actual = fs::metadata(&ruta).map(|m| m.len()).unwrap_or(0);
-        let archivo = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&ruta)
-            .map_err(|e| format!("No se pudo abrir log '{}': {}", ruta.display(), e))?;
-        Ok(Self {
-            ruta,
-            max_bytes: max_bytes.max(1),
-            max_respaldos,
-            tamano_actual,
-            archivo: Some(archivo),
-        })
+
+        #[cfg(unix)]
+        {
+            let dir_padre = match ruta.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let dir_fd = abrir_dir_contenedor(dir_padre)?;
+            let (archivo, tamano_actual) =
+                abrir_archivo_log_en_dir(&dir_fd, &nombre_archivo, &ruta)?;
+            Ok(Self {
+                ruta,
+                max_bytes: max_bytes.max(1),
+                max_respaldos,
+                tamano_actual,
+                archivo: Some(archivo),
+                dir_fd,
+                nombre_archivo,
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = nombre_archivo;
+            let tamano_actual = fs::metadata(&ruta).map(|m| m.len()).unwrap_or(0);
+            let archivo = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&ruta)
+                .map_err(|e| format!("No se pudo abrir log '{}': {}", ruta.display(), e))?;
+            Ok(Self {
+                ruta,
+                max_bytes: max_bytes.max(1),
+                max_respaldos,
+                tamano_actual,
+                archivo: Some(archivo),
+            })
+        }
     }
 
+    #[cfg(not(unix))]
     fn ruta_respaldo(&self, indice: usize) -> PathBuf {
         PathBuf::from(format!("{}.{}", self.ruta.display(), indice))
     }
 
     fn rotar(&mut self) -> Result<(), String> {
-        if let Some(mut f) = self.archivo.take() {
-            let _ = f.flush();
-        }
-        if self.max_respaldos == 0 {
-            let _ = fs::remove_file(&self.ruta);
-        } else {
-            let ultimo = self.ruta_respaldo(self.max_respaldos);
-            if ultimo.exists() {
-                let _ = fs::remove_file(&ultimo);
+        #[cfg(unix)]
+        {
+            let _guard = GuardiaFlock::adquirir(&self.dir_fd)?;
+            if let Some(mut f) = self.archivo.take() {
+                let _ = f.flush();
             }
-            for idx in (1..self.max_respaldos).rev() {
-                let origen = self.ruta_respaldo(idx);
-                let destino = self.ruta_respaldo(idx + 1);
-                if origen.exists() {
-                    fs::rename(&origen, &destino).map_err(|e| {
+            rotar_en_dir(&self.dir_fd, &self.nombre_archivo, &self.ruta, self.max_respaldos)?;
+            let (nuevo, tamano) =
+                abrir_archivo_log_en_dir(&self.dir_fd, &self.nombre_archivo, &self.ruta)?;
+            self.archivo = Some(nuevo);
+            self.tamano_actual = tamano;
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            if let Some(mut f) = self.archivo.take() {
+                let _ = f.flush();
+            }
+            if self.max_respaldos == 0 {
+                let _ = fs::remove_file(&self.ruta);
+            } else {
+                let ultimo = self.ruta_respaldo(self.max_respaldos);
+                if ultimo.exists() {
+                    let _ = fs::remove_file(&ultimo);
+                }
+                for idx in (1..self.max_respaldos).rev() {
+                    let origen = self.ruta_respaldo(idx);
+                    let destino = self.ruta_respaldo(idx + 1);
+                    if origen.exists() {
+                        fs::rename(&origen, &destino).map_err(|e| {
+                            format!(
+                                "Error rotando log '{}' -> '{}': {}",
+                                origen.display(),
+                                destino.display(),
+                                e
+                            )
+                        })?;
+                    }
+                }
+                if self.ruta.exists() {
+                    let primero = self.ruta_respaldo(1);
+                    fs::rename(&self.ruta, &primero).map_err(|e| {
                         format!(
                             "Error rotando log '{}' -> '{}': {}",
-                            origen.display(),
-                            destino.display(),
+                            self.ruta.display(),
+                            primero.display(),
                             e
                         )
                     })?;
                 }
             }
-            if self.ruta.exists() {
-                let primero = self.ruta_respaldo(1);
-                fs::rename(&self.ruta, &primero).map_err(|e| {
-                    format!(
-                        "Error rotando log '{}' -> '{}': {}",
-                        self.ruta.display(),
-                        primero.display(),
-                        e
-                    )
-                })?;
-            }
-        }
 
-        let nuevo = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.ruta)
-            .map_err(|e| format!("No se pudo reabrir log '{}': {}", self.ruta.display(), e))?;
-        self.archivo = Some(nuevo);
-        self.tamano_actual = 0;
-        Ok(())
+            let nuevo = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.ruta)
+                .map_err(|e| format!("No se pudo reabrir log '{}': {}", self.ruta.display(), e))?;
+            self.archivo = Some(nuevo);
+            self.tamano_actual = 0;
+            Ok(())
+        }
     }
 
     pub fn escribir_linea(&mut self, linea: &str) -> Result<(), String> {
@@ -821,12 +1147,22 @@ impl EscritorLogRotativo {
         }
 
         if self.archivo.is_none() {
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.ruta)
-                .map_err(|e| format!("No se pudo abrir log '{}': {}", self.ruta.display(), e))?;
-            self.archivo = Some(f);
+            #[cfg(unix)]
+            {
+                let (f, tamano) =
+                    abrir_archivo_log_en_dir(&self.dir_fd, &self.nombre_archivo, &self.ruta)?;
+                self.archivo = Some(f);
+                self.tamano_actual = tamano;
+            }
+            #[cfg(not(unix))]
+            {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.ruta)
+                    .map_err(|e| format!("No se pudo abrir log '{}': {}", self.ruta.display(), e))?;
+                self.archivo = Some(f);
+            }
         }
 
         if let Some(ref mut f) = self.archivo {
@@ -4086,6 +4422,137 @@ entrada = "crudo.wasm"
         let err = preparar_artefacto_servicio(&res_crudo[0], &ruta_man, false)
             .expect_err("debe rechazar wasm sin sello cuando requerir_sello = true");
         assert!(err.contains("lux.sello"), "error inesperado: {}", err);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_rotacion_logs_progresion_exacta_y_flock() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux_srv_rot_prog_{}",
+            CONTADOR_TMP.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ruta_log = dir.join("prog.log");
+        // Cada línea con timestamp ocupa ~45 bytes; con max_bytes = 60 rota en cada nueva línea.
+        let mut escritor = EscritorLogRotativo::nuevo(ruta_log.clone(), 60, 2).unwrap();
+        escritor.escribir_linea("lote_uno_aaaaaaaaaaaaaaa").unwrap();
+        escritor.escribir_linea("lote_dos_bbbbbbbbbbbbbbb").unwrap();
+        escritor.escribir_linea("lote_tres_cccccccccccccc").unwrap();
+
+        let contenido_actual = fs::read_to_string(&ruta_log).unwrap();
+        let contenido_1 = fs::read_to_string(dir.join("prog.log.1")).unwrap();
+        let contenido_2 = fs::read_to_string(dir.join("prog.log.2")).unwrap();
+        assert!(contenido_2.contains("lote_uno_"), "esperado lote 1 en .log.2: {}", contenido_2);
+        assert!(contenido_1.contains("lote_dos_"), "esperado lote 2 en .log.1: {}", contenido_1);
+        assert!(contenido_actual.contains("lote_tres_"), "esperado lote 3 en .log: {}", contenido_actual);
+
+        // Siguiente rotación debe descartar .log.2 antiguo y promover .1 -> .2, .log -> .1
+        escritor.escribir_linea("lote_cuatro_dddddddddddd").unwrap();
+        let contenido_actual_2 = fs::read_to_string(&ruta_log).unwrap();
+        let contenido_1_2 = fs::read_to_string(dir.join("prog.log.1")).unwrap();
+        let contenido_2_2 = fs::read_to_string(dir.join("prog.log.2")).unwrap();
+        assert!(contenido_2_2.contains("lote_dos_"));
+        assert!(contenido_1_2.contains("lote_tres_"));
+        assert!(contenido_actual_2.contains("lote_cuatro_"));
+        assert!(!dir.join("prog.log.3").exists());
+
+        // Concurrencia de múltiples escritores independientes serializados por flock
+        let mut hilos = Vec::new();
+        for t in 0..4 {
+            let r = ruta_log.clone();
+            hilos.push(thread::spawn(move || {
+                let mut e = EscritorLogRotativo::nuevo(r, 80, 2).unwrap();
+                for j in 0..6 {
+                    e.escribir_linea(&format!("hilo_{}_msg_{}_payload_0123456789", t, j))
+                        .unwrap();
+                }
+            }));
+        }
+        for h in hilos {
+            h.join().unwrap();
+        }
+        assert!(ruta_log.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit_rotacion_logs_rechaza_symlink_y_fifo() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux_srv_toctou_{}",
+            CONTADOR_TMP.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let objetivo = dir.join("objetivo_sensible.txt");
+        fs::write(&objetivo, "INMUTABLE\n").unwrap();
+
+        // 1. Pre-existente symlink en .log -> rechazado al abrir
+        let log_sym = dir.join("pre_sym.log");
+        std::os::unix::fs::symlink(&objetivo, &log_sym).unwrap();
+        let err_pre = EscritorLogRotativo::nuevo(log_sym.clone(), 100, 2)
+            .err()
+            .expect("debe rechazar .log que es symlink");
+        assert!(
+            err_pre.contains("enlace simbólico") || err_pre.contains("O_NOFOLLOW"),
+            "error inesperado: {}",
+            err_pre
+        );
+        assert_eq!(fs::read_to_string(&objetivo).unwrap(), "INMUTABLE\n");
+
+        // 2. Pre-existente FIFO en .log -> rechazado sin bloquearse
+        let log_fifo = dir.join("pre_fifo.log");
+        let c_fifo = CString::new(log_fifo.as_os_str().as_bytes()).unwrap();
+        let rc_fifo = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc_fifo, 0, "mkfifo falló: {}", std::io::Error::last_os_error());
+        let err_fifo = EscritorLogRotativo::nuevo(log_fifo, 100, 2)
+            .err()
+            .expect("debe rechazar FIFO");
+        assert!(
+            err_fifo.contains("FIFO") || err_fifo.contains("regular"),
+            "error inesperado para FIFO: {}",
+            err_fifo
+        );
+
+        // 3. Atacante reemplaza .log por symlink antes de la rotación
+        let log_atk1 = dir.join("atk1.log");
+        let mut esc1 = EscritorLogRotativo::nuevo(log_atk1.clone(), 60, 2).unwrap();
+        esc1.escribir_linea("primera_linea_valida_123456").unwrap();
+        fs::remove_file(&log_atk1).unwrap();
+        std::os::unix::fs::symlink(&objetivo, &log_atk1).unwrap();
+        let err_rot1 = esc1
+            .escribir_linea("segunda_linea_dispara_rotacion_123456")
+            .expect_err("debe rechazar rotación si .log fue reemplazado por symlink");
+        assert!(
+            err_rot1.contains("enlace simbólico"),
+            "error inesperado al rotar .log symlink: {}",
+            err_rot1
+        );
+        assert_eq!(fs::read_to_string(&objetivo).unwrap(), "INMUTABLE\n");
+
+        // 4. Atacante reemplaza .log.1 por symlink antes de la segunda rotación
+        let log_atk2 = dir.join("atk2.log");
+        let mut esc2 = EscritorLogRotativo::nuevo(log_atk2.clone(), 60, 2).unwrap();
+        esc2.escribir_linea("linea_inicial_a_1234567890").unwrap();
+        esc2.escribir_linea("linea_dispara_rotacion_1_12345").unwrap();
+        let resp1 = dir.join("atk2.log.1");
+        assert!(resp1.is_file());
+        fs::remove_file(&resp1).unwrap();
+        std::os::unix::fs::symlink(&objetivo, &resp1).unwrap();
+        let err_rot2 = esc2
+            .escribir_linea("linea_dispara_rotacion_2_12345")
+            .expect_err("debe rechazar rotación si .log.1 fue reemplazado por symlink");
+        assert!(
+            err_rot2.contains("enlace simbólico"),
+            "error inesperado al rotar .log.1 symlink: {}",
+            err_rot2
+        );
+        assert_eq!(fs::read_to_string(&objetivo).unwrap(), "INMUTABLE\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

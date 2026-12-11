@@ -4179,6 +4179,63 @@ cfg["host"] = "b"
     }
 
     #[test]
+    fn test_v46_kernel_mem_integridad_y_ultimo_escritor_wasm() {
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            kernel_mem_crear("lux://mem/int", 8)
+            muestra "M0=" + kernel_inspeccionar("lux://sistema/memoria")
+
+            fijo COD_ESCRITOR = "pide kernel\nsea r = kernel_recibir(3000)\nsi contiene(r, \"asunto\") {\n    kernel_mem_escribir(\"lux://mem/int\", 0, a_bytes(\"LUX46\"))\n    kernel_mem_presentar(\"lux://mem/int\")\n    kernel_responder(a_entero(r[\"corr_id\"]), \"esc_ok\")\n}\n"
+            fijo PID_ESC = kernel_lanzar("lux://proc/escritor", COD_ESCRITOR, 5000000, "nunca")
+            kernel_mem_otorgar_modo("lux://mem/int", PID_ESC, "rw")
+            sea r_esc = kernel_llamar("lux://proc/escritor", "go", "", 3000)
+            muestra "ESC=" + r_esc
+            muestra "M1=" + kernel_inspeccionar("lux://sistema/memoria")
+
+            fijo COD_LECTOR = "pide kernel\nsea r = kernel_recibir(3000)\nsi contiene(r, \"asunto\") {\n    sea est = \"no_bloq\"\n    intentar {\n        kernel_mem_escribir(\"lux://mem/int\", 0, a_bytes(\"HACK\"))\n    } capturar _e {\n        est = \"bloq\"\n    }\n    kernel_responder(a_entero(r[\"corr_id\"]), est)\n}\n"
+            fijo PID_LEC = kernel_lanzar("lux://proc/solo_lectura", COD_LECTOR, 5000000, "nunca")
+            kernel_mem_otorgar_modo("lux://mem/int", PID_LEC, "r")
+            sea r_lec = kernel_llamar("lux://proc/solo_lectura", "try", "", 3000)
+            muestra "LEC=" + r_lec
+            muestra "M2=" + kernel_inspeccionar("lux://sistema/memoria")
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa de integridad mem debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa de integridad mem debe ejecutarse");
+
+        let sha_cero = crate::cripto::sha256_hex(&[0u8; 8]);
+        let sha_lux46 = crate::cripto::sha256_hex(b"LUX46\0\0\0");
+        assert_ne!(sha_cero, sha_lux46);
+
+        let lineas: Vec<&str> = salida.lines().collect();
+        let m0 = lineas.iter().find(|l| l.starts_with("M0=")).expect("falta M0");
+        let m1 = lineas.iter().find(|l| l.starts_with("M1=")).expect("falta M1");
+        let m2 = lineas.iter().find(|l| l.starts_with("M2=")).expect("falta M2");
+
+        assert!(m0.contains("\"ultimo_escritor_pid\":1"), "M0={}", m0);
+        assert!(m0.contains("\"version\":1"), "M0={}", m0);
+        assert!(m0.contains(&format!("\"digest_sha256\":\"{}\"", sha_cero)), "M0={}", m0);
+        assert!(m0.contains("\"integridad_ok\":true"), "M0={}", m0);
+
+        assert!(salida.contains("ESC=esc_ok\n"), "salida: {}", salida);
+        assert!(m1.contains("\"ultimo_escritor_pid\":2"), "M1={}", m1);
+        assert!(m1.contains("\"version\":2"), "M1={}", m1);
+        assert!(m1.contains("\"frame_version\":1"), "M1={}", m1);
+        assert!(m1.contains(&format!("\"digest_sha256\":\"{}\"", sha_lux46)), "M1={}", m1);
+        assert!(m1.contains(&format!("\"frente_digest_sha256\":\"{}\"", sha_lux46)), "M1={}", m1);
+        assert!(m1.contains("\"integridad_ok\":true"), "M1={}", m1);
+
+        assert!(salida.contains("LEC=bloq\n"), "salida: {}", salida);
+        assert!(m2.contains("\"ultimo_escritor_pid\":2"), "M2={}", m2);
+        assert!(m2.contains("\"version\":2"), "M2={}", m2);
+        assert!(m2.contains(&format!("\"digest_sha256\":\"{}\"", sha_lux46)), "M2={}", m2);
+        assert!(m2.contains("\"integridad_ok\":true"), "M2={}", m2);
+    }
+
+    #[test]
     fn test_v35_supervisor_reinicio_automatico_si_falla_y_atenuacion() {
         // 1. Verificar supervisor: el hijo crashea en el 1er intento, el kernel lo reinicia y responde al 2do RPC
         let codigo = r#"

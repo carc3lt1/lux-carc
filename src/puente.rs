@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, ChildStderr, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
@@ -10,6 +11,8 @@ use crate::ast::Capacidades;
 use crate::kernel::{EstadoProceso, NucleoLux, PoliticaReinicio};
 
 const MAX_SALIDA_PUENTE: usize = 4 * 1024 * 1024;
+const DEFAULT_PUENTE_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_PUENTE_NOFILE: u64 = 256;
 const BACKOFF_ESCALONES_MS: &[u64] = &[20, 50, 150, 400, 1000];
 const MAX_REINICIOS_CONSECUTIVOS: u32 = 5;
 const VENTANA_ESTABILIDAD_MS: u64 = 2000;
@@ -113,7 +116,251 @@ pub fn runtime_en_path(runtime: &str) -> bool {
     false
 }
 
-fn construir_comando_seguro(runtime: &str, args: &[String]) -> Command {
+/// Configuración explícita de aislamiento de procesos hijos del puente políglota.
+#[derive(Debug, Clone)]
+pub struct ConfigAislamientoPuente {
+    /// Directorio de trabajo confinado (si `None`, usa el sandbox de archivos o CWD actual).
+    pub dir_trabajo: Option<PathBuf>,
+    /// Intentar aislar namespace de red en Linux (`unshare(CLONE_NEWNET)` best-effort).
+    pub aislar_red: bool,
+    /// Intentar aislar namespace IPC en Linux (`unshare(CLONE_NEWIPC)` best-effort).
+    pub aislar_ipc: bool,
+    /// Tope de tamaño máximo de archivo por proceso (`RLIMIT_FSIZE`).
+    pub rlimit_fsize_bytes: u64,
+    /// Tope máximo de descriptores abiertos por proceso (`RLIMIT_NOFILE`), respetando límite duro.
+    pub rlimit_nofile: u64,
+}
+
+impl Default for ConfigAislamientoPuente {
+    fn default() -> Self {
+        Self {
+            dir_trabajo: None,
+            aislar_red: false,
+            aislar_ipc: false,
+            rlimit_fsize_bytes: DEFAULT_PUENTE_FSIZE_BYTES,
+            rlimit_nofile: DEFAULT_PUENTE_NOFILE,
+        }
+    }
+}
+
+fn bandera_env_puente(nombre: &str) -> bool {
+    matches!(
+        std::env::var(nombre)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("true") | Some("verdadero") | Some("si") | Some("on")
+    )
+}
+
+impl ConfigAislamientoPuente {
+    /// Deriva la configuración de aislamiento desde capacidades declaradas y variables de entorno.
+    pub fn desde_capacidades(caps: &Capacidades) -> Self {
+        let mut cfg = Self::default();
+        if let Ok(val) = std::env::var("LUX_PUENTE_AISLAR") {
+            for tok in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                match tok.as_str() {
+                    "1" | "true" | "verdadero" | "si" | "todo" | "all" => {
+                        cfg.aislar_red = true;
+                        cfg.aislar_ipc = true;
+                    }
+                    "red" | "net" => cfg.aislar_red = true,
+                    "ipc" => cfg.aislar_ipc = true,
+                    _ => {}
+                }
+            }
+        }
+        if bandera_env_puente("LUX_PUENTE_AISLAR_RED") {
+            cfg.aislar_red = true;
+        }
+        if bandera_env_puente("LUX_PUENTE_AISLAR_IPC") {
+            cfg.aislar_ipc = true;
+        }
+
+        if let Ok(dir_env) = std::env::var("LUX_PUENTE_DIR_TRABAJO") {
+            let trimmed = dir_env.trim();
+            if !trimmed.is_empty() {
+                cfg.dir_trabajo = Some(PathBuf::from(trimmed));
+                return cfg;
+            }
+        }
+
+        if caps.archivos && !caps.archivos_libre && !caps.rutas_archivos.is_empty() {
+            for regla in &caps.rutas_archivos {
+                let (_, ruta_raw) = crate::sandbox_fs::analizar_regla_archivo(regla);
+                let p = Path::new(ruta_raw.trim());
+                if p.as_os_str().is_empty() {
+                    continue;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(p) {
+                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                        if let Ok(canon) = std::fs::canonicalize(p) {
+                            cfg.dir_trabajo = Some(canon);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        cfg
+    }
+}
+
+fn resolver_dir_trabajo_seguro(
+    aislamiento: &ConfigAislamientoPuente,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(ref ruta) = aislamiento.dir_trabajo {
+        let meta = std::fs::symlink_metadata(ruta).map_err(|e| {
+            format!(
+                "Directorio de trabajo del puente inaccesible '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Directorio de trabajo del puente rechazado por ser symlink: '{}'",
+                ruta.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Directorio de trabajo del puente no es un directorio: '{}'",
+                ruta.display()
+            ));
+        }
+        let canon = std::fs::canonicalize(ruta).map_err(|e| {
+            format!(
+                "No se pudo canonicalizar directorio de trabajo del puente '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+        return Ok(Some(canon));
+    }
+    Ok(std::env::current_dir().ok())
+}
+
+#[cfg(unix)]
+unsafe fn acotar_rlimit_raw<FGet, FSet>(mut get: FGet, mut set: FSet, tope: u64)
+where
+    FGet: FnMut(*mut libc::rlimit) -> libc::c_int,
+    FSet: FnMut(*const libc::rlimit) -> libc::c_int,
+{
+    let mut cur: libc::rlimit = std::mem::zeroed();
+    if get(&mut cur) != 0 {
+        return;
+    }
+    let tope_rlim = libc::rlim_t::try_from(tope).unwrap_or(libc::RLIM_INFINITY);
+    let nuevo_max = if cur.rlim_max == libc::RLIM_INFINITY {
+        tope_rlim
+    } else {
+        cur.rlim_max.min(tope_rlim)
+    };
+    let nuevo_cur = if cur.rlim_cur == libc::RLIM_INFINITY {
+        nuevo_max
+    } else {
+        cur.rlim_cur.min(nuevo_max)
+    };
+    let nuevo = libc::rlimit {
+        rlim_cur: nuevo_cur,
+        rlim_max: nuevo_max,
+    };
+    let _ = set(&nuevo);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn unshare_best_effort(flag: libc::c_int) -> std::io::Result<()> {
+    if libc::unshare(flag) != 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EPERM)
+                | Some(libc::ENOSYS)
+                | Some(libc::EINVAL)
+                | Some(libc::EACCES)
+                | Some(libc::EOPNOTSUPP)
+        ) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn aplicar_aislamiento_unix(cmd: &mut Command, aislamiento: &ConfigAislamientoPuente) {
+    use std::os::unix::process::CommandExt;
+
+    let rlimit_fsize = aislamiento.rlimit_fsize_bytes;
+    let rlimit_nofile = aislamiento.rlimit_nofile;
+    let aislar_red = aislamiento.aislar_red;
+    let aislar_ipc = aislamiento.aislar_ipc;
+
+    // Solo operaciones async-signal-safe de libc dentro de pre_exec (sin heap ni mutex).
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if !matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL)
+                            | Some(libc::ENOSYS)
+                            | Some(libc::EPERM)
+                            | Some(libc::EACCES)
+                    ) {
+                        return Err(err);
+                    }
+                }
+                if aislar_red {
+                    unshare_best_effort(libc::CLONE_NEWNET)?;
+                }
+                if aislar_ipc {
+                    unshare_best_effort(libc::CLONE_NEWIPC)?;
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                let _ = (aislar_red, aislar_ipc);
+            }
+
+            acotar_rlimit_raw(
+                |r| libc::getrlimit(libc::RLIMIT_CORE, r),
+                |r| libc::setrlimit(libc::RLIMIT_CORE, r),
+                0,
+            );
+            acotar_rlimit_raw(
+                |r| libc::getrlimit(libc::RLIMIT_FSIZE, r),
+                |r| libc::setrlimit(libc::RLIMIT_FSIZE, r),
+                rlimit_fsize,
+            );
+            acotar_rlimit_raw(
+                |r| libc::getrlimit(libc::RLIMIT_NOFILE, r),
+                |r| libc::setrlimit(libc::RLIMIT_NOFILE, r),
+                rlimit_nofile,
+            );
+
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn aplicar_aislamiento_unix(_cmd: &mut Command, _aislamiento: &ConfigAislamientoPuente) {}
+
+fn construir_comando_aislado(
+    runtime: &str,
+    args: &[String],
+    aislamiento: &ConfigAislamientoPuente,
+) -> Result<Command, String> {
     let mut cmd = Command::new(runtime);
     cmd.args(args);
     cmd.env_clear();
@@ -123,7 +370,11 @@ fn construir_comando_seguro(runtime: &str, args: &[String]) -> Command {
         }
     }
     cmd.env("LUX_PUENTE", "1");
-    cmd
+    if let Some(dir) = resolver_dir_trabajo_seguro(aislamiento)? {
+        cmd.current_dir(dir);
+    }
+    aplicar_aislamiento_unix(&mut cmd, aislamiento);
+    Ok(cmd)
 }
 
 fn leer_con_limite<R: Read>(mut reader: R, limite: usize) -> Vec<u8> {
@@ -146,23 +397,22 @@ fn leer_con_limite<R: Read>(mut reader: R, limite: usize) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn aislar_grupo_proceso(cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn aislar_grupo_proceso(_cmd: &mut std::process::Command) {}
-
-#[cfg(unix)]
-fn terminar_arbol_proceso(child: &mut std::process::Child) {
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+fn terminar_grupo_pid(raw_pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(raw_pid) {
         if pid > 0 {
             unsafe {
                 let _ = libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn terminar_grupo_pid(_raw_pid: u32) {}
+
+#[cfg(unix)]
+fn terminar_arbol_proceso(child: &mut std::process::Child) {
+    terminar_grupo_pid(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -181,9 +431,21 @@ pub fn ejecutar_puntual(
     entrada: &str,
     timeout_ms: u64,
 ) -> Result<ResultadoPuente, String> {
+    let aislamiento = ConfigAislamientoPuente::desde_capacidades(caps);
+    ejecutar_puntual_con_config(caps, runtime, args, entrada, timeout_ms, &aislamiento)
+}
+
+/// Ejecuta un proceso externo autorizado aplicando configuración explícita de aislamiento.
+pub fn ejecutar_puntual_con_config(
+    caps: &Capacidades,
+    runtime: &str,
+    args: &[String],
+    entrada: &str,
+    timeout_ms: u64,
+    aislamiento: &ConfigAislamientoPuente,
+) -> Result<ResultadoPuente, String> {
     let rt = verificar_runtime_autorizado(caps, runtime)?;
-    let mut cmd = construir_comando_seguro(&rt, args);
-    aislar_grupo_proceso(&mut cmd);
+    let mut cmd = construir_comando_aislado(&rt, args, aislamiento)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -476,9 +738,9 @@ fn spawnear_proceso_puente(
     args: &[String],
     uri_norm: &str,
     pid: u64,
+    aislamiento: &ConfigAislamientoPuente,
 ) -> Result<(Child, ChildStdin, ChildStdout, Option<ChildStderr>), String> {
-    let mut cmd = construir_comando_seguro(rt, args);
-    aislar_grupo_proceso(&mut cmd);
+    let mut cmd = construir_comando_aislado(rt, args, aislamiento)?;
     cmd.env("LUX_WORKER_URI", uri_norm)
         .env("LUX_WORKER_PID", pid.to_string())
         .stdin(Stdio::piped())
@@ -619,6 +881,7 @@ impl TrabajadorPuente {
         self.drenar_pendientes("Trabajador puente detenido");
         if let Ok(mut child_guard) = self.hijo.lock() {
             if let Some(mut child) = child_guard.take() {
+                let os_pid = child.id();
                 let inicio = Instant::now();
                 let mut salio = false;
                 while inicio.elapsed() < Duration::from_millis(150) {
@@ -630,6 +893,8 @@ impl TrabajadorPuente {
                 }
                 if !salio {
                     terminar_arbol_proceso(&mut child);
+                } else {
+                    terminar_grupo_pid(os_pid);
                 }
             }
         }
@@ -682,6 +947,7 @@ fn supervisar_trabajador(
     rt: String,
     args: Vec<String>,
     uri_norm: String,
+    aislamiento: ConfigAislamientoPuente,
     mut stdout_pipe: ChildStdout,
     mut stderr_pipe: Option<ChildStderr>,
 ) {
@@ -713,6 +979,7 @@ fn supervisar_trabajador(
         let mut msg_salida = "El trabajador externo cerró su salida".to_string();
         let child_opt = trab.hijo.lock().ok().and_then(|mut g| g.take());
         if let Some(mut child) = child_opt {
+            let os_pid = child.id();
             if let Ok(status) = child.wait() {
                 exit_ok = status.success();
                 msg_salida = match status.code() {
@@ -720,6 +987,7 @@ fn supervisar_trabajador(
                     None => "proceso terminado por señal externa (p. ej. SIGKILL)".to_string(),
                 };
             }
+            terminar_grupo_pid(os_pid);
         }
 
         if detenido_manual {
@@ -801,7 +1069,7 @@ fn supervisar_trabajador(
             };
 
             let _ = retardo_ms;
-            match spawnear_proceso_puente(&rt, &args, &uri_norm, pid) {
+            match spawnear_proceso_puente(&rt, &args, &uri_norm, pid, &aislamiento) {
                 Ok((mut nuevo_child, nuevo_stdin, nuevo_stdout, nuevo_stderr)) => {
                     let nuevo_os_pid = nuevo_child.id();
                     if trab.debe_detener() {
@@ -901,6 +1169,31 @@ impl GestorPuente {
         args: &[String],
         politica: PoliticaReinicio,
     ) -> Result<u64, String> {
+        let aislamiento = ConfigAislamientoPuente::desde_capacidades(caps);
+        self.lanzar_con_config(
+            caps,
+            nucleo,
+            padre_pid,
+            uri,
+            runtime,
+            args,
+            politica,
+            &aislamiento,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lanzar_con_config(
+        &self,
+        caps: &Capacidades,
+        nucleo: &Arc<NucleoLux>,
+        padre_pid: u64,
+        uri: &str,
+        runtime: &str,
+        args: &[String],
+        politica: PoliticaReinicio,
+        aislamiento: &ConfigAislamientoPuente,
+    ) -> Result<u64, String> {
         let rt = verificar_runtime_autorizado(caps, runtime)?;
         let uri_norm = uri.trim().to_string();
         if uri_norm.is_empty() {
@@ -930,7 +1223,7 @@ impl GestorPuente {
         )?;
 
         let (child, stdin_pipe, stdout_pipe, stderr_pipe) =
-            match spawnear_proceso_puente(&rt, args, &uri_norm, pid) {
+            match spawnear_proceso_puente(&rt, args, &uri_norm, pid, aislamiento) {
                 Ok(res) => res,
                 Err(e) => {
                     let _ = nucleo.finalizar_proceso(pid, EstadoProceso::Detenido);
@@ -967,10 +1260,19 @@ impl GestorPuente {
         let rt_sup = rt;
         let args_sup = args.to_vec();
         let uri_sup = uri_norm.clone();
+        let aislamiento_sup = aislamiento.clone();
         if let Err(e) = thread::Builder::new()
             .name(format!("lux-puente-sup-{}", pid))
             .spawn(move || {
-                supervisar_trabajador(trab_sup, rt_sup, args_sup, uri_sup, stdout_pipe, stderr_pipe);
+                supervisar_trabajador(
+                    trab_sup,
+                    rt_sup,
+                    args_sup,
+                    uri_sup,
+                    aislamiento_sup,
+                    stdout_pipe,
+                    stderr_pipe,
+                );
             })
         {
             trab.detener_interno();
@@ -1367,5 +1669,200 @@ mod tests {
             "detener() bloqueó {:?} durante el backoff",
             t_stop.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    fn esperar_pid_muerto(pid_raw: i32) {
+        let pid = pid_raw as libc::pid_t;
+        let limite = Instant::now() + Duration::from_millis(800);
+        loop {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+            assert!(
+                Instant::now() < limite,
+                "proceso nieto {} siguió vivo tras limpieza del grupo",
+                pid_raw
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v46_puente_aislamiento_rlimits_y_timeout_sin_huerfanos() {
+        static CONTADOR_PUENTE_TMP: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "lux_puente_iso_{}_{}",
+            std::process::id(),
+            CONTADOR_PUENTE_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_canon = std::fs::canonicalize(&dir).unwrap();
+
+        let mut caps = Capacidades::default();
+        caps.agregar_puente(Some("sh"));
+
+        let cfg = ConfigAislamientoPuente {
+            dir_trabajo: Some(dir.clone()),
+            aislar_red: true,
+            aislar_ipc: true,
+            ..Default::default()
+        };
+
+        // 1. Ejecución normal: verificar rlimits, current_dir confinado, env_clear() y degradación segura de unshare
+        let res_ok = ejecutar_puntual_con_config(
+            &caps,
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf '%s|%s|%s|%s|%s' \"$(ulimit -c)\" \"$(ulimit -n)\" \"$(pwd)\" \"$LUX_PUENTE\" \"${CARGO_PKG_NAME:-}\""
+                    .to_string(),
+            ],
+            "",
+            3000,
+            &cfg,
+        )
+        .expect("ejecución normal con aislamiento debe funcionar");
+        assert!(res_ok.ok, "falló ejecución normal: {:?}", res_ok);
+        let partes: Vec<&str> = res_ok.salida.trim().split('|').collect();
+        assert_eq!(partes.len(), 5, "salida inesperada: {:?}", res_ok.salida);
+        assert_eq!(partes[0], "0", "RLIMIT_CORE debe ser 0");
+        let nofile: u64 = partes[1].parse().expect("ulimit -n numérico");
+        assert!(nofile <= 256, "RLIMIT_NOFILE={} excede 256", nofile);
+        assert_eq!(Path::new(partes[2]), dir_canon.as_path());
+        assert_eq!(partes[3], "1");
+        assert_eq!(partes[4], "", "CARGO_PKG_NAME no debe filtrarse tras env_clear()");
+
+        // 2. Timeout mata al árbol completo (incluyendo subproceso nieto desacoplado de stdout)
+        let pid_file = dir.join("nieto.pid");
+        let res_to = ejecutar_puntual_con_config(
+            &caps,
+            "sh",
+            &[
+                "-c".to_string(),
+                "sleep 20 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > nieto.pid; exec sleep 20"
+                    .to_string(),
+            ],
+            "",
+            350,
+            &cfg,
+        )
+        .expect("ejecución con timeout debe retornar ResultadoPuente");
+        assert!(res_to.timeout);
+        assert!(!res_to.ok);
+
+        let pid_txt = std::fs::read_to_string(&pid_file).expect("debe haberse escrito nieto.pid");
+        let pid_nieto: i32 = pid_txt.trim().parse().expect("PID nieto válido");
+        assert!(pid_nieto > 0);
+        esperar_pid_muerto(pid_nieto);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v46_puente_worker_detener_mata_subprocesos_hijos_y_confina_cwd() {
+        static CONTADOR_PUENTE_W: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "lux_puente_wiso_{}_{}",
+            std::process::id(),
+            CONTADOR_PUENTE_W.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_canon = std::fs::canonicalize(&dir).unwrap();
+
+        let gestor = GestorPuente::nuevo();
+        let nucleo = NucleoLux::nuevo(crate::kernel::ConfigKernel::default());
+        let mut caps = Capacidades::default();
+        caps.agregar_puente(Some("sh"));
+
+        let cfg = ConfigAislamientoPuente {
+            dir_trabajo: Some(dir.clone()),
+            aislar_red: true,
+            aislar_ipc: true,
+            ..Default::default()
+        };
+
+        let uri = "lux://proc/sh_aislado";
+        let script = r#"sleep 20 >/dev/null 2>&1 & printf '%s\n' "$!" > worker_nieto.pid; while IFS= read -r l; do cid=${l#*corr_id*:}; cid=${cid%%,*}; echo '{"corr_id":'$cid',"carga":"'"$(pwd)"'"}'; done"#;
+
+        gestor
+            .lanzar_con_config(
+                &caps,
+                &nucleo,
+                0,
+                uri,
+                "sh",
+                &["-c".to_string(), script.to_string()],
+                PoliticaReinicio::Nunca,
+                &cfg,
+            )
+            .expect("debe lanzar worker aislado");
+
+        let resp = gestor
+            .llamar(uri, "pwd", "", 2000)
+            .expect("llamada al worker debe responder");
+        assert!(resp.ok, "respuesta inválida: {:?}", resp);
+        assert_eq!(Path::new(resp.carga.trim()), dir_canon.as_path());
+
+        let pid_txt =
+            std::fs::read_to_string(dir.join("worker_nieto.pid")).expect("worker_nieto.pid");
+        let pid_nieto: i32 = pid_txt.trim().parse().expect("PID nieto worker válido");
+        assert!(pid_nieto > 0);
+
+        assert!(gestor.detener(uri));
+        esperar_pid_muerto(pid_nieto);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v46_puente_rechaza_dir_trabajo_symlink_o_inexistente() {
+        let dir = std::env::temp_dir().join(format!("lux_puente_bad_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        let sym = dir.join("sym");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+
+        let mut caps = Capacidades::default();
+        caps.agregar_puente(Some("sh"));
+
+        let cfg_sym = ConfigAislamientoPuente {
+            dir_trabajo: Some(sym),
+            ..Default::default()
+        };
+        let err_sym = ejecutar_puntual_con_config(
+            &caps,
+            "sh",
+            &["-c".to_string(), "echo no".to_string()],
+            "",
+            1000,
+            &cfg_sym,
+        )
+        .expect_err("debe rechazar dir_trabajo symlink");
+        assert!(err_sym.contains("symlink"), "error inesperado: {}", err_sym);
+
+        let cfg_missing = ConfigAislamientoPuente {
+            dir_trabajo: Some(dir.join("no_existe")),
+            ..Default::default()
+        };
+        assert!(ejecutar_puntual_con_config(
+            &caps,
+            "sh",
+            &["-c".to_string(), "echo no".to_string()],
+            "",
+            1000,
+            &cfg_missing,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

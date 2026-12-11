@@ -605,6 +605,44 @@ struct SegmentoMemoria {
     senal: Arc<SenalSegmento>,
     permisos: HashMap<u64, PermisoMem>,
     version: u64,
+    ultimo_escritor_pid: u64,
+    digest_sha256: [u8; 32],
+    frente_digest_sha256: Option<[u8; 32]>,
+}
+
+fn calcular_sha256_segmento(datos: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, datos);
+    let mut salida = [0u8; 32];
+    salida.copy_from_slice(digest.as_ref());
+    salida
+}
+
+impl SegmentoMemoria {
+    fn verificar_consistencia_datos(&self, canon: &str) -> Result<(), String> {
+        let actual = calcular_sha256_segmento(&self.datos);
+        if actual != self.digest_sha256 {
+            return Err(format!(
+                "Fallo de integridad SHA-256 en segmento '{}' (versión {}, último escritor @{})",
+                canon, self.version, self.ultimo_escritor_pid
+            ));
+        }
+        Ok(())
+    }
+
+    fn verificar_consistencia_frente(&self, canon: &str) -> Result<(), String> {
+        if let (Some(frente), Some(esperado)) =
+            (self.frente.as_deref(), self.frente_digest_sha256)
+        {
+            let actual = calcular_sha256_segmento(frente);
+            if actual != esperado {
+                return Err(format!(
+                    "Fallo de integridad SHA-256 en front buffer de '{}' (frame {}, último escritor @{})",
+                    canon, self.frame_version, self.ultimo_escritor_pid
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1251,18 +1289,23 @@ impl NucleoLux {
 
         let mut permisos = HashMap::new();
         permisos.insert(propietario_pid, PermisoMem::LecturaEscritura);
+        let datos = vec![0u8; tamano];
+        let digest_sha256 = calcular_sha256_segmento(&datos);
 
         segs.insert(
             canon.clone(),
             SegmentoMemoria {
                 propietario_pid,
-                datos: vec![0u8; tamano],
+                datos,
                 frente: None,
                 ultimo_delta: Vec::new(),
                 frame_version: 0,
                 senal: Arc::new(SenalSegmento::nueva()),
                 permisos,
                 version: 1,
+                ultimo_escritor_pid: propietario_pid,
+                digest_sha256,
+                frente_digest_sha256: None,
             },
         );
         *usada += tamano;
@@ -1352,6 +1395,8 @@ impl NucleoLux {
                     pid, canon
                 ));
             }
+            seg.verificar_consistencia_datos(&canon)?;
+            seg.verificar_consistencia_frente(&canon)?;
             let next_ver = seg.frame_version + 1;
             let paquete = match seg.frente.as_deref() {
                 Some(anterior) => codificar_delta_bloques(next_ver, anterior, &seg.datos)?,
@@ -1364,6 +1409,8 @@ impl NucleoLux {
             }
             seg.ultimo_delta = paquete;
             seg.frame_version = next_ver;
+            seg.frente_digest_sha256 = Some(seg.digest_sha256);
+            seg.ultimo_escritor_pid = pid;
             (next_ver, Arc::clone(&seg.senal))
         };
         senal.notificar(nueva_version);
@@ -1428,6 +1475,11 @@ impl NucleoLux {
         if seg.frame_version == 0 || desde_version >= seg.frame_version {
             return Ok(Vec::new());
         }
+        if seg.frente.is_some() {
+            seg.verificar_consistencia_frente(&canon)?;
+        } else {
+            seg.verificar_consistencia_datos(&canon)?;
+        }
         if desde_version.saturating_add(1) == seg.frame_version && !seg.ultimo_delta.is_empty() {
             return Ok(seg.ultimo_delta.clone());
         }
@@ -1474,8 +1526,11 @@ impl NucleoLux {
                 seg.datos.len()
             ));
         }
+        seg.verificar_consistencia_datos(&canon)?;
         seg.datos[offset..fin].copy_from_slice(datos);
         seg.version += 1;
+        seg.ultimo_escritor_pid = pid;
+        seg.digest_sha256 = calcular_sha256_segmento(&seg.datos);
         Ok(seg.version)
     }
 
@@ -1518,6 +1573,7 @@ impl NucleoLux {
                 seg.datos.len()
             ));
         }
+        seg.verificar_consistencia_datos(&canon)?;
         Ok((seg.datos[offset..fin].to_vec(), seg.version))
     }
 
@@ -1630,12 +1686,25 @@ impl NucleoLux {
                     .into_iter()
                     .map(|k| {
                         let s = &segs[k];
+                        let digest_hex = crate::cripto::hex_codificar(&s.digest_sha256);
+                        let frente_hex = s
+                            .frente_digest_sha256
+                            .as_ref()
+                            .map(|d| json_esc(&crate::cripto::hex_codificar(d)))
+                            .unwrap_or_else(|| "null".to_string());
+                        let integridad_ok = s.verificar_consistencia_datos(k).is_ok()
+                            && s.verificar_consistencia_frente(k).is_ok();
                         format!(
-                            "{{\"direccion\":{},\"propietario_pid\":{},\"bytes\":{},\"version\":{},\"clientes\":{}}}",
+                            "{{\"direccion\":{},\"propietario_pid\":{},\"bytes\":{},\"version\":{},\"frame_version\":{},\"ultimo_escritor_pid\":{},\"digest_sha256\":{},\"frente_digest_sha256\":{},\"integridad_ok\":{},\"clientes\":{}}}",
                             json_esc(k),
                             s.propietario_pid,
                             s.datos.len(),
                             s.version,
+                            s.frame_version,
+                            s.ultimo_escritor_pid,
+                            json_esc(&digest_hex),
+                            frente_hex,
+                            integridad_ok,
                             s.permisos.len()
                         )
                     })
@@ -2134,5 +2203,69 @@ mod tests {
         let ver = k.mem_esperar(pid, "lux://mem/sync", 0, 1000).unwrap();
         assert_eq!(ver, 1);
         assert_eq!(h.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_v46_mem_integridad_sha256_ultimo_escritor_y_corrupcion() {
+        let k = NucleoLux::por_defecto();
+        let padre = k
+            .registrar_proceso(None, "lux://proc/padre", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let escritor = k
+            .registrar_proceso(Some(padre), "lux://proc/escritor", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let lector = k
+            .registrar_proceso(Some(padre), "lux://proc/lector", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+
+        k.mem_crear(padre, "lux://mem/seg_int", 16).unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/seg_int", escritor, "rw").unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/seg_int", lector, "r").unwrap();
+
+        let digest_cero = crate::cripto::sha256_hex(&[0u8; 16]);
+        let proc_ini = k.inspeccionar("lux://sistema/memoria").unwrap();
+        assert!(proc_ini.contains(&format!("\"ultimo_escritor_pid\":{}", padre)), "{}", proc_ini);
+        assert!(proc_ini.contains("\"version\":1"), "{}", proc_ini);
+        assert!(proc_ini.contains(&format!("\"digest_sha256\":\"{}\"", digest_cero)), "{}", proc_ini);
+        assert!(proc_ini.contains("\"integridad_ok\":true"), "{}", proc_ini);
+
+        // Lector sin permiso de escritura debe ser rechazado y no alterar digest ni metadatos
+        assert!(k.mem_escribir(lector, "lux://mem/seg_int", 0, b"MAL").is_err());
+        let proc_tras_rechazo = k.inspeccionar("lux://sistema/memoria").unwrap();
+        assert_eq!(proc_ini, proc_tras_rechazo);
+
+        // Escritura autorizada actualiza digest SHA-256, version y ultimo_escritor_pid atómicamente
+        let ver = k.mem_escribir(escritor, "lux://mem/seg_int", 0, b"LUX46!").unwrap();
+        assert_eq!(ver, 2);
+        let mut esperado = [0u8; 16];
+        esperado[..6].copy_from_slice(b"LUX46!");
+        let digest_esperado = crate::cripto::sha256_hex(&esperado);
+        assert_ne!(digest_esperado, digest_cero);
+
+        let proc_despues = k.inspeccionar("lux://sistema/memoria").unwrap();
+        assert!(proc_despues.contains(&format!("\"ultimo_escritor_pid\":{}", escritor)), "{}", proc_despues);
+        assert!(proc_despues.contains("\"version\":2"), "{}", proc_despues);
+        assert!(proc_despues.contains(&format!("\"digest_sha256\":\"{}\"", digest_esperado)), "{}", proc_despues);
+        assert!(proc_despues.contains("\"integridad_ok\":true"), "{}", proc_despues);
+
+        // Presentar también registra el digest del front buffer
+        assert_eq!(k.mem_presentar(escritor, "lux://mem/seg_int").unwrap(), 1);
+        let proc_pres = k.inspeccionar("lux://sistema/memoria").unwrap();
+        assert!(
+            proc_pres.contains(&format!("\"frente_digest_sha256\":\"{}\"", digest_esperado)),
+            "{}",
+            proc_pres
+        );
+
+        // Simular corrupción silenciosa en memoria -> detección inmediata al leer, presentar e inspeccionar
+        {
+            let mut segs = k.segmentos.write().unwrap();
+            let seg = segs.get_mut("lux://mem/seg_int").unwrap();
+            seg.datos[10] ^= 0xff;
+        }
+        assert!(k.mem_leer(lector, "lux://mem/seg_int", 0, 6).is_err());
+        assert!(k.mem_presentar(escritor, "lux://mem/seg_int").is_err());
+        let proc_corrupto = k.inspeccionar("lux://sistema/memoria").unwrap();
+        assert!(proc_corrupto.contains("\"integridad_ok\":false"), "{}", proc_corrupto);
     }
 }
