@@ -44,8 +44,8 @@ cargo build --release
 
 ## Características principales (v4.7.0)
 
-* **Bóveda Binaria `.luxb` ($\pi$-AEAD) y Desbloqueo Remoto en RAM (`v4.7.0`, 0 dependencias nuevas):**
-  * **Bloque A (Núcleo Criptográfico `.luxb`):** formato binario *Encrypt-then-Sign* (`LUX\xCF\x80\x01`) con constantes verificables de $\pi$ (`PI_DOMINIO_64`, validadas con BBP), cifrado autenticado ChaCha20-Poly1305 con *padding* a bloques de 4 KiB, firma Ed25519 previa al descifrado, modos `Llave256` (HKDF-SHA256) y `FrasePbkdf2` (600,000 iteraciones) y limpieza volátil en RAM mediante `BufferSecreto` RAII (`src/boveda.rs`).
+* **Bóveda Binaria `.luxb` (π-AEAD) y Desbloqueo Remoto en RAM (`v4.7.0`, 0 dependencias nuevas):**
+  * **Bloque A (Núcleo Criptográfico `.luxb`):** formato binario *Encrypt-then-Sign* (`LUX\xCF\x80\x01`) con constantes verificables de π (`PI_DOMINIO_64`, validadas con BBP), cifrado autenticado ChaCha20-Poly1305 con *padding* a bloques de 4 KiB, firma Ed25519 previa al descifrado, modos `Llave256` (HKDF-SHA256) y `FrasePbkdf2` (600,000 iteraciones) y limpieza volátil en RAM mediante `BufferSecreto` RAII (`src/boveda.rs`).
   * **Bloque B (CLI, `lux.toml` y `lux servicio`):** subcomandos `lux boveda generar-llave|sellar|inspeccionar`, soporte `--blindar` en `compilar`/`construir`, archivos llave endurecidos `0600` con `O_NOFOLLOW`, auditoría de `permisos_aad` sin descifrar y liberación inmediata de `BufferSecreto` tras compilar el módulo en `wasmi` (`src/main.rs`, `src/ejecutor.rs`, `src/manifiesto.rs`, `src/servicio.rs`).
   * **Bloque C (Desbloqueo Remoto en RAM por LXP/2):** servidor `lux boveda servir` y cliente `--llave-remota` sobre LXP/2 (X25519 PFS + Ed25519 mutuo y soporte opcional de relay) con política *deny-by-default*, vinculación a huella SHA-256, protección anti-MITM (`--servidor-pub`) y validación local de firma y permisos previa a cualquier conexión de red (`src/boveda_remota.rs`).
 * **Aislamiento Híbrido, Blindaje Concurrente y Red Soberana (`v4.6.0`, 0 dependencias nuevas):**
@@ -509,20 +509,54 @@ lux vigilar --probar .
 lux repl -e '"v4.4: ${20 + 22} \${literal}"'
 ```
 
+### 13. Bóveda Binaria `.luxb` (π-AEAD) y Desbloqueo Remoto en RAM (`v4.7.0`)
+
+**Flujo offline (cifrado AEAD, firma Ed25519 y auditoría sin llave):**
+
+```bash
+# 1. Generar llave de 256 bits con permisos 0600 (O_NOFOLLOW)
+lux boveda generar-llave -o boveda.key
+
+# 2. Compilar y blindar un .lux directamente en bóveda .luxb
+lux compilar app.lux --blindar --llave-archivo boveda.key --autor "CARC3LT" -o app.luxb
+# (También puedes sellar un .wasm ya existente: lux boveda sellar app.wasm -o app.luxb --llave-archivo boveda.key)
+
+# 3. Verificar firma Ed25519 y auditar permisos_aad en JSON sin descifrar ni usar la llave
+lux verificar app.luxb
+lux auditar app.luxb --json
+
+# 4. Ejecutar en sandbox WASM (el BufferSecreto se zeroiza tras compilar en wasmi)
+lux correr app.luxb --llave-archivo boveda.key
+```
+
+**Flujo remoto en RAM por LXP/2 (sin llave en disco en el nodo consumidor):**
+
+```bash
+# 1. En el servidor de bóveda: servir la llave en RAM vinculada a la huella de app.luxb y lista blanca de nodos
+lux identidad crear --archivo srv_boveda.key
+lux boveda servir --escuchar 127.0.0.1:7443 --llave-archivo boveda.key --boveda app.luxb --permitir <@pub_nodo_hex> --clave srv_boveda.key
+
+# 2. En el nodo autorizado (valida firma y permisos localmente antes de abrir conexión LXP/2):
+lux correr app.luxb --llave-remota 127.0.0.1:7443 --servidor-pub <@pub_srv_hex> --identidad-nodo nodo.key
+# O usando relay ciego:
+# lux correr app.luxb --llave-remota 127.0.0.1:7443 --servidor-pub <@pub_srv_hex> --identidad-nodo nodo.key --relay-boveda 127.0.0.1:9555
+```
+
 ---
 ## Comandos del CLI
 
 | Comando | Descripción |
 | :--- | :--- |
-| `lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar\|--sin-firma]` | Compila, valida y opcionalmente sella (Ed25519) un proyecto según `lux.toml` |
+| `lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar\|--sin-firma] [--blindar] [--llave-archivo <ruta>\|--llave-env <VAR>\|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]` | Compila, valida y opcionalmente firma (`.wasm`) o blinda (`.luxb`) un proyecto según `lux.toml` |
+| `lux boveda generar-llave [-o <ruta>] \| sellar <app.wasm> -o <app.luxb> ... \| inspeccionar <app.luxb> \| servir [--escuchar <h:p>] [--relay <h:p>] --llave-archivo <ruta> (--permitir <@hex\|ruta>)+ ...` | Gestiona llaves `0600`, sella/inspecciona bóvedas `.luxb` y sirve llaves en RAM por LXP/2 |
 | `lux buscar <patron> [rutas...] [--ext rs,lux] [-C N] [--contar] [--json] \| --lineas <ini:fin> <archivo>` | Busca texto en el proyecto ignorando ruido o lee rangos de líneas |
 | `lux parchar <archivo> --buscar <txt> --reemplazar <txt> [--esperado N\|--todos] [--simular]` | Reemplazo estricto y atómico con vista previa compacta y soporte multilínea |
-| `lux servicio <iniciar\|estado\|detener\|reiniciar\|recargar\|logs> [opciones]` | Supervisor nativo con dependencias topológicas, `gracia_inicio_ms`, salud HTTP/TCP/latido y `logs -f` |
+| `lux servicio <iniciar\|estado\|detener\|reiniciar\|recargar\|logs> [opciones]` | Supervisor nativo con dependencias topológicas, `gracia_inicio_ms`, salud HTTP/TCP/latido, rotación anti-TOCTOU, soporte `.luxb` y `logs -f` |
 | `lux vigilar [--auto-sanar\|--reiniciar\|--probar\|--servicio] <objetivo>` | Vigilante unificado: Hot-Swap, subproceso Unix aislado, tests continuos o recarga de servicios |
 | `lux repl [-e "<codigo>"] [--manifiesto <ruta>] [--perfil <nombre>] [--pide <cap>]` | REPL interactivo con detección multilínea y evaluación rápida |
-| `lux ejecutar\|correr [--manifiesto <ruta>] [--perfil <nombre>] [archivo.lux\|.wasm] [args...]` | Compila (si es `.lux`) y ejecuta directo en sandbox WASM (archivo o `lux.toml`) |
-| `lux compilar <archivo.lux> [salida.wasm] [--firmar] [--clave ruta] [--autor texto]` | Compila a WebAssembly nativo y opcionalmente incrusta sello Ed25519 |
-| `lux firmar\|verificar <archivo.wasm> [opciones]` | Firma criptográficamente o verifica sello Ed25519 e integridad SHA-256 (`lux.sello`) |
+| `lux ejecutar\|correr [--manifiesto <ruta>] [--perfil <nombre>] [--exigir-firma] [--clave-publica <@hex\|ruta>] [--llave-archivo <ruta>\|--llave-env <VAR>\|--frase-env <VAR>\|--llave-remota <h:p> --servidor-pub <@hex\|ruta> [--identidad-nodo <key>] [--relay-boveda <h:p>]] [archivo.lux\|.wasm\|.luxb] [args...]` | Compila (si es `.lux`) o descifra en RAM (`.luxb`) y ejecuta en sandbox WASM (archivo o `lux.toml`) |
+| `lux compilar <archivo.lux> [salida] [-o <salida>] [--firmar] [--blindar] [--llave-archivo <ruta>\|--llave-env <VAR>\|--frase-env <VAR>] [--clave ruta] [--autor texto]` | Compila a WebAssembly nativo (`.wasm`) o bóveda binaria cifrada (`.luxb`) |
+| `lux firmar\|verificar <archivo.wasm\|.luxb> [opciones]` | Firma criptográficamente o verifica sello Ed25519 e integridad SHA-256 (`lux.sello` o cabecera `.luxb`) |
 | `lux nuevo <nombre> [--plantilla tipo]` | Crea un proyecto nuevo (`basico`, `api`, `enjambre`, `edge`) en formato canónico |
 | `lux formatear [ruta] [--verificar] [--stdout]` | Formatea código `.lux` de forma determinista e idempotente (incluyendo `${expr}`) |
 | `lux probar [ruta] [--filtro txt] [--json] [--grabar-fallos]` | Ejecuta pruebas en sandbox y funciones `prueba_*()` aisladas en WASM |
@@ -532,9 +566,9 @@ lux repl -e '"v4.4: ${20 + 22} \${literal}"'
 | `lux sanar <archivo.luxrec> [opciones]` | Valida y aplica auto-curación con triple candado de verificación |
 | `lux nodo --escuchar <host:puerto> --secreto <clave>` | Inicia un nodo receptor de migraciones en Enjambre |
 | `lux migrar <archivo.lux> --destino <host:puerto>` | Migra módulo WASM y estado persistente firmado con HMAC-SHA256 |
-| `lux auditar <archivo.lux> [--json]` | Evalúa nivel de riesgo, permisos `pide` y advertencias antes de ejecutar |
+| `lux auditar <archivo.lux\|.wasm\|.luxb> [--json]` | Evalúa nivel de riesgo, permisos `pide`/`permisos_aad` y firma sin descifrar ni ejecutar |
 | `lux web <archivo.lux>` | Compila y genera un `index.html` autocontenido para navegador |
-| `lux inspeccionar <archivo.wasm>` | Audita firma, permisos `lux.permisos`, imports reales y exports |
+| `lux inspeccionar <archivo.wasm\|.luxb>` | Audita firma, permisos `lux.permisos`/cabecera `.luxb`, imports reales y exports |
 | `lux --version` | Muestra la versión instalada del compilador |
 | `lux ayuda` | Muestra la ayuda del compilador |
 
@@ -552,11 +586,12 @@ cargo test -- --test-threads=4
 
 * **Parser, verificador y diagnósticos (`v4.4.0`):** gramática en `pest`, resolución de módulos, verificador estático con sugerencias Levenshtein y renderizador visual Unicode de errores y *traps* (`src/lux.pest`, `src/parser.rs`, `src/cargador.rs`, `src/verificador.rs`, `src/diagnostico.rs`).
 * **Generador WASM:** emisión directa de bytecode WebAssembly con `wasm-encoder`, desazucarado de interpolación `"${expr}"`, runtime embebido y aserciones (`src/codegen.rs`, `src/runtime*.rs`).
-* **Motor de ejecución, red y datos:** host seguro sobre `wasmi`, SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://`, HTTP/HTTPS (incluyendo `http_peticion` estructurado) y cliente MQTT 3.1.1 con LWT, keepalive y `mqtt_reconectar` (`src/ejecutor.rs`, `src/red.rs`, `src/mqtt.rs`, `src/bd.rs`).
-* **Manifiestos, Supervisor, Vigilar y REPL (`v4.3.0 – v4.7.0`):** parser TOML con dependencias topológicas `depende_de` y validación `salud_tcp`/`salud_latido`/`gracia_inicio_ms` y firma Ed25519 automática (`src/manifiesto.rs`), supervisor de procesos con *healthchecks* HTTP/TCP/latido, rotación de logs y streaming `--seguir | -f` (`src/servicio.rs`), vigilante unificado con Hot-Swap, `--reiniciar`, `--probar` y `--servicio` (`src/vigilar.rs`), y REPL interactivo (`src/repl.rs`).
-* **Microkernel incrustado (`v3.5`):** direccionamiento lógico `lux://`, tabla de montajes, bus IPC/RPC, memoria compartida acotada y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
-* **Ecosistema Políglota, Docker OCI y Sidecar (`v4.0.0`):** puente de runtimes externos y *workers* NDJSON sobre `NucleoLux` (`src/puente.rs`), cliente HTTP/Unix del Docker Engine API y empaquetador OCI (`src/docker.rs`), y servidor *sidecar* `lux puente` con generador de SDKs cero dependencias (`src/sidecar.rs`).
-* **Ecosistema LuxNet soberano (`v3.6`):** identidad Ed25519, handshake X25519 PFS y libreta `.luxdns` (`src/luxnet.rs`), protocolo binario multiplexado `LXP/1` (`src/lxp.rs`), *relay* ciego `LUXRLY01` y agente NAT (`src/relay.rs`), y publicador/navegador de cápsulas WASM auditadas (`src/capsula.rs`).
+* **Bóveda Binaria `.luxb` y Entrega Remota en RAM (`v4.7.0`):** formato `.luxb` *Encrypt-then-Sign* (`LUX\xCF\x80\x01`), constantes `PI_DOMINIO_64`, ChaCha20-Poly1305 + Ed25519, *padding* a 4 KiB, archivos llave `0600` y zeroizado RAII `BufferSecreto` (`src/boveda.rs`), más servidor/cliente `ServidorBovedaLxp` y `solicitar_llave_remota_lxp` sobre LXP/2 con política *deny-by-default* y validación local previa a la red (`src/boveda_remota.rs`).
+* **Motor de ejecución, red y datos (`v4.6.0 – v4.7.0`):** host seguro sobre `wasmi` (incluyendo ejecución directa desde `WasmDescifrado` zeroizado), SQLite embebido y capa de red nativa sobre `rustls` (`ring` + `webpki-roots`) para TCP, TLS 1.2/1.3, WebSockets `ws://`/`wss://`, HTTP/HTTPS (`http_peticion`) y cliente MQTT 3.1.1 / opcional MQTT 5.0 *User Properties* (`0x26`) con lectura fragmentada resiliente, LWT, keepalive y `mqtt_reconectar` (`src/ejecutor.rs`, `src/red.rs`, `src/mqtt.rs`, `src/bd.rs`).
+* **Manifiestos, Supervisor, Vigilar y REPL (`v4.3.0 – v4.7.0`):** parser TOML con `permisos_bloqueados`, dependencias topológicas `depende_de`, `salud_tcp`/`salud_latido`/`gracia_inicio_ms`, firma Ed25519 y credenciales locales/remotas de bóveda (`src/manifiesto.rs`), supervisor de procesos con *healthchecks*, rotación de logs anti-TOCTOU (`openat(O_NOFOLLOW)`, `flock`, `renameat`), soporte `.luxb` y streaming `--seguir | -f` (`src/servicio.rs`), vigilante unificado (`src/vigilar.rs`) y REPL interactivo (`src/repl.rs`).
+* **Microkernel incrustado (`v3.5 – v4.6.0`):** direccionamiento lógico `lux://`, tabla de montajes, detección atómica de ciclos RPC, *deadlines* jerárquicos, *circuit breaker* con penalización de *fuel*, memoria compartida acotada con integridad SHA-256 + `ultimo_escritor_pid` y `/proc` virtual (`src/kernel.rs`), supervisor de procesos WASM en `src/ejecutor.rs` y puente remoto cifrado `LUXKIPC01` en `src/enjambre.rs`.
+* **Ecosistema Políglota, Docker OCI y Sidecar (`v4.0.0 – v4.6.0`):** puente de runtimes externos endurecido en Unix (`setpgid`, `PR_SET_NO_NEW_PRIVS`, `setrlimit`, namespaces opcionales) y *workers* NDJSON sobre `NucleoLux` (`src/puente.rs`), cliente HTTP/Unix del Docker Engine API y empaquetador OCI (`src/docker.rs`), y servidor *sidecar* `lux puente` con generador de SDKs cero dependencias (`src/sidecar.rs`).
+* **Ecosistema LuxNet soberano (`v3.6 – v4.7.0`):** identidad Ed25519, handshake X25519 PFS y libreta `.luxdns` (`src/luxnet.rs`), protocolo binario multiplexado `LXP/2` (control de flujo por créditos retrocompatible con `LXP/1` y estado `Prohibido = 43`, `src/lxp.rs`), *relay* ciego `LUXRLY01` con tope RAII de túneles y contrapresión en buffers de 16 KiB (`src/relay.rs`), y publicador/navegador de cápsulas WASM auditadas (`src/capsula.rs`).
 * **Resiliencia y distribución:** Caja Negra determinista, auto-curación con triple candado y migración de estado en Enjambre (`src/caja_negra.rs`, `src/sanar.rs`, `src/enjambre.rs`).
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
 * **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado y utilidades CLI `lux buscar`/`lux parchar` (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`, `src/herramientas.rs`).

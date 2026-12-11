@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.5.0
+# Diccionario de Sintaxis — Lux v4.7.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -487,9 +487,9 @@ El estado vive en `EstadoHost` fuera de la memoria lineal del módulo WASM, por 
 | `tcp_puente(id_a: entero, id_b: entero)` | Transfiere ambos sockets al host Rust para reenvío bidireccional concurrente (máx. 512 puentes) |
 | `ws_puente_tcp(id_ws: entero, id_tcp: entero)` | Conecta un WebSocket (`ws://` o `wss://`) con un socket TCP/TLS respondiendo pings automáticamente |
 
-### Cliente MQTT 3.1.1 nativo (`pide red`, `v4.3.0 – v4.4.0`)
+### Cliente MQTT 3.1.1 nativo y MQTT 5.0 opcional (`pide red`, `v4.3.0 – v4.6.0`)
 
-Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF contra `pide red`, hasta 32 clientes simultáneos, paquetes de hasta 4 MiB, cola interna de hasta 1024 mensajes entrantes, LWT (*Last Will & Testament*), keepalive automático en espera y reconexión con estado.
+Implementa el protocolo **MQTT 3.1.1** por defecto (`0x04`) y soporte opcional de **MQTT 5.0 *User Properties*** (`0x05` / `0x26`) en `src/mqtt.rs`, con validación anti-SSRF contra `pide red`, hasta 32 clientes simultáneos, lectura resiliente ante fragmentación TCP (incluso byte a byte e `ErrorKind::Interrupted`), rechazo temprano de tramas que superen `MAX_PAQUETE_MQTT` (`4 MiB`), cola interna con contrapresión estricta de hasta `MAX_COLA_MENSAJES` (`1024`) mensajes entrantes, LWT (*Last Will & Testament*), keepalive automático en espera y reconexión con estado.
 
 **Formatos de URL aceptados por `mqtt_conectar` y `mqtt_conectar_opciones`:**
 
@@ -524,6 +524,8 @@ Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF con
 | `lwt_mensaje` | cadena | `""` | Requiere `lwt_topico` definido y no vacío |
 | `lwt_qos` | entero | `0` | Solo `0` o `1`; requiere `lwt_topico` |
 | `lwt_retenido` | booleano | `false` | Requiere `lwt_topico` |
+| `version` | cadena o entero | `"3.1.1"` (`4`) | `"3.1.1"`, `"3.1"`, `"4"`/`4` (defecto) o `"5.0"`, `"5"`/`5` (activa sesión MQTT 5.0) |
+| `propiedades` | objeto (`mapa<texto>`) | `{}` | Pares clave-valor codificados como *User Properties* (`0x26`) en `CONNECT` (requiere `version: "5.0"`) |
 
 **JSON devuelto por `mqtt_recibir(id, timeout_ms)` cuando llega un mensaje:**
 
@@ -531,7 +533,7 @@ Implementa el protocolo MQTT 3.1.1 (`src/mqtt.rs`) con validación anti-SSRF con
 {"tema":"sensores/sala1/temperatura","mensaje":"23.5","qos":1,"retenido":true}
 ```
 
-Si vence `timeout_ms` sin mensajes disponibles, `mqtt_recibir` devuelve una cadena vacía `""`.
+En sesiones MQTT 5.0 (`version: "5.0"`), si el paquete `PUBLISH` entrante incluye *User Properties* (`0x26`), el JSON añade `"propiedades":{"clave":"valor",...}`; adicionalmente el cliente interno en `src/mqtt.rs` expone `publicar_con_propiedades` para adjuntar propiedades de usuario `0x26` al publicar en sesiones 5.0. Si vence `timeout_ms` sin mensajes disponibles, `mqtt_recibir` devuelve una cadena vacía `""`.
 
 ---
 
@@ -634,7 +636,7 @@ lux probar --json --grabar-fallos         # Salida JSON y captura .luxrec en fal
 
 ---
 
-## 13. Microkernel incrustado (`lux://`, `v3.5.0`, `pide kernel`)
+## 13. Microkernel incrustado (`lux://`, `v3.5.0 – v4.6.0`, `pide kernel`)
 
 Al ejecutar un programa con `pide kernel`, el runtime lo registra automáticamente como proceso raíz `lux://proc/init` (`@1`), habilita el bus IPC/RPC, la tabla de montajes y la memoria compartida, y al terminar detiene limpiamente todos los procesos hijos activos.
 
@@ -681,13 +683,19 @@ Al ejecutar un programa con `pide kernel`, el runtime lo registra automáticamen
 | `kernel_mem_liberar(direccion: texto) -> booleano` | Libera explícitamente un segmento propiedad del proceso. |
 | `kernel_inspeccionar(direccion: texto) -> texto` | Consulta en JSON el `/proc` virtual del núcleo: `lux://sistema/procesos`, `lux://sistema/montajes`, `lux://sistema/memoria`, `lux://sistema/eventos` o `lux://sistema/resumen`. |
 
+> **Blindaje concurrente IPC/RPC e integridad de memoria (`v4.6.0`):**
+> * **Integridad SHA-256 en `lux://mem/*`:** cada escritura o presentación actualiza de forma atómica `version`, `ultimo_escritor_pid`, `digest_sha256` y `frente_digest_sha256`, validando consistencia antes de leer/presentar y exponiendo `integridad_ok` en `lux://sistema/memoria`.
+> * **Detección atómica de ciclos RPC:** `NucleoLux` mantiene el grafo activo de llamadas RPC en vuelo (`grafo_rpc`) con guardias RAII; las auto-llamadas (`origen_pid == destino_pid`) y ciclos transitivos (`A -> B -> ... -> A`) fallan de inmediato y pueden capturarse con `intentar { ... } capturar e { ... }`.
+> * **Deadlines jerárquicos y Circuit Breaker:** `kernel_recibir` propaga el *deadline* efectivo de la llamada padre al proceso destino hasta `kernel_responder` (evitando esperas mayores al presupuesto del llamador). `ConfigKernel` incorpora disyuntor por destino (`Cerrado`, `Abierto`, `SemiAbierto`; valores por defecto: `circuit_breaker_umbral_fallos = 5`, `circuit_breaker_enfriamiento_ms = 1000`) y descuento punitivo de *fuel* (`penalizacion_fuel_ciclo_ipc = 25000` en `src/ejecutor.rs`) ante ciclos o insistencia contra circuitos abiertos.
+> * **Métricas en `lux://sistema/resumen`:** además de procesos, montajes, memoria y RPCs activos, expone `ciclos_rpc_bloqueados`, `deadlines_propagados` y `circuit_breakers_abiertos`.
+>
 > **Puente remoto cifrado (`lux://red/<host:puerto>/*`):** usa el protocolo binario `LUXKIPC01` con cifrado autenticado **ChaCha20-Poly1305** (AEAD), ventana anti-*replay* de 60 segundos y bloqueo de saltos encadenados `lux://red/.../red/...`. Requiere definir la clave compartida en `LUX_KERNEL_CLAVE` (o `LUX_ENJAMBRE_CLAVE`) y declarar `pide red` autorizado para el nodo destino.
 
 ---
 
-## 14. Ecosistema LuxNet soberano (`LXP/1`, `v3.6.0`)
+## 14. Ecosistema LuxNet soberano (`LXP/1 – LXP/2`, `v3.6.0 – v4.7.0`)
 
-LuxNet añade identidad criptográfica propia, transporte binario cifrado de extremo a extremo, atravesamiento de NAT mediante *relay* ciego y ejecución auditada de cápsulas WASM sin autoridades certificadoras ni DNS externo.
+LuxNet añade identidad criptográfica propia, transporte binario cifrado de extremo a extremo, control de flujo por créditos en **`LXP/2`** (con retrocompatibilidad total hacia peers **`LXP/1`**), atravesamiento de NAT mediante *relay* ciego y ejecución auditada de cápsulas WASM sin autoridades certificadoras ni DNS externo.
 
 ### Direccionamiento y registros soberanos (`.luxdns`)
 
@@ -697,16 +705,17 @@ LuxNet añade identidad criptográfica propia, transporte binario cifrado de ext
 | `lux://<nombre>.lux/ruta` | Nombre soberano resuelto desde `~/.lux/libreta.luxdns` (firma verificada, anti-suplantación y anti-*rollback*) |
 | `host:puerto` / `relay://host:puerto` | Transporte directo TCP o túnel ciego a través de un *relay* `LUXRLY01` |
 
-### Verbos y códigos del protocolo binario `LXP/1`
+### Verbos, control de flujo `LXP/2` y códigos de estado (`src/lxp.rs`, `src/relay.rs`)
 
-Cada sesión negocia claves efímeras **X25519** autenticadas con **Ed25519**, deriva claves bidireccionales con **HKDF-SHA256** y cifra cada trama con **ChaCha20-Poly1305** y secuencia monotónica anti-*replay*.
+Cada sesión negocia claves efímeras **X25519** autenticadas con **Ed25519**, deriva claves bidireccionales con **HKDF-SHA256** y cifra cada trama con **ChaCha20-Poly1305** y secuencia monotónica anti-*replay*. En `LXP/2` (`MAGIA_LXP2`), ambos extremos intercambian tramas de control de ventana (`DEFAULT_VENTANA_CREDITOS_LXP = 16`, hasta `4096`) validando cada longitud contra `MAX_TRAMA_LXP` (`4 MiB + 1024 B`) antes de reservar memoria; frente a peers `LXP/1` (`ConfigLxp::v1()` / `MAGIA_LXP`), la negociación degrada limpiamente sin romper compatibilidad. El *relay* ciego (`ConfigRelay`) aplica tope RAII de túneles simultáneos (`MAX_TUNELES_ACTIVOS = 512`), timeouts finitos de inactividad/escritura y buffers por dirección acotados a `16 KiB` para imponer contrapresión real sin crecimiento de RAM (`v4.6.0`).
 
-| Verbo | Código | Uso |
+| Verbo / Estado | Código | Uso |
 | :--- | :---: | :--- |
-| `OBTENER` | `1` | Solicita páginas `text/lux`, archivos o cápsulas `application/vnd.lux.wasm` |
+| `OBTENER` | `1` | Solicita páginas `text/lux`, archivos, cápsulas WASM o consultas de bóveda |
 | `ENVIAR` | `2` | Envía datos cifrados a una ruta del nodo |
 | `SUSCRIBIR` | `3` | Abre un flujo multiplexado de eventos (`Evento=21` hasta `FinFlujo=22`) |
 | `INVOCAR` | `4` | Llamada RPC binaria hacia un servicio o proceso del nodo |
+| `EstadoLxp::Prohibido` | `43` | Rechazo explícito equivalente a HTTP `403` (`v4.7.0`, usado por `ServidorBovedaLxp` en lista blanca/huella) |
 
 ### Política de auditoría de cápsulas WASM (`lux navegar`)
 
@@ -760,9 +769,11 @@ lux vnc relay://host:9555/@id_hex
 
 ---
 
-## 16. Puente Políglota y Workers NDJSON (`v4.0.0`, `pide puente`)
+## 16. Puente Políglota y Workers NDJSON (`v4.0.0 – v4.6.0`, `pide puente`)
 
-Permite orquestar intérpretes externos (**Python 3, PHP, Bash, Java, Node.js**) desde el sandbox WASM sin pasar por un *shell* intermedio, con entorno depurado, *timeout* estricto y *workers* persistentes conectados al microkernel `NucleoLux` mediante NDJSON.
+Permite orquestar intérpretes externos (**Python 3, PHP, Bash, Java, Node.js**) desde el sandbox WASM sin pasar por un *shell* intermedio, con entorno depurado (`env_clear()` más lista blanca mínima), `current_dir` confinado, *timeout* estricto y *workers* persistentes conectados al microkernel `NucleoLux` mediante NDJSON.
+
+> **Endurecimiento Unix en `pre_exec` (`v4.6.0`, `src/puente.rs`):** usa exclusivamente llamadas *async-signal-safe* de `libc`: `setpgid(0, 0)` para matar todo el árbol hijo (`kill(-pid, SIGKILL)`) al expirar un *timeout* o detener un *worker* sin dejar procesos huérfanos; `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`; `setrlimit` acotado en `RLIMIT_CORE = 0`, `RLIMIT_FSIZE` (`64 MiB` por defecto) y `RLIMIT_NOFILE` (`256` por defecto respetando el límite duro del sistema, evitando `RLIMIT_AS` agresivo en Termux/Python/Node/JVM); y aislamiento opcional *best-effort* de namespaces Linux (`unshare(CLONE_NEWNET)` y `unshare(CLONE_NEWIPC)`) con degradación segura si el kernel responde `EPERM`/`ENOSYS`/`EINVAL`.
 
 | Función | Firma | Descripción |
 | :--- | :--- | :--- |
@@ -800,29 +811,32 @@ Acciones NDJSON soportadas por el *sidecar*: `ping`, `auditar`, `ejecutar`, `lux
 
 ---
 
-## 18. Manifiesto `lux.toml`, Supervisor `lux servicio`, `lux vigilar`, REPL y CLI (`v4.3.0 – v4.5.0`)
+## 18. Manifiesto `lux.toml`, Supervisor `lux servicio`, `lux vigilar`, REPL y CLI (`v4.3.0 – v4.7.0`)
 
 ### Manifiesto declarativo `lux.toml` (`src/manifiesto.rs`)
 
-Permite definir metadatos de compilación, límites de sandbox, política de capacidades, variables de entorno aisladas (sin contaminar `std::env` del proceso padre), perfiles y servicios supervisados. Todas las rutas de archivos deben ser relativas a la raíz del proyecto (se bloquean rutas absolutas y escapes `..`).
+Permite definir metadatos de compilación, límites de sandbox, política de capacidades, sellado o desbloqueo de bóveda `.luxb`, variables de entorno aisladas (sin contaminar `std::env` del proceso padre), perfiles y servicios supervisados. Todas las rutas de archivos del proyecto se validan contra escapes `..`.
 
 | Sección | Claves soportadas | Notas |
 | :--- | :--- | :--- |
-| `[proyecto]` | `nombre` *(obligatorio)*, `version`, `entrada` *(defecto `"main.lux"`)*, `salida` *(defecto `"<nombre>.wasm"`)*, `env_archivo` | Define el punto de entrada y artefacto principal |
+| `[proyecto]` | `nombre` *(obligatorio)*, `version`, `entrada` *(defecto `"main.lux"`)*, `salida` *(defecto `"<nombre>.wasm"` o `.luxb`)*, `env_archivo`, campos de bóveda (`blindar`, `llave_archivo`, `llave_env`, `frase_env`, `llave_remota`, `servidor_boveda_pub`, `identidad_nodo`, `relay_boveda`) | Define el punto de entrada, artefacto principal y configuración base de bóveda |
+| `[construccion]` | `blindar`, `llave_archivo`, `llave_env`, `frase_env` *(y campos remotos heredables si aplica)* | Configura el blindado automático `.luxb` (`v4.7.0`) en `lux construir` |
 | `[limites]` | `max_memoria_mb`, `max_combustible` | Límites de memoria lineal y combustible para `wasmi` |
-| `[seguridad]` | `permisos_permitidos = [...]`, `firmar`, `clave_firma`, `autor_firma`, `requerir_sello` (`v4.5.0`, también vía `LUX_FIRMAR`, `LUX_CLAVE_FIRMA`, `LUX_AUTOR_FIRMA`) | Lista blanca de capacidades permitidas (`consola`, `teclado`, `tiempo`, `cripto`, `archivos`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `sistema`, `entorno`, `red`) |
+| `[seguridad]` | `permisos_permitidos = [...]`, `permisos_bloqueados = [...]` (`v4.7.0`), `firmar`, `clave_firma`, `autor_firma`, `requerir_sello` (`v4.5.0`, también vía `LUX_FIRMAR`, `LUX_CLAVE_FIRMA`, `LUX_AUTOR_FIRMA`) y campos de bóveda | Lista blanca y lista negra de capacidades evaluadas en `.wasm` y en `permisos_aad` de `.luxb` antes de descifrar |
 | `[entorno]` | `CLAVE = "valor"` | Variables inyectadas al entorno del sandbox; precedencia: `env_archivo` < `[entorno]` < `[perfil.<p>.entorno]` < `servicio.env_archivo` |
-| `[perfil.<nombre>]` | `entrada`, `salida`, `env_archivo`, `max_memoria_mb`, `max_combustible`, `permisos_permitidos` (y subtablas `.limites` / `.entorno`) | Sobrescribe configuración base al pasar `--perfil <nombre>` |
-| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `salud_tcp` (`"host:puerto"`), `salud_latido` (ruta archivo), `latido_ttl_ms` *(defecto `15000`, `> 0`)*, `depende_de = [...]`, `espera_dependencia_ms` *(defecto `15000`)*, `gracia_inicio_ms` *(v4.5.0)*, `intervalo_ms`, `env_archivo` | `salud_url`, `salud_tcp` y `salud_latido` son mutuamente excluyentes; `depende_de` rechaza ciclos, auto-dependencias y nombres inexistentes calculando orden topológico determinista |
+| `[perfil.<nombre>]` | `entrada`, `salida`, `env_archivo`, `max_memoria_mb`, `max_combustible`, `permisos_permitidos`, `permisos_bloqueados`, campos de bóveda (y subtablas `.limites` / `.entorno`) | Sobrescribe configuración base al pasar `--perfil <nombre>` |
+| `[[servicio]]` | `nombre` *(obligatorio)*, `entrada` *(obligatorio, `.lux`, `.wasm` o `.luxb`)*, `salida`, `perfil`, `reiniciar` (`"siempre"`, `"en_fallo"`, `"nunca"`), `salud_url` (`http://...`), `salud_tcp` (`"host:puerto"`), `salud_latido` (ruta archivo), `latido_ttl_ms` *(defecto `15000`, `> 0`)*, `depende_de = [...]`, `espera_dependencia_ms` *(defecto `15000`)*, `gracia_inicio_ms` *(v4.5.0)*, `intervalo_ms`, `env_archivo`, `permisos_permitidos`, `permisos_bloqueados`, campos de bóveda (`blindar`, `llave_archivo`, `llave_env`, `frase_env`, `llave_remota`, `servidor_boveda_pub`, `identidad_nodo`, `relay_boveda`) | `salud_url`, `salud_tcp` y `salud_latido` son mutuamente excluyentes; en `.luxb` remoto, `lux servicio` valida firma y permisos en local antes de lanzar y pasa solo referencias no secretas |
 
 ```bash
-lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--clave <ruta>] [--autor <texto>]
-lux ejecutar|correr [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [archivo.lux|.wasm] [args...]
+lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]
+lux ejecutar|correr [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>|--llave-remota <h:p> --servidor-pub <@hex|ruta> [--identidad-nodo <key>] [--relay-boveda <h:p>]] [archivo.lux|.wasm|.luxb] [args...]
 ```
 
 ### Supervisor nativo `lux servicio` (`src/servicio.rs`)
 
-Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), arrancando en el orden topológico de `depende_de` (esperando que cada dependencia pase a saludable o siga viva hasta `espera_dependencia_ms`) y deteniendo en orden inverso. Incluye *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* no bloqueantes HTTP (`salud_url`), TCP (`salud_tcp`) y archivo de latido con TTL (`salud_latido` + `latido_ttl_ms`, reinicio tras 3 fallos consecutivos tras vencer `gracia_inicio_ms`, limpiando `ultimo_error` al recuperarse), rotación automática de logs (5 MiB y 3 respaldos por defecto), recarga por `SIGHUP`/`recargar` y streaming en vivo `logs --seguir | -f` resistente a truncado y rotación `.log` -> `.log.1` con salida limpia por `SIGINT`/`SIGTERM`.
+Supervisa los servicios declarados en `[[servicio]]` guardando estado atómico en `.lux/servicios/` (`supervisor.pid`, `estado.json`, `control.cmd` y `logs/<servicio>.log`), arrancando en el orden topológico de `depende_de` (esperando que cada dependencia pase a saludable o siga viva hasta `espera_dependencia_ms`) y deteniendo en orden inverso. Incluye *backoff* exponencial (500 ms a 30 000 ms), *healthchecks* no bloqueantes HTTP (`salud_url`), TCP (`salud_tcp`) y archivo de latido con TTL (`salud_latido` + `latido_ttl_ms`, reinicio tras 3 fallos consecutivos tras vencer `gracia_inicio_ms`, limpiando `ultimo_error` al recuperarse), recarga por `SIGHUP`/`recargar`, streaming en vivo `logs --seguir | -f` y validación previa de bóvedas `.luxb` contra `permisos_bloqueados` sin descifrar.
+
+> **Rotación de logs anti-TOCTOU (`v4.6.0`):** en Unix, `EscritorLogRotativo` abre el directorio contenedor con `O_RDONLY | O_DIRECTORY | O_CLOEXEC`, serializa rotaciones mediante `flock(LOCK_EX)`, abre archivos con `openat` (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_CREAT | O_APPEND | O_WRONLY`) verificando con `fstat` que sea archivo regular (`S_IFREG`) y rechaza *symlinks*/FIFOs con `fstatat(..., AT_SYMLINK_NOFOLLOW)` antes de rotar atómicamente mediante `renameat` sobre el mismo descriptor de directorio (`5 MiB` y `3` respaldos por defecto).
 
 ```bash
 lux servicio iniciar   [--manifiesto <ruta>] [--dir-estado <ruta>] [--solo <s1,s2>] [--segundo-plano] [--max-log-bytes N]
@@ -873,7 +887,41 @@ lux parchar <archivo> --buscar-archivo <ruta> --reemplazar-archivo <ruta> [--sim
 
 ---
 
-## 19. Ejemplos integradores
+## 19. Bóveda Binaria `.luxb` (π-AEAD) y Desbloqueo Remoto en RAM (`v4.7.0`)
+
+Implementada sin dependencias externas adicionales en `src/boveda.rs` y `src/boveda_remota.rs` (reutilizando `ring`, `src/luxnet.rs`, `src/lxp.rs` y `src/sello.rs`) para distribuir y ejecutar módulos WebAssembly cifrados en reposo con verificación pública de firma y permisos antes de descifrar.
+
+### Formato binario `.luxb` versión 1 (*Encrypt-then-Sign*, `src/boveda.rs`)
+
+* **Cabecera mágica (`MAGIC_BOVEDA`):** `b"LUX\xCF\x80\x01"` (6 bytes: `LUX` + `π` UTF-8 + versión `0x01`), codificación *little-endian*, validación previa de todas las longitudes antes de reservar RAM y tope duro `MAX_BOVEDA_BYTES = 64 MiB`.
+* **Constantes verificables *Nothing-Up-My-Sleeve* (`PI_DOMINIO_64`):** primeros 64 bytes exactos de la expansión hexadecimal fraccionaria de `π` (`243F6A88...B5470917`), verificados independientemente en pruebas unitarias mediante el algoritmo **BBP** (*Bailey–Borwein–Plouffe*). Se emplean como contexto de separación de dominio (nunca como secreto) en HKDF-SHA256, PBKDF2, AAD (`cabecera || PI_DOMINIO_64`) y firma (`DOMINIO_FIRMA_BOVEDA || PI_DOMINIO_64 || payload_hasta_ciphertext`).
+* **Estructura de campos:** `magic` (6 B) → `modo` (1 B: `Llave256 = 0x01` o `FrasePbkdf2 = 0x02`) → `iteraciones_pbkdf2` (`u32`, `0` en `Llave256`; defecto `600_000`, rango `100_000..=20_000_000` en `FrasePbkdf2`) → `tamano_bloque_padding` (`u16`, defecto `4096` bytes) → `timestamp_unix` (`u64`) → `salt` (32 B CSPRNG de `SystemRandom`) → `clave_pub_ed25519` (32 B) → `autor` (`u16` + UTF-8 ≤ 128 B) → `permisos_aad` (`u32` + sección `lux.permisos` extraída del `.wasm`, ≤ 64 KiB) → `len_ciphertext` (`u32`) + `ciphertext` (**ChaCha20-Poly1305** con tag de 16 B sobre `[tamano_real_wasm: u32][wasm][padding_CSPRNG]` alineado a bloques de 4 KiB) → `firma_ed25519` (64 B).
+* **Orden estricto de apertura (`abrir_boveda` / `inspeccionar_boveda`):** parsea cabecera acotada, verifica **primero** la firma Ed25519 (abortando antes de derivar claves o descifrar si falla o no coincide la clave pública esperada), deriva clave/nonce vía HKDF-SHA256 (o PBKDF2-HMAC-SHA256 + HKDF-SHA256), autentica AAD en ChaCha20-Poly1305, retira *padding* y comprueba que los permisos reales del `.wasm` descifrado coincidan exactamente con `permisos_aad`.
+* **Higiene de memoria y archivos llave `0600`:** `BufferSecreto` sobrescribe su contenido con ceros mediante `std::ptr::write_volatile` + `compiler_fence(Ordering::SeqCst)` al ejecutarse `Drop` (al ejecutar `.luxb` se liberan tanto la credencial como el WASM plano justo tras instanciar `wasmi`). Las utilidades `escribir_archivo_llave_seguro` y `leer_archivo_llave_seguro` codifican 64 hex chars, prohíben *symlinks* (`O_NOFOLLOW` en Unix) y verifican por `fstat` archivo regular sin bits de grupo u otros (`(st_mode & 0o077) == 0`, máximo `0600`/`0400`).
+
+### Subcomandos CLI `lux boveda` y desbloqueo remoto en RAM (`LXP/2`, `src/boveda_remota.rs`)
+
+```bash
+# Offline: generar llave 0600, blindar al compilar (o sellar .wasm), verificar, auditar y ejecutar
+lux boveda generar-llave [-o <ruta>]
+lux compilar app.lux --blindar (--llave-archivo <ruta> | --llave-env <VAR> | --frase-env <VAR>) [--clave <identidad.key>] [--autor <txt>] -o app.luxb
+lux boveda sellar <app.wasm> -o <app.luxb> (--llave-archivo <ruta> | --llave-env <VAR> | --frase-env <VAR>) [--clave <identidad.key>] [--autor <txt>]
+lux verificar app.luxb [--clave-publica <@hex|ruta>]
+lux auditar app.luxb [--json]
+lux boveda inspeccionar app.luxb [--clave-publica <@hex|ruta>]
+lux correr app.luxb --llave-archivo <ruta>
+
+# Remoto en RAM por LXP/2 (X25519 PFS + Ed25519 mutuo, política deny-by-default)
+lux boveda servir [--escuchar <host:puerto>] [--relay <host:puerto>] --llave-archivo <ruta> (--permitir <@hex|ruta>)+ [--huella <sha256_hex> | --boveda <app.luxb>] [--clave <identidad_servidor.key>]
+lux correr app.luxb --llave-remota <host:puerto> --servidor-pub <@hex|ruta> [--identidad-nodo <ruta.key>] [--relay-boveda <host:puerto>]
+```
+
+* **`ServidorBovedaLxp` y `solicitar_llave_remota_lxp`:** el servidor indexa llaves envueltas en `BufferSecreto<[u8; 32]>` por huella SHA-256 del `.luxb` (o `"*"`), autentica la clave pública del peer en el *handshake* LXP/2, responde `EstadoLxp::Prohibido (43)` ante lista vacía, peer no autorizado o huella distinta en `/boveda/v1/llave`, y aplica límites anti-DoS (`DEFAULT_TIMEOUT_BOVEDA_REMOTA = 5 s`, `MAX_SESIONES_BOVEDA_CONCURRENTES = 64`).
+* **Regla de seguridad previa a la red:** antes de abrir cualquier socket hacia `--llave-remota` o `--relay-boveda`, tanto `lux ejecutar`/`correr` como `lux servicio` validan localmente la cabecera, firma Ed25519 y `permisos_aad` contra `permisos_permitidos`/`permisos_bloqueados`; si el `.luxb` está alterado o viola la política, abortan sin tocar la red.
+
+---
+
+## 20. Ejemplos integradores
 
 ### A. Microkernel incrustado (`v3.5.0`, `ejemplos/v35_microkernel.lux`)
 
