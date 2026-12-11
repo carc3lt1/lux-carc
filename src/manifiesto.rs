@@ -24,6 +24,14 @@ pub const CAPACIDADES_VALIDAS: &[&str] = &[
     "red",
 ];
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BovedaManifiesto {
+    pub blindar: Option<bool>,
+    pub llave_archivo: Option<String>,
+    pub llave_env: Option<String>,
+    pub frase_env: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProyectoManifiesto {
     pub nombre: String,
@@ -31,6 +39,7 @@ pub struct ProyectoManifiesto {
     pub entrada: String,
     pub salida: String,
     pub env_archivo: Option<String>,
+    pub boveda: BovedaManifiesto,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,10 +63,12 @@ impl LimitesManifiesto {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeguridadManifiesto {
     pub permisos_permitidos: Option<Vec<String>>,
+    pub permisos_bloqueados: Option<Vec<String>>,
     pub firmar: bool,
     pub clave_firma: Option<String>,
     pub autor_firma: Option<String>,
     pub requerir_sello: bool,
+    pub boveda: BovedaManifiesto,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,6 +78,8 @@ pub struct PerfilManifiesto {
     pub env_archivo: Option<String>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
+    pub permisos_bloqueados: Option<Vec<String>>,
+    pub boveda: BovedaManifiesto,
     pub entorno: BTreeMap<String, String>,
 }
 
@@ -107,11 +120,15 @@ pub struct ServicioManifiesto {
     pub intervalo_ms: Option<u64>,
     pub gracia_inicio_ms: Option<u64>,
     pub env_archivo: Option<String>,
+    pub boveda: BovedaManifiesto,
+    pub permisos_permitidos: Option<Vec<String>>,
+    pub permisos_bloqueados: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifiestoLux {
     pub proyecto: ProyectoManifiesto,
+    pub construccion: BovedaManifiesto,
     pub limites: LimitesManifiesto,
     pub seguridad: SeguridadManifiesto,
     pub entorno: BTreeMap<String, String>,
@@ -360,10 +377,15 @@ pub struct ConfigResueltaProyecto {
     pub env_archivo: Option<PathBuf>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
+    pub permisos_bloqueados: Option<Vec<String>>,
     pub firmar: bool,
     pub clave_firma: Option<PathBuf>,
     pub autor_firma: Option<String>,
     pub requerir_sello: bool,
+    pub blindar: bool,
+    pub llave_archivo: Option<PathBuf>,
+    pub llave_env: Option<String>,
+    pub frase_env: Option<String>,
     pub entorno: BTreeMap<String, String>,
 }
 
@@ -397,6 +419,7 @@ type TablaToml = BTreeMap<String, EntradaToml>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SeccionActiva {
     Proyecto,
+    Construccion,
     Limites,
     Seguridad,
     Entorno,
@@ -410,6 +433,7 @@ impl SeccionActiva {
     fn etiqueta(&self) -> String {
         match self {
             SeccionActiva::Proyecto => "[proyecto]".to_string(),
+            SeccionActiva::Construccion => "[construccion]".to_string(),
             SeccionActiva::Limites => "[limites]".to_string(),
             SeccionActiva::Seguridad => "[seguridad]".to_string(),
             SeccionActiva::Entorno => "[entorno]".to_string(),
@@ -974,12 +998,100 @@ fn parsear_entorno_tabla(
     Ok(mapa)
 }
 
+fn aplicar_campo_boveda(
+    boveda: &mut BovedaManifiesto,
+    clave: &str,
+    ent: &EntradaToml,
+) -> Result<bool, String> {
+    match clave {
+        "blindar" => {
+            boveda.blindar = Some(as_booleano(ent, clave)?);
+            Ok(true)
+        }
+        "llave_archivo" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if s.contains('\0') {
+                return Err(format!(
+                    "Línea {}: 'llave_archivo' no puede contener carácter nulo",
+                    ent.linea
+                ));
+            }
+            boveda.llave_archivo = Some(s);
+            Ok(true)
+        }
+        "llave_env" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if !es_nombre_var_valido(&s) {
+                return Err(format!(
+                    "Línea {}: nombre de variable inválido en 'llave_env': '{}'",
+                    ent.linea, s
+                ));
+            }
+            boveda.llave_env = Some(s);
+            Ok(true)
+        }
+        "frase_env" => {
+            let s = as_cadena_no_vacia(ent, clave)?;
+            if !es_nombre_var_valido(&s) {
+                return Err(format!(
+                    "Línea {}: nombre de variable inválido en 'frase_env': '{}'",
+                    ent.linea, s
+                ));
+            }
+            boveda.frase_env = Some(s);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn validar_boveda_manifiesto(boveda: &BovedaManifiesto, seccion: &str) -> Result<(), String> {
+    let fuentes = usize::from(boveda.llave_archivo.is_some())
+        + usize::from(boveda.llave_env.is_some())
+        + usize::from(boveda.frase_env.is_some());
+    if fuentes > 1 {
+        return Err(format!(
+            "En {}: solo se puede especificar una fuente de credencial ('llave_archivo', 'llave_env' o 'frase_env')",
+            seccion
+        ));
+    }
+    Ok(())
+}
+
+pub fn fusionar_boveda_manifiesto(base: &mut BovedaManifiesto, overlay: &BovedaManifiesto) {
+    if let Some(b) = overlay.blindar {
+        base.blindar = Some(b);
+    }
+    if overlay.llave_archivo.is_some()
+        || overlay.llave_env.is_some()
+        || overlay.frase_env.is_some()
+    {
+        base.llave_archivo = overlay.llave_archivo.clone();
+        base.llave_env = overlay.llave_env.clone();
+        base.frase_env = overlay.frase_env.clone();
+    }
+}
+
+pub fn resolver_ruta_llave(raiz_proyecto: &Path, raw: &str, campo: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.contains('\0') {
+        return Err(format!("La ruta '{}' no puede estar vacía ni contener NUL", campo));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(raiz_proyecto.join(p))
+    }
+}
+
 pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     let mut cursor = CursorToml::nuevo(contenido);
     let mut seccion_actual: Option<SeccionActiva> = None;
     let mut secciones_vistas: BTreeSet<String> = BTreeSet::new();
 
     let mut tabla_proyecto: Option<TablaToml> = None;
+    let mut tabla_construccion: Option<TablaToml> = None;
     let mut tabla_limites: Option<TablaToml> = None;
     let mut tabla_seguridad: Option<TablaToml> = None;
     let mut tabla_entorno: Option<TablaToml> = None;
@@ -1020,6 +1132,10 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                         [s] if s == "proyecto" => {
                             tabla_proyecto.get_or_insert_with(BTreeMap::new);
                             (SeccionActiva::Proyecto, "[proyecto]".to_string())
+                        }
+                        [s] if s == "construccion" => {
+                            tabla_construccion.get_or_insert_with(BTreeMap::new);
+                            (SeccionActiva::Construccion, "[construccion]".to_string())
                         }
                         [s] if s == "limites" => {
                             tabla_limites.get_or_insert_with(BTreeMap::new);
@@ -1123,6 +1239,10 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                         let t = tabla_proyecto.get_or_insert_with(BTreeMap::new);
                         insertar_clave_unica(t, clave, entrada, &etiqueta)?;
                     }
+                    SeccionActiva::Construccion => {
+                        let t = tabla_construccion.get_or_insert_with(BTreeMap::new);
+                        insertar_clave_unica(t, clave, entrada, &etiqueta)?;
+                    }
                     SeccionActiva::Limites => {
                         let t = tabla_limites.get_or_insert_with(BTreeMap::new);
                         insertar_clave_unica(t, clave, entrada, &etiqueta)?;
@@ -1164,6 +1284,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     let mut entrada: Option<String> = None;
     let mut salida: Option<String> = None;
     let mut env_archivo: Option<String> = None;
+    let mut boveda_proyecto = BovedaManifiesto::default();
     for (k, ent) in &t_proy {
         match k.as_str() {
             "nombre" => {
@@ -1180,6 +1301,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             "entrada" => entrada = Some(as_cadena_no_vacia(ent, k)?),
             "salida" => salida = Some(as_cadena_no_vacia(ent, k)?),
             "env_archivo" => env_archivo = Some(as_cadena_no_vacia(ent, k)?),
+            clave if aplicar_campo_boveda(&mut boveda_proyecto, clave, ent)? => {}
             otro => {
                 return Err(format!(
                     "Línea {}: clave desconocida '{}' en [proyecto]",
@@ -1188,6 +1310,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             }
         }
     }
+    validar_boveda_manifiesto(&boveda_proyecto, "[proyecto]")?;
     let nombre = nombre.ok_or_else(|| {
         "Falta el campo obligatorio 'nombre' en la sección [proyecto]".to_string()
     })?;
@@ -1197,7 +1320,22 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         version: version.unwrap_or_else(|| "0.1.0".to_string()),
         entrada: entrada.unwrap_or_else(|| "main.lux".to_string()),
         env_archivo,
+        boveda: boveda_proyecto,
     };
+
+    // [construccion]
+    let mut construccion = BovedaManifiesto::default();
+    if let Some(ref t) = tabla_construccion {
+        for (k, ent) in t {
+            if !aplicar_campo_boveda(&mut construccion, k.as_str(), ent)? {
+                return Err(format!(
+                    "Línea {}: clave desconocida '{}' en [construccion]",
+                    ent.linea, k
+                ));
+            }
+        }
+        validar_boveda_manifiesto(&construccion, "[construccion]")?;
+    }
 
     // [limites]
     let limites = match tabla_limites {
@@ -1215,6 +1353,11 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                     validar_lista_permisos(&lista, ent.linea)?;
                     seguridad.permisos_permitidos = Some(lista);
                 }
+                "permisos_bloqueados" => {
+                    let lista = as_lista_cadenas(ent, k)?;
+                    validar_lista_permisos(&lista, ent.linea)?;
+                    seguridad.permisos_bloqueados = Some(lista);
+                }
                 "firmar" => {
                     seguridad.firmar = as_booleano(ent, k)?;
                 }
@@ -1227,6 +1370,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 "requerir_sello" => {
                     seguridad.requerir_sello = as_booleano(ent, k)?;
                 }
+                clave if aplicar_campo_boveda(&mut seguridad.boveda, clave, ent)? => {}
                 otro => {
                     return Err(format!(
                         "Línea {}: clave desconocida '{}' en [seguridad]",
@@ -1235,6 +1379,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 }
             }
         }
+        validar_boveda_manifiesto(&seguridad.boveda, "[seguridad]")?;
     }
 
     // [entorno]
@@ -1260,6 +1405,12 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                     validar_lista_permisos(&lista, ent.linea)?;
                     perf.permisos_permitidos = Some(lista);
                 }
+                "permisos_bloqueados" => {
+                    let lista = as_lista_cadenas(ent, k)?;
+                    validar_lista_permisos(&lista, ent.linea)?;
+                    perf.permisos_bloqueados = Some(lista);
+                }
+                clave if aplicar_campo_boveda(&mut perf.boveda, clave, ent)? => {}
                 otro => {
                     return Err(format!(
                         "Línea {}: clave desconocida '{}' en {}",
@@ -1268,6 +1419,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 }
             }
         }
+        validar_boveda_manifiesto(&perf.boveda, &sec_label)?;
         if let Some(t_lim) = tablas_perfiles_limites.get(nombre_perfil) {
             let sub_lim = parsear_limites_tabla(t_lim, &format!("[perfil.{}.limites]", nombre_perfil))?;
             if let Some(mb) = sub_lim.max_memoria_mb {
@@ -1314,6 +1466,9 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         let mut intervalo_ms_srv: Option<u64> = None;
         let mut gracia_inicio_ms_srv: Option<u64> = None;
         let mut env_archivo_srv: Option<String> = None;
+        let mut boveda_srv = BovedaManifiesto::default();
+        let mut permisos_permitidos_srv: Option<Vec<String>> = None;
+        let mut permisos_bloqueados_srv: Option<Vec<String>> = None;
 
         for (k, ent) in t {
             match k.as_str() {
@@ -1370,6 +1525,17 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 "intervalo_ms" => intervalo_ms_srv = Some(as_u64(ent, k)?),
                 "gracia_inicio_ms" => gracia_inicio_ms_srv = Some(as_u64(ent, k)?),
                 "env_archivo" => env_archivo_srv = Some(as_cadena_no_vacia(ent, k)?),
+                "permisos_permitidos" => {
+                    let lista = as_lista_cadenas(ent, k)?;
+                    validar_lista_permisos(&lista, ent.linea)?;
+                    permisos_permitidos_srv = Some(lista);
+                }
+                "permisos_bloqueados" => {
+                    let lista = as_lista_cadenas(ent, k)?;
+                    validar_lista_permisos(&lista, ent.linea)?;
+                    permisos_bloqueados_srv = Some(lista);
+                }
+                clave if aplicar_campo_boveda(&mut boveda_srv, clave, ent)? => {}
                 otro => {
                     return Err(format!(
                         "Línea {}: clave desconocida '{}' en {}",
@@ -1378,6 +1544,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 }
             }
         }
+        validar_boveda_manifiesto(&boveda_srv, &sec_label)?;
         let nombre_srv = nombre_srv.ok_or_else(|| {
             format!("Falta el campo obligatorio 'nombre' en {}", sec_label)
         })?;
@@ -1405,6 +1572,9 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             intervalo_ms: intervalo_ms_srv,
             gracia_inicio_ms: gracia_inicio_ms_srv,
             env_archivo: env_archivo_srv,
+            boveda: boveda_srv,
+            permisos_permitidos: permisos_permitidos_srv,
+            permisos_bloqueados: permisos_bloqueados_srv,
         };
         validar_config_salud_servicio(&srv, &sec_label)?;
         servicios.push(srv);
@@ -1414,6 +1584,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
 
     Ok(ManifiestoLux {
         proyecto,
+        construccion,
         limites,
         seguridad,
         entorno,
@@ -1714,20 +1885,28 @@ pub fn resolver_proyecto(
         .as_ref()
         .and_then(|(_, p)| p.permisos_permitidos.clone())
         .or_else(|| manifiesto.seguridad.permisos_permitidos.clone());
+    let permisos_bloqueados = perf_opt
+        .as_ref()
+        .and_then(|(_, p)| p.permisos_bloqueados.clone())
+        .or_else(|| manifiesto.seguridad.permisos_bloqueados.clone());
+
+    let mut boveda_resuelta = manifiesto.proyecto.boveda.clone();
+    fusionar_boveda_manifiesto(&mut boveda_resuelta, &manifiesto.seguridad.boveda);
+    fusionar_boveda_manifiesto(&mut boveda_resuelta, &manifiesto.construccion);
+    if let Some((_, p)) = &perf_opt {
+        fusionar_boveda_manifiesto(&mut boveda_resuelta, &p.boveda);
+    }
+    let llave_archivo = match boveda_resuelta.llave_archivo.as_deref() {
+        Some(raw) => Some(resolver_ruta_llave(
+            &raiz_proyecto,
+            raw,
+            "boveda.llave_archivo",
+        )?),
+        None => None,
+    };
 
     let clave_firma = match manifiesto.seguridad.clave_firma.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || raw.contains('\0') {
-                return Err("La ruta 'seguridad.clave_firma' no puede estar vacía".to_string());
-            }
-            let p = Path::new(trimmed);
-            if p.is_absolute() {
-                Some(p.to_path_buf())
-            } else {
-                Some(raiz_proyecto.join(p))
-            }
-        }
+        Some(raw) => Some(resolver_ruta_llave(&raiz_proyecto, raw, "seguridad.clave_firma")?),
         None => None,
     };
 
@@ -1766,10 +1945,15 @@ pub fn resolver_proyecto(
         env_archivo,
         limites,
         permisos_permitidos,
+        permisos_bloqueados,
         firmar: manifiesto.seguridad.firmar,
         clave_firma,
         autor_firma: manifiesto.seguridad.autor_firma.clone(),
         requerir_sello: manifiesto.seguridad.requerir_sello,
+        blindar: boveda_resuelta.blindar.unwrap_or(false),
+        llave_archivo,
+        llave_env: boveda_resuelta.llave_env,
+        frase_env: boveda_resuelta.frase_env,
         entorno,
     })
 }
@@ -1819,6 +2003,37 @@ pub fn capacidades_solicitadas(caps: &Capacidades) -> Vec<&'static str> {
         out.push("red");
     }
     out
+}
+
+pub fn validar_permisos_bloqueados(
+    caps: &Capacidades,
+    permisos_bloqueados: Option<&[String]>,
+) -> Result<(), String> {
+    let Some(bloqueados) = permisos_bloqueados else {
+        return Ok(());
+    };
+    let solicitadas = capacidades_solicitadas(caps);
+    let rechazadas: Vec<&str> = solicitadas
+        .into_iter()
+        .filter(|cap| bloqueados.iter().any(|b| b == cap))
+        .collect();
+    if rechazadas.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Política de seguridad 'permisos_bloqueados' rechazó capacidades prohibidas: [{}]",
+            rechazadas.join(", ")
+        ))
+    }
+}
+
+pub fn validar_politica_permisos_completa(
+    caps: &Capacidades,
+    permisos_permitidos: Option<&[String]>,
+    permisos_bloqueados: Option<&[String]>,
+) -> Result<(), String> {
+    validar_permisos_contra_politica(caps, permisos_permitidos)?;
+    validar_permisos_bloqueados(caps, permisos_bloqueados)
 }
 
 pub fn validar_permisos_contra_politica(
@@ -2313,5 +2528,75 @@ requerir_sello = true
         assert_eq!(cfg.clave_firma, Some(PathBuf::from("/tmp/demo/.lux/ci.key")));
         assert_eq!(cfg.autor_firma.as_deref(), Some("CARC3LT-CI"));
         assert!(cfg.requerir_sello);
+    }
+
+    #[test]
+    fn boveda_y_permisos_bloqueados_en_manifiesto() {
+        let toml = r#"
+[proyecto]
+nombre = "boveda_app"
+entrada = "main.lux"
+
+[construccion]
+blindar = true
+llave_archivo = ".lux/app.key"
+
+[seguridad]
+permisos_bloqueados = ["sistema", "docker"]
+
+[[servicio]]
+nombre = "api"
+entrada = "api.luxb"
+frase_env = "LUX_FRASE_API"
+"#;
+        let m = parsear_manifiesto(toml).expect("debe parsear [construccion] y boveda");
+        assert_eq!(m.construccion.blindar, Some(true));
+        assert_eq!(m.construccion.llave_archivo.as_deref(), Some(".lux/app.key"));
+        assert_eq!(
+            m.seguridad.permisos_bloqueados.as_deref(),
+            Some(&["sistema".to_string(), "docker".to_string()][..])
+        );
+        assert_eq!(
+            m.servicios[0].boveda.frase_env.as_deref(),
+            Some("LUX_FRASE_API")
+        );
+
+        let cfg = resolver_proyecto(&m, Path::new("/tmp/demo/lux.toml"), None).unwrap();
+        assert!(cfg.blindar);
+        assert_eq!(
+            cfg.llave_archivo,
+            Some(PathBuf::from("/tmp/demo/.lux/app.key"))
+        );
+
+        let caps_ok = Capacidades {
+            consola: true,
+            ..Default::default()
+        };
+        assert!(validar_permisos_bloqueados(&caps_ok, cfg.permisos_bloqueados.as_deref()).is_ok());
+
+        let mut caps_bad = Capacidades::default();
+        caps_bad.agregar_sistema(None);
+        let err = validar_permisos_bloqueados(&caps_bad, cfg.permisos_bloqueados.as_deref())
+            .expect_err("debe bloquear capacidad prohibida");
+        assert!(err.contains("sistema"), "{}", err);
+
+        // Rechazar múltiples fuentes de credencial en el mismo bloque
+        let toml_doble = r#"
+[proyecto]
+nombre = "mal"
+
+[construccion]
+blindar = true
+llave_archivo = "a.key"
+llave_env = "K_VAR"
+"#;
+        assert!(parsear_manifiesto(toml_doble).is_err());
+
+        let toml_var_invalida = r#"
+[proyecto]
+nombre = "mal_var"
+frase_env = "123NO"
+"#;
+        assert!(parsear_manifiesto(toml_var_invalida).is_err());
     }
 }

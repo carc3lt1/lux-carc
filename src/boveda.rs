@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::cripto::comparar_constante;
 use crate::luxnet::{self, IdentidadLux, TAM_CLAVE_PUB, TAM_FIRMA};
 use crate::sello::{self, AUTOR_POR_DEFECTO};
@@ -8,9 +6,22 @@ use ring::digest;
 use ring::hkdf;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::ffi::CString;
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::num::NonZeroU32;
 use std::ops::Deref;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -73,10 +84,6 @@ pub struct BufferSecreto<B: AsRef<[u8]> + AsMut<[u8]> = Vec<u8>> {
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> BufferSecreto<B> {
-    pub fn envolver(datos: B) -> Self {
-        Self { datos }
-    }
-
     pub fn como_slice(&self) -> &[u8] {
         self.datos.as_ref()
     }
@@ -112,6 +119,7 @@ impl<const N: usize> BufferSecreto<[u8; N]> {
     }
 }
 
+#[cfg(test)]
 impl<'a> BufferSecreto<&'a mut [u8]> {
     pub fn sobre_slice(datos: &'a mut [u8]) -> Self {
         Self { datos }
@@ -230,6 +238,401 @@ pub fn generar_llave_256() -> Result<BufferSecreto, String> {
         .fill(llave.como_mut_slice())
         .map_err(|_| "No se pudo obtener entropía del sistema para generar llave de 256 bits".to_string())?;
     Ok(llave)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FuenteCredencial {
+    LlaveArchivo(PathBuf),
+    LlaveEnv(String),
+    FraseEnv(String),
+}
+
+pub enum CredencialCargada {
+    Llave256(BufferSecreto<[u8; TAM_LLAVE_256]>),
+    FrasePbkdf2(BufferSecreto<Vec<u8>>),
+}
+
+impl CredencialCargada {
+    pub fn como_credencial(&self) -> Result<CredencialBoveda<'_>, String> {
+        match self {
+            CredencialCargada::Llave256(k) => Ok(CredencialBoveda::Llave256(k.como_slice())),
+            CredencialCargada::FrasePbkdf2(f) => {
+                let s = std::str::from_utf8(f.como_slice()).map_err(|_| {
+                    "La frase de paso en la credencial no es UTF-8 válido".to_string()
+                })?;
+                Ok(CredencialBoveda::FrasePbkdf2(s))
+            }
+        }
+    }
+}
+
+fn nibble_hex_secreto(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!(
+            "Carácter hexadecimal inválido en llave de 256 bits: '{}'",
+            b as char
+        )),
+    }
+}
+
+/// Codifica exactamente 32 bytes de llave en 64 bytes hexadecimales minúsculas dentro de `BufferSecreto`.
+pub fn codificar_llave_hex_secreta(llave: &[u8]) -> Result<BufferSecreto<[u8; 64]>, String> {
+    if llave.len() != TAM_LLAVE_256 {
+        return Err(format!(
+            "La llave debe medir exactamente {} bytes (recibidos: {})",
+            TAM_LLAVE_256,
+            llave.len()
+        ));
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = BufferSecreto::<[u8; 64]>::arreglo_ceros();
+    for (i, &b) in llave.iter().enumerate() {
+        out.como_mut_slice()[i * 2] = HEX[(b >> 4) as usize];
+        out.como_mut_slice()[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    Ok(out)
+}
+
+/// Decodifica una llave de 256 bits en hex (64 chars, ignorando espacios/saltos extremos) dentro de `BufferSecreto`.
+pub fn decodificar_llave_hex_secreta(
+    crudo: &[u8],
+) -> Result<BufferSecreto<[u8; TAM_LLAVE_256]>, String> {
+    let mut inicio = 0usize;
+    let mut fin = crudo.len();
+    while inicio < fin && crudo[inicio].is_ascii_whitespace() {
+        inicio += 1;
+    }
+    while fin > inicio && crudo[fin - 1].is_ascii_whitespace() {
+        fin -= 1;
+    }
+    let trimmed = &crudo[inicio..fin];
+    if trimmed.len() != TAM_LLAVE_256 * 2 {
+        return Err(format!(
+            "La llave hexadecimal debe tener exactamente 64 caracteres (recibidos: {})",
+            trimmed.len()
+        ));
+    }
+    let mut out = BufferSecreto::<[u8; TAM_LLAVE_256]>::arreglo_ceros();
+    for i in 0..TAM_LLAVE_256 {
+        let hi = nibble_hex_secreto(trimmed[i * 2])?;
+        let lo = nibble_hex_secreto(trimmed[i * 2 + 1])?;
+        out.como_mut_slice()[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn ruta_a_cstring_llave(ruta: &Path) -> Result<CString, String> {
+    CString::new(ruta.as_os_str().as_bytes()).map_err(|_| {
+        format!(
+            "Ruta de archivo llave inválida con carácter nulo: '{}'",
+            ruta.display()
+        )
+    })
+}
+
+/// Escribe una llave de 256 bits en hex (64 caracteres + LF) rechazando symlinks y aplicando modo `0600`.
+pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), String> {
+    let hex = codificar_llave_hex_secreta(llave)?;
+    let mut payload = BufferSecreto::<[u8; 65]>::arreglo_ceros();
+    payload.como_mut_slice()[..64].copy_from_slice(hex.como_slice());
+    payload.como_mut_slice()[64] = b'\n';
+    drop(hex);
+
+    if let Some(padre) = ruta.parent() {
+        if !padre.as_os_str().is_empty() {
+            std::fs::create_dir_all(padre).map_err(|e| {
+                format!(
+                    "No se pudo crear el directorio para archivo llave '{}': {}",
+                    padre.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let c_ruta = ruta_a_cstring_llave(ruta)?;
+        let flags = libc::O_WRONLY
+            | libc::O_CREAT
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK;
+        let raw = unsafe { libc::open(c_ruta.as_ptr(), flags, 0o600 as libc::c_uint) };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ELOOP) => format!(
+                    "Rechazado archivo llave '{}': es un enlace simbólico (O_NOFOLLOW)",
+                    ruta.display()
+                ),
+                Some(libc::ENXIO) => format!(
+                    "Rechazado archivo llave '{}': dispositivo especial o FIFO no permitido",
+                    ruta.display()
+                ),
+                _ => format!(
+                    "No se pudo crear archivo llave '{}': {}",
+                    ruta.display(),
+                    err
+                ),
+            });
+        }
+        let mut archivo = unsafe { File::from_raw_fd(raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(archivo.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!(
+                "No se pudo verificar fstat en '{}': {}",
+                ruta.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(format!(
+                "Rechazado archivo llave '{}': no es un archivo regular",
+                ruta.display()
+            ));
+        }
+        if unsafe { libc::fchmod(archivo.as_raw_fd(), 0o600 as libc::mode_t) } != 0 {
+            return Err(format!(
+                "No se pudieron fijar permisos 0600 en '{}': {}",
+                ruta.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if unsafe { libc::ftruncate(archivo.as_raw_fd(), 0) } != 0 {
+            return Err(format!(
+                "No se pudo truncar archivo llave '{}': {}",
+                ruta.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        archivo.write_all(payload.como_slice()).map_err(|e| {
+            format!(
+                "Error escribiendo archivo llave '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+        archivo.sync_all().map_err(|e| {
+            format!(
+                "Error sincronizando archivo llave '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(ruta) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Rechazado archivo llave '{}': no se permiten enlaces simbólicos",
+                    ruta.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "Rechazado archivo llave '{}': no es un archivo regular",
+                    ruta.display()
+                ));
+            }
+        }
+        let mut archivo = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(ruta)
+            .map_err(|e| {
+                format!(
+                    "No se pudo crear archivo llave '{}': {}",
+                    ruta.display(),
+                    e
+                )
+            })?;
+        archivo.write_all(payload.como_slice()).map_err(|e| {
+            format!(
+                "Error escribiendo archivo llave '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+        archivo.sync_all().map_err(|e| {
+            format!(
+                "Error sincronizando archivo llave '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Lee un archivo llave de 256 bits rechazando symlinks, no regulares o permisos >= grupo/otros en Unix.
+pub fn leer_archivo_llave_seguro(
+    ruta: &Path,
+) -> Result<BufferSecreto<[u8; TAM_LLAVE_256]>, String> {
+    const MAX_ARCHIVO_LLAVE_BYTES: usize = 4096;
+
+    #[cfg(unix)]
+    let mut archivo = {
+        let c_ruta = ruta_a_cstring_llave(ruta)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let raw = unsafe { libc::open(c_ruta.as_ptr(), flags, 0) };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ELOOP) => format!(
+                    "Rechazado archivo llave '{}': es un enlace simbólico (O_NOFOLLOW)",
+                    ruta.display()
+                ),
+                Some(libc::ENXIO) => format!(
+                    "Rechazado archivo llave '{}': FIFO o dispositivo especial no permitido",
+                    ruta.display()
+                ),
+                _ => format!(
+                    "No se pudo abrir archivo llave '{}': {}",
+                    ruta.display(),
+                    err
+                ),
+            });
+        }
+        let archivo = unsafe { File::from_raw_fd(raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(archivo.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!(
+                "No se pudo verificar fstat en '{}': {}",
+                ruta.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(format!(
+                "Rechazado archivo llave '{}': no es un archivo regular",
+                ruta.display()
+            ));
+        }
+        if (st.st_mode & 0o077) != 0 {
+            return Err(format!(
+                "Permisos inseguros en archivo llave '{}' (modo {:04o}): debe restringirse al dueño (máximo 0600, sin permisos de grupo u otros)",
+                ruta.display(),
+                st.st_mode & 0o777
+            ));
+        }
+        if st.st_size < 0 || st.st_size as usize > MAX_ARCHIVO_LLAVE_BYTES {
+            return Err(format!(
+                "El archivo llave '{}' excede el tamaño máximo permitido ({} bytes)",
+                ruta.display(),
+                MAX_ARCHIVO_LLAVE_BYTES
+            ));
+        }
+        archivo
+    };
+
+    #[cfg(not(unix))]
+    let mut archivo = {
+        let meta = std::fs::symlink_metadata(ruta).map_err(|e| {
+            format!(
+                "No se pudo inspeccionar archivo llave '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Rechazado archivo llave '{}': no se permiten enlaces simbólicos",
+                ruta.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "Rechazado archivo llave '{}': no es un archivo regular",
+                ruta.display()
+            ));
+        }
+        if meta.len() as usize > MAX_ARCHIVO_LLAVE_BYTES {
+            return Err(format!(
+                "El archivo llave '{}' excede el tamaño máximo permitido ({} bytes)",
+                ruta.display(),
+                MAX_ARCHIVO_LLAVE_BYTES
+            ));
+        }
+        File::open(ruta).map_err(|e| {
+            format!(
+                "No se pudo abrir archivo llave '{}': {}",
+                ruta.display(),
+                e
+            )
+        })?
+    };
+
+    let mut raw_buf = BufferSecreto::con_ceros(MAX_ARCHIVO_LLAVE_BYTES + 1);
+    let mut leidos = 0usize;
+    loop {
+        let n = archivo
+            .read(&mut raw_buf.como_mut_slice()[leidos..])
+            .map_err(|e| format!("Error leyendo archivo llave '{}': {}", ruta.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        leidos += n;
+        if leidos > MAX_ARCHIVO_LLAVE_BYTES {
+            return Err(format!(
+                "El archivo llave '{}' excede el tamaño máximo permitido ({} bytes)",
+                ruta.display(),
+                MAX_ARCHIVO_LLAVE_BYTES
+            ));
+        }
+    }
+    decodificar_llave_hex_secreta(&raw_buf.como_slice()[..leidos])
+}
+
+fn leer_env_en_buffer_secreto(
+    nombre_var: &str,
+    entorno_extra: Option<&BTreeMap<String, String>>,
+) -> Result<BufferSecreto<Vec<u8>>, String> {
+    if let Some(valor) = entorno_extra.and_then(|m| m.get(nombre_var)) {
+        return Ok(BufferSecreto::desde_vec(valor.as_bytes().to_vec()));
+    }
+    let val = std::env::var(nombre_var).map_err(|_| {
+        format!(
+            "Variable de entorno '{}' no definida para credencial de bóveda",
+            nombre_var
+        )
+    })?;
+    Ok(BufferSecreto::desde_vec(val.into_bytes()))
+}
+
+pub fn cargar_credencial_desde_fuente(
+    fuente: &FuenteCredencial,
+    entorno_extra: Option<&BTreeMap<String, String>>,
+) -> Result<CredencialCargada, String> {
+    match fuente {
+        FuenteCredencial::LlaveArchivo(ruta) => {
+            Ok(CredencialCargada::Llave256(leer_archivo_llave_seguro(ruta)?))
+        }
+        FuenteCredencial::LlaveEnv(var) => {
+            let raw_sec = leer_env_en_buffer_secreto(var, entorno_extra)?;
+            let llave = decodificar_llave_hex_secreta(raw_sec.como_slice())
+                .map_err(|e| format!("Variable '{}': {}", var, e))?;
+            Ok(CredencialCargada::Llave256(llave))
+        }
+        FuenteCredencial::FraseEnv(var) => {
+            let raw_sec = leer_env_en_buffer_secreto(var, entorno_extra)?;
+            if raw_sec.is_empty() {
+                return Err(format!(
+                    "La variable de entorno '{}' contiene una frase de paso vacía",
+                    var
+                ));
+            }
+            Ok(CredencialCargada::FrasePbkdf2(raw_sec))
+        }
+    }
 }
 
 fn validar_autor_boveda(autor: &str) -> Result<&[u8], String> {
@@ -1286,5 +1689,108 @@ mod tests {
         let b3 = BufferSecreto::desde_vec(vec![1, 2, 3, 9]);
         assert_eq!(b1, b2);
         assert_ne!(b1, b3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v47_archivo_llave_permisos_y_symlink_rechazados() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("lux_v47_llave_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let llave = generar_llave_256().expect("generar llave");
+        let ruta_ok = dir.join("segura.key");
+        escribir_archivo_llave_seguro(&ruta_ok, llave.como_slice()).expect("escribir 0600");
+
+        let meta = std::fs::metadata(&ruta_ok).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let leida = leer_archivo_llave_seguro(&ruta_ok).expect("leer 0600");
+        assert_eq!(leida.como_slice(), llave.como_slice());
+
+        // Permisos solo lectura dueño (0400) siguen siendo seguros
+        std::fs::set_permissions(&ruta_ok, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let leida_ro = leer_archivo_llave_seguro(&ruta_ok).expect("leer 0400");
+        assert_eq!(leida_ro.como_slice(), llave.como_slice());
+
+        // Rechazar permisos expuestos a grupo u otros (0644, 0640, 0604)
+        for modo in [0o644u32, 0o640, 0o604] {
+            std::fs::set_permissions(&ruta_ok, std::fs::Permissions::from_mode(modo)).unwrap();
+            let err = leer_archivo_llave_seguro(&ruta_ok)
+                .expect_err("debe rechazar archivo llave con permisos inseguros");
+            assert!(
+                err.contains("Permisos inseguros"),
+                "modo {:04o}: {}",
+                modo,
+                err
+            );
+        }
+        std::fs::set_permissions(&ruta_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Rechazar symlink al leer y al escribir
+        let enlace = dir.join("enlace.key");
+        symlink(&ruta_ok, &enlace).unwrap();
+        let err_lnk_r = leer_archivo_llave_seguro(&enlace).expect_err("rechazar symlink al leer");
+        assert!(err_lnk_r.contains("enlace simbólico"), "{}", err_lnk_r);
+        let err_lnk_w = escribir_archivo_llave_seguro(&enlace, &[0x11u8; 32])
+            .expect_err("rechazar symlink al escribir");
+        assert!(err_lnk_w.contains("enlace simbólico"), "{}", err_lnk_w);
+        // Archivo original intacto
+        let leida_despues = leer_archivo_llave_seguro(&ruta_ok).expect("original intacto");
+        assert_eq!(leida_despues.como_slice(), llave.como_slice());
+
+        // Rechazar FIFO (named pipe) sin colgarse
+        let fifo = dir.join("trampa.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert!(leer_archivo_llave_seguro(&fifo).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v47_credencial_env_hex_y_frase_se_limpian() {
+        let llave = generar_llave_256().expect("llave");
+        let hex_sec = codificar_llave_hex_secreta(llave.como_slice()).expect("hex");
+        let hex_str = std::str::from_utf8(hex_sec.como_slice()).unwrap().to_string();
+
+        let mut env_extra = BTreeMap::new();
+        env_extra.insert("LUX_TEST_LLAVE_OK".to_string(), hex_str);
+        env_extra.insert("LUX_TEST_LLAVE_BAD".to_string(), "1234".to_string());
+        env_extra.insert("LUX_TEST_FRASE_OK".to_string(), "mi-frase-secreta".to_string());
+        env_extra.insert("LUX_TEST_FRASE_VACIA".to_string(), "".to_string());
+
+        let cred_k = cargar_credencial_desde_fuente(
+            &FuenteCredencial::LlaveEnv("LUX_TEST_LLAVE_OK".to_string()),
+            Some(&env_extra),
+        )
+        .expect("cargar llave env");
+        match cred_k.como_credencial().unwrap() {
+            CredencialBoveda::Llave256(bytes) => assert_eq!(bytes, llave.como_slice()),
+            CredencialBoveda::FrasePbkdf2(_) => panic!("se esperaba Llave256"),
+        }
+
+        assert!(cargar_credencial_desde_fuente(
+            &FuenteCredencial::LlaveEnv("LUX_TEST_LLAVE_BAD".to_string()),
+            Some(&env_extra),
+        )
+        .is_err());
+
+        let cred_f = cargar_credencial_desde_fuente(
+            &FuenteCredencial::FraseEnv("LUX_TEST_FRASE_OK".to_string()),
+            Some(&env_extra),
+        )
+        .expect("cargar frase env");
+        match cred_f.como_credencial().unwrap() {
+            CredencialBoveda::FrasePbkdf2(s) => assert_eq!(s, "mi-frase-secreta"),
+            CredencialBoveda::Llave256(_) => panic!("se esperaba FrasePbkdf2"),
+        }
+
+        assert!(cargar_credencial_desde_fuente(
+            &FuenteCredencial::FraseEnv("LUX_TEST_FRASE_VACIA".to_string()),
+            Some(&env_extra),
+        )
+        .is_err());
     }
 }

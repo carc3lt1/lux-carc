@@ -869,6 +869,7 @@ fn ejecutar_cli() -> Result<(), String> {
         }
         Some("firmar") => ejecutar_cli_firmar(&args[2..]),
         Some("verificar") => ejecutar_cli_verificar(&args[2..]),
+        Some("boveda") => ejecutar_cli_boveda(&args[2..]),
         Some("construir") => ejecutar_cli_construir(&args[2..]),
         Some("repl") => repl::ejecutar_cli_repl(&args[2..]),
         Some("servicio") => servicio::ejecutar_cli_servicio(&args[2..]),
@@ -892,7 +893,7 @@ fn ejecutar_cli() -> Result<(), String> {
                 }
             }
             let ruta = entrada.ok_or(
-                "Indica un archivo .lux o .wasm para auditar (ej: lux auditar programa.lux --json)",
+                "Indica un archivo .lux, .wasm o .luxb para auditar (ej: lux auditar programa.lux --json)",
             )?;
             auditar_archivo(&ruta, en_json)
         }
@@ -903,9 +904,20 @@ fn ejecutar_cli() -> Result<(), String> {
                 .unwrap_or_else(|| "salida.wasm".to_string());
             let bytes =
                 fs::read(&ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
-            let reporte = inspeccionar_wasm(&bytes)?;
-            imprimir_reporte(&ruta, &reporte);
-            Ok(())
+            if boveda::es_boveda_lux(&bytes) {
+                let rep = boveda::inspeccionar_boveda(&bytes, None)?;
+                println!("=== Inspección de bóveda binaria (.luxb): {} ===", ruta);
+                imprimir_reporte_boveda_texto(&ruta, &rep, None);
+                let caps = permisos_a_capacidades(Some(&rep.permisos_aad));
+                imprimir_capacidades_y_advertencias_texto(&caps);
+                Ok(())
+            } else if ruta.ends_with(".luxb") {
+                Err(format!("El archivo '{}' no tiene cabecera válida .luxb", ruta))
+            } else {
+                let reporte = inspeccionar_wasm(&bytes)?;
+                imprimir_reporte(&ruta, &reporte);
+                Ok(())
+            }
         }
         Some("web") => {
             let entrada = args
@@ -914,69 +926,7 @@ fn ejecutar_cli() -> Result<(), String> {
                 .unwrap_or_else(|| "programa.lux".to_string());
             compilar_archivo(&entrada, "salida.wasm", true)
         }
-        Some("compilar") => {
-            let mut firmar = false;
-            let mut clave: Option<String> = None;
-            let mut autor: Option<String> = None;
-            let mut posicionales = Vec::new();
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--firmar" => {
-                        firmar = true;
-                        i += 1;
-                    }
-                    "--clave" => {
-                        let val = args
-                            .get(i + 1)
-                            .cloned()
-                            .ok_or("Falta la ruta de clave privada tras --clave")?;
-                        clave = Some(val);
-                        i += 2;
-                    }
-                    "--autor" => {
-                        let val = args
-                            .get(i + 1)
-                            .cloned()
-                            .ok_or("Falta el texto de autor tras --autor")?;
-                        autor = Some(val);
-                        i += 2;
-                    }
-                    arg if arg.starts_with("--") => {
-                        return Err(format!("Opción desconocida para 'lux compilar': '{}'", arg));
-                    }
-                    arg => {
-                        posicionales.push(arg.to_string());
-                        i += 1;
-                    }
-                }
-            }
-            if !firmar && env_firmar_activo() == Some(true) {
-                firmar = true;
-            }
-            if !firmar && (clave.is_some() || autor.is_some()) {
-                return Err(
-                    "Las opciones --clave y --autor en 'lux compilar' requieren --firmar"
-                        .to_string(),
-                );
-            }
-            let entrada = posicionales
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "programa.lux".to_string());
-            let salida = posicionales
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "salida.wasm".to_string());
-            compilar_archivo_con_firma(
-                &entrada,
-                &salida,
-                false,
-                firmar,
-                clave.as_deref(),
-                autor.as_deref(),
-            )
-        }
+        Some("compilar") => ejecutar_cli_compilar(&args[2..]),
         Some(archivo) => compilar_archivo(archivo, "salida.wasm", false),
         None => compilar_archivo("programa.lux", "salida.wasm", false),
     }
@@ -986,8 +936,11 @@ fn mostrar_ayuda() {
     println!(
         "Lux v{} [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
-           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--clave <ruta>] [--autor <texto>]\n\
-                                                      Compila, valida y opcionalmente sella (Ed25519) según lux.toml\n\
+           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]\n\
+                                                      Compila, valida y opcionalmente firma (.wasm) o blinda (.luxb) según lux.toml\n\
+           lux boveda generar-llave [-o <ruta>]       Genera llave simétrica de 256 bits (stdout hex o archivo 0600)\n\
+           lux boveda sellar <app.wasm> -o <app.luxb> (--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>) [--clave <key>] [--autor <txt>]\n\
+                                                      Empaqueta un .wasm en bóveda binaria .luxb cifrada y firmada\n\
            lux buscar <patron> [rutas...] [--ext rs,lux] [-i] [-C N] [--contar] [--json] | --lineas <ini:fin> <archivo>\n\
                                                       Busca texto en el proyecto o lee rangos de líneas sin ruido\n\
            lux parchar <archivo> --buscar <txt> --reemplazar <txt> [--esperado N|--todos] [--simular]\n\
@@ -996,19 +949,20 @@ fn mostrar_ayuda() {
                                                       Supervisor nativo de servicios en segundo plano\n\
            lux servicio logs <nombre> [--lineas N] [--seguir | -f]\n\
                                                       Muestra últimas líneas o sigue en vivo el log de un servicio\n\
-           lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [archivo.lux|.wasm] [args...]\n\
-                                                      Ejecuta en sandbox WASM (archivo directo o desde lux.toml)\n\
+           lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [archivo.lux|.wasm|.luxb] [args...]\n\
+                                                      Ejecuta en sandbox WASM (archivo .lux/.wasm/.luxb o desde lux.toml)\n\
            lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\
-           lux auditar <archivo.lux|.wasm> [--json]   Audita permisos, riesgo y sello sin ejecutar\n\
+           lux auditar <archivo.lux|.wasm|.luxb> [--json]\n\
+                                                      Audita permisos, riesgo y firma sin descifrar ni ejecutar\n\
            lux probar [ruta] [--json] [--filtro txt]  Ejecuta pruebas en sandbox y funciones prueba_*()\n\
-           lux compilar <archivo.lux> [salida.wasm] [--firmar] [--clave ruta] [--autor texto]\n\
-                                                      Compila a WebAssembly nativo (y firma opcionalmente)\n\
+           lux compilar <archivo.lux> [salida] [-o <salida>] [--firmar] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave ruta] [--autor texto]\n\
+                                                      Compila a WebAssembly nativo (.wasm) o bóveda (.luxb)\n\
            lux firmar <archivo.wasm> [--clave ruta] [--autor texto] [--salida ruta]\n\
                                                       Firma criptográficamente un .wasm con Ed25519 (lux.sello)\n\
-           lux verificar <archivo.wasm> [--clave-publica <@hex|hex|ruta>]\n\
-                                                      Verifica sello Ed25519 e integridad SHA-256 del .wasm\n\
+           lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]\n\
+                                                      Verifica sello Ed25519 e integridad SHA-256 sin descifrar\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
-           lux inspeccionar <archivo.wasm>            Audita permisos, imports, exports y sello del binario\n\
+           lux inspeccionar <archivo.wasm|.luxb>      Audita permisos, imports/exports o cabecera .luxb\n\
            lux vigilar <archivo.lux> [--auto-sanar] [--espera-ms N] [--limpiar] [args...]\n\
                                                       Hot-Swapping en caliente (preserva sockets/estado) e Inmunidad\n\
            lux vigilar --reiniciar <archivo.lux> [--espera-ms N] [--limpiar] [-- args...]\n\
@@ -1288,6 +1242,484 @@ impl PoliticaFirmaWasm {
     }
 }
 
+fn resolver_ruta_cli_en(raw: &str, dir_actual: &std::path::Path) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(raw);
+    if p.is_relative() && dir_actual != std::path::Path::new(".") {
+        dir_actual.join(p)
+    } else {
+        p
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct SelectorCredencialCli {
+    llave_archivo: Option<String>,
+    llave_env: Option<String>,
+    frase_env: Option<String>,
+}
+
+impl SelectorCredencialCli {
+    fn intentar_consumir(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--llave-archivo" => {
+                let val = args
+                    .get(*i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta tras --llave-archivo")?;
+                if self.llave_archivo.is_some() {
+                    return Err("Opción '--llave-archivo' duplicada".to_string());
+                }
+                self.llave_archivo = Some(val);
+                *i += 2;
+                Ok(true)
+            }
+            "--llave-env" => {
+                let val = args
+                    .get(*i + 1)
+                    .cloned()
+                    .ok_or("Falta el nombre de variable tras --llave-env")?;
+                if self.llave_env.is_some() {
+                    return Err("Opción '--llave-env' duplicada".to_string());
+                }
+                self.llave_env = Some(val);
+                *i += 2;
+                Ok(true)
+            }
+            "--frase-env" => {
+                let val = args
+                    .get(*i + 1)
+                    .cloned()
+                    .ok_or("Falta el nombre de variable tras --frase-env")?;
+                if self.frase_env.is_some() {
+                    return Err("Opción '--frase-env' duplicada".to_string());
+                }
+                self.frase_env = Some(val);
+                *i += 2;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn a_fuente_en(
+        &self,
+        dir_actual: &std::path::Path,
+    ) -> Result<Option<boveda::FuenteCredencial>, String> {
+        let cuenta = usize::from(self.llave_archivo.is_some())
+            + usize::from(self.llave_env.is_some())
+            + usize::from(self.frase_env.is_some());
+        if cuenta > 1 {
+            return Err(
+                "Especifica solo una credencial (--llave-archivo, --llave-env o --frase-env)"
+                    .to_string(),
+            );
+        }
+        if let Some(ref ruta) = self.llave_archivo {
+            Ok(Some(boveda::FuenteCredencial::LlaveArchivo(
+                resolver_ruta_cli_en(ruta, dir_actual),
+            )))
+        } else if let Some(ref var) = self.llave_env {
+            Ok(Some(boveda::FuenteCredencial::LlaveEnv(var.clone())))
+        } else if let Some(ref var) = self.frase_env {
+            Ok(Some(boveda::FuenteCredencial::FraseEnv(var.clone())))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn fuente_credencial_manifiesto(
+    cfg: &manifiesto::ConfigResueltaProyecto,
+) -> Option<boveda::FuenteCredencial> {
+    cfg.llave_archivo
+        .clone()
+        .map(boveda::FuenteCredencial::LlaveArchivo)
+        .or_else(|| {
+            cfg.llave_env
+                .clone()
+                .map(boveda::FuenteCredencial::LlaveEnv)
+        })
+        .or_else(|| {
+            cfg.frase_env
+                .clone()
+                .map(boveda::FuenteCredencial::FraseEnv)
+        })
+}
+
+fn modo_boveda_str(modo: boveda::ModoBoveda) -> &'static str {
+    match modo {
+        boveda::ModoBoveda::Llave256 => "Llave256",
+        boveda::ModoBoveda::FrasePbkdf2 => "FrasePbkdf2",
+    }
+}
+
+fn imprimir_reporte_boveda_texto(
+    ruta: &str,
+    info: &boveda::ReporteBoveda,
+    clave_esperada: Option<&[u8; 32]>,
+) {
+    println!("Estado        : VÁLIDA (Bóveda .luxb Ed25519 + ChaCha20-Poly1305)");
+    println!("Archivo       : {} (v{})", ruta, info.version);
+    println!("Firma Ed25519 : VÁLIDA (verificada sin descifrar)");
+    println!("Autor         : {}", info.autor);
+    println!("ID firmante   : {}", info.id_firmante);
+    println!("Clave pública : {}", luxnet::a_hex(&info.clave_pub_ed25519));
+    println!("Modo          : {}", modo_boveda_str(info.modo));
+    println!("Iteraciones   : {} (PBKDF2)", info.iteraciones_pbkdf2);
+    println!("Bloque padding: {} bytes", info.tamano_bloque_padding);
+    println!(
+        "Permisos AAD  : {}",
+        if info.permisos_aad.is_empty() {
+            "(ninguno)"
+        } else {
+            &info.permisos_aad
+        }
+    );
+    println!("Timestamp     : {} (Unix)", info.timestamp_unix);
+    println!(
+        "Ciphertext    : {} bytes (total bóveda: {} bytes)",
+        info.tamano_ciphertext, info.tamano_total_boveda
+    );
+    if clave_esperada.is_some() {
+        println!("Confianza     : coincide exactamente con la clave pública esperada");
+    }
+}
+
+fn sellar_wasm_a_boveda_cli(
+    wasm_bytes: &[u8],
+    fuente: &boveda::FuenteCredencial,
+    clave_explicita: Option<&std::path::Path>,
+    autor_explicito: Option<&str>,
+    entorno_extra: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(Vec<u8>, boveda::ReporteBoveda), String> {
+    let cred = boveda::cargar_credencial_desde_fuente(fuente, entorno_extra)?;
+    let clave_str = clave_explicita.map(|p| p.to_string_lossy().into_owned());
+    let identidad = cargar_o_crear_identidad_cli(clave_str)?;
+    let autor_env = env_autor_firma();
+    let autor_final = autor_explicito
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or(autor_env.as_deref())
+        .unwrap_or(sello::AUTOR_POR_DEFECTO);
+    let opts = boveda::OpcionesBoveda {
+        autor: autor_final.to_string(),
+        ..boveda::OpcionesBoveda::default()
+    };
+    let bov_bytes =
+        boveda::sellar_boveda(wasm_bytes, &identidad, cred.como_credencial()?, &opts)?;
+    let rep = boveda::inspeccionar_boveda(&bov_bytes, None)?;
+    Ok((bov_bytes, rep))
+}
+
+fn ejecutar_cli_boveda(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+
+    let Some(sub) = args.first().map(|s| s.as_str()) else {
+        return Err(
+            "Uso: lux boveda <generar-llave|sellar|inspeccionar> [opciones]".to_string(),
+        );
+    };
+    let resto = &args[1..];
+    match sub {
+        "--ayuda" | "-h" | "ayuda" => {
+            println!(
+                "Uso:\n  lux boveda generar-llave [-o <ruta>]\n  lux boveda sellar <entrada.wasm> -o <salida.luxb> (--llave-archivo <ruta> | --llave-env <VAR> | --frase-env <VAR>) [--clave <identidad.key>] [--autor <texto>]\n  lux boveda inspeccionar <archivo.luxb> [--clave-publica <@hex|ruta>]"
+            );
+            Ok(())
+        }
+        "generar-llave" => {
+            let mut salida: Option<String> = None;
+            let mut i = 0usize;
+            while i < resto.len() {
+                match resto[i].as_str() {
+                    "--ayuda" | "-h" => {
+                        println!("Uso: lux boveda generar-llave [-o <ruta>]");
+                        return Ok(());
+                    }
+                    "-o" | "--salida" => {
+                        let val = resto
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta la ruta tras -o/--salida")?;
+                        salida = Some(val);
+                        i += 2;
+                    }
+                    otro => {
+                        return Err(format!(
+                            "Argumento desconocido en 'lux boveda generar-llave': '{}'",
+                            otro
+                        ));
+                    }
+                }
+            }
+            let llave = boveda::generar_llave_256()?;
+            if let Some(ruta) = salida {
+                boveda::escribir_archivo_llave_seguro(
+                    std::path::Path::new(&ruta),
+                    llave.como_slice(),
+                )?;
+                println!(
+                    "Llave de 256 bits generada y guardada (modo 0600) en: {}",
+                    ruta
+                );
+            } else {
+                let hex = boveda::codificar_llave_hex_secreta(llave.como_slice())?;
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(hex.como_slice())
+                    .and_then(|_| stdout.write_all(b"\n"))
+                    .map_err(|e| format!("Error escribiendo llave en stdout: {}", e))?;
+            }
+            Ok(())
+        }
+        "sellar" => {
+            let mut entrada: Option<String> = None;
+            let mut salida: Option<String> = None;
+            let mut selector = SelectorCredencialCli::default();
+            let mut clave: Option<String> = None;
+            let mut autor: Option<String> = None;
+            let mut i = 0usize;
+            while i < resto.len() {
+                if selector.intentar_consumir(resto, &mut i)? {
+                    continue;
+                }
+                match resto[i].as_str() {
+                    "--ayuda" | "-h" => {
+                        println!(
+                            "Uso: lux boveda sellar <entrada.wasm> -o <salida.luxb> (--llave-archivo <ruta> | --llave-env <VAR> | --frase-env <VAR>) [--clave <identidad.key>] [--autor <texto>]"
+                        );
+                        return Ok(());
+                    }
+                    "-o" | "--salida" => {
+                        let val = resto
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta la ruta tras -o/--salida")?;
+                        salida = Some(val);
+                        i += 2;
+                    }
+                    "--clave" => {
+                        let val = resto
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta la ruta tras --clave")?;
+                        clave = Some(val);
+                        i += 2;
+                    }
+                    "--autor" => {
+                        let val = resto
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("Falta el nombre de autor tras --autor")?;
+                        autor = Some(val);
+                        i += 2;
+                    }
+                    arg if arg.starts_with('-') => {
+                        return Err(format!(
+                            "Opción desconocida en 'lux boveda sellar': '{}'",
+                            arg
+                        ));
+                    }
+                    arg => {
+                        if entrada.is_none() {
+                            entrada = Some(arg.to_string());
+                        } else {
+                            return Err(format!(
+                                "Argumento inesperado en 'lux boveda sellar': '{}'",
+                                arg
+                            ));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let ruta_entrada = entrada.ok_or(
+                "Falta <entrada.wasm>. Uso: lux boveda sellar <entrada.wasm> -o <salida.luxb> (--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>)",
+            )?;
+            let fuente = selector
+                .a_fuente_en(std::path::Path::new("."))?
+                .ok_or("Falta credencial para sellar bóveda (--llave-archivo, --llave-env o --frase-env)")?;
+            let destino = salida.unwrap_or_else(|| {
+                std::path::Path::new(&ruta_entrada)
+                    .with_extension("luxb")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            if destino == ruta_entrada {
+                return Err("La ruta de salida .luxb no puede ser igual a la entrada .wasm".to_string());
+            }
+            let wasm_bytes = fs::read(&ruta_entrada)
+                .map_err(|e| format!("No se pudo leer '{}': {}", ruta_entrada, e))?;
+            let (boveda_bytes, rep) = sellar_wasm_a_boveda_cli(
+                &wasm_bytes,
+                &fuente,
+                clave.as_deref().map(std::path::Path::new),
+                autor.as_deref(),
+                None,
+            )?;
+            escribir_archivo_atomico(std::path::Path::new(&destino), &boveda_bytes)?;
+            println!(
+                "Bóveda .luxb sellada: {} ({} bytes)",
+                destino,
+                boveda_bytes.len()
+            );
+            imprimir_reporte_boveda_texto(&destino, &rep, None);
+            Ok(())
+        }
+        "inspeccionar" => ejecutar_cli_verificar(resto),
+        otro => Err(format!(
+            "Subcomando desconocido en 'lux boveda': '{}' (usa generar-llave, sellar o inspeccionar)",
+            otro
+        )),
+    }
+}
+
+fn ejecutar_cli_compilar(args: &[String]) -> Result<(), String> {
+    let mut firmar = false;
+    let mut blindar = false;
+    let mut selector = SelectorCredencialCli::default();
+    let mut clave: Option<String> = None;
+    let mut autor: Option<String> = None;
+    let mut salida_flag: Option<String> = None;
+    let mut posicionales = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if selector.intentar_consumir(args, &mut i)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--firmar" => {
+                firmar = true;
+                i += 1;
+            }
+            "--blindar" => {
+                blindar = true;
+                i += 1;
+            }
+            "-o" | "--salida" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta de salida tras -o/--salida")?;
+                salida_flag = Some(val);
+                i += 2;
+            }
+            "--clave" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta la ruta de clave privada tras --clave")?;
+                clave = Some(val);
+                i += 2;
+            }
+            "--autor" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta el texto de autor tras --autor")?;
+                autor = Some(val);
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("Opción desconocida para 'lux compilar': '{}'", arg));
+            }
+            arg => {
+                posicionales.push(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    let fuente_cred = selector.a_fuente_en(std::path::Path::new("."))?;
+    if !blindar && fuente_cred.is_some() {
+        return Err(
+            "Las opciones --llave-archivo, --llave-env y --frase-env en 'lux compilar' requieren --blindar"
+                .to_string(),
+        );
+    }
+    if blindar && fuente_cred.is_none() {
+        return Err(
+            "La opción '--blindar' requiere una credencial (--llave-archivo, --llave-env o --frase-env)"
+                .to_string(),
+        );
+    }
+    if !firmar && env_firmar_activo() == Some(true) {
+        firmar = true;
+    }
+    if !firmar && !blindar && (clave.is_some() || autor.is_some()) {
+        return Err(
+            "Las opciones --clave y --autor en 'lux compilar' requieren --firmar o --blindar"
+                .to_string(),
+        );
+    }
+    let entrada = posicionales
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "programa.lux".to_string());
+    let salida = if let Some(s) = salida_flag {
+        s
+    } else if let Some(s_pos) = posicionales.get(1) {
+        if blindar && !s_pos.ends_with(".luxb") {
+            std::path::Path::new(s_pos)
+                .with_extension("luxb")
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            s_pos.clone()
+        }
+    } else if blindar {
+        "salida.luxb".to_string()
+    } else {
+        "salida.wasm".to_string()
+    };
+
+    if let Some(ref fuente) = fuente_cred {
+        println!("1. Cargando módulos y parseando {}...", entrada);
+        println!("2. Verificando tipos y permisos (pide)...");
+        println!("3. Compilando y blindando en bóveda .luxb...");
+        let (mut wasm_bytes, caps) = compilar_desde_archivo(&entrada)?;
+        if firmar {
+            let (firmado, _, _) = firmar_wasm_automatico(
+                &wasm_bytes,
+                clave.as_deref().map(std::path::Path::new),
+                autor.as_deref(),
+            )?;
+            wasm_bytes = firmado;
+        }
+        let (boveda_bytes, rep) = sellar_wasm_a_boveda_cli(
+            &wasm_bytes,
+            fuente,
+            clave.as_deref().map(std::path::Path::new),
+            autor.as_deref(),
+            None,
+        )?;
+        boveda::limpiar_memoria_volatil(&mut wasm_bytes);
+        escribir_archivo_atomico(std::path::Path::new(&salida), &boveda_bytes)?;
+        let resumen = caps.serializar_permisos();
+        println!(
+            "¡Listo! Bóveda .luxb generada en {} ({} bytes) | Permisos: {}",
+            salida,
+            boveda_bytes.len(),
+            resumen
+        );
+        println!(
+            "Bóveda .luxb sellada: autor='{}' | firmante={} | modo={}",
+            rep.autor,
+            rep.id_firmante,
+            modo_boveda_str(rep.modo)
+        );
+        Ok(())
+    } else {
+        compilar_archivo_con_firma(
+            &entrada,
+            &salida,
+            false,
+            firmar,
+            clave.as_deref(),
+            autor.as_deref(),
+        )
+    }
+}
+
 fn validar_sello_antes_de_cargar_wasm(
     bytes: &[u8],
     politica: &PoliticaFirmaWasm,
@@ -1425,7 +1857,7 @@ fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux verificar <archivo.wasm> [--clave-publica <@hex|hex|ruta>]"
+                    "Uso: lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]"
                 );
                 return Ok(());
             }
@@ -1451,13 +1883,31 @@ fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let ruta = archivo
-        .ok_or("Uso: lux verificar <archivo.wasm> [--clave-publica <@hex|hex|ruta>]")?;
+    let ruta = archivo.ok_or(
+        "Uso: lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]",
+    )?;
     let clave_esperada = clave_pub_spec
         .as_deref()
         .map(sello::parsear_clave_publica)
         .transpose()?;
     let bytes = fs::read(&ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+
+    if boveda::es_boveda_lux(&bytes) {
+        let info = boveda::inspeccionar_boveda(&bytes, clave_esperada.as_ref())?;
+        imprimir_reporte_boveda_texto(&ruta, &info, clave_esperada.as_ref());
+        if clave_esperada.is_none() {
+            println!(
+                "Nota          : se verificó integridad Ed25519 con la clave incrustada; pasa --clave-publica <@hex|ruta> para validar una identidad confiable"
+            );
+        }
+        return Ok(());
+    }
+    if ruta.ends_with(".luxb") {
+        return Err(format!(
+            "El archivo '{}' no tiene cabecera válida .luxb",
+            ruta
+        ));
+    }
 
     match sello::verificar_wasm(&bytes, clave_esperada.as_ref())? {
         sello::EstadoSello::SinSello => Err(format!(
@@ -1484,25 +1934,125 @@ fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ejecutar_binario_desde_bytes(
+    bytes: Vec<u8>,
+    ruta_display: &str,
+    prog_args: Vec<String>,
+    limites: ejecutor::LimitesEjecucion,
+    politica: &PoliticaFirmaWasm,
+    permisos_permitidos: Option<&[String]>,
+    permisos_bloqueados: Option<&[String]>,
+    fuente_cred: Option<&boveda::FuenteCredencial>,
+    entorno: Option<std::collections::BTreeMap<String, String>>,
+    capturar: bool,
+) -> Result<String, String> {
+    if boveda::es_boveda_lux(&bytes) {
+        // 1. Verificar firma Ed25519 y clave esperada ANTES de descifrar ni derivar claves.
+        let rep = boveda::inspeccionar_boveda(&bytes, politica.clave_publica.as_ref())?;
+        // 2. Verificar permisos_aad contra restricciones/políticas ANTES de descifrar.
+        let caps = permisos_a_capacidades(Some(&rep.permisos_aad));
+        manifiesto::validar_politica_permisos_completa(
+            &caps,
+            permisos_permitidos,
+            permisos_bloqueados,
+        )?;
+        // 3. Cargar credencial segura y abrir bóveda en BufferSecreto.
+        let fuente = fuente_cred.ok_or_else(|| {
+            format!(
+                "Se requiere credencial para descifrar '{}' (usa --llave-archivo, --llave-env o --frase-env)",
+                ruta_display
+            )
+        })?;
+        let cred = boveda::cargar_credencial_desde_fuente(fuente, entorno.as_ref())?;
+        let descifrado =
+            boveda::abrir_boveda(&bytes, cred.como_credencial()?, politica.clave_publica.as_ref())?;
+        drop(cred);
+        if descifrado.reporte != rep {
+            return Err("Inconsistencia interna en cabecera de bóveda .luxb".to_string());
+        }
+        let cfg_exec = ejecutor::ConfigEjecucion {
+            limites,
+            entorno: entorno.unwrap_or_default(),
+        };
+        if capturar {
+            ejecutor::ejecutar_wasm_boveda_capturado_con_config(
+                descifrado, &caps, prog_args, "", cfg_exec,
+            )
+        } else {
+            ejecutor::ejecutar_wasm_boveda_con_config(descifrado, &caps, prog_args, cfg_exec)?;
+            Ok(String::new())
+        }
+    } else {
+        if ruta_display.ends_with(".luxb") {
+            return Err(format!(
+                "El archivo '{}' no tiene cabecera válida de bóveda .luxb",
+                ruta_display
+            ));
+        }
+        validar_sello_antes_de_cargar_wasm(&bytes, politica, ruta_display)?;
+        let rep = inspeccionar_wasm(&bytes)?;
+        let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        manifiesto::validar_politica_permisos_completa(
+            &caps,
+            permisos_permitidos,
+            permisos_bloqueados,
+        )?;
+        let cfg_exec = ejecutor::ConfigEjecucion {
+            limites,
+            entorno: entorno.unwrap_or_default(),
+        };
+        if capturar {
+            ejecutor::ejecutar_wasm_capturado_con_config(&bytes, &caps, prog_args, "", cfg_exec)
+        } else {
+            ejecutor::ejecutar_wasm_con_config(&bytes, &caps, prog_args, cfg_exec)?;
+            Ok(String::new())
+        }
+    }
+}
+
 fn ejecutar_archivo_con_politica(
     entrada: &str,
     prog_args: Vec<String>,
     limites: ejecutor::LimitesEjecucion,
     politica: &PoliticaFirmaWasm,
 ) -> Result<(), String> {
-    if entrada.ends_with(".wasm") {
+    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") {
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
-        validar_sello_antes_de_cargar_wasm(&bytes, politica, entrada)?;
-        let rep = inspeccionar_wasm(&bytes)?;
-        let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
-        ejecutor::ejecutar_wasm_con_limites(&bytes, &caps, prog_args, limites)
+        let _ = ejecutar_binario_desde_bytes(
+            bytes,
+            entrada,
+            prog_args,
+            limites,
+            politica,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        Ok(())
     } else {
         let (wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
         if politica.requiere_firma() {
             validar_sello_antes_de_cargar_wasm(&wasm_bytes, politica, entrada)?;
         }
         ejecutor::ejecutar_wasm_con_limites(&wasm_bytes, &caps, prog_args, limites)
+    }
+}
+
+fn destino_salida_construir(
+    cfg: &manifiesto::ConfigResueltaProyecto,
+    debe_blindar: bool,
+    salida_cli: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    if let Some(s) = salida_cli {
+        s
+    } else if debe_blindar && !cfg.salida.to_string_lossy().ends_with(".luxb") {
+        cfg.salida.with_extension("luxb")
+    } else {
+        cfg.salida.clone()
     }
 }
 
@@ -1516,11 +2066,16 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let mut salida_cli: Option<String> = None;
     let mut verificar = false;
     let mut firmar_cli: Option<bool> = None;
+    let mut blindar_cli: Option<bool> = None;
+    let mut selector = SelectorCredencialCli::default();
     let mut clave_cli: Option<String> = None;
     let mut autor_cli: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
+        if selector.intentar_consumir(args, &mut i)? {
+            continue;
+        }
         match args[i].as_str() {
             "--manifiesto" => {
                 let val = args
@@ -1558,6 +2113,14 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
                 firmar_cli = Some(false);
                 i += 1;
             }
+            "--blindar" => {
+                blindar_cli = Some(true);
+                i += 1;
+            }
+            "--sin-blindar" => {
+                blindar_cli = Some(false);
+                i += 1;
+            }
             "--clave" => {
                 let val = args
                     .get(i + 1)
@@ -1576,7 +2139,7 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
             }
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--clave <ruta>] [--autor <texto>]"
+                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]"
                 );
                 return Ok(());
             }
@@ -1592,15 +2155,9 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         }
     }
 
+    let cli_cred = selector.a_fuente_en(dir_actual)?;
     let ruta_man = match manifiesto_ruta {
-        Some(r) => {
-            let p = std::path::PathBuf::from(r);
-            if p.is_relative() {
-                dir_actual.join(p)
-            } else {
-                p
-            }
-        }
+        Some(r) => resolver_ruta_cli_en(&r, dir_actual),
         None => manifiesto::buscar_manifiesto(dir_actual).ok_or_else(|| {
             "No se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)".to_string()
         })?,
@@ -1610,22 +2167,28 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
 
     let (mut wasm_bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
-    manifiesto::validar_permisos_contra_politica(&caps, cfg.permisos_permitidos.as_deref())?;
+    manifiesto::validar_politica_permisos_completa(
+        &caps,
+        cfg.permisos_permitidos.as_deref(),
+        cfg.permisos_bloqueados.as_deref(),
+    )?;
 
     let debe_firmar = firmar_cli
         .or_else(env_firmar_activo)
         .unwrap_or(cfg.firmar);
+    let debe_blindar = blindar_cli.unwrap_or(cfg.blindar);
+    if !debe_blindar && cli_cred.is_some() {
+        return Err(
+            "Las opciones --llave-archivo, --llave-env y --frase-env en 'lux construir' requieren --blindar o blindar = true en lux.toml"
+                .to_string(),
+        );
+    }
+
     let clave_efectiva = clave_cli
-        .map(|s| {
-            let p = std::path::PathBuf::from(s);
-            if p.is_relative() {
-                dir_actual.join(p)
-            } else {
-                p
-            }
-        })
-        .or(cfg.clave_firma);
-    let autor_efectivo = autor_cli.or(cfg.autor_firma);
+        .map(|s| resolver_ruta_cli_en(&s, dir_actual))
+        .or_else(|| cfg.clave_firma.clone());
+    let autor_efectivo = autor_cli.or_else(|| cfg.autor_firma.clone());
+    let fuente_efectiva = cli_cred.or_else(|| fuente_credencial_manifiesto(&cfg));
 
     let info_firma = if debe_firmar {
         let (firmado, id_firmante, autor_txt) = firmar_wasm_automatico(
@@ -1639,10 +2202,25 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         None
     };
 
+    let salida_cli_path = salida_cli.map(|s| resolver_ruta_cli_en(&s, dir_actual));
+    let destino = destino_salida_construir(&cfg, debe_blindar, salida_cli_path);
+    let debe_generar_boveda = debe_blindar
+        || destino
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
+
     let resumen_permisos = caps.serializar_permisos();
     let etiqueta_perfil = cfg.perfil_activo.as_deref().unwrap_or("por_defecto");
 
     if verificar {
+        if debe_generar_boveda {
+            let fuente = fuente_efectiva.as_ref().ok_or(
+                "Construcción blindada (.luxb) requiere credencial (--llave-archivo, --llave-env o --frase-env)"
+                    .to_string(),
+            )?;
+            let _ = boveda::cargar_credencial_desde_fuente(fuente, Some(&cfg.entorno))?;
+        }
         println!(
             "[Construir] Verificación OK: {} v{} (perfil: {}) | entrada: {} | {} bytes WASM | Permisos: {}",
             cfg.nombre,
@@ -1655,17 +2233,6 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         return Ok(());
     }
 
-    let destino = salida_cli
-        .map(|s| {
-            let p = std::path::PathBuf::from(s);
-            if p.is_relative() {
-                dir_actual.join(p)
-            } else {
-                p
-            }
-        })
-        .unwrap_or(cfg.salida);
-
     if let Some(padre) = destino.parent() {
         if !padre.as_os_str().is_empty() {
             fs::create_dir_all(padre).map_err(|e| {
@@ -1673,6 +2240,39 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
             })?;
         }
     }
+
+    if debe_generar_boveda {
+        let fuente = fuente_efectiva.ok_or(
+            "Construcción blindada (.luxb) requiere credencial (--llave-archivo, --llave-env o --frase-env)"
+                .to_string(),
+        )?;
+        let (boveda_bytes, rep) = sellar_wasm_a_boveda_cli(
+            &wasm_bytes,
+            &fuente,
+            clave_efectiva.as_deref(),
+            autor_efectivo.as_deref(),
+            Some(&cfg.entorno),
+        )?;
+        boveda::limpiar_memoria_volatil(&mut wasm_bytes);
+        escribir_archivo_atomico(&destino, &boveda_bytes)?;
+        println!(
+            "[Construir] {} v{} (perfil: {}) -> {} ({} bytes .luxb) | Permisos: {}",
+            cfg.nombre,
+            cfg.version,
+            etiqueta_perfil,
+            destino.display(),
+            boveda_bytes.len(),
+            resumen_permisos
+        );
+        println!(
+            "Bóveda .luxb sellada: autor='{}' | firmante={} | modo={}",
+            rep.autor,
+            rep.id_firmante,
+            modo_boveda_str(rep.modo)
+        );
+        return Ok(());
+    }
+
     fs::write(&destino, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
 
@@ -1732,10 +2332,15 @@ fn ejecutar_cli_ejecutar_capturado_en(
     let mut politica = PoliticaFirmaWasm::default();
     let mut manifiesto_ruta: Option<String> = None;
     let mut perfil: Option<String> = None;
-    let mut fin_opciones_explicitas = false;
+    let mut selector = SelectorCredencialCli::default();
+    let mut entrada_posicional: Option<String> = None;
+    let mut prog_args: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
+        if selector.intentar_consumir(args, &mut i)? {
+            continue;
+        }
         match args[i].as_str() {
             "--max-memoria" => {
                 let val = args
@@ -1786,33 +2391,34 @@ fn ejecutar_cli_ejecutar_capturado_en(
                 i += 2;
             }
             "--" => {
-                fin_opciones_explicitas = true;
                 i += 1;
+                prog_args.extend(args[i..].iter().cloned());
                 break;
             }
             arg if arg.starts_with("--") => {
+                if entrada_posicional.is_some() {
+                    prog_args.extend(args[i..].iter().cloned());
+                    break;
+                }
                 return Err(format!("Opción desconocida para 'lux ejecutar': '{}'", arg));
             }
-            _ => break,
+            arg => {
+                if entrada_posicional.is_none() {
+                    entrada_posicional = Some(arg.to_string());
+                    i += 1;
+                } else {
+                    prog_args.extend(args[i..].iter().cloned());
+                    break;
+                }
+            }
         }
     }
 
-    let (entrada_posicional, prog_args) = if fin_opciones_explicitas {
-        (None, args[i..].to_vec())
-    } else if let Some(primero) = args.get(i) {
-        (Some(primero.clone()), args[i + 1..].to_vec())
-    } else {
-        (None, Vec::new())
-    };
+    let cred_cli = selector.a_fuente_en(dir_actual)?;
 
     let ruta_man_opt = match manifiesto_ruta {
         Some(ref r) => {
-            let p = std::path::PathBuf::from(r);
-            let p_res = if p.is_relative() {
-                dir_actual.join(p)
-            } else {
-                p
-            };
+            let p_res = resolver_ruta_cli_en(r, dir_actual);
             if !p_res.is_file() {
                 return Err(format!(
                     "No se encontró el archivo de manifiesto '{}'",
@@ -1846,86 +2452,150 @@ fn ejecutar_cli_ejecutar_capturado_en(
             limites.max_combustible = pasos;
         }
 
-        let (wasm_bytes, caps) = if let Some(ref archivo) = entrada_posicional {
-            if archivo.ends_with(".wasm") {
+        let fuente_efectiva = cred_cli.or_else(|| fuente_credencial_manifiesto(&cfg));
+        let salida_objetivo = destino_salida_construir(&cfg, cfg.blindar, None);
+
+        if let Some(ref archivo) = entrada_posicional {
+            if archivo.ends_with(".wasm") || archivo.ends_with(".luxb") {
                 let bytes = fs::read(archivo)
                     .map_err(|e| format!("No se pudo leer '{}': {}", archivo, e))?;
-                validar_sello_antes_de_cargar_wasm(&bytes, &politica, archivo)?;
-                let rep = inspeccionar_wasm(&bytes)?;
-                let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
-                manifiesto::validar_permisos_contra_politica(
-                    &caps,
+                return ejecutar_binario_desde_bytes(
+                    bytes,
+                    archivo,
+                    prog_args,
+                    limites,
+                    &politica,
                     cfg.permisos_permitidos.as_deref(),
-                )?;
-                (bytes, caps)
+                    cfg.permisos_bloqueados.as_deref(),
+                    fuente_efectiva.as_ref(),
+                    Some(cfg.entorno),
+                    capturar,
+                );
             } else {
-                let (bytes, caps) = compilar_desde_archivo(archivo)?;
-                manifiesto::validar_permisos_contra_politica(
+                let (wasm_bytes, caps) = compilar_desde_archivo(archivo)?;
+                manifiesto::validar_politica_permisos_completa(
                     &caps,
                     cfg.permisos_permitidos.as_deref(),
+                    cfg.permisos_bloqueados.as_deref(),
                 )?;
                 if politica.requiere_firma() {
-                    validar_sello_antes_de_cargar_wasm(&bytes, &politica, archivo)?;
+                    validar_sello_antes_de_cargar_wasm(&wasm_bytes, &politica, archivo)?;
                 }
-                (bytes, caps)
+                let cfg_exec = ejecutor::ConfigEjecucion {
+                    limites,
+                    entorno: cfg.entorno,
+                };
+                if capturar {
+                    return ejecutor::ejecutar_wasm_capturado_con_config(
+                        &wasm_bytes,
+                        &caps,
+                        prog_args,
+                        "",
+                        cfg_exec,
+                    );
+                } else {
+                    ejecutor::ejecutar_wasm_con_config(&wasm_bytes, &caps, prog_args, cfg_exec)?;
+                    return Ok(String::new());
+                }
             }
-        } else if necesita_recompilar_manifiesto(&cfg.entrada, &cfg.ruta_manifiesto, &cfg.salida) {
-            let (bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
-            manifiesto::validar_permisos_contra_politica(
+        } else if necesita_recompilar_manifiesto(
+            &cfg.entrada,
+            &cfg.ruta_manifiesto,
+            &salida_objetivo,
+        ) {
+            let (mut bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+            manifiesto::validar_politica_permisos_completa(
                 &caps,
                 cfg.permisos_permitidos.as_deref(),
+                cfg.permisos_bloqueados.as_deref(),
             )?;
-            if politica.requiere_firma() {
-                validar_sello_antes_de_cargar_wasm(
-                    &bytes,
-                    &politica,
-                    &cfg.entrada.to_string_lossy(),
-                )?;
-            }
-            if let Some(padre) = cfg.salida.parent() {
+            let es_salida_luxb = cfg.blindar
+                || salida_objetivo
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
+            if let Some(padre) = salida_objetivo.parent() {
                 if !padre.as_os_str().is_empty() {
                     fs::create_dir_all(padre).map_err(|e| {
                         format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
                     })?;
                 }
             }
-            fs::write(&cfg.salida, &bytes).map_err(|e| {
-                format!("No se pudo escribir '{}': {}", cfg.salida.display(), e)
+            if es_salida_luxb {
+                let fuente = fuente_efectiva.as_ref().ok_or(
+                    "El proyecto requiere blindaje (.luxb) pero falta credencial (--llave-archivo, --llave-env o --frase-env)"
+                        .to_string(),
+                )?;
+                let (bov_bytes, _) = sellar_wasm_a_boveda_cli(
+                    &bytes,
+                    fuente,
+                    cfg.clave_firma.as_deref(),
+                    cfg.autor_firma.as_deref(),
+                    Some(&cfg.entorno),
+                )?;
+                boveda::limpiar_memoria_volatil(&mut bytes);
+                escribir_archivo_atomico(&salida_objetivo, &bov_bytes)?;
+                return ejecutar_binario_desde_bytes(
+                    bov_bytes,
+                    &salida_objetivo.to_string_lossy(),
+                    prog_args,
+                    limites,
+                    &politica,
+                    cfg.permisos_permitidos.as_deref(),
+                    cfg.permisos_bloqueados.as_deref(),
+                    Some(fuente),
+                    Some(cfg.entorno),
+                    capturar,
+                );
+            } else {
+                if politica.requiere_firma() {
+                    validar_sello_antes_de_cargar_wasm(
+                        &bytes,
+                        &politica,
+                        &cfg.entrada.to_string_lossy(),
+                    )?;
+                }
+                fs::write(&salida_objetivo, &bytes).map_err(|e| {
+                    format!(
+                        "No se pudo escribir '{}': {}",
+                        salida_objetivo.display(),
+                        e
+                    )
+                })?;
+                let cfg_exec = ejecutor::ConfigEjecucion {
+                    limites,
+                    entorno: cfg.entorno,
+                };
+                if capturar {
+                    return ejecutor::ejecutar_wasm_capturado_con_config(
+                        &bytes, &caps, prog_args, "", cfg_exec,
+                    );
+                } else {
+                    ejecutor::ejecutar_wasm_con_config(&bytes, &caps, prog_args, cfg_exec)?;
+                    return Ok(String::new());
+                }
+            }
+        } else {
+            let bytes = fs::read(&salida_objetivo).map_err(|e| {
+                format!("No se pudo leer '{}': {}", salida_objetivo.display(), e)
             })?;
-            (bytes, caps)
-        } else {
-            let bytes = fs::read(&cfg.salida)
-                .map_err(|e| format!("No se pudo leer '{}': {}", cfg.salida.display(), e))?;
-            validar_sello_antes_de_cargar_wasm(&bytes, &politica, &cfg.salida.to_string_lossy())?;
-            let rep = inspeccionar_wasm(&bytes)?;
-            let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
-            manifiesto::validar_permisos_contra_politica(
-                &caps,
-                cfg.permisos_permitidos.as_deref(),
-            )?;
-            (bytes, caps)
-        };
-
-        let cfg_exec = ejecutor::ConfigEjecucion {
-            limites,
-            entorno: cfg.entorno,
-        };
-        if capturar {
-            return ejecutor::ejecutar_wasm_capturado_con_config(
-                &wasm_bytes,
-                &caps,
+            return ejecutar_binario_desde_bytes(
+                bytes,
+                &salida_objetivo.to_string_lossy(),
                 prog_args,
-                "",
-                cfg_exec,
+                limites,
+                &politica,
+                cfg.permisos_permitidos.as_deref(),
+                cfg.permisos_bloqueados.as_deref(),
+                fuente_efectiva.as_ref(),
+                Some(cfg.entorno),
+                capturar,
             );
-        } else {
-            ejecutor::ejecutar_wasm_con_config(&wasm_bytes, &caps, prog_args, cfg_exec)?;
-            return Ok(String::new());
         }
     }
 
     let entrada = entrada_posicional.ok_or(
-        "Indica un archivo .lux o .wasm (ej: lux ejecutar programa.lux), o crea un lux.toml en el directorio actual",
+        "Indica un archivo .lux, .wasm o .luxb (ej: lux ejecutar programa.lux), o crea un lux.toml en el directorio actual",
     )?;
     let mut limites = ejecutor::LimitesEjecucion::desde_entorno();
     if let Some(mb) = max_memoria_cli {
@@ -1935,27 +2605,35 @@ fn ejecutar_cli_ejecutar_capturado_en(
         limites.max_combustible = pasos;
     }
 
+    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") {
+        let bytes =
+            fs::read(&entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
+        return ejecutar_binario_desde_bytes(
+            bytes,
+            &entrada,
+            prog_args,
+            limites,
+            &politica,
+            None,
+            None,
+            cred_cli.as_ref(),
+            None,
+            capturar,
+        );
+    }
+
     if capturar {
-        if entrada.ends_with(".wasm") {
-            let bytes = fs::read(&entrada)
-                .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
-            validar_sello_antes_de_cargar_wasm(&bytes, &politica, &entrada)?;
-            let rep = inspeccionar_wasm(&bytes)?;
-            let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
-            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes, &caps, prog_args, "", limites)
-        } else {
-            let (wasm_bytes, caps) = compilar_desde_archivo(&entrada)?;
-            if politica.requiere_firma() {
-                validar_sello_antes_de_cargar_wasm(&wasm_bytes, &politica, &entrada)?;
-            }
-            ejecutor::ejecutar_wasm_capturado_con_limites(
-                &wasm_bytes,
-                &caps,
-                prog_args,
-                "",
-                limites,
-            )
+        let (wasm_bytes, caps) = compilar_desde_archivo(&entrada)?;
+        if politica.requiere_firma() {
+            validar_sello_antes_de_cargar_wasm(&wasm_bytes, &politica, &entrada)?;
         }
+        ejecutor::ejecutar_wasm_capturado_con_limites(
+            &wasm_bytes,
+            &caps,
+            prog_args,
+            "",
+            limites,
+        )
     } else {
         ejecutar_archivo_con_politica(&entrada, prog_args, limites, &politica)?;
         Ok(String::new())
@@ -2057,27 +2735,10 @@ fn formatear_sello_json(reporte: Option<&WasmReporte>) -> String {
     }
 }
 
-fn formatear_auditoria_json_con_reporte(
-    ruta: &str,
-    caps: &ast::Capacidades,
-    bytes_wasm: usize,
-    reporte: Option<&WasmReporte>,
-) -> String {
-    let (riesgo, advertencias) = clasificar_riesgo(caps);
-    let etiqueta_compilador = reporte
-        .and_then(|r| r.firma_lux.as_deref())
-        .map(|f| format!("\"{}\"", escapar_json(f)))
-        .unwrap_or_else(|| "null".to_string());
-    let sello_json = formatear_sello_json(reporte);
+fn formatear_capacidades_json(caps: &ast::Capacidades) -> String {
     format!(
         concat!(
             "{{\n",
-            "  \"archivo\": \"{}\",\n",
-            "  \"riesgo\": \"{}\",\n",
-            "  \"wasm_bytes\": {},\n",
-            "  \"etiqueta_compilador\": {},\n",
-            "  \"sello_criptografico\": {},\n",
-            "  \"capacidades\": {{\n",
             "    \"consola\": {},\n",
             "    \"teclado\": {},\n",
             "    \"tiempo\": {},\n",
@@ -2090,15 +2751,8 @@ fn formatear_auditoria_json_con_reporte(
             "    \"base_datos\": {{\"activo\": {}, \"libre\": {}, \"rutas\": {}}},\n",
             "    \"kernel\": {{\"activo\": {}, \"libre\": {}, \"direcciones\": {}}},\n",
             "    \"luxnet\": {{\"activo\": {}, \"libre\": {}, \"destinos\": {}}}\n",
-            "  }},\n",
-            "  \"advertencias\": {}\n",
-            "}}"
+            "  }}"
         ),
-        escapar_json(ruta),
-        riesgo,
-        bytes_wasm,
-        etiqueta_compilador,
-        sello_json,
         caps.consola,
         caps.teclado,
         caps.tiempo,
@@ -2125,6 +2779,68 @@ fn formatear_auditoria_json_con_reporte(
         caps.luxnet,
         caps.luxnet_libre,
         lista_json(&caps.destinos_luxnet),
+    )
+}
+
+fn formatear_auditoria_json_boveda(
+    ruta: &str,
+    caps: &ast::Capacidades,
+    rep: &boveda::ReporteBoveda,
+) -> String {
+    let (riesgo, advertencias) = clasificar_riesgo(caps);
+    let boveda_json = format!(
+        "{{\"version\": {}, \"firma_valida\": true, \"autor\": \"{}\", \"id_firmante\": \"{}\", \"clave_publica\": \"{}\", \"modo\": \"{}\", \"iteraciones_pbkdf2\": {}, \"tamano_bloque_padding\": {}, \"timestamp_unix\": {}, \"permisos_aad\": \"{}\", \"tamano_ciphertext\": {}, \"tamano_total_boveda\": {}}}",
+        rep.version,
+        escapar_json(&rep.autor),
+        escapar_json(&rep.id_firmante),
+        luxnet::a_hex(&rep.clave_pub_ed25519),
+        modo_boveda_str(rep.modo),
+        rep.iteraciones_pbkdf2,
+        rep.tamano_bloque_padding,
+        rep.timestamp_unix,
+        escapar_json(&rep.permisos_aad),
+        rep.tamano_ciphertext,
+        rep.tamano_total_boveda,
+    );
+    let sello_json = format!(
+        "{{\"presente\": true, \"valido\": true, \"estado\": \"valido\", \"autor\": \"{}\", \"id_firmante\": \"{}\", \"timestamp_unix\": {}, \"sha256_contenido\": null, \"error\": null}}",
+        escapar_json(&rep.autor),
+        escapar_json(&rep.id_firmante),
+        rep.timestamp_unix
+    );
+    format!(
+        "{{\n  \"archivo\": \"{}\",\n  \"formato\": \"luxb\",\n  \"riesgo\": \"{}\",\n  \"boveda_bytes\": {},\n  \"wasm_bytes\": {},\n  \"etiqueta_compilador\": null,\n  \"boveda\": {},\n  \"sello_criptografico\": {},\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
+        escapar_json(ruta),
+        riesgo,
+        rep.tamano_total_boveda,
+        rep.tamano_total_boveda,
+        boveda_json,
+        sello_json,
+        formatear_capacidades_json(caps),
+        lista_json(&advertencias),
+    )
+}
+
+fn formatear_auditoria_json_con_reporte(
+    ruta: &str,
+    caps: &ast::Capacidades,
+    bytes_wasm: usize,
+    reporte: Option<&WasmReporte>,
+) -> String {
+    let (riesgo, advertencias) = clasificar_riesgo(caps);
+    let etiqueta_compilador = reporte
+        .and_then(|r| r.firma_lux.as_deref())
+        .map(|f| format!("\"{}\"", escapar_json(f)))
+        .unwrap_or_else(|| "null".to_string());
+    let sello_json = formatear_sello_json(reporte);
+    format!(
+        "{{\n  \"archivo\": \"{}\",\n  \"riesgo\": \"{}\",\n  \"wasm_bytes\": {},\n  \"etiqueta_compilador\": {},\n  \"sello_criptografico\": {},\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
+        escapar_json(ruta),
+        riesgo,
+        bytes_wasm,
+        etiqueta_compilador,
+        sello_json,
+        formatear_capacidades_json(caps),
         lista_json(&advertencias),
     )
 }
@@ -2314,6 +3030,31 @@ fn imprimir_estado_sello_texto(rep: &WasmReporte) {
 }
 
 fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
+    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") {
+        let bytes =
+            fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
+        if boveda::es_boveda_lux(&bytes) {
+            let rep = boveda::inspeccionar_boveda(&bytes, None)?;
+            let caps = permisos_a_capacidades(Some(&rep.permisos_aad));
+            if en_json {
+                println!("{}", formatear_auditoria_json_boveda(entrada, &caps, &rep));
+                return Ok(());
+            }
+            let (riesgo, _) = clasificar_riesgo(&caps);
+            println!("=== Auditoría de seguridad Lux (.luxb) ===");
+            println!("Riesgo        : {}", riesgo);
+            imprimir_reporte_boveda_texto(entrada, &rep, None);
+            imprimir_capacidades_y_advertencias_texto(&caps);
+            return Ok(());
+        }
+        if entrada.ends_with(".luxb") {
+            return Err(format!(
+                "El archivo '{}' no tiene cabecera válida de bóveda .luxb",
+                entrada
+            ));
+        }
+    }
+
     let (wasm_bytes, caps, reporte) = if entrada.ends_with(".wasm") {
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
@@ -2337,12 +3078,18 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
         );
         return Ok(());
     }
-    let (riesgo, advertencias) = clasificar_riesgo(&caps);
+    let (riesgo, _) = clasificar_riesgo(&caps);
     println!("=== Auditoría de seguridad Lux ===");
     println!("Archivo : {}", entrada);
     println!("Riesgo  : {}", riesgo);
     println!("WASM    : {} bytes", wasm_bytes.len());
     imprimir_estado_sello_texto(&reporte);
+    imprimir_capacidades_y_advertencias_texto(&caps);
+    Ok(())
+}
+
+fn imprimir_capacidades_y_advertencias_texto(caps: &ast::Capacidades) {
+    let (_, advertencias) = clasificar_riesgo(caps);
     println!("Permisos:");
     println!("  consola : {}", if caps.consola { "sí" } else { "no" });
     println!("  teclado : {}", if caps.teclado { "sí" } else { "no" });
@@ -2447,7 +3194,6 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
             println!("  - {}", adv);
         }
     }
-    Ok(())
 }
 
 pub(crate) fn permisos_a_capacidades(permisos: Option<&str>) -> ast::Capacidades {
@@ -3053,7 +3799,7 @@ pub(crate) fn firmar_wasm_automatico(
     Ok((firmado, identidad.id(), autor_final.to_string()))
 }
 
-fn cargar_o_crear_identidad_cli(ruta_explicita: Option<String>) -> Result<luxnet::IdentidadLux, String> {
+pub(crate) fn cargar_o_crear_identidad_cli(ruta_explicita: Option<String>) -> Result<luxnet::IdentidadLux, String> {
     if let Some(ruta) = ruta_explicita {
         return luxnet::IdentidadLux::cargar_de_archivo(std::path::Path::new(&ruta));
     }

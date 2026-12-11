@@ -187,6 +187,7 @@ pub struct ServicioResuelto {
     pub entrada: PathBuf,
     pub salida: PathBuf,
     pub es_wasm_directo: bool,
+    pub es_luxb_directo: bool,
     pub perfil: Option<String>,
     pub politica_reinicio: PoliticaReinicioServicio,
     pub salud_url: Option<String>,
@@ -199,10 +200,15 @@ pub struct ServicioResuelto {
     pub gracia_inicio_ms: Option<u64>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
+    pub permisos_bloqueados: Option<Vec<String>>,
     pub firmar: bool,
     pub clave_firma: Option<PathBuf>,
     pub autor_firma: Option<String>,
     pub requerir_sello: bool,
+    pub blindar: bool,
+    pub llave_archivo: Option<PathBuf>,
+    pub llave_env: Option<String>,
+    pub frase_env: Option<String>,
     pub entorno: BTreeMap<String, String>,
     pub huella: String,
 }
@@ -319,7 +325,7 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         ctx.update(b"<faltante>");
     }
     let meta = format!(
-        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|gracia={:?}|mem={:?}|comb={:?}|perms={:?}|firmar={}|req_sello={}|",
+        "|in={}|out={}|perf={}|pol={}|salud_url={}|salud_tcp={}|salud_latido={}|ttl={}|deps={:?}|esp={}|int={}|gracia={:?}|mem={:?}|comb={:?}|perms={:?}|bloq={:?}|firmar={}|req_sello={}|blindar={}|ll_arch={:?}|ll_env={:?}|fr_env={:?}|",
         srv.entrada.display(),
         srv.salida.display(),
         srv.perfil.as_deref().unwrap_or(""),
@@ -338,8 +344,13 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
         srv.limites.max_memoria_mb,
         srv.limites.max_combustible,
         srv.permisos_permitidos,
+        srv.permisos_bloqueados,
         srv.firmar,
-        srv.requerir_sello
+        srv.requerir_sello,
+        srv.blindar,
+        srv.llave_archivo,
+        srv.llave_env,
+        srv.frase_env
     );
     ctx.update(meta.as_bytes());
     for (k, v) in &srv.entorno {
@@ -420,11 +431,51 @@ pub fn resolver_servicios_manifiesto(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("wasm"));
+        let es_luxb_directo = entrada
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
 
-        let salida_rel = srv
-            .salida
+        let blindar = srv.boveda.blindar.unwrap_or(cfg_proy.blindar);
+        let (llave_archivo, llave_env, frase_env) = if srv.boveda.llave_archivo.is_some()
+            || srv.boveda.llave_env.is_some()
+            || srv.boveda.frase_env.is_some()
+        {
+            let la = match srv.boveda.llave_archivo.as_deref() {
+                Some(raw) => Some(manifiesto::resolver_ruta_llave(
+                    &raiz_proyecto,
+                    raw,
+                    "servicio.llave_archivo",
+                )?),
+                None => None,
+            };
+            (la, srv.boveda.llave_env.clone(), srv.boveda.frase_env.clone())
+        } else {
+            (cfg_proy.llave_archivo, cfg_proy.llave_env, cfg_proy.frase_env)
+        };
+
+        let permisos_permitidos = srv
+            .permisos_permitidos
             .clone()
-            .unwrap_or_else(|| format!(".lux/servicios/bin/{}.wasm", srv.nombre));
+            .or(cfg_proy.permisos_permitidos);
+        let permisos_bloqueados = match (cfg_proy.permisos_bloqueados, &srv.permisos_bloqueados) {
+            (None, None) => None,
+            (Some(mut a), Some(b)) => {
+                for p in b {
+                    if !a.iter().any(|x| x == p) {
+                        a.push(p.clone());
+                    }
+                }
+                Some(a)
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b.clone()),
+        };
+
+        let salida_rel = srv.salida.clone().unwrap_or_else(|| {
+            let ext = if blindar { "luxb" } else { "wasm" };
+            format!(".lux/servicios/bin/{}.{}", srv.nombre, ext)
+        });
         let salida =
             manifiesto::resolver_ruta_segura(&raiz_proyecto, &salida_rel, "servicio.salida")?;
 
@@ -499,6 +550,7 @@ pub fn resolver_servicios_manifiesto(
             entrada,
             salida,
             es_wasm_directo,
+            es_luxb_directo,
             perfil: srv.perfil.clone(),
             politica_reinicio,
             salud_url: srv.salud_url.clone(),
@@ -510,11 +562,16 @@ pub fn resolver_servicios_manifiesto(
             intervalo_ms,
             gracia_inicio_ms: srv.gracia_inicio_ms,
             limites: cfg_proy.limites,
-            permisos_permitidos: cfg_proy.permisos_permitidos,
+            permisos_permitidos,
+            permisos_bloqueados,
             firmar: cfg_proy.firmar,
             clave_firma: cfg_proy.clave_firma,
             autor_firma: cfg_proy.autor_firma,
             requerir_sello: cfg_proy.requerir_sello,
+            blindar,
+            llave_archivo,
+            llave_env,
+            frase_env,
             entorno,
             huella: String::new(),
         };
@@ -559,11 +616,69 @@ fn validar_sello_servicio(bytes: &[u8], srv: &ServicioResuelto) -> Result<bool, 
     }
 }
 
+fn validar_artefacto_luxb_sin_descifrar(
+    bytes: &[u8],
+    srv: &ServicioResuelto,
+    ruta_display: &Path,
+) -> Result<(), String> {
+    if !crate::boveda::es_boveda_lux(bytes) {
+        return Err(format!(
+            "El archivo '{}' del servicio '{}' no tiene cabecera válida .luxb",
+            ruta_display.display(),
+            srv.nombre
+        ));
+    }
+    let rep = crate::boveda::inspeccionar_boveda(bytes, None).map_err(|e| {
+        format!(
+            "Servicio '{}' rechazado al verificar bóveda '{}': {}",
+            srv.nombre,
+            ruta_display.display(),
+            e
+        )
+    })?;
+    let caps = crate::permisos_a_capacidades(Some(&rep.permisos_aad));
+    manifiesto::validar_politica_permisos_completa(
+        &caps,
+        srv.permisos_permitidos.as_deref(),
+        srv.permisos_bloqueados.as_deref(),
+    )
+}
+
+fn fuente_credencial_servicio(
+    srv: &ServicioResuelto,
+) -> Result<crate::boveda::FuenteCredencial, String> {
+    if let Some(ref ruta) = srv.llave_archivo {
+        Ok(crate::boveda::FuenteCredencial::LlaveArchivo(ruta.clone()))
+    } else if let Some(ref var) = srv.llave_env {
+        Ok(crate::boveda::FuenteCredencial::LlaveEnv(var.clone()))
+    } else if let Some(ref var) = srv.frase_env {
+        Ok(crate::boveda::FuenteCredencial::FraseEnv(var.clone()))
+    } else {
+        Err(format!(
+            "El servicio '{}' requiere credenciales de bóveda (configura 'llave_archivo', 'llave_env' o 'frase_env' en lux.toml)",
+            srv.nombre
+        ))
+    }
+}
+
 pub fn preparar_artefacto_servicio(
     srv: &ServicioResuelto,
     ruta_manifiesto: &Path,
     forzar_recompilar: bool,
 ) -> Result<PathBuf, String> {
+    if srv.es_luxb_directo {
+        let bytes = fs::read(&srv.entrada).map_err(|e| {
+            format!(
+                "No se pudo leer la bóveda .luxb '{}' del servicio '{}': {}",
+                srv.entrada.display(),
+                srv.nombre,
+                e
+            )
+        })?;
+        validar_artefacto_luxb_sin_descifrar(&bytes, srv, &srv.entrada)?;
+        return Ok(srv.entrada.clone());
+    }
+
     if srv.es_wasm_directo {
         let bytes = fs::read(&srv.entrada).map_err(|e| {
             format!(
@@ -573,9 +688,17 @@ pub fn preparar_artefacto_servicio(
                 e
             )
         })?;
+        if crate::boveda::es_boveda_lux(&bytes) {
+            validar_artefacto_luxb_sin_descifrar(&bytes, srv, &srv.entrada)?;
+            return Ok(srv.entrada.clone());
+        }
         let rep = crate::inspeccionar_wasm(&bytes)?;
         let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
-        manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
+        manifiesto::validar_politica_permisos_completa(
+            &caps,
+            srv.permisos_permitidos.as_deref(),
+            srv.permisos_bloqueados.as_deref(),
+        )?;
         let _ = validar_sello_servicio(&bytes, srv)?;
         return Ok(srv.entrada.clone());
     }
@@ -588,6 +711,12 @@ pub fn preparar_artefacto_servicio(
         ));
     }
 
+    let es_salida_luxb = srv.blindar
+        || srv
+            .salida
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
     let debe_firmar = crate::env_firmar_activo().unwrap_or(srv.firmar);
     let mut recompilar =
         forzar_recompilar || necesita_recompilar(&srv.entrada, ruta_manifiesto, &srv.salida);
@@ -601,28 +730,44 @@ pub fn preparar_artefacto_servicio(
                 e
             )
         })?;
-        let rep = crate::inspeccionar_wasm(&bytes)?;
-        let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
-        manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
-        let tiene_sello = match crate::sello::verificar_wasm(&bytes, None)? {
-            crate::sello::EstadoSello::Valido(_) => true,
-            crate::sello::EstadoSello::SinSello => false,
-        };
-        if !tiene_sello && debe_firmar {
-            recompilar = true;
-        } else if !tiene_sello && srv.requerir_sello {
-            return Err(format!(
-                "Servicio '{}' bloqueado: '{}' no tiene firma criptográfica Ed25519 ('{}' ausente)",
-                srv.nombre,
-                srv.salida.display(),
-                crate::sello::SECCION_SELLO
-            ));
+        if es_salida_luxb || crate::boveda::es_boveda_lux(&bytes) {
+            if !crate::boveda::es_boveda_lux(&bytes) {
+                recompilar = true;
+            } else {
+                validar_artefacto_luxb_sin_descifrar(&bytes, srv, &srv.salida)?;
+            }
+        } else {
+            let rep = crate::inspeccionar_wasm(&bytes)?;
+            let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
+            manifiesto::validar_politica_permisos_completa(
+                &caps,
+                srv.permisos_permitidos.as_deref(),
+                srv.permisos_bloqueados.as_deref(),
+            )?;
+            let tiene_sello = match crate::sello::verificar_wasm(&bytes, None)? {
+                crate::sello::EstadoSello::Valido(_) => true,
+                crate::sello::EstadoSello::SinSello => false,
+            };
+            if !tiene_sello && debe_firmar {
+                recompilar = true;
+            } else if !tiene_sello && srv.requerir_sello {
+                return Err(format!(
+                    "Servicio '{}' bloqueado: '{}' no tiene firma criptográfica Ed25519 ('{}' ausente)",
+                    srv.nombre,
+                    srv.salida.display(),
+                    crate::sello::SECCION_SELLO
+                ));
+            }
         }
     }
 
     if recompilar {
         let (mut wasm_bytes, caps) = crate::compilar_desde_archivo(&srv.entrada.to_string_lossy())?;
-        manifiesto::validar_permisos_contra_politica(&caps, srv.permisos_permitidos.as_deref())?;
+        manifiesto::validar_politica_permisos_completa(
+            &caps,
+            srv.permisos_permitidos.as_deref(),
+            srv.permisos_bloqueados.as_deref(),
+        )?;
         if debe_firmar {
             let (firmado, _, _) = crate::firmar_wasm_automatico(
                 &wasm_bytes,
@@ -631,8 +776,39 @@ pub fn preparar_artefacto_servicio(
             )?;
             wasm_bytes = firmado;
         }
-        let _ = validar_sello_servicio(&wasm_bytes, srv)?;
-        escribir_atomico(&srv.salida, &wasm_bytes)?;
+        if es_salida_luxb {
+            let fuente = fuente_credencial_servicio(srv)?;
+            let cred =
+                crate::boveda::cargar_credencial_desde_fuente(&fuente, Some(&srv.entorno))?;
+            let clave_str = srv
+                .clave_firma
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let identidad = crate::cargar_o_crear_identidad_cli(clave_str)?;
+            let autor_env = crate::env_autor_firma();
+            let autor_final = srv
+                .autor_firma
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or(autor_env.as_deref())
+                .unwrap_or(crate::sello::AUTOR_POR_DEFECTO);
+            let opts = crate::boveda::OpcionesBoveda {
+                autor: autor_final.to_string(),
+                ..crate::boveda::OpcionesBoveda::default()
+            };
+            let boveda_bytes = crate::boveda::sellar_boveda(
+                &wasm_bytes,
+                &identidad,
+                cred.como_credencial()?,
+                &opts,
+            )?;
+            crate::boveda::limpiar_memoria_volatil(&mut wasm_bytes);
+            escribir_atomico(&srv.salida, &boveda_bytes)?;
+        } else {
+            let _ = validar_sello_servicio(&wasm_bytes, srv)?;
+            escribir_atomico(&srv.salida, &wasm_bytes)?;
+        }
     }
 
     Ok(srv.salida.clone())
@@ -1915,7 +2091,23 @@ fn lanzar_servicio(
     };
 
     let mut cmd = Command::new(ejecutable);
-    cmd.arg("ejecutar").arg(&ruta_wasm);
+    cmd.arg("ejecutar");
+    let artefacto_es_luxb = srv.cfg.es_luxb_directo
+        || srv.cfg.blindar
+        || ruta_wasm
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
+    if artefacto_es_luxb {
+        if let Some(ref p) = srv.cfg.llave_archivo {
+            cmd.arg("--llave-archivo").arg(p);
+        } else if let Some(ref var) = srv.cfg.llave_env {
+            cmd.arg("--llave-env").arg(var);
+        } else if let Some(ref var) = srv.cfg.frase_env {
+            cmd.arg("--frase-env").arg(var);
+        }
+    }
+    cmd.arg(&ruta_wasm);
     if let Some(mb) = srv.cfg.limites.max_memoria_mb {
         cmd.arg("--max-memoria").arg(mb.to_string());
     }
@@ -3764,6 +3956,9 @@ mod tests {
             intervalo_ms: None,
             gracia_inicio_ms: None,
             env_archivo: None,
+            boveda: manifiesto::BovedaManifiesto::default(),
+            permisos_permitidos: None,
+            permisos_bloqueados: None,
         };
         assert!(validar_servicios(&[mk("api"), mk("worker")]).is_ok());
         let err_dup = validar_servicios(&[mk("api"), mk("api")]).unwrap_err();

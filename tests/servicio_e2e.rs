@@ -1180,3 +1180,282 @@ fn e2e_servicio_logs_seguir_rotacion_y_sigterm() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn e2e_servicio_luxb_arranca_y_permisos_bloqueados_rechaza_antes_de_descifrar() {
+    let tmp = dir_temp_test("boveda_luxb");
+    let home_aislado = tmp.join("home_lux");
+    let dir_estado_ok = tmp.join("estado_ok");
+    let dir_estado_bad = tmp.join("estado_bad");
+    fs::create_dir_all(&home_aislado).unwrap();
+
+    // 1. Generar llave 0600 y compilar servicio .luxb válido
+    let ruta_llave = tmp.join("srv.key");
+    let out_key = Command::new(lux_bin())
+        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .env("HOME", &home_aislado)
+        .output()
+        .expect("generar llave srv");
+    assert!(out_key.status.success());
+
+    let src_ok = tmp.join("srv_ok.lux");
+    let luxb_ok = tmp.join("srv_ok.luxb");
+    fs::write(
+        &src_ok,
+        r#"
+pide consola
+pide tiempo
+muestra "srv_luxb_arrancado_ok"
+mientras verdadero {
+    dormir(40)
+}
+"#,
+    )
+    .unwrap();
+    let out_comp_ok = Command::new(lux_bin())
+        .args([
+            "compilar",
+            &src_ok.to_string_lossy(),
+            "--blindar",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "-o",
+            &luxb_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .expect("compilar srv_ok.luxb");
+    assert!(
+        out_comp_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_comp_ok.stderr)
+    );
+    // Eliminar fuente .lux para garantizar que el servicio ejecuta exclusivamente el .luxb
+    fs::remove_file(&src_ok).unwrap();
+
+    let man_ok = tmp.join("lux.toml");
+    fs::write(
+        &man_ok,
+        r#"
+[proyecto]
+nombre = "srv_luxb_ok"
+
+[seguridad]
+permisos_permitidos = ["consola", "tiempo"]
+
+[[servicio]]
+nombre = "api_boveda"
+entrada = "srv_ok.luxb"
+llave_archivo = "srv.key"
+reiniciar = "en_fallo"
+"#,
+    )
+    .unwrap();
+
+    let child_ok = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &man_ok.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado_ok.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("arrancar servicio desde .luxb");
+    let mut guardia_ok = GuardiaHijo::nuevo(child_ok, dir_estado_ok.clone());
+
+    let estado_ok = esperar_estado(&dir_estado_ok, Duration::from_secs(6), |txt| {
+        extraer_campo_str_servicio(txt, "api_boveda", "estado").as_deref() == Some("activo")
+    });
+    assert!(extraer_campo_num_servicio(&estado_ok, "api_boveda", "pid").is_some());
+
+    let limite_log = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Ok(log) = fs::read_to_string(dir_estado_ok.join("logs/api_boveda.log")) {
+            if log.contains("srv_luxb_arrancado_ok") {
+                break;
+            }
+        }
+        assert!(Instant::now() < limite_log, "el servicio .luxb no escribió su salida esperada");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let det = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado_ok.to_string_lossy(),
+        ])
+        .output()
+        .expect("detener servicio .luxb");
+    assert!(det.status.success());
+    let _ = guardia_ok.esperar_fin(Duration::from_secs(4));
+
+    // 2. Servicio .luxb con capacidad prohibida por permisos_bloqueados: rechazado ANTES de descifrar (sin llave)
+    let src_bad = tmp.join("srv_bad.lux");
+    let luxb_bad = tmp.join("srv_bad.luxb");
+    fs::write(
+        &src_bad,
+        "pide consola\npide red \"ejemplo.com\"\nmuestra \"NO_DEBE_EJECUTARSE\"\n",
+    )
+    .unwrap();
+    let out_comp_bad = Command::new(lux_bin())
+        .args([
+            "compilar",
+            &src_bad.to_string_lossy(),
+            "--blindar",
+            "--llave-archivo",
+            &ruta_llave.to_string_lossy(),
+            "-o",
+            &luxb_bad.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .output()
+        .expect("compilar srv_bad.luxb");
+    assert!(out_comp_bad.status.success());
+    // Eliminar la llave secreta para demostrar que rechaza ANTES de descifrar
+    fs::remove_file(&ruta_llave).unwrap();
+
+    let man_bad = tmp.join("lux_bloqueado.toml");
+    fs::write(
+        &man_bad,
+        r#"
+[proyecto]
+nombre = "srv_luxb_bad"
+
+[seguridad]
+permisos_bloqueados = ["red"]
+
+[[servicio]]
+nombre = "srv_prohibido"
+entrada = "srv_bad.luxb"
+"#,
+    )
+    .unwrap();
+
+    let child_bad = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &man_bad.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado_bad.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("arrancar servicio con .luxb bloqueado");
+    let mut guardia_bad = GuardiaHijo::nuevo(child_bad, dir_estado_bad.clone());
+
+    let estado_bad = esperar_estado(&dir_estado_bad, Duration::from_secs(6), |txt| {
+        extraer_campo_str_servicio(txt, "srv_prohibido", "estado").as_deref() == Some("rechazado")
+    });
+    assert_eq!(
+        extraer_campo_num_servicio(&estado_bad, "srv_prohibido", "pid"),
+        None
+    );
+    let err = extraer_campo_str_servicio(&estado_bad, "srv_prohibido", "ultimo_error")
+        .unwrap_or_default();
+    assert!(
+        err.contains("permisos_bloqueados") && err.contains("red"),
+        "debió rechazar por permisos_bloqueados antes de intentar descifrar: {}",
+        err
+    );
+
+    let det_bad = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado_bad.to_string_lossy(),
+        ])
+        .output()
+        .expect("detener servicio bloqueado");
+    assert!(det_bad.status.success());
+    let _ = guardia_bad.esperar_fin(Duration::from_secs(4));
+
+    // 3. Servicio con blindar = true y llave_env en [[servicio]] (compila .lux -> .luxb y pasa credencial por env)
+    let dir_estado_env = tmp.join("estado_env");
+    let out_hex = Command::new(lux_bin())
+        .args(["boveda", "generar-llave"])
+        .env("HOME", &home_aislado)
+        .output()
+        .expect("generar llave stdout para servicio");
+    assert!(out_hex.status.success());
+    let hex_llave = String::from_utf8_lossy(&out_hex.stdout).trim().to_string();
+
+    let src_env = tmp.join("srv_env.lux");
+    fs::write(
+        &src_env,
+        "pide consola\npide tiempo\nmuestra \"srv_blindado_env_ok\"\nmientras verdadero {\n    dormir(40)\n}\n",
+    )
+    .unwrap();
+    let man_env = tmp.join("lux_env.toml");
+    fs::write(
+        &man_env,
+        r#"
+[proyecto]
+nombre = "srv_luxb_env"
+
+[[servicio]]
+nombre = "srv_env"
+entrada = "srv_env.lux"
+blindar = true
+llave_env = "LUX_E2E_SRV_LLAVE"
+"#,
+    )
+    .unwrap();
+
+    let child_env = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "iniciar",
+            "--manifiesto",
+            &man_env.to_string_lossy(),
+            "--dir-estado",
+            &dir_estado_env.to_string_lossy(),
+        ])
+        .env("HOME", &home_aislado)
+        .env("LUX_E2E_SRV_LLAVE", &hex_llave)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("arrancar servicio con blindar=true y llave_env");
+    let mut guardia_env = GuardiaHijo::nuevo(child_env, dir_estado_env.clone());
+
+    let _ = esperar_estado(&dir_estado_env, Duration::from_secs(6), |txt| {
+        extraer_campo_str_servicio(txt, "srv_env", "estado").as_deref() == Some("activo")
+    });
+    assert!(tmp.join(".lux/servicios/bin/srv_env.luxb").is_file());
+    let limite_env_log = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Ok(log) = fs::read_to_string(dir_estado_env.join("logs/srv_env.log")) {
+            if log.contains("srv_blindado_env_ok") {
+                break;
+            }
+        }
+        assert!(Instant::now() < limite_env_log, "srv_env no escribió salida esperada");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let det_env = Command::new(lux_bin())
+        .args([
+            "servicio",
+            "detener",
+            "--dir-estado",
+            &dir_estado_env.to_string_lossy(),
+        ])
+        .output()
+        .expect("detener servicio env");
+    assert!(det_env.status.success());
+    let _ = guardia_env.esperar_fin(Duration::from_secs(4));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

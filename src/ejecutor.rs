@@ -232,12 +232,12 @@ pub fn ejecutar_wasm_con_limites(
     )
 }
 
-pub fn ejecutar_wasm_con_config(
-    wasm_bytes: &[u8],
+fn construir_estado_host_ejecucion(
     caps: &Capacidades,
     args: Vec<String>,
+    entrada_captura: Option<&str>,
     config: ConfigEjecucion,
-) -> Result<(), String> {
+) -> (EstadoHost, LimitesEjecucion) {
     let limites = config.limites;
     let estado = EstadoHost {
         args,
@@ -267,16 +267,39 @@ pub fn ejecutar_wasm_con_config(
         wasm_actual: Vec::new(),
         permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Inactivo,
-        salida_capturada: None,
-        entrada_simulada: None,
+        salida_capturada: entrada_captura.map(|_| Vec::new()),
+        entrada_simulada: entrada_captura.map(|s| (s.as_bytes().to_vec(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
-            nucleo: crate::kernel::NucleoLux::por_defecto(),
-            kernel_pid: 0,
+        nucleo: crate::kernel::NucleoLux::por_defecto(),
+        kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
     };
+    (estado, limites)
+}
+
+pub fn ejecutar_wasm_con_config(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    config: ConfigEjecucion,
+) -> Result<(), String> {
+    let (estado, limites) = construir_estado_host_ejecucion(caps, args, None, config);
     let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
+    Ok(())
+}
+
+pub fn ejecutar_wasm_boveda_con_config(
+    descifrado: crate::boveda::WasmDescifrado,
+    caps: &Capacidades,
+    args: Vec<String>,
+    config: ConfigEjecucion,
+) -> Result<(), String> {
+    let (estado, limites) = construir_estado_host_ejecucion(caps, args, None, config);
+    let (_, res) =
+        ejecutar_interno_origen(OrigenWasm::Boveda(descifrado), caps, estado, limites)?;
+    res?;
     Ok(())
 }
 
@@ -315,46 +338,23 @@ pub fn ejecutar_wasm_capturado_con_config(
     entrada: &str,
     config: ConfigEjecucion,
 ) -> Result<String, String> {
-    let limites = config.limites;
-    let estado = EstadoHost {
-        args,
-        rutas_archivos: caps.rutas_archivos.clone(),
-        comandos_sistema: caps.comandos_sistema.clone(),
-        vars_entorno: caps.vars_entorno.clone(),
-        entorno_proyecto: std::sync::Arc::new(config.entorno),
-        destinos_red: caps.destinos_red.clone(),
-        red: GestorRed::default(),
-        mqtt: crate::mqtt::GestorMqtt::default(),
-        caps: caps.clone(),
-
-        rutas_base_datos: caps.rutas_base_datos.clone(),
-        base_datos_libre: caps.base_datos_libre,
-        bd: crate::bd::GestorBd::default(),
-        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
-        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        siguiente_tarea_id: 1,
-        fondo_activos: Vec::new(),
-        senal_recarga: None,
-        detenido_por_recarga: false,
-        wasm_actual: Vec::new(),
-        permisos_actuales: String::new(),
-        caja_negra: ModoCajaNegra::Inactivo,
-        salida_capturada: Some(Vec::new()),
-        entrada_simulada: Some((entrada.as_bytes().to_vec(), 0)),
-        limites: construir_limites_store(limites.max_memoria_bytes),
-        max_combustible: limites.max_combustible,
-            nucleo: crate::kernel::NucleoLux::por_defecto(),
-            kernel_pid: 0,
-        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
-        puente: crate::puente::GestorPuente::nuevo(),
-    };
+    let (estado, limites) = construir_estado_host_ejecucion(caps, args, Some(entrada), config);
     let out = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+pub fn ejecutar_wasm_boveda_capturado_con_config(
+    descifrado: crate::boveda::WasmDescifrado,
+    caps: &Capacidades,
+    args: Vec<String>,
+    entrada: &str,
+    config: ConfigEjecucion,
+) -> Result<String, String> {
+    let (estado, limites) = construir_estado_host_ejecucion(caps, args, Some(entrada), config);
+    let (estado_final, res) =
+        ejecutar_interno_origen(OrigenWasm::Boveda(descifrado), caps, estado, limites)?;
+    res?;
+    Ok(String::from_utf8_lossy(&estado_final.salida_capturada.unwrap_or_default()).to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -5711,13 +5711,26 @@ pub(crate) fn construir_linker(
     Ok(linker)
 }
 
+enum OrigenWasm<'a> {
+    Plano(&'a [u8]),
+    Boveda(crate::boveda::WasmDescifrado),
+}
+
 fn ejecutar_interno_con_estado(
     wasm_bytes: &[u8],
+    caps: &Capacidades,
+    estado: EstadoHost,
+    limites: LimitesEjecucion,
+) -> Result<(EstadoHost, Result<(), String>), String> {
+    ejecutar_interno_origen(OrigenWasm::Plano(wasm_bytes), caps, estado, limites)
+}
+
+fn ejecutar_interno_origen(
+    origen: OrigenWasm<'_>,
     caps: &Capacidades,
     mut estado: EstadoHost,
     limites: LimitesEjecucion,
 ) -> Result<(EstadoHost, Result<(), String>), String> {
-    estado.wasm_actual = wasm_bytes.to_vec();
     estado.permisos_actuales = caps.serializar_permisos();
     let es_raiz_kernel = caps.kernel && estado.kernel_pid == 0;
     if es_raiz_kernel {
@@ -5741,8 +5754,20 @@ fn ejecutar_interno_con_estado(
         config.consume_fuel(true);
     }
     let engine = Engine::new(&config);
-    let module = Module::new(&engine, wasm_bytes)
-        .map_err(|e| format!("Error al cargar módulo WASM: {}", e))?;
+    let module = match origen {
+        OrigenWasm::Plano(wasm_bytes) => {
+            estado.wasm_actual = wasm_bytes.to_vec();
+            Module::new(&engine, wasm_bytes)
+                .map_err(|e| format!("Error al cargar módulo WASM: {}", e))?
+        }
+        OrigenWasm::Boveda(desc) => {
+            // Minimizar permanencia en RAM: compilar a wasmi::Module y soltar BufferSecreto al instante.
+            let res = Module::new(&engine, desc.wasm.como_slice())
+                .map_err(|e| format!("Error al cargar módulo WASM de bóveda: {}", e));
+            drop(desc);
+            res?
+        }
+    };
     let mut store = Store::new(&engine, estado);
     store.limiter(|estado| &mut estado.limites);
     if limites.max_combustible > 0 || es_replay || es_hot_swap {
