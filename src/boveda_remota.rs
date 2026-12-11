@@ -636,7 +636,12 @@ mod tests {
         .expect("debe abrir .luxb con llave descargada en RAM");
         assert!(desc.wasm.len() > 8);
 
-        let stats = srv.estadisticas();
+        let limite_espera = Instant::now() + Duration::from_secs(2);
+        let mut stats = srv.estadisticas();
+        while stats.sesiones_activas > 0 && Instant::now() < limite_espera {
+            thread::sleep(Duration::from_millis(10));
+            stats = srv.estadisticas();
+        }
         assert_eq!(stats.peticiones_ok, 1);
         assert_eq!(stats.peticiones_rechazadas, 0);
         assert_eq!(stats.sesiones_activas, 0);

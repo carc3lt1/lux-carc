@@ -1,6 +1,6 @@
 [package]
 name = "lux-compiler"
-version = "4.6.0"
+version = "4.7.0"
 edition = "2021"
 description = "Lenguaje de programación en español compilado a WebAssembly nativo con sandbox por capacidades"
 license = "MIT"
