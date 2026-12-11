@@ -26,22 +26,45 @@ const TIPO_PINGREQ: u8 = 12;
 const TIPO_PINGRESP: u8 = 13;
 const TIPO_DISCONNECT: u8 = 14;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VersionMqtt {
+    #[default]
+    V3_1_1,
+    V5_0,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MensajeMqtt {
     pub tema: String,
     pub mensaje: String,
     pub qos: u8,
     pub retenido: bool,
+    pub propiedades: Vec<(String, String)>,
 }
 
 impl MensajeMqtt {
     pub fn a_json(&self) -> String {
+        if self.propiedades.is_empty() {
+            return format!(
+                "{{\"tema\":{},\"mensaje\":{},\"qos\":{},\"retenido\":{}}}",
+                escapar_json(&self.tema),
+                escapar_json(&self.mensaje),
+                self.qos,
+                if self.retenido { "true" } else { "false" }
+            );
+        }
+        let props_json: Vec<String> = self
+            .propiedades
+            .iter()
+            .map(|(k, v)| format!("{}:{}", escapar_json(k), escapar_json(v)))
+            .collect();
         format!(
-            "{{\"tema\":{},\"mensaje\":{},\"qos\":{},\"retenido\":{}}}",
+            "{{\"tema\":{},\"mensaje\":{},\"qos\":{},\"retenido\":{},\"propiedades\":{{{}}}}}",
             escapar_json(&self.tema),
             escapar_json(&self.mensaje),
             self.qos,
-            if self.retenido { "true" } else { "false" }
+            if self.retenido { "true" } else { "false" },
+            props_json.join(",")
         )
     }
 }
@@ -59,6 +82,8 @@ pub struct OpcionesConexionMqtt {
     pub keepalive_seg: u16,
     pub sesion_limpia: bool,
     pub lwt: Option<LwtMqtt>,
+    pub version: VersionMqtt,
+    pub propiedades: Vec<(String, String)>,
 }
 
 impl Default for OpcionesConexionMqtt {
@@ -67,6 +92,8 @@ impl Default for OpcionesConexionMqtt {
             keepalive_seg: KEEP_ALIVE_SEGUNDOS,
             sesion_limpia: true,
             lwt: None,
+            version: VersionMqtt::V3_1_1,
+            propiedades: Vec::new(),
         }
     }
 }
@@ -145,12 +172,13 @@ impl ClienteMqtt {
     }
 
     fn procesar_publish(&mut self, cab: u8, cuerpo: &[u8]) -> Result<MensajeMqtt, String> {
+        let version = self.opciones.version;
         let res = {
             let flujo = self
                 .flujo
                 .as_mut()
                 .ok_or_else(|| "cliente MQTT desconectado".to_string())?;
-            procesar_publish_entrante(flujo, cab, cuerpo)
+            procesar_publish_entrante(flujo, version, cab, cuerpo)
         };
         match res {
             Ok(msg) => {
@@ -319,6 +347,18 @@ impl GestorMqtt {
         qos: i64,
         retenido: bool,
     ) -> Result<bool, String> {
+        self.publicar_con_propiedades(id, tema, mensaje, qos, retenido, &[])
+    }
+
+    pub fn publicar_con_propiedades(
+        &mut self,
+        id: i64,
+        tema: &str,
+        mensaje: &str,
+        qos: i64,
+        retenido: bool,
+        propiedades: &[(String, String)],
+    ) -> Result<bool, String> {
         if !(0..=1).contains(&qos) {
             return Err(format!(
                 "QoS MQTT no soportado: {} (solo se admite 0 o 1)",
@@ -334,6 +374,13 @@ impl GestorMqtt {
             .get_mut(&id)
             .ok_or_else(|| format!("cliente MQTT {} no existe", id))?;
 
+        let version = cliente.opciones.version;
+        if version == VersionMqtt::V3_1_1 && !propiedades.is_empty() {
+            return Err(
+                "propiedades de usuario MQTT 5.0 no soportadas en sesión 3.1.1".to_string(),
+            );
+        }
+
         let qos_u8 = qos as u8;
         let paquete_id = if qos_u8 > 0 {
             Some(cliente.asignar_paquete_id())
@@ -341,10 +388,14 @@ impl GestorMqtt {
             None
         };
 
-        let mut cuerpo = Vec::with_capacity(2 + tema.len() + 2 + mensaje.len());
+        let mut cuerpo = Vec::with_capacity(8 + tema.len() + mensaje.len());
         escribir_texto_mqtt(&mut cuerpo, tema)?;
         if let Some(pid) = paquete_id {
             cuerpo.extend_from_slice(&pid.to_be_bytes());
+        }
+        if version == VersionMqtt::V5_0 {
+            let props_bytes = codificar_propiedades_usuario(propiedades)?;
+            cuerpo.extend_from_slice(&props_bytes);
         }
         cuerpo.extend_from_slice(mensaje.as_bytes());
 
@@ -354,9 +405,7 @@ impl GestorMqtt {
 
         if let Some(pid) = paquete_id {
             let ack = esperar_ack(cliente, id, TIPO_PUBACK, Some(pid), "PUBACK")?;
-            if ack.len() != 2 {
-                return Err("paquete PUBACK MQTT malformado".to_string());
-            }
+            validar_cuerpo_puback(version, &ack)?;
         }
         Ok(true)
     }
@@ -402,18 +451,20 @@ impl GestorMqtt {
             .get_mut(&id)
             .ok_or_else(|| format!("cliente MQTT {} no existe", id))?;
 
+        let version = cliente.opciones.version;
         let pid = cliente.asignar_paquete_id();
-        let mut cuerpo = Vec::with_capacity(4 + filtro_tema.len());
+        let mut cuerpo = Vec::with_capacity(6 + filtro_tema.len());
         cuerpo.extend_from_slice(&pid.to_be_bytes());
+        if version == VersionMqtt::V5_0 {
+            cuerpo.push(0x00); // properties_length = 0
+        }
         escribir_texto_mqtt(&mut cuerpo, filtro_tema)?;
 
         let pkt = construir_paquete((TIPO_UNSUBSCRIBE << 4) | 0x02, &cuerpo)?;
         cliente.enviar_paquete(id, &pkt)?;
 
         let ack = esperar_ack(cliente, id, TIPO_UNSUBACK, Some(pid), "UNSUBACK")?;
-        if ack.len() != 2 {
-            return Err("paquete UNSUBACK MQTT malformado".to_string());
-        }
+        validar_cuerpo_unsuback(version, &ack)?;
         cliente.suscripciones.retain(|(t, _)| t != filtro_tema);
         Ok(true)
     }
@@ -581,12 +632,20 @@ pub fn construir_paquete_connect(
         flags |= 0x40;
     }
 
+    let nivel_protocolo = match opciones.version {
+        VersionMqtt::V3_1_1 => 0x04u8,
+        VersionMqtt::V5_0 => 0x05u8,
+    };
+    if opciones.version == VersionMqtt::V3_1_1 && !opciones.propiedades.is_empty() {
+        return Err("propiedades de usuario MQTT 5.0 requieren version \"5.0\"".to_string());
+    }
+
     let lwt_len = opciones
         .lwt
         .as_ref()
-        .map_or(0, |w| 4 + w.topico.len() + w.mensaje.len());
+        .map_or(0, |w| 5 + w.topico.len() + w.mensaje.len());
     let mut cuerpo =
-        Vec::with_capacity(16 + cliente_id.len() + lwt_len + usuario.len() + clave.len());
+        Vec::with_capacity(24 + cliente_id.len() + lwt_len + usuario.len() + clave.len());
     cuerpo.extend_from_slice(&[
         0x00,
         0x04,
@@ -594,14 +653,21 @@ pub fn construir_paquete_connect(
         b'Q',
         b'T',
         b'T',
-        0x04, // MQTT 3.1.1
+        nivel_protocolo,
         flags,
         (opciones.keepalive_seg >> 8) as u8,
         (opciones.keepalive_seg & 0xFF) as u8,
     ]);
-    // Orden §3.1.3: Client Identifier -> Will Topic -> Will Message -> User Name -> Password
+    if opciones.version == VersionMqtt::V5_0 {
+        let props_bytes = codificar_propiedades_usuario(&opciones.propiedades)?;
+        cuerpo.extend_from_slice(&props_bytes);
+    }
+    // Orden §3.1.3: Client Identifier -> [Will Properties] -> Will Topic -> Will Message -> User Name -> Password
     escribir_texto_mqtt(&mut cuerpo, cliente_id)?;
     if let Some(ref lwt) = opciones.lwt {
+        if opciones.version == VersionMqtt::V5_0 {
+            cuerpo.push(0x00); // Will Properties length = 0
+        }
         escribir_texto_mqtt(&mut cuerpo, &lwt.topico)?;
         escribir_texto_mqtt(&mut cuerpo, &lwt.mensaje)?;
     }
@@ -641,10 +707,28 @@ fn abrir_y_autenticar_flujo(
 
     let (cab, resp) = leer_paquete(&mut flujo, None)?
         .ok_or_else(|| "timeout esperando CONNACK del servidor MQTT".to_string())?;
-    if (cab >> 4) != TIPO_CONNACK || (cab & 0x0F) != 0 || resp.len() != 2 {
+    if (cab >> 4) != TIPO_CONNACK || (cab & 0x0F) != 0 {
         return Err("respuesta CONNACK MQTT malformada".to_string());
     }
-    validar_codigo_connack(resp[1])?;
+    match opciones.version {
+        VersionMqtt::V3_1_1 => {
+            if resp.len() != 2 {
+                return Err("respuesta CONNACK MQTT malformada".to_string());
+            }
+            validar_codigo_connack(resp[1])?;
+        }
+        VersionMqtt::V5_0 => {
+            if resp.len() < 3 {
+                return Err("respuesta CONNACK MQTT 5.0 malformada".to_string());
+            }
+            validar_codigo_connack_v5(resp[1])?;
+            let mut pos = 2usize;
+            let _ = leer_propiedades_mqtt5(&resp, &mut pos)?;
+            if pos != resp.len() {
+                return Err("bytes sobrantes al final de CONNACK MQTT 5.0".to_string());
+            }
+        }
+    }
     Ok(flujo)
 }
 
@@ -654,9 +738,13 @@ fn enviar_suscripcion(
     filtro_tema: &str,
     qos: u8,
 ) -> Result<(), String> {
+    let version = cliente.opciones.version;
     let pid = cliente.asignar_paquete_id();
-    let mut cuerpo = Vec::with_capacity(5 + filtro_tema.len());
+    let mut cuerpo = Vec::with_capacity(6 + filtro_tema.len());
     cuerpo.extend_from_slice(&pid.to_be_bytes());
+    if version == VersionMqtt::V5_0 {
+        cuerpo.push(0x00); // properties_length = 0
+    }
     escribir_texto_mqtt(&mut cuerpo, filtro_tema)?;
     cuerpo.push(qos);
 
@@ -664,11 +752,8 @@ fn enviar_suscripcion(
     cliente.enviar_paquete(id, &pkt)?;
 
     let ack = esperar_ack(cliente, id, TIPO_SUBACK, Some(pid), "SUBACK")?;
-    if ack.len() < 3 {
-        return Err("paquete SUBACK MQTT malformado".to_string());
-    }
-    let codigo = ack[2];
-    if codigo == 0x80 || codigo > 0x02 {
+    let codigo = extraer_codigo_suback(version, &ack)?;
+    if codigo >= 0x80 || codigo > 0x02 {
         return Err(format!(
             "suscripción MQTT a '{}' rechazada por el broker (código 0x{:02x})",
             filtro_tema, codigo
@@ -746,6 +831,36 @@ pub fn parsear_opciones_mqtt_json(raw: &str) -> Result<OpcionesConexionMqtt, Str
                 "lwt_retenido" => {
                     lwt_retenido = Some(parser.leer_booleano("lwt_retenido")?);
                 }
+                "version" => {
+                    if parser.siguiente_es('"') {
+                        let v_str = parser.leer_cadena()?;
+                        opts.version = match v_str.trim() {
+                            "5.0" | "5" => VersionMqtt::V5_0,
+                            "3.1.1" | "3.1" | "4" => VersionMqtt::V3_1_1,
+                            otro => {
+                                return Err(format!(
+                                    "versión MQTT no soportada: '{}' (usa \"3.1.1\" o \"5.0\")",
+                                    otro
+                                ));
+                            }
+                        };
+                    } else {
+                        let v_int = parser.leer_entero("version")?;
+                        opts.version = match v_int {
+                            5 => VersionMqtt::V5_0,
+                            4 => VersionMqtt::V3_1_1,
+                            otro => {
+                                return Err(format!(
+                                    "versión MQTT no soportada: {} (usa 4/\"3.1.1\" o 5/\"5.0\")",
+                                    otro
+                                ));
+                            }
+                        };
+                    }
+                }
+                "propiedades" => {
+                    opts.propiedades = parser.leer_mapa_cadenas("propiedades")?;
+                }
                 otro => {
                     return Err(format!("opción MQTT desconocida en JSON: '{}'", otro));
                 }
@@ -764,6 +879,10 @@ pub fn parsear_opciones_mqtt_json(raw: &str) -> Result<OpcionesConexionMqtt, Str
     parser.saltar_espacios();
     if !parser.terminado() {
         return Err("contenido extra inesperado tras objeto JSON de opciones MQTT".to_string());
+    }
+
+    if opts.version == VersionMqtt::V3_1_1 && !opts.propiedades.is_empty() {
+        return Err("propiedades de usuario MQTT requieren version \"5.0\"".to_string());
     }
 
     if let Some(topico) = lwt_topico {
@@ -940,6 +1059,37 @@ impl<'a> ParserOpcionesJson<'a> {
         }
         Err("cadena JSON sin cerrar en opciones MQTT".to_string())
     }
+
+    fn leer_mapa_cadenas(&mut self, campo: &str) -> Result<Vec<(String, String)>, String> {
+        self.consumir_char(
+            '{',
+            &format!("se esperaba objeto JSON para '{}'", campo),
+        )?;
+        self.saltar_espacios();
+        let mut pares = Vec::new();
+        if !self.siguiente_es('}') {
+            loop {
+                self.saltar_espacios();
+                let k = self.leer_cadena()?;
+                self.saltar_espacios();
+                self.consumir_char(
+                    ':',
+                    &format!("se esperaba ':' en objeto '{}'", campo),
+                )?;
+                self.saltar_espacios();
+                let v = self.leer_cadena()?;
+                pares.push((k, v));
+                self.saltar_espacios();
+                if self.intentar_char(',') {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.saltar_espacios();
+        self.consumir_char('}', &format!("se esperaba '}}' al cerrar '{}'", campo))?;
+        Ok(pares)
+    }
 }
 
 fn cerrar_flujo_ordenado(flujo: &mut Flujo) {
@@ -1112,11 +1262,49 @@ fn construir_paquete(tipo_y_banderas: u8, cuerpo: &[u8]) -> Result<Vec<u8>, Stri
     Ok(pkt)
 }
 
+fn escribir_todo_mqtt(flujo: &mut Flujo, mut datos: &[u8]) -> std::io::Result<()> {
+    while !datos.is_empty() {
+        match flujo.write(datos) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "escritura nula en socket MQTT",
+                ));
+            }
+            Ok(n) => datos = &datos[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        match flujo.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn leer_exacto_mqtt(flujo: &mut Flujo, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match flujo.read(&mut buf[pos..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "conexión MQTT cerrada prematuramente",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn escribir_paquete(flujo: &mut Flujo, pkt: &[u8]) -> Result<(), String> {
-    flujo
-        .write_all(pkt)
-        .and_then(|_| flujo.flush())
-        .map_err(|e| format!("error enviando paquete MQTT: {}", e))
+    escribir_todo_mqtt(flujo, pkt).map_err(|e| format!("error enviando paquete MQTT: {}", e))
 }
 
 fn leer_paquete(
@@ -1127,20 +1315,23 @@ fn leer_paquete(
         let _ = flujo.set_read_timeout(Some(dur));
     }
     let mut cab = [0u8; 1];
-    let n = match flujo.read(&mut cab) {
-        Ok(n) => n,
-        Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {
-            if timeout_primer_byte.is_some() {
-                let _ = flujo.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
-                return Ok(None);
+    let n = loop {
+        match flujo.read(&mut cab) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {
+                if timeout_primer_byte.is_some() {
+                    let _ = flujo.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
+                    return Ok(None);
+                }
+                return Err("timeout leyendo cabecera MQTT".to_string());
             }
-            return Err("timeout leyendo cabecera MQTT".to_string());
-        }
-        Err(e) => {
-            if timeout_primer_byte.is_some() {
-                let _ = flujo.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
+            Err(e) => {
+                if timeout_primer_byte.is_some() {
+                    let _ = flujo.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
+                }
+                return Err(format!("error leyendo cabecera MQTT: {}", e));
             }
-            return Err(format!("error leyendo cabecera MQTT: {}", e));
         }
     };
     if timeout_primer_byte.is_some() {
@@ -1154,18 +1345,22 @@ fn leer_paquete(
     let mut remaining_len: usize = 0;
     let mut b_rl = [0u8; 1];
     for i in 0..4 {
-        flujo
-            .read_exact(&mut b_rl)
+        leer_exacto_mqtt(flujo, &mut b_rl)
             .map_err(|e| format!("error leyendo Remaining Length MQTT: {}", e))?;
         if avanzar_remaining_length(b_rl[0], i, &mut mult, &mut remaining_len)? {
             break;
         }
     }
 
+    if remaining_len > MAX_PAQUETE_MQTT {
+        return Err(format!(
+            "paquete MQTT excede el límite máximo de {} bytes",
+            MAX_PAQUETE_MQTT
+        ));
+    }
     let mut cuerpo = vec![0u8; remaining_len];
     if remaining_len > 0 {
-        flujo
-            .read_exact(&mut cuerpo)
+        leer_exacto_mqtt(flujo, &mut cuerpo)
             .map_err(|e| format!("error leyendo cuerpo de paquete MQTT: {}", e))?;
     }
     Ok(Some((cab[0], cuerpo)))
@@ -1186,8 +1381,201 @@ fn validar_codigo_connack(codigo: u8) -> Result<(), String> {
     }
 }
 
+fn validar_codigo_connack_v5(codigo: u8) -> Result<(), String> {
+    match codigo {
+        0x00 => Ok(()),
+        0x84 => Err("CONNACK MQTT 5.0 rechazado (0x84): versión no soportada".to_string()),
+        0x85 => Err("CONNACK MQTT 5.0 rechazado (0x85): identificador de cliente inválido".to_string()),
+        0x86 => Err("CONNACK MQTT 5.0 rechazado (0x86): usuario o contraseña inválidos".to_string()),
+        0x87 => Err("CONNACK MQTT 5.0 rechazado (0x87): conexión no autorizada".to_string()),
+        0x88 => Err("CONNACK MQTT 5.0 rechazado (0x88): servidor no disponible".to_string()),
+        otro => Err(format!(
+            "CONNACK MQTT 5.0 rechazado con código 0x{:02x}",
+            otro
+        )),
+    }
+}
+
+fn leer_vbi_slice(datos: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let mut mult: usize = 1;
+    let mut valor: usize = 0;
+    for i in 0..4 {
+        let b = *datos
+            .get(*pos)
+            .ok_or_else(|| "Variable Byte Integer MQTT 5.0 truncado".to_string())?;
+        *pos += 1;
+        if avanzar_remaining_length(b, i, &mut mult, &mut valor)? {
+            return Ok(valor);
+        }
+    }
+    Err("Variable Byte Integer MQTT 5.0 malformado".to_string())
+}
+
+fn codificar_propiedades_usuario(props: &[(String, String)]) -> Result<Vec<u8>, String> {
+    if props.is_empty() {
+        return Ok(vec![0x00]);
+    }
+    let mut prop_bytes = Vec::new();
+    for (k, v) in props {
+        prop_bytes.push(0x26); // User Property
+        escribir_texto_mqtt(&mut prop_bytes, k)?;
+        escribir_texto_mqtt(&mut prop_bytes, v)?;
+    }
+    let mut out = codificar_remaining_length(prop_bytes.len())?;
+    out.extend_from_slice(&prop_bytes);
+    Ok(out)
+}
+
+fn leer_propiedades_mqtt5(
+    datos: &[u8],
+    pos: &mut usize,
+) -> Result<Vec<(String, String)>, String> {
+    let prop_len = leer_vbi_slice(datos, pos)?;
+    let fin = pos
+        .checked_add(prop_len)
+        .ok_or_else(|| "desbordamiento de longitud de propiedades MQTT 5.0".to_string())?;
+    if fin > datos.len() {
+        return Err("propiedades MQTT 5.0 truncadas (exceden paquete)".to_string());
+    }
+    let mut user_props = Vec::new();
+    let vista = &datos[..fin];
+    while *pos < fin {
+        let prop_id = vista[*pos];
+        *pos += 1;
+        match prop_id {
+            0x01 | 0x17 | 0x19 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2A => {
+                if *pos + 1 > fin {
+                    return Err("propiedad MQTT 5.0 (u8) truncada".to_string());
+                }
+                *pos += 1;
+            }
+            0x13 | 0x21 | 0x22 | 0x23 => {
+                if *pos + 2 > fin {
+                    return Err("propiedad MQTT 5.0 (u16) truncada".to_string());
+                }
+                *pos += 2;
+            }
+            0x02 | 0x11 | 0x18 | 0x27 => {
+                if *pos + 4 > fin {
+                    return Err("propiedad MQTT 5.0 (u32) truncada".to_string());
+                }
+                *pos += 4;
+            }
+            0x0B => {
+                let _ = leer_vbi_slice(vista, pos)?;
+            }
+            0x03 | 0x08 | 0x12 | 0x15 | 0x1A | 0x1C | 0x1F => {
+                let _ = leer_texto_mqtt(vista, pos)?;
+            }
+            0x09 | 0x16 => {
+                if *pos + 2 > fin {
+                    return Err("propiedad binaria MQTT 5.0 truncada".to_string());
+                }
+                let blen = u16::from_be_bytes([vista[*pos], vista[*pos + 1]]) as usize;
+                *pos += 2;
+                if *pos + blen > fin {
+                    return Err("datos binarios de propiedad MQTT 5.0 truncados".to_string());
+                }
+                *pos += blen;
+            }
+            0x26 => {
+                let clave = leer_texto_mqtt(vista, pos)?;
+                let valor = leer_texto_mqtt(vista, pos)?;
+                user_props.push((clave, valor));
+            }
+            otro => {
+                return Err(format!(
+                    "identificador de propiedad MQTT 5.0 desconocido: 0x{:02x}",
+                    otro
+                ));
+            }
+        }
+    }
+    Ok(user_props)
+}
+
+fn validar_cuerpo_puback(version: VersionMqtt, cuerpo: &[u8]) -> Result<(), String> {
+    match version {
+        VersionMqtt::V3_1_1 => {
+            if cuerpo.len() != 2 {
+                return Err("paquete PUBACK MQTT malformado".to_string());
+            }
+        }
+        VersionMqtt::V5_0 => {
+            if cuerpo.len() < 2 {
+                return Err("paquete PUBACK MQTT 5.0 truncado".to_string());
+            }
+            if cuerpo.len() >= 3 {
+                let reason = cuerpo[2];
+                if reason >= 0x80 {
+                    return Err(format!("PUBACK MQTT 5.0 rechazado (0x{:02x})", reason));
+                }
+                if cuerpo.len() >= 4 {
+                    let mut pos = 3;
+                    let _ = leer_propiedades_mqtt5(cuerpo, &mut pos)?;
+                    if pos != cuerpo.len() {
+                        return Err("bytes sobrantes en PUBACK MQTT 5.0".to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extraer_codigo_suback(version: VersionMqtt, cuerpo: &[u8]) -> Result<u8, String> {
+    match version {
+        VersionMqtt::V3_1_1 => {
+            if cuerpo.len() < 3 {
+                return Err("paquete SUBACK MQTT malformado".to_string());
+            }
+            Ok(cuerpo[2])
+        }
+        VersionMqtt::V5_0 => {
+            if cuerpo.len() < 4 {
+                return Err("paquete SUBACK MQTT 5.0 malformado".to_string());
+            }
+            let mut pos = 2;
+            let _ = leer_propiedades_mqtt5(cuerpo, &mut pos)?;
+            if pos >= cuerpo.len() {
+                return Err("SUBACK MQTT 5.0 sin códigos de retorno".to_string());
+            }
+            Ok(cuerpo[pos])
+        }
+    }
+}
+
+fn validar_cuerpo_unsuback(version: VersionMqtt, cuerpo: &[u8]) -> Result<(), String> {
+    match version {
+        VersionMqtt::V3_1_1 => {
+            if cuerpo.len() != 2 {
+                return Err("paquete UNSUBACK MQTT malformado".to_string());
+            }
+            Ok(())
+        }
+        VersionMqtt::V5_0 => {
+            if cuerpo.len() < 4 {
+                return Err("paquete UNSUBACK MQTT 5.0 malformado".to_string());
+            }
+            let mut pos = 2;
+            let _ = leer_propiedades_mqtt5(cuerpo, &mut pos)?;
+            if pos >= cuerpo.len() {
+                return Err("UNSUBACK MQTT 5.0 sin códigos de razón".to_string());
+            }
+            if cuerpo[pos] >= 0x80 {
+                return Err(format!(
+                    "UNSUBACK MQTT 5.0 rechazado (0x{:02x})",
+                    cuerpo[pos]
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn procesar_publish_entrante(
     flujo: &mut Flujo,
+    version: VersionMqtt,
     cab: u8,
     cuerpo: &[u8],
 ) -> Result<MensajeMqtt, String> {
@@ -1212,6 +1600,12 @@ fn procesar_publish_entrante(
         None
     };
 
+    let propiedades = if version == VersionMqtt::V5_0 {
+        leer_propiedades_mqtt5(cuerpo, &mut pos)?
+    } else {
+        Vec::new()
+    };
+
     let mensaje = String::from_utf8_lossy(&cuerpo[pos..]).into_owned();
     if let Some(pid) = packet_id {
         let puback = [TIPO_PUBACK << 4, 0x02, (pid >> 8) as u8, (pid & 0xFF) as u8];
@@ -1223,6 +1617,7 @@ fn procesar_publish_entrante(
         mensaje,
         qos,
         retenido,
+        propiedades,
     })
 }
 
@@ -1272,6 +1667,13 @@ fn esperar_ack(
         }
         match tipo {
             TIPO_PUBLISH => {
+                if cliente.cola.len() >= MAX_COLA_MENSAJES {
+                    cliente.marcar_desconectado();
+                    return Err(format!(
+                        "cola de mensajes MQTT llena (máximo {})",
+                        MAX_COLA_MENSAJES
+                    ));
+                }
                 let msg = cliente.procesar_publish(cab, &cuerpo)?;
                 encolar_mensaje(&mut cliente.cola, msg)?;
             }
@@ -1399,6 +1801,7 @@ mod tests {
             mensaje: "linea1\nlinea2".to_string(),
             qos: 1,
             retenido: true,
+            propiedades: Vec::new(),
         };
         assert_eq!(
             msg.a_json(),
@@ -1975,5 +2378,259 @@ mod tests {
         h_cerrado.join().unwrap();
         assert!(!gestor.reconectar(id_c, &permitidos).unwrap());
         assert!(gestor.cerrar(id_c));
+    }
+
+    #[test]
+    fn test_v46_mqtt_fragmentacion_byte_a_byte_y_contrapresion_cola() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock frag");
+        let port = listener.local_addr().unwrap().port();
+
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = mock_leer_paquete(&mut s);
+            mock_enviar_paquete(&mut s, 0x20, &[0x00, 0x00]);
+
+            // 1. Enviar PUBLISH de > 160 bytes (Remaining Length de 2 bytes) fragmentado de 1..3 bytes
+            let payload_largo = "X".repeat(180);
+            let mut body = Vec::new();
+            escribir_texto_mqtt(&mut body, "iot/fragmentado").unwrap();
+            body.extend_from_slice(&7u16.to_be_bytes()); // packet_id QoS 1
+            body.extend_from_slice(payload_largo.as_bytes());
+            let pkt = construir_paquete(0x32, &body).unwrap();
+            let mut pos = 0usize;
+            let mut paso = 1usize;
+            while pos < pkt.len() {
+                let fin = (pos + paso).min(pkt.len());
+                s.write_all(&pkt[pos..fin]).unwrap();
+                s.flush().unwrap();
+                pos = fin;
+                paso = if paso == 3 { 1 } else { paso + 1 };
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            // Verificar PUBACK(7)
+            let (cab_ack, body_ack) = mock_leer_paquete(&mut s);
+            assert_eq!(cab_ack, 0x40);
+            assert_eq!(body_ack, 7u16.to_be_bytes());
+
+            // 2. Simular ráfaga durante PING que supera MAX_COLA_MENSAJES (1024)
+            let (cab_ping, _) = mock_leer_paquete(&mut s);
+            assert_eq!(cab_ping, 0xC0);
+            for idx in 0..=(MAX_COLA_MENSAJES + 2) {
+                let mut pb = Vec::new();
+                escribir_texto_mqtt(&mut pb, "iot/rafaga").unwrap();
+                pb.extend_from_slice(format!("m{}", idx).as_bytes());
+                let p = construir_paquete(0x30, &pb).unwrap();
+                if s.write_all(&p).is_err() {
+                    break;
+                }
+            }
+            let _ = s.flush();
+        });
+
+        let permitidos = vec!["127.0.0.1".to_string()];
+        let mut gestor = GestorMqtt::default();
+        let id = gestor
+            .conectar(
+                &format!("mqtt://127.0.0.1:{}", port),
+                "c-frag",
+                "",
+                "",
+                &permitidos,
+            )
+            .unwrap();
+
+        let msg_json = gestor
+            .recibir(id, 2000)
+            .expect("debe recomponer PUBLISH fragmentado")
+            .expect("PUBLISH recibido");
+        assert!(msg_json.contains("iot/fragmentado"), "{}", msg_json);
+        assert!(msg_json.contains(&"X".repeat(180)), "{}", msg_json);
+
+        // Ráfaga durante ping() debe activar contrapresión al exceder MAX_COLA_MENSAJES
+        let err_cola = gestor
+            .ping(id)
+            .expect_err("ráfaga mayor a MAX_COLA_MENSAJES debe rechazarse con contrapresión");
+        assert!(err_cola.contains("cola de mensajes MQTT llena"), "{}", err_cola);
+        assert!(gestor.cerrar(id));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn test_v46_mqtt5_connect_connack_y_publish_user_properties() {
+        let opts_json = r#"{
+            "version": "5.0",
+            "keepalive_seg": 45,
+            "sesion_limpia": true,
+            "propiedades": {
+                "app": "lux-iot",
+                "region": "mx-1"
+            }
+        }"#;
+        let opts = parsear_opciones_mqtt_json(opts_json).expect("parsear opciones MQTT 5.0");
+        assert_eq!(opts.version, VersionMqtt::V5_0);
+        assert_eq!(
+            opts.propiedades,
+            vec![
+                ("app".to_string(), "lux-iot".to_string()),
+                ("region".to_string(), "mx-1".to_string())
+            ]
+        );
+        // Propiedades sin version 5.0 deben rechazarse
+        assert!(parsear_opciones_mqtt_json(r#"{"propiedades":{"a":"1"}}"#).is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mqtt5");
+        let port = listener.local_addr().unwrap().port();
+
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (cab, body) = mock_leer_paquete(&mut s);
+            assert_eq!(cab, 0x10);
+            assert_eq!(&body[0..6], b"\x00\x04MQTT");
+            assert_eq!(body[6], 0x05, "protocol level debe ser 0x05 para MQTT 5.0");
+            assert_eq!(u16::from_be_bytes([body[8], body[9]]), 45);
+            let mut pos = 10;
+            let conn_props = leer_propiedades_mqtt5(&body, &mut pos).unwrap();
+            assert_eq!(
+                conn_props,
+                vec![
+                    ("app".to_string(), "lux-iot".to_string()),
+                    ("region".to_string(), "mx-1".to_string())
+                ]
+            );
+            assert_eq!(leer_texto_mqtt(&body, &mut pos).unwrap(), "cli-v5");
+            assert_eq!(pos, body.len());
+
+            // Enviar CONNACK 5.0 con una User Property (0x26) + Server Keep Alive (0x13)
+            let mut connack = vec![0x00, 0x00];
+            let mut ack_props = vec![0x13, 0x00, 0x2D]; // Server Keep Alive = 45
+            ack_props.push(0x26);
+            escribir_texto_mqtt(&mut ack_props, "broker").unwrap();
+            escribir_texto_mqtt(&mut ack_props, "lux-mock-5").unwrap();
+            let ack_prop_len = codificar_remaining_length(ack_props.len()).unwrap();
+            connack.extend_from_slice(&ack_prop_len);
+            connack.extend_from_slice(&ack_props);
+            mock_enviar_paquete(&mut s, 0x20, &connack);
+
+            // Leer PUBLISH QoS 1 MQTT 5.0 con User Properties (0x26)
+            let (cab_p, body_p) = mock_leer_paquete(&mut s);
+            assert_eq!(cab_p, 0x32);
+            let mut pos_p = 0;
+            assert_eq!(leer_texto_mqtt(&body_p, &mut pos_p).unwrap(), "telemetria/v5");
+            let pid = u16::from_be_bytes([body_p[pos_p], body_p[pos_p + 1]]);
+            pos_p += 2;
+            let pub_props = leer_propiedades_mqtt5(&body_p, &mut pos_p).unwrap();
+            assert_eq!(
+                pub_props,
+                vec![
+                    ("traza".to_string(), "abc-123".to_string()),
+                    ("origen".to_string(), "nodo-7".to_string())
+                ]
+            );
+            assert_eq!(&body_p[pos_p..], b"temp=26.4");
+            // Responder PUBACK 5.0 (pid + reason_code 0x00 + prop_len 0x00)
+            let pid_be = pid.to_be_bytes();
+            mock_enviar_paquete(&mut s, 0x40, &[pid_be[0], pid_be[1], 0x00, 0x00]);
+
+            // SUBSCRIBE -> SUBACK 5.0
+            let (cab_sub, body_sub) = mock_leer_paquete(&mut s);
+            assert_eq!(cab_sub, 0x82);
+            let sub_pid = &body_sub[0..2];
+            assert_eq!(body_sub[2], 0x00, "SUBSCRIBE 5.0 properties_length=0");
+            mock_enviar_paquete(&mut s, 0x90, &[sub_pid[0], sub_pid[1], 0x00, 0x01]);
+
+            // Broker envía PUBLISH QoS 0 MQTT 5.0 con User Properties (0x26)
+            let mut in_body = Vec::new();
+            escribir_texto_mqtt(&mut in_body, "iot/v5/in").unwrap();
+            let in_props = codificar_propiedades_usuario(&[
+                ("sensor".to_string(), "dht22".to_string()),
+                ("unidad".to_string(), "C".to_string()),
+            ])
+            .unwrap();
+            in_body.extend_from_slice(&in_props);
+            in_body.extend_from_slice(b"25.1");
+            mock_enviar_paquete(&mut s, 0x30, &in_body);
+
+            let (cab_disc, _) = mock_leer_paquete(&mut s);
+            assert_eq!(cab_disc, 0xE0);
+        });
+
+        let permitidos = vec!["127.0.0.1".to_string()];
+        let mut gestor = GestorMqtt::default();
+        let id = gestor
+            .conectar_opciones(
+                &format!("mqtt://127.0.0.1:{}", port),
+                "cli-v5",
+                "",
+                "",
+                opts_json,
+                &permitidos,
+            )
+            .expect("conectar MQTT 5.0");
+
+        assert!(gestor
+            .publicar_con_propiedades(
+                id,
+                "telemetria/v5",
+                "temp=26.4",
+                1,
+                false,
+                &[
+                    ("traza".to_string(), "abc-123".to_string()),
+                    ("origen".to_string(), "nodo-7".to_string()),
+                ],
+            )
+            .unwrap());
+
+        assert!(gestor.suscribir(id, "iot/v5/#", 1).unwrap());
+        let recibido = gestor
+            .recibir(id, 1000)
+            .expect("recibir PUBLISH 5.0")
+            .expect("mensaje 5.0");
+        assert!(recibido.contains("\"tema\":\"iot/v5/in\""), "{}", recibido);
+        assert!(recibido.contains("\"mensaje\":\"25.1\""), "{}", recibido);
+        assert!(
+            recibido.contains("\"propiedades\":{\"sensor\":\"dht22\",\"unidad\":\"C\"}"),
+            "{}",
+            recibido
+        );
+
+        assert!(gestor.cerrar(id));
+        h.join().unwrap();
+
+        // Verificar que una sesión 3.1.1 por defecto rechaza publicar con propiedades 5.0
+        let listener_v3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_v3 = listener_v3.local_addr().unwrap().port();
+        let h_v3 = thread::spawn(move || {
+            let (mut s, _) = listener_v3.accept().unwrap();
+            let (cab, body) = mock_leer_paquete(&mut s);
+            assert_eq!(cab, 0x10);
+            assert_eq!(body[6], 0x04, "defecto debe seguir siendo MQTT 3.1.1 (0x04)");
+            mock_enviar_paquete(&mut s, 0x20, &[0x00, 0x00]);
+            let (cab_d, _) = mock_leer_paquete(&mut s);
+            assert_eq!(cab_d, 0xE0);
+        });
+        let id_v3 = gestor
+            .conectar(
+                &format!("mqtt://127.0.0.1:{}", port_v3),
+                "cli-v3",
+                "",
+                "",
+                &permitidos,
+            )
+            .unwrap();
+        let err_v3 = gestor
+            .publicar_con_propiedades(
+                id_v3,
+                "t/v3",
+                "hola",
+                0,
+                false,
+                &[("k".to_string(), "v".to_string())],
+            )
+            .expect_err("sesión 3.1.1 no debe permitir propiedades MQTT 5.0");
+        assert!(err_v3.contains("3.1.1"), "{}", err_v3);
+        assert!(gestor.cerrar(id_v3));
+        h_v3.join().unwrap();
     }
 }

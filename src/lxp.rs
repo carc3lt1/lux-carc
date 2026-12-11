@@ -4,16 +4,58 @@ use crate::luxnet::{
     responder_handshake, HandshakeCliente, IdentidadLux, SaludoInicio, SaludoRespuesta,
     SesionLuxNet, TAM_CLAVE_PUB, TAM_SALUDO_INICIO, TAM_SALUDO_RESPUESTA,
 };
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAGIA_LXP: &[u8; 4] = b"LXP1";
-const AAD_LXP: &[u8] = b"LXP/1";
+pub const MAGIA_LXP2: &[u8; 4] = b"LXP2";
+const AAD_LXP1: &[u8] = b"LXP/1";
+const AAD_LXP2: &[u8] = b"LXP/2";
+const TRAMA_LXP2_DATOS: u8 = 0x01;
+const TRAMA_LXP2_CREDITOS_VENTANA: u8 = 0x02;
 pub const MAX_TRAMA_LXP: usize = 4 * 1024 * 1024 + 1024; // 4 MiB + cabecera/tag
+pub const DEFAULT_VENTANA_CREDITOS_LXP: u32 = 16;
+const MAX_VENTANA_CREDITOS_LXP: u32 = 4096;
+const MAX_COLA_DATOS_LXP: usize = 256;
+const DEFAULT_TIMEOUT_CREDITOS_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LxpVersion {
+    V1,
+    V2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigLxp {
+    pub version: LxpVersion,
+    pub ventana_inicial: u32,
+    pub timeout_creditos: Duration,
+}
+
+impl Default for ConfigLxp {
+    fn default() -> Self {
+        Self {
+            version: LxpVersion::V2,
+            ventana_inicial: DEFAULT_VENTANA_CREDITOS_LXP,
+            timeout_creditos: Duration::from_millis(DEFAULT_TIMEOUT_CREDITOS_MS),
+        }
+    }
+}
+
+impl ConfigLxp {
+    pub fn v1() -> Self {
+        Self {
+            version: LxpVersion::V1,
+            ventana_inicial: DEFAULT_VENTANA_CREDITOS_LXP,
+            timeout_creditos: Duration::from_millis(DEFAULT_TIMEOUT_CREDITOS_MS),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -235,11 +277,241 @@ impl RespuestaLxp {
     }
 }
 
-// ==================== TRANSPORTE CIFRADO LXP/1 SOBRE TCP ====================
+// ==================== TRANSPORTE CIFRADO LXP/1 Y LXP/2 SOBRE TCP ====================
+
+struct EstadoTxLxp {
+    stream: TcpStream,
+    sesion: crate::luxnet::EmisorSesionLuxNet,
+}
+
+struct ControlVentanaLxp {
+    creditos_envio: Mutex<u32>,
+    cv_creditos: Condvar,
+}
+
+struct EstadoRxLxp {
+    stream: TcpStream,
+    sesion: crate::luxnet::ReceptorSesionLuxNet,
+    cola_datos: VecDeque<Vec<u8>>,
+    consumidos_sin_renovar: u32,
+    ventana_rx: u32,
+}
+
+fn leer_exacto_resiliente(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match stream.read(&mut buf[pos..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "fin de flujo inesperado leyendo trama LXP",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn escribir_todo_resiliente(stream: &mut TcpStream, buf: &[u8]) -> std::io::Result<()> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match stream.write(&buf[pos..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "escritura nula enviando trama LXP",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn leer_trama_cruda(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    leer_exacto_resiliente(stream, &mut len_buf)
+        .map_err(|e| format!("Error leyendo tamaño de trama LXP: {}", e))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_TRAMA_LXP {
+        return Err(format!("Tamaño de trama LXP inválido: {} bytes", len));
+    }
+    let mut buf = vec![0u8; len];
+    leer_exacto_resiliente(stream, &mut buf)
+        .map_err(|e| format!("Error leyendo cuerpo de trama LXP: {}", e))?;
+    Ok(buf)
+}
+
+fn escribir_trama_cruda(stream: &mut TcpStream, cifrado: &[u8]) -> Result<(), String> {
+    if cifrado.is_empty() || cifrado.len() > MAX_TRAMA_LXP {
+        return Err(format!(
+            "Trama LXP excede límite ({} > {} bytes)",
+            cifrado.len(),
+            MAX_TRAMA_LXP
+        ));
+    }
+    let len = u32::try_from(cifrado.len())
+        .map_err(|_| "Longitud de trama LXP fuera de rango".to_string())?
+        .to_le_bytes();
+    escribir_todo_resiliente(stream, &len)
+        .and_then(|_| escribir_todo_resiliente(stream, cifrado))
+        .map_err(|e| format!("Error enviando trama cifrada LXP: {}", e))
+}
+
+fn esperar_socket_legible(stream: &TcpStream, timeout_ms: u64) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let espera = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, espera) };
+            if rc == 0 {
+                return Ok(false);
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Error en poll() LXP: {}", err));
+            }
+            return Ok(true);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))));
+        Ok(true)
+    }
+}
+
+enum TramaDecodificada {
+    Datos(Vec<u8>),
+    ControlCreditos,
+}
+
+fn decodificar_trama_descifrada(
+    version: LxpVersion,
+    plano: Vec<u8>,
+    ventana: &ControlVentanaLxp,
+) -> Result<TramaDecodificada, String> {
+    match version {
+        LxpVersion::V1 => Ok(TramaDecodificada::Datos(plano)),
+        LxpVersion::V2 => {
+            let Some(&tipo) = plano.first() else {
+                return Err("Trama LXP/2 vacía".to_string());
+            };
+            match tipo {
+                TRAMA_LXP2_DATOS => Ok(TramaDecodificada::Datos(plano[1..].to_vec())),
+                TRAMA_LXP2_CREDITOS_VENTANA => {
+                    if plano.len() != 5 {
+                        return Err(format!(
+                            "Trama CreditosVentana LXP/2 malformada ({} bytes)",
+                            plano.len()
+                        ));
+                    }
+                    let extra = u32::from_le_bytes([plano[1], plano[2], plano[3], plano[4]]);
+                    if extra > 0 {
+                        let mut cred = ventana.creditos_envio.lock().unwrap();
+                        *cred = cred.saturating_add(extra).min(MAX_VENTANA_CREDITOS_LXP);
+                        ventana.cv_creditos.notify_all();
+                    }
+                    Ok(TramaDecodificada::ControlCreditos)
+                }
+                otro => Err(format!("Tipo de trama LXP/2 desconocido: 0x{:02x}", otro)),
+            }
+        }
+    }
+}
+
+fn leer_siguiente_paquete_en_rx(
+    rx: &mut EstadoRxLxp,
+    version: LxpVersion,
+    aad: &[u8],
+    ventana: &ControlVentanaLxp,
+    timeout_ms: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let limite = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+    loop {
+        let espera_ms = match limite {
+            None => 0,
+            Some(lim) => {
+                let ahora = Instant::now();
+                if ahora >= lim {
+                    return Ok(None);
+                }
+                (lim.saturating_duration_since(ahora).as_millis() as u64).max(1)
+            }
+        };
+        if !esperar_socket_legible(&rx.stream, espera_ms)? {
+            return Ok(None);
+        }
+
+        #[cfg(unix)]
+        let _ = rx.stream.set_read_timeout(Some(Duration::from_secs(10)));
+
+        let buf = {
+            #[cfg(not(unix))]
+            {
+                let mut len_buf = [0u8; 4];
+                loop {
+                    match rx.stream.read(&mut len_buf[..1]) {
+                        Ok(0) => return Err("Conexión LXP cerrada por el par remoto".to_string()),
+                        Ok(_) => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(format!("Conexión LXP cerrada o interrumpida: {}", e)),
+                    }
+                }
+                let _ = rx.stream.set_read_timeout(Some(Duration::from_secs(10)));
+                leer_exacto_resiliente(&mut rx.stream, &mut len_buf[1..])
+                    .map_err(|e| format!("Error leyendo tamaño de trama LXP: {}", e))?;
+                let len = u32::from_le_bytes(len_buf) as usize;
+                if len == 0 || len > MAX_TRAMA_LXP {
+                    return Err(format!("Tamaño de trama LXP inválido: {} bytes", len));
+                }
+                let mut b = vec![0u8; len];
+                leer_exacto_resiliente(&mut rx.stream, &mut b)
+                    .map_err(|e| format!("Error leyendo cuerpo de trama LXP: {}", e))?;
+                b
+            }
+            #[cfg(unix)]
+            {
+                leer_trama_cruda(&mut rx.stream)?
+            }
+        };
+
+        let plano = rx.sesion.descifrar(aad, &buf)?;
+        match decodificar_trama_descifrada(version, plano, ventana)? {
+            TramaDecodificada::Datos(datos) => return Ok(Some(datos)),
+            TramaDecodificada::ControlCreditos => continue,
+        }
+    }
+}
 
 pub struct CanalLxp {
-    stream: TcpStream,
-    sesion: SesionLuxNet,
+    emisor: EmisorLxp,
+    receptor: ReceptorLxp,
 }
 
 impl CanalLxp {
@@ -248,6 +520,22 @@ impl CanalLxp {
         identidad_local: &IdentidadLux,
         servidor_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
         timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::conectar_con_config(
+            endpoint,
+            identidad_local,
+            servidor_esperado,
+            timeout,
+            ConfigLxp::default(),
+        )
+    }
+
+    pub fn conectar_con_config(
+        endpoint: &str,
+        identidad_local: &IdentidadLux,
+        servidor_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
+        timeout: Duration,
+        config: ConfigLxp,
     ) -> Result<Self, String> {
         let stream = if let Some(relay_addr) = endpoint.strip_prefix("relay://") {
             let destino = servidor_esperado.ok_or_else(|| {
@@ -263,142 +551,240 @@ impl CanalLxp {
             TcpStream::connect_timeout(&addr, timeout)
                 .map_err(|e| format!("Error conectando a '{}': {}", endpoint, e))?
         };
-        Self::conectar_sobre_stream(stream, identidad_local, servidor_esperado, timeout)
+        Self::conectar_sobre_stream_con_config(
+            stream,
+            identidad_local,
+            servidor_esperado,
+            timeout,
+            config,
+        )
     }
 
     pub fn conectar_sobre_stream(
-        mut stream: TcpStream,
+        stream: TcpStream,
         identidad_local: &IdentidadLux,
         servidor_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::conectar_sobre_stream_con_config(
+            stream,
+            identidad_local,
+            servidor_esperado,
+            timeout,
+            ConfigLxp::default(),
+        )
+    }
+
+    pub fn conectar_sobre_stream_con_config(
+        mut stream: TcpStream,
+        identidad_local: &IdentidadLux,
+        servidor_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
+        timeout: Duration,
+        config: ConfigLxp,
+    ) -> Result<Self, String> {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
+        let ventana_rx_local = config.ventana_inicial.clamp(1, MAX_VENTANA_CREDITOS_LXP);
         let (hs, saludo_inicio) = HandshakeCliente::iniciar(identidad_local)?;
-        let mut cabecera = Vec::with_capacity(MAGIA_LXP.len() + TAM_SALUDO_INICIO);
-        cabecera.extend_from_slice(MAGIA_LXP);
+        let magia_tx = match config.version {
+            LxpVersion::V1 => MAGIA_LXP,
+            LxpVersion::V2 => MAGIA_LXP2,
+        };
+        let mut cabecera = Vec::with_capacity(4 + 4 + TAM_SALUDO_INICIO);
+        cabecera.extend_from_slice(magia_tx);
+        if config.version == LxpVersion::V2 {
+            cabecera.extend_from_slice(&ventana_rx_local.to_le_bytes());
+        }
         cabecera.extend_from_slice(&saludo_inicio.serializar());
-        stream
-            .write_all(&cabecera)
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("Error enviando saludo LXP/1: {}", e))?;
+        escribir_todo_resiliente(&mut stream, &cabecera)
+            .map_err(|e| format!("Error enviando saludo LXP: {}", e))?;
 
         let mut magia_rx = [0u8; 4];
-        stream
-            .read_exact(&mut magia_rx)
-            .map_err(|e| format!("Error leyendo cabecera LXP/1 del servidor: {}", e))?;
-        if &magia_rx != MAGIA_LXP {
-            return Err("Protocolo remoto incompatible (cabecera distinta de LXP1)".to_string());
-        }
+        leer_exacto_resiliente(&mut stream, &mut magia_rx)
+            .map_err(|e| format!("Error leyendo cabecera LXP del servidor: {}", e))?;
+        let (version, ventana_tx_remota) = if &magia_rx == MAGIA_LXP {
+            (LxpVersion::V1, ventana_rx_local)
+        } else if &magia_rx == MAGIA_LXP2 && config.version == LxpVersion::V2 {
+            let mut win_buf = [0u8; 4];
+            leer_exacto_resiliente(&mut stream, &mut win_buf)
+                .map_err(|e| format!("Error leyendo ventana inicial LXP/2 del servidor: {}", e))?;
+            let w = u32::from_le_bytes(win_buf);
+            if w == 0 {
+                return Err("Ventana inicial LXP/2 del servidor inválida (0)".to_string());
+            }
+            (LxpVersion::V2, w.min(MAX_VENTANA_CREDITOS_LXP))
+        } else {
+            return Err("Protocolo remoto incompatible (cabecera distinta de LXP1/LXP2)".to_string());
+        };
 
         let mut resp_bytes = [0u8; TAM_SALUDO_RESPUESTA];
-        stream
-            .read_exact(&mut resp_bytes)
-            .map_err(|e| format!("Error leyendo SaludoRespuesta LXP/1: {}", e))?;
+        leer_exacto_resiliente(&mut stream, &mut resp_bytes)
+            .map_err(|e| format!("Error leyendo SaludoRespuesta LXP: {}", e))?;
         let saludo_resp = SaludoRespuesta::deserializar(&resp_bytes)?;
         let sesion = hs.completar(&saludo_resp, servidor_esperado)?;
 
-        Ok(Self { stream, sesion })
+        Self::construir_desde_sesion(stream, sesion, version, ventana_tx_remota, ventana_rx_local, config, timeout)
     }
 
     pub fn aceptar(
+        stream: TcpStream,
+        identidad_servidor: &IdentidadLux,
+        cliente_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::aceptar_con_config(
+            stream,
+            identidad_servidor,
+            cliente_esperado,
+            timeout,
+            ConfigLxp::default(),
+        )
+    }
+
+    pub fn aceptar_con_config(
         mut stream: TcpStream,
         identidad_servidor: &IdentidadLux,
         cliente_esperado: Option<&[u8; TAM_CLAVE_PUB]>,
         timeout: Duration,
+        config: ConfigLxp,
     ) -> Result<Self, String> {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
         let mut magia_rx = [0u8; 4];
-        stream
-            .read_exact(&mut magia_rx)
-            .map_err(|e| format!("Error leyendo cabecera LXP/1 entrante: {}", e))?;
-        if &magia_rx != MAGIA_LXP {
-            return Err("Cabecera de cliente incompatible con LXP1".to_string());
-        }
+        leer_exacto_resiliente(&mut stream, &mut magia_rx)
+            .map_err(|e| format!("Error leyendo cabecera LXP entrante: {}", e))?;
+        let ventana_rx_local = config.ventana_inicial.clamp(1, MAX_VENTANA_CREDITOS_LXP);
+        let (version, ventana_tx_remota) = if &magia_rx == MAGIA_LXP {
+            (LxpVersion::V1, ventana_rx_local)
+        } else if &magia_rx == MAGIA_LXP2 {
+            let mut win_buf = [0u8; 4];
+            leer_exacto_resiliente(&mut stream, &mut win_buf)
+                .map_err(|e| format!("Error leyendo ventana inicial LXP/2 del cliente: {}", e))?;
+            let w = u32::from_le_bytes(win_buf);
+            if w == 0 {
+                return Err("Ventana inicial LXP/2 del cliente inválida (0)".to_string());
+            }
+            let ver = if config.version == LxpVersion::V2 {
+                LxpVersion::V2
+            } else {
+                LxpVersion::V1
+            };
+            (ver, w.min(MAX_VENTANA_CREDITOS_LXP))
+        } else {
+            return Err("Cabecera de cliente incompatible con LXP1/LXP2".to_string());
+        };
 
         let mut inicio_bytes = [0u8; TAM_SALUDO_INICIO];
-        stream
-            .read_exact(&mut inicio_bytes)
-            .map_err(|e| format!("Error leyendo SaludoInicio LXP/1: {}", e))?;
+        leer_exacto_resiliente(&mut stream, &mut inicio_bytes)
+            .map_err(|e| format!("Error leyendo SaludoInicio LXP: {}", e))?;
         let saludo_inicio = SaludoInicio::deserializar(&inicio_bytes)?;
 
         let (saludo_resp, sesion) =
             responder_handshake(identidad_servidor, &saludo_inicio, cliente_esperado)?;
 
-        let mut salida = Vec::with_capacity(MAGIA_LXP.len() + TAM_SALUDO_RESPUESTA);
-        salida.extend_from_slice(MAGIA_LXP);
+        let mut salida = Vec::with_capacity(4 + 4 + TAM_SALUDO_RESPUESTA);
+        match version {
+            LxpVersion::V1 => salida.extend_from_slice(MAGIA_LXP),
+            LxpVersion::V2 => {
+                salida.extend_from_slice(MAGIA_LXP2);
+                salida.extend_from_slice(&ventana_rx_local.to_le_bytes());
+            }
+        }
         salida.extend_from_slice(&saludo_resp.serializar());
-        stream
-            .write_all(&salida)
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("Error enviando SaludoRespuesta LXP/1: {}", e))?;
+        escribir_todo_resiliente(&mut stream, &salida)
+            .map_err(|e| format!("Error enviando SaludoRespuesta LXP: {}", e))?;
 
-        Ok(Self { stream, sesion })
+        Self::construir_desde_sesion(stream, sesion, version, ventana_tx_remota, ventana_rx_local, config, timeout)
+    }
+
+    fn construir_desde_sesion(
+        stream: TcpStream,
+        sesion: SesionLuxNet,
+        version: LxpVersion,
+        ventana_tx_remota: u32,
+        ventana_rx_local: u32,
+        config: ConfigLxp,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let stream_rx = stream
+            .try_clone()
+            .map_err(|e| format!("Error clonando socket LXP para full-duplex: {}", e))?;
+        let par_remoto = *sesion.par_remoto();
+        let (tx_ses, rx_ses) = sesion.dividir();
+        let aad = match version {
+            LxpVersion::V1 => AAD_LXP1,
+            LxpVersion::V2 => AAD_LXP2,
+        };
+        let tx = Arc::new(Mutex::new(EstadoTxLxp {
+            stream,
+            sesion: tx_ses,
+        }));
+        let rx = Arc::new(Mutex::new(EstadoRxLxp {
+            stream: stream_rx,
+            sesion: rx_ses,
+            cola_datos: VecDeque::new(),
+            consumidos_sin_renovar: 0,
+            ventana_rx: ventana_rx_local,
+        }));
+        let ventana = Arc::new(ControlVentanaLxp {
+            creditos_envio: Mutex::new(ventana_tx_remota),
+            cv_creditos: Condvar::new(),
+        });
+        let timeout_io_ms = (timeout.as_millis() as u64).max(1_000);
+        Ok(Self {
+            emisor: EmisorLxp {
+                version,
+                aad,
+                tx: Arc::clone(&tx),
+                rx: Arc::clone(&rx),
+                ventana: Arc::clone(&ventana),
+                config,
+            },
+            receptor: ReceptorLxp {
+                par_remoto,
+                version,
+                aad,
+                tx,
+                rx,
+                ventana,
+                timeout_io_ms,
+            },
+        })
+    }
+
+    pub fn version(&self) -> LxpVersion {
+        self.emisor.version
     }
 
     pub fn par_remoto(&self) -> &[u8; TAM_CLAVE_PUB] {
-        self.sesion.par_remoto()
+        &self.receptor.par_remoto
     }
 
     pub fn par_remoto_id(&self) -> String {
-        self.sesion.par_remoto_id()
+        self.receptor.par_remoto_id()
     }
 
-    fn enviar_trama_cifrada(&mut self, plano: &[u8]) -> Result<(), String> {
-        let cifrado = self.sesion.cifrar(AAD_LXP, plano)?;
-        if cifrado.len() > MAX_TRAMA_LXP {
-            return Err(format!(
-                "Trama LXP/1 excede límite ({} > {} bytes)",
-                cifrado.len(),
-                MAX_TRAMA_LXP
-            ));
-        }
-        let len = u32::try_from(cifrado.len())
-            .map_err(|_| "Longitud de trama LXP/1 fuera de rango".to_string())?
-            .to_le_bytes();
-        self.stream
-            .write_all(&len)
-            .and_then(|_| self.stream.write_all(&cifrado))
-            .and_then(|_| self.stream.flush())
-            .map_err(|e| format!("Error enviando trama cifrada LXP/1: {}", e))
-    }
-
-    fn recibir_trama_cifrada(&mut self) -> Result<Vec<u8>, String> {
-        let mut len_buf = [0u8; 4];
-        self.stream
-            .read_exact(&mut len_buf)
-            .map_err(|e| format!("Error leyendo tamaño de trama LXP/1: {}", e))?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_TRAMA_LXP {
-            return Err(format!("Tamaño de trama LXP/1 inválido: {} bytes", len));
-        }
-        let mut buf = vec![0u8; len];
-        self.stream
-            .read_exact(&mut buf)
-            .map_err(|e| format!("Error leyendo cuerpo de trama LXP/1: {}", e))?;
-        self.sesion.descifrar(AAD_LXP, &buf)
+    pub fn creditos_envio_disponibles(&self) -> u32 {
+        *self.emisor.ventana.creditos_envio.lock().unwrap()
     }
 
     pub fn enviar_peticion(&mut self, peticion: &PeticionLxp) -> Result<(), String> {
-        let plano = peticion.serializar()?;
-        self.enviar_trama_cifrada(&plano)
+        self.emisor.enviar_peticion(peticion)
     }
 
     pub fn recibir_peticion(&mut self) -> Result<PeticionLxp, String> {
-        let plano = self.recibir_trama_cifrada()?;
+        let plano = self.receptor.recibir_trama_bloqueante()?;
         PeticionLxp::deserializar(&plano)
     }
 
     pub fn enviar_respuesta(&mut self, respuesta: &RespuestaLxp) -> Result<(), String> {
-        let plano = respuesta.serializar()?;
-        self.enviar_trama_cifrada(&plano)
+        self.emisor.enviar_respuesta(respuesta)
     }
 
     pub fn recibir_respuesta(&mut self) -> Result<RespuestaLxp, String> {
-        let plano = self.recibir_trama_cifrada()?;
+        let plano = self.receptor.recibir_trama_bloqueante()?;
         RespuestaLxp::deserializar(&plano)
     }
 
@@ -408,47 +794,86 @@ impl CanalLxp {
     }
 
     pub fn dividir(self) -> Result<(EmisorLxp, ReceptorLxp), String> {
-        let stream_rx = self
-            .stream
-            .try_clone()
-            .map_err(|e| format!("Error clonando socket LXP/1 para full-duplex: {}", e))?;
-        let (tx_ses, rx_ses) = self.sesion.dividir();
-        Ok((
-            EmisorLxp {
-                stream: self.stream,
-                sesion: tx_ses,
-            },
-            ReceptorLxp {
-                stream: stream_rx,
-                sesion: rx_ses,
-            },
-        ))
+        Ok((self.emisor, self.receptor))
     }
 }
 
 pub struct EmisorLxp {
-    stream: TcpStream,
-    sesion: crate::luxnet::EmisorSesionLuxNet,
+    version: LxpVersion,
+    aad: &'static [u8],
+    tx: Arc<Mutex<EstadoTxLxp>>,
+    rx: Arc<Mutex<EstadoRxLxp>>,
+    ventana: Arc<ControlVentanaLxp>,
+    config: ConfigLxp,
 }
 
 impl EmisorLxp {
-    fn enviar_trama_cifrada(&mut self, plano: &[u8]) -> Result<(), String> {
-        let cifrado = self.sesion.cifrar(AAD_LXP, plano)?;
-        if cifrado.len() > MAX_TRAMA_LXP {
-            return Err(format!(
-                "Trama LXP/1 excede límite ({} > {} bytes)",
-                cifrado.len(),
-                MAX_TRAMA_LXP
-            ));
+    fn esperar_y_consumir_credito(&self) -> Result<(), String> {
+        if self.version == LxpVersion::V1 {
+            return Ok(());
         }
-        let len = u32::try_from(cifrado.len())
-            .map_err(|_| "Longitud de trama LXP/1 fuera de rango".to_string())?
-            .to_le_bytes();
-        self.stream
-            .write_all(&len)
-            .and_then(|_| self.stream.write_all(&cifrado))
-            .and_then(|_| self.stream.flush())
-            .map_err(|e| format!("Error enviando trama cifrada LXP/1: {}", e))
+        let limite = Instant::now() + self.config.timeout_creditos.max(Duration::from_millis(10));
+        loop {
+            {
+                let mut cred = self.ventana.creditos_envio.lock().unwrap();
+                if *cred > 0 {
+                    *cred -= 1;
+                    return Ok(());
+                }
+            }
+            let ahora = Instant::now();
+            if ahora >= limite {
+                return Err(
+                    "Contrapresión LXP/2: ventana de créditos agotada (timeout esperando CreditosVentana)"
+                        .to_string(),
+                );
+            }
+            let restante = limite.saturating_duration_since(ahora);
+            let slice_ms = (restante.as_millis() as u64).clamp(1, 25);
+
+            if let Ok(mut rx_guard) = self.rx.try_lock() {
+                if let Some(datos) = leer_siguiente_paquete_en_rx(
+                    &mut rx_guard,
+                    self.version,
+                    self.aad,
+                    &self.ventana,
+                    slice_ms,
+                )? {
+                    if rx_guard.cola_datos.len() >= MAX_COLA_DATOS_LXP {
+                        return Err(
+                            "Contrapresión LXP/2: cola interna de recepción llena".to_string()
+                        );
+                    }
+                    rx_guard.cola_datos.push_back(datos);
+                }
+            } else {
+                let espera = restante.min(Duration::from_millis(25));
+                let cred = self.ventana.creditos_envio.lock().unwrap();
+                if *cred > 0 {
+                    continue;
+                }
+                let _ = self.ventana.cv_creditos.wait_timeout(cred, espera).unwrap();
+            }
+        }
+    }
+
+    fn enviar_trama_cifrada(&mut self, plano: &[u8]) -> Result<(), String> {
+        self.esperar_y_consumir_credito()?;
+        let mut tx = self.tx.lock().unwrap();
+        let cifrado = match self.version {
+            LxpVersion::V1 => tx.sesion.cifrar(self.aad, plano)?,
+            LxpVersion::V2 => {
+                let mut env = Vec::with_capacity(1 + plano.len());
+                env.push(TRAMA_LXP2_DATOS);
+                env.extend_from_slice(plano);
+                tx.sesion.cifrar(self.aad, &env)?
+            }
+        };
+        escribir_trama_cruda(&mut tx.stream, &cifrado)
+    }
+
+    pub fn creditos_disponibles(&self) -> u32 {
+        *self.ventana.creditos_envio.lock().unwrap()
     }
 
     pub fn enviar_peticion(&mut self, peticion: &PeticionLxp) -> Result<(), String> {
@@ -462,80 +887,75 @@ impl EmisorLxp {
     }
 
     pub fn cerrar(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
 pub struct ReceptorLxp {
-    stream: TcpStream,
-    sesion: crate::luxnet::ReceptorSesionLuxNet,
+    par_remoto: [u8; TAM_CLAVE_PUB],
+    version: LxpVersion,
+    aad: &'static [u8],
+    tx: Arc<Mutex<EstadoTxLxp>>,
+    rx: Arc<Mutex<EstadoRxLxp>>,
+    ventana: Arc<ControlVentanaLxp>,
+    timeout_io_ms: u64,
 }
 
 impl ReceptorLxp {
     pub fn par_remoto_id(&self) -> String {
-        self.sesion.par_remoto_id()
+        format!("@{}", crate::luxnet::a_hex(&self.par_remoto))
+    }
+
+    fn enviar_creditos_ventana(&self, creditos: u32) {
+        if self.version != LxpVersion::V2 || creditos == 0 {
+            return;
+        }
+        let mut env = [0u8; 5];
+        env[0] = TRAMA_LXP2_CREDITOS_VENTANA;
+        env[1..5].copy_from_slice(&creditos.to_le_bytes());
+        if let Ok(mut tx) = self.tx.lock() {
+            if let Ok(cifrado) = tx.sesion.cifrar(self.aad, &env) {
+                let _ = escribir_trama_cruda(&mut tx.stream, &cifrado);
+            }
+        }
+    }
+
+    fn recibir_trama_bloqueante(&mut self) -> Result<Vec<u8>, String> {
+        self.recibir_trama_timeout(self.timeout_io_ms)?
+            .ok_or_else(|| "Timeout leyendo trama cifrada LXP".to_string())
     }
 
     fn recibir_trama_timeout(&mut self, timeout_ms: u64) -> Result<Option<Vec<u8>>, String> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let mut pfd = libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
+        let mut creditos_a_otorgar = 0u32;
+        let resultado = {
+            let mut rx = self.rx.lock().unwrap();
+            let encontrado = match rx.cola_datos.pop_front() {
+                Some(datos) => Some(datos),
+                None => leer_siguiente_paquete_en_rx(
+                    &mut rx,
+                    self.version,
+                    self.aad,
+                    &self.ventana,
+                    timeout_ms,
+                )?,
             };
-            let espera = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
-            loop {
-                let rc = unsafe { libc::poll(&mut pfd, 1, espera) };
-                if rc == 0 {
-                    return Ok(None);
+            if encontrado.is_some() && self.version == LxpVersion::V2 {
+                rx.consumidos_sin_renovar = rx.consumidos_sin_renovar.saturating_add(1);
+                let umbral = (rx.ventana_rx / 2).max(1);
+                if rx.consumidos_sin_renovar >= umbral {
+                    creditos_a_otorgar = rx.consumidos_sin_renovar;
+                    rx.consumidos_sin_renovar = 0;
                 }
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(format!("Error en poll() LXP/1: {}", err));
-                }
-                break;
             }
-            let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
-        }
+            encontrado
+        };
 
-        #[cfg(not(unix))]
-        {
-            let _ = self
-                .stream
-                .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1))));
+        if creditos_a_otorgar > 0 {
+            self.enviar_creditos_ventana(creditos_a_otorgar);
         }
-
-        let mut len_buf = [0u8; 4];
-        match self.stream.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("Conexión LXP/1 cerrada o interrumpida: {}", e)),
-        }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_TRAMA_LXP {
-            return Err(format!("Tamaño de trama LXP/1 inválido: {} bytes", len));
-        }
-
-        #[cfg(not(unix))]
-        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
-
-        let mut buf = vec![0u8; len];
-        self.stream
-            .read_exact(&mut buf)
-            .map_err(|e| format!("Error leyendo cuerpo de trama LXP/1: {}", e))?;
-        self.sesion.descifrar(AAD_LXP, &buf).map(Some)
+        Ok(resultado)
     }
 
     pub fn recibir_peticion_timeout(
@@ -1833,5 +2253,224 @@ mod tests {
         gestor_srv.cerrar(s1);
         gestor_srv.cerrar(s2);
         gestor_srv.cerrar(srv);
+    }
+
+    #[test]
+    fn test_v46_lxp2_rafagas_con_renovacion_automatica_creditos() {
+        let srv_id = Arc::new(IdentidadLux::generar().unwrap());
+        let cli_id = IdentidadLux::generar().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let cfg = ConfigLxp {
+            version: LxpVersion::V2,
+            ventana_inicial: 4,
+            timeout_creditos: Duration::from_secs(2),
+        };
+
+        let (tx_fin, rx_fin) = std::sync::mpsc::channel::<()>();
+        let srv_id_bg = Arc::clone(&srv_id);
+        let h_srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut canal =
+                CanalLxp::aceptar_con_config(stream, &srv_id_bg, None, Duration::from_secs(3), cfg)
+                    .unwrap();
+            assert_eq!(canal.version(), LxpVersion::V2);
+
+            let mut recibidos = Vec::new();
+            for _ in 0..18 {
+                let pet = canal.recibir_peticion().unwrap();
+                recibidos.push(pet.id_flujo);
+            }
+            for id in 1..=18u32 {
+                canal
+                    .enviar_respuesta(&RespuestaLxp::ok(id, "text/plain", format!("ok:{}", id).into_bytes()))
+                    .unwrap();
+            }
+            let _ = rx_fin.recv_timeout(Duration::from_secs(3));
+            recibidos
+        });
+
+        let mut canal_cli = CanalLxp::conectar_con_config(
+            &addr,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(canal_cli.version(), LxpVersion::V2);
+        assert_eq!(canal_cli.creditos_envio_disponibles(), 4);
+
+        // Enviar 18 peticiones en ráfaga (4.5x el tamaño de la ventana inicial) antes de leer respuestas
+        for id in 1..=18u32 {
+            canal_cli
+                .enviar_peticion(&PeticionLxp::enviar(
+                    id,
+                    "/rafaga",
+                    "text/plain",
+                    format!("msg-{}", id).into_bytes(),
+                ))
+                .expect("ráfaga LXP/2 con renovación de créditos debe completar");
+        }
+        for id in 1..=18u32 {
+            let r = canal_cli.recibir_respuesta().unwrap();
+            assert_eq!(r.id_flujo, id);
+            assert_eq!(r.cuerpo, format!("ok:{}", id).into_bytes());
+        }
+        let _ = tx_fin.send(());
+
+        let ids_srv = h_srv.join().unwrap();
+        assert_eq!(ids_srv, (1..=18).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn test_v46_lxp2_contrapresion_sin_creditos_devuelve_error_controlado() {
+        let srv_id = Arc::new(IdentidadLux::generar().unwrap());
+        let cli_id = IdentidadLux::generar().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let cfg_srv = ConfigLxp {
+            version: LxpVersion::V2,
+            ventana_inicial: 3,
+            timeout_creditos: Duration::from_millis(200),
+        };
+        let cfg_cli = ConfigLxp {
+            version: LxpVersion::V2,
+            ventana_inicial: 8,
+            timeout_creditos: Duration::from_millis(140),
+        };
+
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+        let srv_id_bg = Arc::clone(&srv_id);
+        let h_srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _canal = CanalLxp::aceptar_con_config(
+                stream,
+                &srv_id_bg,
+                None,
+                Duration::from_secs(3),
+                cfg_srv,
+            )
+            .unwrap();
+            // El receptor retiene la conexión SIN leer tramas ni otorgar créditos
+            let _ = rx_done.recv_timeout(Duration::from_secs(3));
+        });
+
+        let mut canal_cli = CanalLxp::conectar_con_config(
+            &addr,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+            cfg_cli,
+        )
+        .unwrap();
+        assert_eq!(canal_cli.creditos_envio_disponibles(), 3);
+
+        for i in 1..=3u32 {
+            canal_cli
+                .enviar_peticion(&PeticionLxp::enviar(i, "/llenar", "text/plain", b"x".to_vec()))
+                .unwrap();
+        }
+        assert_eq!(canal_cli.creditos_envio_disponibles(), 0);
+
+        // El 4º envío debe bloquear hasta timeout_creditos y fallar con contrapresión controlada
+        let t0 = Instant::now();
+        let err = canal_cli
+            .enviar_peticion(&PeticionLxp::enviar(4, "/llenar", "text/plain", b"y".to_vec()))
+            .expect_err("debe fallar por agotamiento de créditos");
+        assert!(err.contains("Contrapresión") || err.contains("créditos"), "{}", err);
+        assert!(t0.elapsed() < Duration::from_secs(1), "tardó {:?}", t0.elapsed());
+
+        let _ = tx_done.send(());
+        h_srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_v46_lxp1_retrocompatibilidad_fragmentacion_y_tamano_maximo() {
+        let srv_id = Arc::new(IdentidadLux::generar().unwrap());
+        let cli_id = IdentidadLux::generar().unwrap();
+
+        // 1. Cliente LXP/1 -> Servidor LXP/2 (negocia LXP/1 sin tramas de control)
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = listener1.local_addr().unwrap().to_string();
+        let srv_id_1 = Arc::clone(&srv_id);
+        let h1 = thread::spawn(move || {
+            let (stream, _) = listener1.accept().unwrap();
+            let mut canal =
+                CanalLxp::aceptar(stream, &srv_id_1, None, Duration::from_secs(3)).unwrap();
+            assert_eq!(canal.version(), LxpVersion::V1);
+            let pet = canal.recibir_peticion().unwrap();
+            canal
+                .enviar_respuesta(&RespuestaLxp::ok(pet.id_flujo, "text/plain", b"v1_ok".to_vec()))
+                .unwrap();
+        });
+        let mut c1 = CanalLxp::conectar_con_config(
+            &addr1,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+            ConfigLxp::v1(),
+        )
+        .unwrap();
+        assert_eq!(c1.version(), LxpVersion::V1);
+        let r1 = c1.solicitar(&PeticionLxp::obtener(1, "/v1")).unwrap();
+        assert_eq!(r1.cuerpo, b"v1_ok");
+        h1.join().unwrap();
+
+        // 2. Cliente LXP/2 -> Servidor LXP/1-only (degrada automáticamente a LXP/1)
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap().to_string();
+        let srv_id_2 = Arc::clone(&srv_id);
+        let h2 = thread::spawn(move || {
+            let (stream, _) = listener2.accept().unwrap();
+            let mut canal = CanalLxp::aceptar_con_config(
+                stream,
+                &srv_id_2,
+                None,
+                Duration::from_secs(3),
+                ConfigLxp::v1(),
+            )
+            .unwrap();
+            assert_eq!(canal.version(), LxpVersion::V1);
+            let pet = canal.recibir_peticion().unwrap();
+            canal
+                .enviar_respuesta(&RespuestaLxp::ok(pet.id_flujo, "text/plain", b"down_ok".to_vec()))
+                .unwrap();
+        });
+        let mut c2 = CanalLxp::conectar(
+            &addr2,
+            &cli_id,
+            Some(srv_id.clave_publica()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(c2.version(), LxpVersion::V1);
+        let r2 = c2.solicitar(&PeticionLxp::obtener(2, "/down")).unwrap();
+        assert_eq!(r2.cuerpo, b"down_ok");
+        h2.join().unwrap();
+
+        // 3. Validación temprana de tamaño > MAX_TRAMA_LXP sobre stream fragmentado
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap().to_string();
+        let h3 = thread::spawn(move || {
+            let (mut s, _) = listener3.accept().unwrap();
+            let gigante: u32 = (MAX_TRAMA_LXP as u32) + 1;
+            let bytes = gigante.to_le_bytes();
+            for b in bytes {
+                let _ = s.write_all(&[b]);
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let mut stream_cli = TcpStream::connect(&addr3).unwrap();
+        stream_cli
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let err_max = leer_trama_cruda(&mut stream_cli)
+            .expect_err("debe rechazar longitud > MAX_TRAMA_LXP antes de reservar memoria");
+        assert!(err_max.contains("inválido"), "{}", err_max);
+        h3.join().unwrap();
     }
 }

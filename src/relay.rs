@@ -9,7 +9,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAGIA_RELAY: &[u8; 8] = b"LUXRLY01";
 pub const ROL_SERVIDOR: u8 = 0x01;
@@ -21,17 +21,46 @@ pub const ESTADO_EMPAREJADO: u8 = 0x03;
 pub const ESTADO_SIN_DESTINO: u8 = 0x04;
 
 pub const TAM_DESAFIO_RELAY: usize = 16;
+pub const MAX_TUNELES_ACTIVOS: usize = 512;
+const TAM_BUFFER_TUNEL_RELAY: usize = 16 * 1024;
+const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5_000;
 const DOMINIO_REGISTRO_RELAY: &[u8] = b"LUXNET-RELAY-REG-V1";
 const MAX_RANURAS_POR_NODO: usize = 64;
 const MAX_NODOS_RELAY: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub struct ConfigRelay {
+    pub max_tuneles_activos: usize,
+    pub idle_timeout: Duration,
+    pub write_timeout: Duration,
+    pub tam_buffer_bytes: usize,
+    pub max_bytes_por_seg_direccion: Option<u64>,
+}
+
+impl Default for ConfigRelay {
+    fn default() -> Self {
+        Self {
+            max_tuneles_activos: MAX_TUNELES_ACTIVOS,
+            idle_timeout: Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS),
+            write_timeout: Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS),
+            tam_buffer_bytes: TAM_BUFFER_TUNEL_RELAY,
+            max_bytes_por_seg_direccion: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResumenRelay {
     pub registros_ok: u64,
     pub rechazos_firma: u64,
     pub tuneles_emparejados: u64,
+    pub tuneles_activos: u64,
+    pub rechazos_limite_tuneles: u64,
     pub destinos_no_encontrados: u64,
     pub bytes_retransmitidos: u64,
+    pub cierres_backpressure: u64,
+    pub cierres_inactividad: u64,
 }
 
 #[derive(Default)]
@@ -39,8 +68,12 @@ struct ContadoresRelay {
     registros_ok: AtomicU64,
     rechazos_firma: AtomicU64,
     tuneles_emparejados: AtomicU64,
+    tuneles_activos: AtomicU64,
+    rechazos_limite_tuneles: AtomicU64,
     destinos_no_encontrados: AtomicU64,
     bytes_retransmitidos: AtomicU64,
+    cierres_backpressure: AtomicU64,
+    cierres_inactividad: AtomicU64,
 }
 
 impl ContadoresRelay {
@@ -49,9 +82,48 @@ impl ContadoresRelay {
             registros_ok: self.registros_ok.load(Ordering::Relaxed),
             rechazos_firma: self.rechazos_firma.load(Ordering::Relaxed),
             tuneles_emparejados: self.tuneles_emparejados.load(Ordering::Relaxed),
+            tuneles_activos: self.tuneles_activos.load(Ordering::Relaxed),
+            rechazos_limite_tuneles: self.rechazos_limite_tuneles.load(Ordering::Relaxed),
             destinos_no_encontrados: self.destinos_no_encontrados.load(Ordering::Relaxed),
             bytes_retransmitidos: self.bytes_retransmitidos.load(Ordering::Relaxed),
+            cierres_backpressure: self.cierres_backpressure.load(Ordering::Relaxed),
+            cierres_inactividad: self.cierres_inactividad.load(Ordering::Relaxed),
         }
+    }
+}
+
+struct GuardiaTunel {
+    contadores: Arc<ContadoresRelay>,
+}
+
+impl GuardiaTunel {
+    fn intentar_adquirir(contadores: &Arc<ContadoresRelay>, limite: usize) -> Option<Self> {
+        let max_val = limite.max(1) as u64;
+        let mut actual = contadores.tuneles_activos.load(Ordering::Acquire);
+        loop {
+            if actual >= max_val {
+                return None;
+            }
+            match contadores.tuneles_activos.compare_exchange_weak(
+                actual,
+                actual + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        contadores: Arc::clone(contadores),
+                    });
+                }
+                Err(nuevo) => actual = nuevo,
+            }
+        }
+    }
+}
+
+impl Drop for GuardiaTunel {
+    fn drop(&mut self) {
+        self.contadores.tuneles_activos.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -91,6 +163,10 @@ pub struct ServidorRelay {
 
 impl ServidorRelay {
     pub fn iniciar(bind_addr: &str) -> Result<Self, String> {
+        Self::iniciar_con_config(bind_addr, ConfigRelay::default())
+    }
+
+    pub fn iniciar_con_config(bind_addr: &str, config: ConfigRelay) -> Result<Self, String> {
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| format!("No se pudo iniciar relay ciego en '{}': {}", bind_addr, e))?;
         let direccion_local = listener
@@ -105,6 +181,7 @@ impl ServidorRelay {
         let buzones: Arc<MapaBuzones> = Arc::new(Mutex::new(HashMap::new()));
         let contadores = Arc::new(ContadoresRelay::default());
         let contadores_hilo = Arc::clone(&contadores);
+        let config_arc = Arc::new(config);
 
         thread::Builder::new()
             .name("luxnet-relay-srv".to_string())
@@ -115,8 +192,9 @@ impl ServidorRelay {
                             let _ = stream.set_nonblocking(false);
                             let buz = Arc::clone(&buzones);
                             let cnt = Arc::clone(&contadores_hilo);
+                            let cfg = Arc::clone(&config_arc);
                             let _ = thread::spawn(move || {
-                                atender_conexion_relay(stream, buz, cnt);
+                                atender_conexion_relay(stream, buz, cnt, cfg);
                             });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -158,6 +236,7 @@ fn atender_conexion_relay(
     mut stream: TcpStream,
     buzones: Arc<MapaBuzones>,
     contadores: Arc<ContadoresRelay>,
+    config: Arc<ConfigRelay>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -175,7 +254,7 @@ fn atender_conexion_relay(
 
     match rol {
         ROL_SERVIDOR => registrar_servidor_en_relay(stream, clave_pub, buzones, contadores),
-        ROL_CLIENTE => emparejar_cliente_en_relay(stream, clave_pub, buzones, contadores),
+        ROL_CLIENTE => emparejar_cliente_en_relay(stream, clave_pub, buzones, contadores, config),
         _ => {}
     }
 }
@@ -244,7 +323,18 @@ fn emparejar_cliente_en_relay(
     destino: [u8; TAM_CLAVE_PUB],
     buzones: Arc<MapaBuzones>,
     contadores: Arc<ContadoresRelay>,
+    config: Arc<ConfigRelay>,
 ) {
+    let Some(guardia_tunel) = GuardiaTunel::intentar_adquirir(&contadores, config.max_tuneles_activos)
+    else {
+        contadores
+            .rechazos_limite_tuneles
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = cliente.write_all(&[ESTADO_RECHAZADO]);
+        let _ = cliente.flush();
+        return;
+    };
+
     loop {
         let candidato = {
             let Ok(mut mapa) = buzones.lock() else {
@@ -287,38 +377,189 @@ fn emparejar_cliente_en_relay(
         contadores
             .tuneles_emparejados
             .fetch_add(1, Ordering::Relaxed);
-        puente_ciego(cliente, servidor, contadores);
+        puente_ciego(cliente, servidor, contadores, config, guardia_tunel);
         return;
     }
 }
 
-fn puente_ciego(cliente: TcpStream, servidor: TcpStream, contadores: Arc<ContadoresRelay>) {
-    let _ = cliente.set_read_timeout(None);
-    let _ = cliente.set_write_timeout(None);
-    let _ = servidor.set_read_timeout(None);
-    let _ = servidor.set_write_timeout(None);
+fn copiar_direccion_blindada(
+    src: &mut TcpStream,
+    dst: &mut TcpStream,
+    inicio: Instant,
+    ultima_actividad_ms: &AtomicU64,
+    cerrar_tunel: &AtomicBool,
+    contadores: &ContadoresRelay,
+    config: &ConfigRelay,
+) {
+    let tam_buf = config.tam_buffer_bytes.clamp(1024, 64 * 1024);
+    let mut buf = vec![0u8; tam_buf];
+    let idle_ms = config.idle_timeout.as_millis().max(1) as u64;
+    let mut ventana_inicio = Instant::now();
+    let mut bytes_ventana: u64 = 0;
+
+    while !cerrar_tunel.load(Ordering::Relaxed) {
+        match src.read(&mut buf) {
+            Ok(0) => {
+                let _ = dst.shutdown(Shutdown::Write);
+                break;
+            }
+            Ok(n) => {
+                let ahora_ms = inicio.elapsed().as_millis() as u64;
+                ultima_actividad_ms.store(ahora_ms, Ordering::Relaxed);
+
+                if let Some(limite_bps) = config.max_bytes_por_seg_direccion {
+                    if limite_bps > 0 {
+                        if ventana_inicio.elapsed() >= Duration::from_secs(1) {
+                            ventana_inicio = Instant::now();
+                            bytes_ventana = 0;
+                        }
+                        bytes_ventana = bytes_ventana.saturating_add(n as u64);
+                        if bytes_ventana > limite_bps {
+                            let restante = Duration::from_secs(1)
+                                .saturating_sub(ventana_inicio.elapsed())
+                                .min(Duration::from_millis(50));
+                            if !restante.is_zero() {
+                                thread::sleep(restante);
+                            }
+                            if cerrar_tunel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let mut pos = 0;
+                while pos < n {
+                    if cerrar_tunel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match dst.write(&buf[pos..n]) {
+                        Ok(0) => {
+                            let _ = dst.shutdown(Shutdown::Both);
+                            let _ = src.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        Ok(escrito) => {
+                            pos += escrito;
+                            contadores
+                                .bytes_retransmitidos
+                                .fetch_add(escrito as u64, Ordering::Relaxed);
+                            let act_ms = inicio.elapsed().as_millis() as u64;
+                            ultima_actividad_ms.store(act_ms, Ordering::Relaxed);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if cerrar_tunel
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                contadores
+                                    .cierres_backpressure
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = dst.shutdown(Shutdown::Both);
+                            let _ = src.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = dst.shutdown(Shutdown::Both);
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                let ahora_ms = inicio.elapsed().as_millis() as u64;
+                let ult_ms = ultima_actividad_ms.load(Ordering::Relaxed);
+                if ahora_ms.saturating_sub(ult_ms) >= idle_ms {
+                    if cerrar_tunel
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        contadores
+                            .cierres_inactividad
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = dst.shutdown(Shutdown::Both);
+                    let _ = src.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = dst.shutdown(Shutdown::Write);
+                break;
+            }
+        }
+    }
+}
+
+fn puente_ciego(
+    cliente: TcpStream,
+    servidor: TcpStream,
+    contadores: Arc<ContadoresRelay>,
+    config: Arc<ConfigRelay>,
+    guardia_tunel: GuardiaTunel,
+) {
+    let poll_read = config
+        .idle_timeout
+        .min(Duration::from_millis(100))
+        .max(Duration::from_millis(5));
+    let write_to = config.write_timeout.max(Duration::from_millis(10));
+
+    let _ = cliente.set_read_timeout(Some(poll_read));
+    let _ = cliente.set_write_timeout(Some(write_to));
+    let _ = servidor.set_read_timeout(Some(poll_read));
+    let _ = servidor.set_write_timeout(Some(write_to));
 
     let (Ok(mut cli_r), Ok(mut srv_w)) = (cliente.try_clone(), servidor.try_clone()) else {
+        drop(guardia_tunel);
         return;
     };
     let mut srv_r = servidor;
     let mut cli_w = cliente;
+    let inicio = Instant::now();
+    let ultima_actividad_ms = Arc::new(AtomicU64::new(0));
+    let cerrar_tunel = Arc::new(AtomicBool::new(false));
+
+    let ult_a = Arc::clone(&ultima_actividad_ms);
+    let cerrar_a = Arc::clone(&cerrar_tunel);
     let cnt_a = Arc::clone(&contadores);
+    let cfg_a = Arc::clone(&config);
 
     let h = thread::spawn(move || {
-        if let Ok(n) = io::copy(&mut cli_r, &mut srv_w) {
-            cnt_a.bytes_retransmitidos.fetch_add(n, Ordering::Relaxed);
-        }
-        let _ = srv_w.shutdown(Shutdown::Write);
+        copiar_direccion_blindada(
+            &mut cli_r,
+            &mut srv_w,
+            inicio,
+            &ult_a,
+            &cerrar_a,
+            &cnt_a,
+            &cfg_a,
+        );
     });
 
-    if let Ok(n) = io::copy(&mut srv_r, &mut cli_w) {
-        contadores
-            .bytes_retransmitidos
-            .fetch_add(n, Ordering::Relaxed);
-    }
-    let _ = cli_w.shutdown(Shutdown::Write);
+    copiar_direccion_blindada(
+        &mut srv_r,
+        &mut cli_w,
+        inicio,
+        &ultima_actividad_ms,
+        &cerrar_tunel,
+        &contadores,
+        &config,
+    );
     let _ = h.join();
+    drop(guardia_tunel);
 }
 
 // ==================== 2. CLIENTE Y AGENTE NAT PARA RELAY ====================
@@ -348,6 +589,10 @@ pub fn conectar_por_relay(
         ESTADO_EMPAREJADO => Ok(stream),
         ESTADO_SIN_DESTINO => Err(format!(
             "Nodo destino no conectado en el relay '{}'",
+            relay_addr
+        )),
+        ESTADO_RECHAZADO => Err(format!(
+            "Relay '{}' rechazó el túnel (capacidad agotada o no autorizado)",
             relay_addr
         )),
         otro => Err(format!(
@@ -705,5 +950,143 @@ mod tests {
         }
 
         assert_eq!(relay.estadisticas().tuneles_emparejados, 3);
+    }
+
+    fn esperar_ranura_servidor_emparejada(srv_stream: &mut TcpStream) {
+        let mut estado = [0u8; 1];
+        srv_stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        srv_stream.read_exact(&mut estado).unwrap();
+        assert_eq!(estado[0], ESTADO_EMPAREJADO);
+    }
+
+    #[test]
+    fn test_v46_relay_limite_tuneles_y_liberacion_raii() {
+        let cfg = ConfigRelay {
+            max_tuneles_activos: 2,
+            idle_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let relay = ServidorRelay::iniciar_con_config("127.0.0.1:0", cfg).unwrap();
+        let relay_ep = relay.direccion_local().to_string();
+        let srv_id = IdentidadLux::generar().unwrap();
+
+        let mut s1 = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
+        let mut s2 = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
+        let mut s3 = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
+
+        let c1 = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        esperar_ranura_servidor_emparejada(&mut s1);
+        let c2 = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        esperar_ranura_servidor_emparejada(&mut s2);
+
+        assert_eq!(relay.estadisticas().tuneles_activos, 2);
+
+        // 3er túnel simultáneo debe ser rechazado por límite de capacidad
+        let err = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err.contains("capacidad") || err.contains("rechazó"), "{}", err);
+        assert_eq!(relay.estadisticas().rechazos_limite_tuneles, 1);
+
+        // Cerrar el 1er túnel debe liberar el slot mediante Drop RAII
+        let _ = c1.shutdown(Shutdown::Both);
+        let _ = s1.shutdown(Shutdown::Both);
+        drop(c1);
+        drop(s1);
+
+        let limite = Instant::now() + Duration::from_secs(2);
+        while relay.estadisticas().tuneles_activos > 1 && Instant::now() < limite {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(relay.estadisticas().tuneles_activos, 1);
+
+        // Con el slot liberado, el 3er túnel ahora sí conecta
+        let c3 = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        esperar_ranura_servidor_emparejada(&mut s3);
+        assert_eq!(relay.estadisticas().tuneles_activos, 2);
+
+        let _ = c2.shutdown(Shutdown::Both);
+        let _ = s2.shutdown(Shutdown::Both);
+        let _ = c3.shutdown(Shutdown::Both);
+        let _ = s3.shutdown(Shutdown::Both);
+    }
+
+    #[test]
+    fn test_v46_relay_corte_por_inactividad_sin_colgar_hilos() {
+        let cfg = ConfigRelay {
+            max_tuneles_activos: 16,
+            idle_timeout: Duration::from_millis(120),
+            write_timeout: Duration::from_millis(120),
+            ..Default::default()
+        };
+        let relay = ServidorRelay::iniciar_con_config("127.0.0.1:0", cfg).unwrap();
+        let relay_ep = relay.direccion_local().to_string();
+        let srv_id = IdentidadLux::generar().unwrap();
+
+        let mut s = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
+        let mut c = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        esperar_ranura_servidor_emparejada(&mut s);
+
+        // Enviar 1 paquete válido para confirmar el paso ciego
+        c.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // Silencio total -> debe cerrar por inactividad en ~120ms
+        let limite = Instant::now() + Duration::from_secs(2);
+        while relay.estadisticas().tuneles_activos > 0 && Instant::now() < limite {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stats = relay.estadisticas();
+        assert_eq!(stats.tuneles_activos, 0);
+        assert!(stats.cierres_inactividad >= 1, "{:?}", stats);
+
+        let mut tmp = [0u8; 8];
+        c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        assert!(matches!(c.read(&mut tmp), Ok(0) | Err(_)));
+    }
+
+    #[test]
+    fn test_v46_relay_corte_por_backpressure_consumidor_bloqueado() {
+        let cfg = ConfigRelay {
+            max_tuneles_activos: 16,
+            idle_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_millis(100),
+            tam_buffer_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let relay = ServidorRelay::iniciar_con_config("127.0.0.1:0", cfg).unwrap();
+        let relay_ep = relay.direccion_local().to_string();
+        let srv_id = IdentidadLux::generar().unwrap();
+
+        let mut s = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
+        let mut c = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        esperar_ranura_servidor_emparejada(&mut s);
+
+        // El servidor deja de leer por completo; el cliente inunda tráfico hasta saturar buffers TCP
+        let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
+        let bloque = vec![0xABu8; 32 * 1024];
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            if c.write_all(&bloque).is_err() {
+                break;
+            }
+            if relay.estadisticas().cierres_backpressure >= 1 {
+                break;
+            }
+        }
+
+        let limite = Instant::now() + Duration::from_secs(2);
+        while relay.estadisticas().tuneles_activos > 0 && Instant::now() < limite {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stats = relay.estadisticas();
+        assert_eq!(stats.tuneles_activos, 0);
+        assert!(
+            stats.cierres_backpressure >= 1,
+            "se esperaba cierre por backpressure, stats={:?}",
+            stats
+        );
     }
 }
