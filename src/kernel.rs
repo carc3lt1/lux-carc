@@ -275,6 +275,7 @@ pub struct MensajeIpc {
     pub asunto: String,
     pub carga: String,
     pub marca_ms: u64,
+    pub deadline: Option<Instant>,
 }
 
 struct EstadoBuzon {
@@ -366,6 +367,27 @@ struct EstadoRpc {
     destino_pid: u64,
     resultado: Mutex<Option<Result<String, String>>>,
     cv: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotivoFalloRpc {
+    CicloDetectado,
+    CircuitoAbierto,
+    DeadlineExpirado,
+    Otro,
+}
+
+#[derive(Debug, Clone)]
+pub struct ErrorRpc {
+    pub motivo: MotivoFalloRpc,
+    pub mensaje: String,
+}
+
+#[derive(Debug, Clone)]
+enum EstadoCircuitBreaker {
+    Cerrado { fallos_consecutivos: u32 },
+    Abierto { hasta: Instant },
+    SemiAbierto { sonda_en_vuelo: bool },
 }
 
 pub const MAGIA_DELTA_MEM: &[u8; 4] = b"LMDF";
@@ -660,6 +682,7 @@ struct MetaProceso {
     fuel_consumido: u64,
     reinicios_recientes: Vec<Instant>,
     total_reinicios: u64,
+    contextos_rpc: Vec<(u64, Instant)>,
 }
 
 pub struct RegistroProceso {
@@ -687,6 +710,9 @@ pub struct ConfigKernel {
     pub cuota_memoria_total_bytes: usize,
     pub max_reinicios_ventana: usize,
     pub ventana_reinicios_ms: u64,
+    pub circuit_breaker_umbral_fallos: u32,
+    pub circuit_breaker_enfriamiento_ms: u64,
+    pub penalizacion_fuel_ciclo_ipc: u64,
 }
 
 impl Default for ConfigKernel {
@@ -698,6 +724,9 @@ impl Default for ConfigKernel {
             cuota_memoria_total_bytes: 64 * 1024 * 1024, // 64 MiB globales
             max_reinicios_ventana: 5,
             ventana_reinicios_ms: 60_000,
+            circuit_breaker_umbral_fallos: 5,
+            circuit_breaker_enfriamiento_ms: 1_000,
+            penalizacion_fuel_ciclo_ipc: 25_000,
         }
     }
 }
@@ -714,6 +743,10 @@ pub struct NucleoLux {
     segmentos: RwLock<HashMap<String, SegmentoMemoria>>,
     mem_usada_bytes: Mutex<usize>,
     rpcs: Mutex<HashMap<u64, Arc<EstadoRpc>>>,
+    grafo_rpc: Mutex<HashMap<u64, HashMap<u64, usize>>>,
+    circuit_breakers: Mutex<HashMap<u64, EstadoCircuitBreaker>>,
+    ciclos_rpc_bloqueados: AtomicU64,
+    deadlines_propagados: AtomicU64,
     eventos: Mutex<VecDeque<EventoKernel>>,
 }
 
@@ -730,8 +763,16 @@ impl NucleoLux {
             segmentos: RwLock::new(HashMap::new()),
             mem_usada_bytes: Mutex::new(0),
             rpcs: Mutex::new(HashMap::new()),
+            grafo_rpc: Mutex::new(HashMap::new()),
+            circuit_breakers: Mutex::new(HashMap::new()),
+            ciclos_rpc_bloqueados: AtomicU64::new(0),
+            deadlines_propagados: AtomicU64::new(0),
             eventos: Mutex::new(VecDeque::with_capacity(MAX_EVENTOS_KERNEL)),
         })
+    }
+
+    pub fn config(&self) -> &ConfigKernel {
+        &self.config
     }
 
     pub fn por_defecto() -> Arc<Self> {
@@ -926,6 +967,7 @@ impl NucleoLux {
                 fuel_consumido: 0,
                 reinicios_recientes: Vec::new(),
                 total_reinicios: 0,
+                contextos_rpc: Vec::new(),
             }),
         });
 
@@ -988,7 +1030,12 @@ impl NucleoLux {
 
     pub fn registrar_reinicio(&self, pid: u64, motivo: &str) {
         if let Some(proc) = self.obtener_proceso(pid) {
-            proc.meta.lock().unwrap().estado = EstadoProceso::Iniciando;
+            {
+                let mut meta = proc.meta.lock().unwrap();
+                meta.estado = EstadoProceso::Iniciando;
+                meta.contextos_rpc.clear();
+            }
+            self.circuit_breakers.lock().unwrap().remove(&pid);
             let mut rpcs = self.rpcs.lock().unwrap();
             let huerfanos: Vec<u64> = rpcs
                 .iter()
@@ -1034,8 +1081,13 @@ impl NucleoLux {
             otro => otro.etiqueta().to_string(),
         };
 
-        proc.meta.lock().unwrap().estado = estado_final.clone();
+        {
+            let mut meta = proc.meta.lock().unwrap();
+            meta.estado = estado_final.clone();
+            meta.contextos_rpc.clear();
+        }
         proc.buzon.cerrar();
+        self.circuit_breakers.lock().unwrap().remove(&pid);
 
         // Liberar ruta lógica si sigue apuntando a este PID
         {
@@ -1087,6 +1139,7 @@ impl NucleoLux {
                             liberados
                         ),
                         marca_ms: ahora_ms(),
+                        deadline: None,
                     };
                     let _ = padre.buzon.enviar(msg);
                 }
@@ -1129,6 +1182,7 @@ impl NucleoLux {
             asunto: asunto.to_string(),
             carga: carga.to_string(),
             marca_ms: ahora_ms(),
+            deadline: None,
         };
         proc_dest.buzon.enviar(msg)
     }
@@ -1142,13 +1196,154 @@ impl NucleoLux {
             proc.meta.lock().unwrap().estado = EstadoProceso::EsperandoIpc;
         }
         let msg = proc.buzon.recibir(timeout_ms);
-        if proc.estado() == EstadoProceso::EsperandoIpc {
-            proc.meta.lock().unwrap().estado = EstadoProceso::Ejecutando;
+        if let Some(ref m) = msg {
+            if let (Some(cid), Some(dl)) = (m.corr_id, m.deadline) {
+                let activos: HashSet<u64> = {
+                    let rpcs = self.rpcs.lock().unwrap();
+                    let meta = proc.meta.lock().unwrap();
+                    meta.contextos_rpc
+                        .iter()
+                        .filter(|(old_cid, _)| rpcs.contains_key(old_cid))
+                        .map(|(old_cid, _)| *old_cid)
+                        .collect()
+                };
+                let mut meta = proc.meta.lock().unwrap();
+                if meta.estado == EstadoProceso::EsperandoIpc {
+                    meta.estado = EstadoProceso::Ejecutando;
+                }
+                meta.contextos_rpc.retain(|(old_cid, _)| activos.contains(old_cid));
+                meta.contextos_rpc.push((cid, dl));
+                return Ok(msg);
+            }
+        }
+        let mut meta = proc.meta.lock().unwrap();
+        if meta.estado == EstadoProceso::EsperandoIpc {
+            meta.estado = EstadoProceso::Ejecutando;
         }
         Ok(msg)
     }
 
-    /// RPC síncrono correlacionado con timeout y protección anti-deadlock.
+    fn umbral_cb_efectivo(&self) -> u32 {
+        self.config.circuit_breaker_umbral_fallos.max(3)
+    }
+
+    fn enfriamiento_cb_efectivo(&self) -> Duration {
+        Duration::from_millis(self.config.circuit_breaker_enfriamiento_ms.max(1))
+    }
+
+    fn adquirir_permiso_cb(
+        &self,
+        destino_pid: u64,
+        destino_uri: &str,
+    ) -> Result<bool, ErrorRpc> {
+        let ahora = Instant::now();
+        let mut cbs = self.circuit_breakers.lock().unwrap();
+        match cbs.get_mut(&destino_pid) {
+            None | Some(EstadoCircuitBreaker::Cerrado { .. }) => Ok(false),
+            Some(st @ EstadoCircuitBreaker::Abierto { .. }) => {
+                let hasta = match *st {
+                    EstadoCircuitBreaker::Abierto { hasta } => hasta,
+                    _ => ahora,
+                };
+                if ahora < hasta {
+                    let restante_ms = hasta.saturating_duration_since(ahora).as_millis();
+                    return Err(ErrorRpc {
+                        motivo: MotivoFalloRpc::CircuitoAbierto,
+                        mensaje: format!(
+                            "Circuit breaker abierto para '{}' (@{}): enfriamiento activo ({} ms restantes)",
+                            destino_uri, destino_pid, restante_ms
+                        ),
+                    });
+                }
+                *st = EstadoCircuitBreaker::SemiAbierto {
+                    sonda_en_vuelo: true,
+                };
+                Ok(true)
+            }
+            Some(EstadoCircuitBreaker::SemiAbierto { sonda_en_vuelo }) => {
+                if *sonda_en_vuelo {
+                    return Err(ErrorRpc {
+                        motivo: MotivoFalloRpc::CircuitoAbierto,
+                        mensaje: format!(
+                            "Circuit breaker semi-abierto para '{}' (@{}): sonda en vuelo",
+                            destino_uri, destino_pid
+                        ),
+                    });
+                }
+                *sonda_en_vuelo = true;
+                Ok(true)
+            }
+        }
+    }
+
+    fn registrar_exito_cb(&self, destino_pid: u64) {
+        let mut cbs = self.circuit_breakers.lock().unwrap();
+        cbs.insert(
+            destino_pid,
+            EstadoCircuitBreaker::Cerrado {
+                fallos_consecutivos: 0,
+            },
+        );
+    }
+
+    fn registrar_fallo_cb(&self, destino_pid: u64) {
+        let umbral = self.umbral_cb_efectivo();
+        let enfriamiento = self.enfriamiento_cb_efectivo();
+        let ahora = Instant::now();
+        let mut cbs = self.circuit_breakers.lock().unwrap();
+        match cbs.get_mut(&destino_pid) {
+            Some(EstadoCircuitBreaker::Cerrado {
+                fallos_consecutivos,
+            }) => {
+                *fallos_consecutivos = fallos_consecutivos.saturating_add(1);
+                if *fallos_consecutivos >= umbral {
+                    cbs.insert(
+                        destino_pid,
+                        EstadoCircuitBreaker::Abierto {
+                            hasta: ahora + enfriamiento,
+                        },
+                    );
+                }
+            }
+            Some(EstadoCircuitBreaker::SemiAbierto { .. }) => {
+                cbs.insert(
+                    destino_pid,
+                    EstadoCircuitBreaker::Abierto {
+                        hasta: ahora + enfriamiento,
+                    },
+                );
+            }
+            Some(EstadoCircuitBreaker::Abierto { .. }) => {}
+            None => {
+                let fallos = 1;
+                if fallos >= umbral {
+                    cbs.insert(
+                        destino_pid,
+                        EstadoCircuitBreaker::Abierto {
+                            hasta: ahora + enfriamiento,
+                        },
+                    );
+                } else {
+                    cbs.insert(
+                        destino_pid,
+                        EstadoCircuitBreaker::Cerrado {
+                            fallos_consecutivos: fallos,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn liberar_sonda_cb(&self, destino_pid: u64) {
+        let mut cbs = self.circuit_breakers.lock().unwrap();
+        if let Some(EstadoCircuitBreaker::SemiAbierto { sonda_en_vuelo }) = cbs.get_mut(&destino_pid)
+        {
+            *sonda_en_vuelo = false;
+        }
+    }
+
+    /// RPC síncrono correlacionado con detección de ciclos, deadlines jerárquicos y circuit breaker.
     pub fn llamar(
         &self,
         origen_pid: u64,
@@ -1157,25 +1352,121 @@ impl NucleoLux {
         carga: &str,
         timeout_ms: u64,
     ) -> Result<String, String> {
-        let destino_pid = self.resolver_pid(destino_str)?;
+        self.llamar_detallado(origen_pid, destino_str, asunto, carga, timeout_ms)
+            .map_err(|e| e.mensaje)
+    }
+
+    pub fn llamar_detallado(
+        &self,
+        origen_pid: u64,
+        destino_str: &str,
+        asunto: &str,
+        carga: &str,
+        timeout_ms: u64,
+    ) -> Result<String, ErrorRpc> {
+        let err_otro = |mensaje: String| ErrorRpc {
+            motivo: MotivoFalloRpc::Otro,
+            mensaje,
+        };
+        let destino_pid = self.resolver_pid(destino_str).map_err(&err_otro)?;
         if destino_pid == origen_pid && origen_pid != 0 {
-            return Err("Auto-llamada RPC prohibida (provocaría deadlock)".to_string());
+            self.ciclos_rpc_bloqueados.fetch_add(1, Ordering::Relaxed);
+            return Err(ErrorRpc {
+                motivo: MotivoFalloRpc::CicloDetectado,
+                mensaje: format!(
+                    "Ciclo RPC directo prohibido: auto-llamada síncrona sobre @{} (provocaría deadlock)",
+                    origen_pid
+                ),
+            });
         }
-        let proc_dest = self
-            .obtener_proceso(destino_pid)
-            .ok_or_else(|| format!("Proceso destino @{} no encontrado", destino_pid))?;
+        let proc_dest = self.obtener_proceso(destino_pid).ok_or_else(|| {
+            err_otro(format!("Proceso destino @{} no encontrado", destino_pid))
+        })?;
         if !proc_dest.estado().esta_activo() {
-            return Err(format!(
+            return Err(err_otro(format!(
                 "El proceso destino @{} no está activo ({})",
                 destino_pid,
                 proc_dest.estado().etiqueta()
-            ));
+            )));
         }
 
-        let origen_uri = self
-            .obtener_proceso(origen_pid)
+        let origen_proc = if origen_pid != 0 {
+            self.obtener_proceso(origen_pid)
+        } else {
+            None
+        };
+        let origen_uri = origen_proc
+            .as_ref()
             .map(|p| p.direccion.clone())
             .unwrap_or_else(|| format!("@{}", origen_pid));
+
+        let ahora = Instant::now();
+        let deadline_propio = ahora + Duration::from_millis(timeout_ms.max(1));
+        let deadline_padre = origen_proc.as_ref().and_then(|p| {
+            p.meta
+                .lock()
+                .unwrap()
+                .contextos_rpc
+                .iter()
+                .map(|(_, dl)| *dl)
+                .min()
+        });
+        let deadline_efectivo = if let Some(dl_padre) = deadline_padre {
+            self.deadlines_propagados.fetch_add(1, Ordering::Relaxed);
+            if ahora >= dl_padre {
+                return Err(ErrorRpc {
+                    motivo: MotivoFalloRpc::DeadlineExpirado,
+                    mensaje: format!(
+                        "Deadline RPC padre expirado antes de llamar a '{}' (@{})",
+                        proc_dest.direccion, destino_pid
+                    ),
+                });
+            }
+            deadline_propio.min(dl_padre)
+        } else {
+            deadline_propio
+        };
+
+        // Detección atómica de ciclos transitivos y registro de arista con guardia RAII.
+        let _guardia_arista = if origen_pid != 0 {
+            let mut grafo = self.grafo_rpc.lock().unwrap();
+            if let Some(camino) = buscar_camino_rpc(&grafo, destino_pid, origen_pid) {
+                self.ciclos_rpc_bloqueados.fetch_add(1, Ordering::Relaxed);
+                let mut traza = Vec::with_capacity(camino.len() + 1);
+                traza.push(format!("@{}", origen_pid));
+                for nodo in camino {
+                    traza.push(format!("@{}", nodo));
+                }
+                return Err(ErrorRpc {
+                    motivo: MotivoFalloRpc::CicloDetectado,
+                    mensaje: format!(
+                        "Ciclo RPC detectado: {} (bloqueado para evitar deadlock)",
+                        traza.join(" -> ")
+                    ),
+                });
+            }
+            *grafo
+                .entry(origen_pid)
+                .or_default()
+                .entry(destino_pid)
+                .or_insert(0) += 1;
+            Some(GuardiaAristaRpc {
+                grafo: &self.grafo_rpc,
+                origen_pid,
+                destino_pid,
+            })
+        } else {
+            None
+        };
+
+        let es_sonda = self.adquirir_permiso_cb(destino_pid, &proc_dest.direccion)?;
+        let mut guardia_cb = GuardiaSondaCb {
+            nucleo: self,
+            destino_pid,
+            es_sonda,
+            finalizado: false,
+        };
+
         let corr_id = self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed);
         let estado_rpc = Arc::new(EstadoRpc {
             destino_pid,
@@ -1197,52 +1488,102 @@ impl NucleoLux {
             asunto: asunto.to_string(),
             carga: carga.to_string(),
             marca_ms: ahora_ms(),
+            deadline: Some(deadline_efectivo),
         };
 
         match proc_dest.buzon.enviar(msg) {
             Ok(true) => {}
             Ok(false) => {
                 self.rpcs.lock().unwrap().remove(&corr_id);
-                return Err(format!(
+                guardia_cb.registrar_fallo_si_activo(&proc_dest);
+                return Err(err_otro(format!(
                     "Buzón lleno en '{}' (@{}): backpressure activado",
                     proc_dest.direccion, destino_pid
-                ));
+                )));
             }
             Err(e) => {
                 self.rpcs.lock().unwrap().remove(&corr_id);
-                return Err(e);
+                guardia_cb.registrar_fallo_si_activo(&proc_dest);
+                return Err(err_otro(e));
             }
         }
 
-        let limite = Instant::now() + Duration::from_millis(timeout_ms.max(1));
         let mut res = estado_rpc.resultado.lock().unwrap();
         while res.is_none() {
-            let ahora = Instant::now();
-            if ahora >= limite {
+            let ahora_espera = Instant::now();
+            if ahora_espera >= deadline_efectivo {
                 drop(res);
                 self.rpcs.lock().unwrap().remove(&corr_id);
-                return Err(format!(
-                    "Timeout RPC ({} ms) esperando respuesta de '{}'",
-                    timeout_ms, proc_dest.direccion
-                ));
+                guardia_cb.registrar_fallo_si_activo(&proc_dest);
+                let espera_real_ms = deadline_efectivo.saturating_duration_since(ahora).as_millis();
+                return Err(ErrorRpc {
+                    motivo: if deadline_padre.is_some_and(|dl| dl <= deadline_propio) {
+                        MotivoFalloRpc::DeadlineExpirado
+                    } else {
+                        MotivoFalloRpc::Otro
+                    },
+                    mensaje: format!(
+                        "Timeout RPC ({} ms efectivos) esperando respuesta de '{}'",
+                        espera_real_ms.max(1),
+                        proc_dest.direccion
+                    ),
+                });
             }
-            let (nuevo, _) = estado_rpc.cv.wait_timeout(res, limite - ahora).unwrap();
+            let (nuevo, _) = estado_rpc
+                .cv
+                .wait_timeout(res, deadline_efectivo - ahora_espera)
+                .unwrap();
             res = nuevo;
         }
 
         let respuesta = res.take().unwrap();
         drop(res);
         self.rpcs.lock().unwrap().remove(&corr_id);
-        respuesta
+        match respuesta {
+            Ok(val) => {
+                guardia_cb.registrar_exito();
+                Ok(val)
+            }
+            Err(e) => {
+                guardia_cb.registrar_fallo_si_activo(&proc_dest);
+                Err(err_otro(e))
+            }
+        }
     }
 
     pub fn responder(&self, corr_id: u64, carga: &str) -> Result<bool, String> {
         let Some(estado_rpc) = self.rpcs.lock().unwrap().remove(&corr_id) else {
             return Ok(false);
         };
+        let destino_pid = estado_rpc.destino_pid;
         *estado_rpc.resultado.lock().unwrap() = Some(Ok(carga.to_string()));
         estado_rpc.cv.notify_all();
+        if let Some(proc) = self.obtener_proceso(destino_pid) {
+            proc.meta
+                .lock()
+                .unwrap()
+                .contextos_rpc
+                .retain(|(cid, _)| *cid != corr_id);
+        }
         Ok(true)
+    }
+
+    pub fn responder_como(
+        &self,
+        respondedor_pid: u64,
+        corr_id: u64,
+        carga: &str,
+    ) -> Result<bool, String> {
+        if respondedor_pid != 0 {
+            if let Some(proc) = self.obtener_proceso(respondedor_pid) {
+                proc.meta
+                    .lock()
+                    .unwrap()
+                    .contextos_rpc
+                    .retain(|(cid, _)| *cid != corr_id);
+            }
+        }
+        self.responder(corr_id, carga)
     }
 
     // ==================== 4. SEGMENTOS DE MEMORIA `lux://mem/*` ====================
@@ -1742,15 +2083,30 @@ impl NucleoLux {
                 let segmentos = self.segmentos.read().unwrap().len();
                 let usada = *self.mem_usada_bytes.lock().unwrap();
                 let rpcs_activos = self.rpcs.lock().unwrap().len();
+                let ahora = Instant::now();
+                let cb_abiertos = self
+                    .circuit_breakers
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|st| {
+                        matches!(st, EstadoCircuitBreaker::Abierto { hasta } if ahora < *hasta)
+                    })
+                    .count();
+                let ciclos_bloq = self.ciclos_rpc_bloqueados.load(Ordering::Relaxed);
+                let deadlines_prop = self.deadlines_propagados.load(Ordering::Relaxed);
                 Ok(format!(
-                    "{{\"procesos_totales\":{},\"procesos_activos\":{},\"montajes\":{},\"segmentos_mem\":{},\"memoria_usada_bytes\":{},\"cuota_memoria_bytes\":{},\"rpcs_en_vuelo\":{}}}",
+                    "{{\"procesos_totales\":{},\"procesos_activos\":{},\"montajes\":{},\"segmentos_mem\":{},\"memoria_usada_bytes\":{},\"cuota_memoria_bytes\":{},\"rpcs_en_vuelo\":{},\"ciclos_rpc_bloqueados\":{},\"deadlines_propagados\":{},\"circuit_breakers_abiertos\":{}}}",
                     total_procs,
                     activos,
                     montajes,
                     segmentos,
                     usada,
                     self.config.cuota_memoria_total_bytes,
-                    rpcs_activos
+                    rpcs_activos,
+                    ciclos_bloq,
+                    deadlines_prop,
+                    cb_abiertos
                 ))
             }
             otro => Err(format!(
@@ -1774,6 +2130,96 @@ impl NucleoLux {
             detalle: detalle.to_string(),
         });
     }
+}
+
+struct GuardiaAristaRpc<'a> {
+    grafo: &'a Mutex<HashMap<u64, HashMap<u64, usize>>>,
+    origen_pid: u64,
+    destino_pid: u64,
+}
+
+impl Drop for GuardiaAristaRpc<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut grafo) = self.grafo.lock() {
+            if let Some(dests) = grafo.get_mut(&self.origen_pid) {
+                if let Some(cnt) = dests.get_mut(&self.destino_pid) {
+                    if *cnt > 1 {
+                        *cnt -= 1;
+                    } else {
+                        dests.remove(&self.destino_pid);
+                    }
+                }
+                if dests.is_empty() {
+                    grafo.remove(&self.origen_pid);
+                }
+            }
+        }
+    }
+}
+
+struct GuardiaSondaCb<'a> {
+    nucleo: &'a NucleoLux,
+    destino_pid: u64,
+    es_sonda: bool,
+    finalizado: bool,
+}
+
+impl GuardiaSondaCb<'_> {
+    fn registrar_exito(&mut self) {
+        self.finalizado = true;
+        self.nucleo.registrar_exito_cb(self.destino_pid);
+    }
+
+    fn registrar_fallo_si_activo(&mut self, proc_dest: &RegistroProceso) {
+        self.finalizado = true;
+        if proc_dest.estado().esta_activo() {
+            self.nucleo.registrar_fallo_cb(self.destino_pid);
+        } else {
+            self.nucleo.liberar_sonda_cb(self.destino_pid);
+        }
+    }
+}
+
+impl Drop for GuardiaSondaCb<'_> {
+    fn drop(&mut self) {
+        if !self.finalizado && self.es_sonda {
+            self.nucleo.liberar_sonda_cb(self.destino_pid);
+        }
+    }
+}
+
+fn buscar_camino_rpc(
+    grafo: &HashMap<u64, HashMap<u64, usize>>,
+    inicio: u64,
+    objetivo: u64,
+) -> Option<Vec<u64>> {
+    let mut visitados = HashSet::new();
+    let mut padres: HashMap<u64, u64> = HashMap::new();
+    let mut cola = VecDeque::new();
+    visitados.insert(inicio);
+    cola.push_back(inicio);
+
+    while let Some(actual) = cola.pop_front() {
+        if actual == objetivo {
+            let mut camino = vec![objetivo];
+            let mut cursor = objetivo;
+            while let Some(&prev) = padres.get(&cursor) {
+                camino.push(prev);
+                cursor = prev;
+            }
+            camino.reverse();
+            return Some(camino);
+        }
+        if let Some(vecinos) = grafo.get(&actual) {
+            for (&sig, &cnt) in vecinos {
+                if cnt > 0 && visitados.insert(sig) {
+                    padres.insert(sig, actual);
+                    cola.push_back(sig);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parsear_prefijo_montaje(
@@ -2267,5 +2713,226 @@ mod tests {
         assert!(k.mem_presentar(escritor, "lux://mem/seg_int").is_err());
         let proc_corrupto = k.inspeccionar("lux://sistema/memoria").unwrap();
         assert!(proc_corrupto.contains("\"integridad_ok\":false"), "{}", proc_corrupto);
+    }
+
+    #[test]
+    fn test_v46_rpc_ciclo_directo_y_transitivo_rapido() {
+        let k = NucleoLux::por_defecto();
+        let pid_a = k
+            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_b = k
+            .registrar_proceso(Some(pid_a), "lux://proc/b", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_c = k
+            .registrar_proceso(Some(pid_a), "lux://proc/c", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_c, EstadoProceso::Ejecutando).unwrap();
+
+        // 1. Auto-llamada síncrona A -> A debe rechazarse al instante (<200 ms) aunque timeout sea 5000 ms
+        let t0 = Instant::now();
+        let err_auto = k
+            .llamar_detallado(pid_a, "lux://proc/a", "auto", "", 5000)
+            .expect_err("auto-llamada debe rechazarse");
+        assert_eq!(err_auto.motivo, MotivoFalloRpc::CicloDetectado);
+        assert!(t0.elapsed() < Duration::from_millis(200), "tardó {:?}", t0.elapsed());
+
+        // 2. Ciclo transitivo A -> B -> C -> A debe rechazarse al instante (<200 ms)
+        let kc = Arc::clone(&k);
+        let hc = std::thread::spawn(move || {
+            let msg = kc.recibir(pid_c, 2000).unwrap().expect("C debe recibir de B");
+            let t_ciclo = Instant::now();
+            let err_c = kc
+                .llamar_detallado(pid_c, "lux://proc/a", "volver_a", "", 5000)
+                .expect_err("ciclo C -> A debe detectarse");
+            assert_eq!(err_c.motivo, MotivoFalloRpc::CicloDetectado);
+            assert!(
+                t_ciclo.elapsed() < Duration::from_millis(200),
+                "detección de ciclo C->A tardó {:?}",
+                t_ciclo.elapsed()
+            );
+            assert!(err_c.mensaje.contains("Ciclo RPC detectado"), "{}", err_c.mensaje);
+            kc.responder_como(pid_c, msg.corr_id.unwrap(), "ciclo_bloqueado_en_c")
+                .unwrap();
+        });
+
+        let kb = Arc::clone(&k);
+        let hb = std::thread::spawn(move || {
+            let msg = kb.recibir(pid_b, 2000).unwrap().expect("B debe recibir de A");
+            let resp_c = kb.llamar(pid_b, "lux://proc/c", "ir_c", "", 5000).unwrap();
+            kb.responder_como(pid_b, msg.corr_id.unwrap(), &format!("b:{}", resp_c))
+                .unwrap();
+        });
+
+        let t_cadena = Instant::now();
+        let resp_a = k.llamar(pid_a, "lux://proc/b", "ir_b", "", 5000).unwrap();
+        assert_eq!(resp_a, "b:ciclo_bloqueado_en_c");
+        assert!(
+            t_cadena.elapsed() < Duration::from_millis(500),
+            "cadena con ciclo tardó {:?}",
+            t_cadena.elapsed()
+        );
+        hb.join().unwrap();
+        hc.join().unwrap();
+
+        assert!(k.grafo_rpc.lock().unwrap().is_empty(), "aristas deben quedar limpias");
+        let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
+        assert!(resumen.contains("\"ciclos_rpc_bloqueados\":2"), "{}", resumen);
+    }
+
+    #[test]
+    fn test_v46_rpc_deadline_jerarquico_propagado() {
+        let k = NucleoLux::por_defecto();
+        let pid_a = k
+            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_b = k
+            .registrar_proceso(Some(pid_a), "lux://proc/b", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_c = k
+            .registrar_proceso(Some(pid_a), "lux://proc/c", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_c, EstadoProceso::Ejecutando).unwrap();
+
+        // A llama con 220ms; B llama a C lento con 5000ms -> B->C expira acotado a ~220ms
+        let kb = Arc::clone(&k);
+        let hb = std::thread::spawn(move || {
+            let msg = kb.recibir(pid_b, 2000).unwrap().expect("B debe recibir de A");
+            let t_bc = Instant::now();
+            let err_bc = kb
+                .llamar_detallado(pid_b, "lux://proc/c", "lento", "", 5000)
+                .expect_err("B->C debe expirar al deadline de A");
+            assert_eq!(err_bc.motivo, MotivoFalloRpc::DeadlineExpirado);
+            assert!(
+                t_bc.elapsed() < Duration::from_millis(700),
+                "B->C no respetó deadline padre: {:?}",
+                t_bc.elapsed()
+            );
+            let _ = kb.responder_como(pid_b, msg.corr_id.unwrap(), "b_to_c");
+        });
+
+        let t_a = Instant::now();
+        match k.llamar(pid_a, "lux://proc/b", "inicio", "", 220) {
+            Ok(resp) => assert_eq!(resp, "b_to_c"),
+            Err(err_a) => assert!(err_a.contains("Timeout RPC"), "{}", err_a),
+        }
+        assert!(t_a.elapsed() < Duration::from_millis(700), "A tardó {:?}", t_a.elapsed());
+        hb.join().unwrap();
+
+        // Drenar mensaje antiguo en buzón de C antes de probar deadline ya vencido
+        let _ = k.recibir(pid_c, 0);
+
+        // Si deadline_padre ya expiró antes de llamar a C, falla inmediato sin encolar en C
+        let kb2 = Arc::clone(&k);
+        let hb2 = std::thread::spawn(move || {
+            let msg = kb2.recibir(pid_b, 2000).unwrap().expect("B debe recibir 2da petición");
+            std::thread::sleep(Duration::from_millis(120));
+            let t_imm = Instant::now();
+            let err_imm = kb2
+                .llamar_detallado(pid_b, "lux://proc/c", "no_encolar", "", 5000)
+                .expect_err("deadline ya expirado debe fallar inmediato");
+            assert_eq!(err_imm.motivo, MotivoFalloRpc::DeadlineExpirado);
+            assert!(t_imm.elapsed() < Duration::from_millis(50));
+            let _ = kb2.responder_como(pid_b, msg.corr_id.unwrap(), "fin");
+        });
+        let _ = k.llamar(pid_a, "lux://proc/b", "corto", "", 80);
+        hb2.join().unwrap();
+
+        assert!(
+            k.recibir(pid_c, 0).unwrap().is_none(),
+            "C no debió recibir mensaje cuando deadline_padre ya expiró"
+        );
+        let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
+        assert!(resumen.contains("\"deadlines_propagados\":2"), "{}", resumen);
+    }
+
+    #[test]
+    fn test_v46_rpc_circuit_breaker_umbral_minimo_enfriamiento_y_reinicio() {
+        let cfg = ConfigKernel {
+            // Aunque se configure < 3, el núcleo impone piso de 3 para no romper reinicio único
+            circuit_breaker_umbral_fallos: 1,
+            circuit_breaker_enfriamiento_ms: 140,
+            ..Default::default()
+        };
+        let k = NucleoLux::nuevo(cfg);
+        let pid_a = k
+            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .unwrap();
+        let pid_b = k
+            .registrar_proceso(Some(pid_a), "lux://proc/b", Capacidades::default(), 0, PoliticaReinicio::SiFalla)
+            .unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando).unwrap();
+
+        // 2 timeouts aún NO abren el circuito (piso efectivo >= 3)
+        for _ in 0..2 {
+            let e = k.llamar_detallado(pid_a, "lux://proc/b", "t", "", 20).unwrap_err();
+            assert_eq!(e.motivo, MotivoFalloRpc::Otro);
+        }
+        assert!(
+            k.inspeccionar("lux://sistema/resumen")
+                .unwrap()
+                .contains("\"circuit_breakers_abiertos\":0")
+        );
+
+        // 3er timeout abre el circuito
+        let e3 = k.llamar_detallado(pid_a, "lux://proc/b", "t", "", 20).unwrap_err();
+        assert_eq!(e3.motivo, MotivoFalloRpc::Otro);
+        assert!(
+            k.inspeccionar("lux://sistema/resumen")
+                .unwrap()
+                .contains("\"circuit_breakers_abiertos\":1")
+        );
+
+        // Con circuito abierto, la 4ta llamada falla inmediato (< 50ms) aunque timeout sea 5000ms
+        let t_rej = Instant::now();
+        let e_abierto = k
+            .llamar_detallado(pid_a, "lux://proc/b", "bloqueada", "", 5000)
+            .expect_err("circuito abierto debe rechazar inmediato");
+        assert_eq!(e_abierto.motivo, MotivoFalloRpc::CircuitoAbierto);
+        assert!(t_rej.elapsed() < Duration::from_millis(50));
+
+        // Esperar enfriamiento y responder correctamente en la sonda SemiAbierto -> Cerrado
+        std::thread::sleep(Duration::from_millis(165));
+        let kb = Arc::clone(&k);
+        let h = std::thread::spawn(move || {
+            loop {
+                let m = kb.recibir(pid_b, 500).unwrap().expect("B recibe mensajes");
+                if m.asunto == "sonda_ok" {
+                    kb.responder_como(pid_b, m.corr_id.unwrap(), "recuperado").unwrap();
+                    break;
+                }
+            }
+        });
+        let resp = k
+            .llamar(pid_a, "lux://proc/b", "sonda_ok", "", 1000)
+            .expect("sonda tras enfriamiento debe cerrar el circuito");
+        assert_eq!(resp, "recuperado");
+        h.join().unwrap();
+        assert!(
+            k.inspeccionar("lux://sistema/resumen")
+                .unwrap()
+                .contains("\"circuit_breakers_abiertos\":0")
+        );
+
+        // Reinicio limpio del supervisor limpia circuito abierto en ese destino
+        for _ in 0..3 {
+            let _ = k.llamar_detallado(pid_a, "lux://proc/b", "fallar", "", 15);
+        }
+        assert!(
+            k.inspeccionar("lux://sistema/resumen")
+                .unwrap()
+                .contains("\"circuit_breakers_abiertos\":1")
+        );
+        k.registrar_reinicio(pid_b, "reinicio_limpio");
+        assert!(
+            k.inspeccionar("lux://sistema/resumen")
+                .unwrap()
+                .contains("\"circuit_breakers_abiertos\":0")
+        );
     }
 }

@@ -4235,6 +4235,201 @@ cfg["host"] = "b"
         assert!(m2.contains("\"integridad_ok\":true"), "M2={}", m2);
     }
 
+    fn extraer_fuel_pid1(json_procesos: &str) -> u64 {
+        let idx = json_procesos
+            .find("\"pid\":1,")
+            .expect("debe existir pid 1 en procesos");
+        let resto = &json_procesos[idx..];
+        let tag = "\"fuel_consumido\":";
+        let f_idx = resto.find(tag).expect("debe existir fuel_consumido");
+        let num_str: String = resto[f_idx + tag.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        num_str.parse().expect("fuel_consumido numérico")
+    }
+
+    #[test]
+    fn test_v46_rpc_ciclo_directo_transitivo_y_penalizacion_fuel_wasm() {
+        let codigo = r#"
+            pide consola
+            pide kernel
+            pide tiempo
+
+            sea ps0 = kernel_inspeccionar("lux://sistema/procesos")
+            muestra "PS0=" + ps0
+
+            sea t0 = ahora_ms()
+            intentar {
+                sea _x = kernel_llamar("@" + a_texto(kernel_mi_pid()), "auto", "", 5000)
+            } capturar e {
+                muestra "AUTO=" + e
+            }
+            sea t1 = ahora_ms()
+            muestra "T_AUTO=" + a_texto(t1 - t0)
+            muestra "PS1=" + kernel_inspeccionar("lux://sistema/procesos")
+
+            fijo COD_B = "pide kernel\nsea r = kernel_recibir(3000)\nsi contiene(r, \"asunto\") {\n    sea salida_b = \"sin_error\"\n    intentar {\n        sea _v = kernel_llamar(\"@1\", \"ciclo\", \"\", 5000)\n    } capturar e {\n        salida_b = \"b_capturo:\" + e\n    }\n    kernel_responder(a_entero(r[\"corr_id\"]), salida_b)\n}\n"
+            sea _pb = kernel_lanzar("lux://proc/b_ciclo", COD_B, 5000000, "nunca")
+
+            sea t2 = ahora_ms()
+            sea resp_b = kernel_llamar("lux://proc/b_ciclo", "go", "", 5000)
+            sea t3 = ahora_ms()
+            muestra "TRANS=" + resp_b
+            muestra "T_TRANS=" + a_texto(t3 - t2)
+            muestra "RES=" + kernel_inspeccionar("lux://sistema/resumen")
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa de ciclos RPC debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa de ciclos RPC debe ejecutarse");
+
+        let lineas: Vec<&str> = salida.lines().collect();
+        let ps0 = lineas.iter().find(|l| l.starts_with("PS0=")).unwrap();
+        let ps1 = lineas.iter().find(|l| l.starts_with("PS1=")).unwrap();
+        let auto_l = lineas.iter().find(|l| l.starts_with("AUTO=")).unwrap();
+        let trans_l = lineas.iter().find(|l| l.starts_with("TRANS=")).unwrap();
+        let t_auto: u64 = lineas
+            .iter()
+            .find(|l| l.starts_with("T_AUTO="))
+            .unwrap()
+            .strip_prefix("T_AUTO=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let t_trans: u64 = lineas
+            .iter()
+            .find(|l| l.starts_with("T_TRANS="))
+            .unwrap()
+            .strip_prefix("T_TRANS=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let res_l = lineas.iter().find(|l| l.starts_with("RES=")).unwrap();
+
+        assert!(auto_l.contains("Ciclo RPC directo prohibido"), "{}", auto_l);
+        assert!(t_auto < 200, "auto-ciclo tardó {} ms", t_auto);
+        assert!(trans_l.contains("b_capturo:Ciclo RPC detectado"), "{}", trans_l);
+        assert!(t_trans < 500, "ciclo transitivo tardó {} ms", t_trans);
+
+        let fuel0 = extraer_fuel_pid1(ps0);
+        let fuel1 = extraer_fuel_pid1(ps1);
+        assert!(
+            fuel1 >= fuel0 + 25_000,
+            "debe descontar penalizacion_fuel_ciclo_ipc (>=25000): antes={}, despues={}",
+            fuel0,
+            fuel1
+        );
+        assert!(res_l.contains("\"ciclos_rpc_bloqueados\":2"), "{}", res_l);
+    }
+
+    #[test]
+    fn test_v46_rpc_deadline_jerarquico_y_circuit_breaker_wasm() {
+        let codigo = r#"
+            pide consola
+            pide kernel
+            pide tiempo
+
+            // 1. Cadena A -> B -> C con deadline jerárquico (A=250ms, B->C=5000ms)
+            fijo COD_C = "pide kernel\nmientras verdadero {\n    sea r = kernel_recibir(4000)\n    si no contiene(r, \"asunto\") { romper }\n    si r[\"asunto\"] == \"ping\" {\n        kernel_responder(a_entero(r[\"corr_id\"]), \"c_ok\")\n    } sino {\n        sea _espera = kernel_recibir(4000)\n    }\n}\n"
+            fijo COD_B = "pide kernel\nmientras verdadero {\n    sea r = kernel_recibir(4000)\n    si no contiene(r, \"asunto\") { romper }\n    si r[\"asunto\"] == \"ping\" {\n        kernel_responder(a_entero(r[\"corr_id\"]), \"b_ok\")\n    } sino {\n        intentar {\n            sea _rc = kernel_llamar(\"lux://proc/c_lento\", \"lento\", \"\", 5000)\n        } capturar e {\n            kernel_responder(a_entero(r[\"corr_id\"]), \"b_to:\" + e)\n        }\n    }\n}\n"
+            sea _pc = kernel_lanzar("lux://proc/c_lento", COD_C, 5000000, "nunca")
+            sea _pb = kernel_lanzar("lux://proc/b_puente", COD_B, 5000000, "nunca")
+            // Sincronizar arranque de B y C antes de medir el presupuesto de 250 ms
+            sea _wc = kernel_llamar("lux://proc/c_lento", "ping", "", 3000)
+            sea _wb = kernel_llamar("lux://proc/b_puente", "ping", "", 3000)
+
+            sea td0 = ahora_ms()
+            intentar {
+                sea _ra = kernel_llamar("lux://proc/b_puente", "cad", "", 250)
+            } capturar e {
+                muestra "DL_ERR=" + e
+            }
+            sea td1 = ahora_ms()
+            muestra "T_DL=" + a_texto(td1 - td0)
+            muestra "RES_DL=" + kernel_inspeccionar("lux://sistema/resumen")
+
+            // 2. Circuit breaker por timeouts consecutivos y penalización de fuel al insistir
+            fijo COD_H = "pide kernel\nmientras verdadero {\n    sea r = kernel_recibir(4000)\n    si no contiene(r, \"asunto\") { romper }\n    si r[\"asunto\"] == \"ping\" {\n        kernel_responder(a_entero(r[\"corr_id\"]), \"pong\")\n    }\n}\n"
+            sea _ph = kernel_lanzar("lux://proc/h_cb", COD_H, 5000000, "nunca")
+
+            sea i = 0
+            mientras i < 5 {
+                intentar {
+                    sea _t = kernel_llamar("lux://proc/h_cb", "ignorar", "", 25)
+                } capturar _e {
+                    // Timeout esperado para abrir circuito en 5 fallos
+                }
+                i = i + 1
+            }
+            muestra "RES_AB=" + kernel_inspeccionar("lux://sistema/resumen")
+
+            sea ps_cb0 = kernel_inspeccionar("lux://sistema/procesos")
+            muestra "PS_CB0=" + ps_cb0
+            sea tc0 = ahora_ms()
+            intentar {
+                sea _ab = kernel_llamar("lux://proc/h_cb", "bloqueada", "", 5000)
+            } capturar e {
+                muestra "CB_ERR=" + e
+            }
+            sea tc1 = ahora_ms()
+            muestra "T_CB=" + a_texto(tc1 - tc0)
+            muestra "PS_CB1=" + kernel_inspeccionar("lux://sistema/procesos")
+
+            dormir(1050)
+            sea r_ok = kernel_llamar("lux://proc/h_cb", "ping", "", 1000)
+            muestra "CB_OK=" + r_ok
+            muestra "RES_FIN=" + kernel_inspeccionar("lux://sistema/resumen")
+        "#;
+
+        let (wasm, caps) =
+            compilar_fuente(codigo).expect("programa deadline + circuit breaker debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa deadline + circuit breaker debe ejecutarse");
+
+        let lineas: Vec<&str> = salida.lines().collect();
+        let t_dl: u64 = lineas
+            .iter()
+            .find(|l| l.starts_with("T_DL="))
+            .unwrap()
+            .strip_prefix("T_DL=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let res_dl = lineas.iter().find(|l| l.starts_with("RES_DL=")).unwrap();
+        let res_ab = lineas.iter().find(|l| l.starts_with("RES_AB=")).unwrap();
+        let cb_err = lineas.iter().find(|l| l.starts_with("CB_ERR=")).unwrap();
+        let t_cb: u64 = lineas
+            .iter()
+            .find(|l| l.starts_with("T_CB="))
+            .unwrap()
+            .strip_prefix("T_CB=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ps_cb0 = lineas.iter().find(|l| l.starts_with("PS_CB0=")).unwrap();
+        let ps_cb1 = lineas.iter().find(|l| l.starts_with("PS_CB1=")).unwrap();
+        let cb_ok = lineas.iter().find(|l| l.starts_with("CB_OK=")).unwrap();
+        let res_fin = lineas.iter().find(|l| l.starts_with("RES_FIN=")).unwrap();
+
+        assert!(t_dl < 800, "deadline jerárquico tardó {} ms", t_dl);
+        assert!(res_dl.contains("\"deadlines_propagados\":1"), "{}", res_dl);
+        assert!(res_ab.contains("\"circuit_breakers_abiertos\":1"), "{}", res_ab);
+        assert!(cb_err.contains("Circuit breaker abierto"), "{}", cb_err);
+        assert!(t_cb < 100, "rechazo de circuito abierto tardó {} ms", t_cb);
+
+        let fuel_cb0 = extraer_fuel_pid1(ps_cb0);
+        let fuel_cb1 = extraer_fuel_pid1(ps_cb1);
+        assert!(
+            fuel_cb1 >= fuel_cb0 + 25_000,
+            "insistir sobre circuito abierto debe descontar fuel (>=25000): antes={}, despues={}",
+            fuel_cb0,
+            fuel_cb1
+        );
+        assert_eq!(*cb_ok, "CB_OK=pong");
+        assert!(res_fin.contains("\"circuit_breakers_abiertos\":0"), "{}", res_fin);
+    }
+
     #[test]
     fn test_v35_supervisor_reinicio_automatico_si_falla_y_atenuacion() {
         // 1. Verificar supervisor: el hijo crashea en el 1er intento, el kernel lo reinicia y responde al 2do RPC

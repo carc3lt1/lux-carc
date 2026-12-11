@@ -783,6 +783,30 @@ fn recargar_combustible_espera(caller: &mut Caller<'_, EstadoHost>) {
     }
 }
 
+fn sincronizar_fuel_kernel(caller: &Caller<'_, EstadoHost>) {
+    let pid = caller.data().kernel_pid;
+    let max_fuel = caller.data().max_combustible;
+    if pid > 0 && max_fuel > 0 {
+        if let Ok(restante) = caller.get_fuel() {
+            caller
+                .data()
+                .nucleo
+                .registrar_fuel(pid, max_fuel.saturating_sub(restante));
+        }
+    }
+}
+
+fn aplicar_penalizacion_fuel_ipc(caller: &mut Caller<'_, EstadoHost>, penalizacion: u64) {
+    if penalizacion == 0 {
+        return;
+    }
+    if let Ok(actual) = caller.get_fuel() {
+        let nuevo = actual.saturating_sub(penalizacion);
+        let _ = caller.set_fuel(nuevo);
+        sincronizar_fuel_kernel(caller);
+    }
+}
+
 fn ejecutar_interno(
     wasm_bytes: &[u8],
     caps: &Capacidades,
@@ -2308,10 +2332,18 @@ pub(crate) fn construir_linker(
                                 }
                             }
                         }
-                        Ok(None) => match nucleo.llamar(pid, &dest, &asunto, &carga, t_ms) {
+                        Ok(None) => match nucleo.llamar_detallado(pid, &dest, &asunto, &carga, t_ms) {
                             Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
-                            Err(e) => {
-                                lanzar_error_host(&mut caller, &e);
+                            Err(err) => {
+                                if matches!(
+                                    err.motivo,
+                                    crate::kernel::MotivoFalloRpc::CicloDetectado
+                                        | crate::kernel::MotivoFalloRpc::CircuitoAbierto
+                                ) {
+                                    let penalizacion = nucleo.config().penalizacion_fuel_ciclo_ipc;
+                                    aplicar_penalizacion_fuel_ipc(&mut caller, penalizacion);
+                                }
+                                lanzar_error_host(&mut caller, &err.mensaje);
                                 ADDR_EMPTY_STR
                             }
                         },
@@ -2329,8 +2361,13 @@ pub(crate) fn construir_linker(
                 "lux",
                 "kernel_responder",
                 |mut caller: Caller<'_, EstadoHost>, corr_id: i64, carga_ptr: i32| -> i32 {
+                    let pid = caller.data().kernel_pid;
                     let carga = leer_texto_wasm(&caller, carga_ptr);
-                    match caller.data().nucleo.responder(corr_id.max(0) as u64, &carga) {
+                    match caller
+                        .data()
+                        .nucleo
+                        .responder_como(pid, corr_id.max(0) as u64, &carga)
+                    {
                         Ok(true) => 1,
                         Ok(false) => 0,
                         Err(e) => {
@@ -2595,6 +2632,7 @@ pub(crate) fn construir_linker(
                         lanzar_error_host(&mut caller, &e);
                         return ADDR_EMPTY_STR;
                     }
+                    sincronizar_fuel_kernel(&caller);
                     match caller.data().nucleo.inspeccionar(&dir) {
                         Ok(json) => escribir_texto_wasm(&mut caller, &json),
                         Err(e) => {
