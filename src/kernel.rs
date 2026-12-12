@@ -928,22 +928,20 @@ impl NucleoLux {
             }
         }
 
-        // Verificar cuota de procesos activos (anti fork-bomb)
-        {
-            let procs = self.procesos.read().unwrap();
-            let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
-            if activos >= self.config.max_procesos {
-                return Err(format!(
-                    "Límite de procesos activos alcanzado ({})",
-                    self.config.max_procesos
-                ));
-            }
+        // Reservar ruta lógica y verificar cuota de forma atómica (orden: rutas_proc -> procesos)
+        let mut rutas = self.rutas_proc.write().unwrap();
+        let mut procs = self.procesos.write().unwrap();
+
+        let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
+        if activos >= self.config.max_procesos {
+            return Err(format!(
+                "Límite de procesos activos alcanzado ({})",
+                self.config.max_procesos
+            ));
         }
 
-        // Reservar ruta lógica en `rutas_proc`
-        let mut rutas = self.rutas_proc.write().unwrap();
         if let Some(&pid_existente) = rutas.get(&canon) {
-            if let Some(p) = self.obtener_proceso(pid_existente) {
+            if let Some(p) = procs.get(&pid_existente) {
                 if p.estado().esta_activo() {
                     return Err(format!(
                         "La dirección '{}' ya está ocupada por el proceso activo @{}",
@@ -971,8 +969,9 @@ impl NucleoLux {
             }),
         });
 
-        self.procesos.write().unwrap().insert(pid, reg);
+        procs.insert(pid, reg);
         rutas.insert(canon.clone(), pid);
+        drop(procs);
         drop(rutas);
 
         self.registrar_evento(
@@ -2934,5 +2933,55 @@ mod tests {
                 .unwrap()
                 .contains("\"circuit_breakers_abiertos\":0")
         );
+    }
+
+    #[test]
+    fn test_v472_anti_fork_bomb_concurrente() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let config = ConfigKernel {
+            max_procesos: 4,
+            ..ConfigKernel::default()
+        };
+        let kernel = NucleoLux::nuevo(config);
+        let hilos = 16;
+        let barrera = Arc::new(Barrier::new(hilos));
+
+        let handles: Vec<_> = (0..hilos)
+            .map(|i| {
+                let k = Arc::clone(&kernel);
+                let b = Arc::clone(&barrera);
+                thread::spawn(move || {
+                    b.wait();
+                    k.registrar_proceso(
+                        None,
+                        &format!("lux://proc/bomb_{}", i),
+                        Capacidades::default(),
+                        100_000,
+                        PoliticaReinicio::desde_str("nunca").unwrap(),
+                    )
+                })
+            })
+            .collect();
+
+        let mut exitosos = 0usize;
+        let mut rechazados = 0usize;
+        for h in handles {
+            match h.join().expect("el hilo no debe entrar en pánico") {
+                Ok(_) => exitosos += 1,
+                Err(e) => {
+                    assert!(
+                        e.contains("Límite de procesos activos alcanzado"),
+                        "error inesperado: {}",
+                        e
+                    );
+                    rechazados += 1;
+                }
+            }
+        }
+
+        assert_eq!(exitosos, 4, "no debe superar max_procesos bajo concurrencia");
+        assert_eq!(rechazados, hilos - 4);
     }
 }

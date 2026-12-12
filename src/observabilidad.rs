@@ -480,12 +480,24 @@ afirmar(n >= 2)
             let inicio = Instant::now();
             while inicio.elapsed() < Duration::from_secs(3) {
                 if let Ok((mut s, _)) = listener_otlp.accept() {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut acumulado = Vec::new();
                     let mut buf = [0u8; 4096];
-                    if let Ok(n) = s.read(&mut buf) {
-                        let req_txt = String::from_utf8_lossy(&buf[..n]);
-                        if req_txt.contains("POST /v1/traces") && req_txt.contains("lux-edge-v3") {
-                            otlp_ok_h.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let t_lectura = Instant::now();
+                    while t_lectura.elapsed() < Duration::from_secs(2) && acumulado.len() < 16_384 {
+                        match s.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                acumulado.extend_from_slice(&buf[..n]);
+                                let req_txt = String::from_utf8_lossy(&acumulado);
+                                if req_txt.contains("POST /v1/traces")
+                                    && req_txt.contains("lux-edge-v3")
+                                {
+                                    otlp_ok_h.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
                     let _ = s.write_all(

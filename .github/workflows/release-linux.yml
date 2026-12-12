@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag del release (ej. v4.7.1)"
+        description: "Tag del release (ej. v4.7.2)"
         required: true
-        default: "v4.7.1"
+        default: "v4.7.2"
   push:
     tags:
       - "v*"
