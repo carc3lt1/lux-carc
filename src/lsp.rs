@@ -452,7 +452,7 @@ const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("capturar", 14, "Captura de error", "Recibe el mensaje lanzado por `lanzar` o un fallo del host."),
     ("lanzar", 14, "Lanzar error", "Interrumpe el flujo normal lanzando un mensaje de error capturable."),
     ("estructura", 14, "Tipo compuesto", "Define una estructura de datos con campos tipados."),
-    ("importar", 14, "Importar módulo", "Carga otro archivo `.lux` relativo al módulo actual."),
+    ("importar", 14, "Importar módulo", "Carga otro archivo `.lux` relativo o una dependencia acotada de `lux.toml` (`importar \"@alias\"` / `importar \"alias\"`)."),
     ("muestra", 3, "Salida estándar", "Imprime un valor en consola (requiere `pide consola`)."),
     ("consola", 9, "Capacidad `pide consola`", "Habilita `muestra` para escribir en salida estándar."),
     ("estado", 9, "Capacidad `pide estado`", "Estado clave-valor que sobrevive a Hot-Swapping y migraciones en Enjambre."),

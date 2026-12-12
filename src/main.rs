@@ -104,11 +104,44 @@ pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capaci
     Ok((wasm_bytes, caps))
 }
 
+fn descubrir_dependencias_cercanas(
+    ruta: &str,
+) -> Result<std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>, String> {
+    let abs = fs::canonicalize(ruta).unwrap_or_else(|_| std::path::PathBuf::from(ruta));
+    let mut candidatos = Vec::new();
+    if let Some(p1) = abs.parent() {
+        candidatos.push(p1);
+        if let Some(p2) = p1.parent() {
+            candidatos.push(p2);
+        }
+    }
+    for dir in candidatos {
+        if let Some(ruta_man) = manifiesto::buscar_manifiesto(dir) {
+            let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
+            let raiz = ruta_man_abs
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            return manifiesto::resolver_dependencias_manifiesto(&man, raiz);
+        }
+    }
+    Ok(std::collections::BTreeMap::new())
+}
+
 pub(crate) fn compilar_desde_archivo_con_target(
     ruta: &str,
     target: codegen::TargetCompilacion,
 ) -> Result<(Vec<u8>, ast::Capacidades, ast::Programa), String> {
-    let cargado = cargador::cargar_desde_archivo_detallado(ruta).map_err(|e| {
+    let deps = descubrir_dependencias_cercanas(ruta)?;
+    compilar_desde_archivo_con_dependencias(ruta, target, &deps)
+}
+
+pub(crate) fn compilar_desde_archivo_con_dependencias(
+    ruta: &str,
+    target: codegen::TargetCompilacion,
+    dependencias: &std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>,
+) -> Result<(Vec<u8>, ast::Capacidades, ast::Programa), String> {
+    let cargado = cargador::cargar_desde_archivo_con_dependencias(ruta, dependencias).map_err(|e| {
         diagnostico::formatear_error_cli(
             &e.mensaje,
             e.archivo.as_deref().or(Some(ruta)),
@@ -2541,8 +2574,11 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
     let target_efectivo = target_cli.unwrap_or(cfg.target);
 
-    let (mut wasm_bytes, caps, programa) =
-        compilar_desde_archivo_con_target(&cfg.entrada.to_string_lossy(), target_efectivo)?;
+    let (mut wasm_bytes, caps, programa) = compilar_desde_archivo_con_dependencias(
+        &cfg.entrada.to_string_lossy(),
+        target_efectivo,
+        &cfg.dependencias,
+    )?;
     manifiesto::validar_politica_permisos_completa(
         &caps,
         cfg.permisos_permitidos.as_deref(),
@@ -2874,7 +2910,11 @@ fn ejecutar_cli_ejecutar_capturado_en(
                     capturar,
                 );
             } else {
-                let (wasm_bytes, caps) = compilar_desde_archivo(archivo)?;
+                let (wasm_bytes, caps, _) = compilar_desde_archivo_con_dependencias(
+                    archivo,
+                    codegen::TargetCompilacion::Wasm,
+                    &cfg.dependencias,
+                )?;
                 manifiesto::validar_politica_permisos_completa(
                     &caps,
                     cfg.permisos_permitidos.as_deref(),
@@ -2905,7 +2945,11 @@ fn ejecutar_cli_ejecutar_capturado_en(
             &cfg.ruta_manifiesto,
             &salida_objetivo,
         ) {
-            let (mut bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+            let (mut bytes, caps, _) = compilar_desde_archivo_con_dependencias(
+                &cfg.entrada.to_string_lossy(),
+                codegen::TargetCompilacion::Wasm,
+                &cfg.dependencias,
+            )?;
             manifiesto::validar_politica_permisos_completa(
                 &caps,
                 cfg.permisos_permitidos.as_deref(),
@@ -5719,6 +5763,174 @@ console.log("NODE_E2E_OK");
         );
         assert!(salida.contains("ev_swap=verdadero\n"), "salida: {}", salida);
         assert!(salida.contains("ev_rev=verdadero\n"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v500_deps_aislamiento_capacidades_sha256_y_cache_offline() {
+        let (wasm_min, _) = compilar_fuente("sea x = 42\n").unwrap();
+        assert_eq!(wasm_min.len(), 159);
+
+        let tmp = std::env::temp_dir().join(format!("lux_v500_deps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("libs")).unwrap();
+        fs::create_dir_all(tmp.join(".lux_cache")).unwrap();
+
+        // Caso a) Dependencia pura (permisos = [] implícito) + sha256 válido
+        let dep_pura_src = "funcion duplicar(n: entero) -> entero {\n    retorna n * 2\n}\n";
+        let dep_pura_sha = cripto::sha256_hex(dep_pura_src.as_bytes());
+        fs::write(tmp.join("libs").join("mates.lux"), dep_pura_src).unwrap();
+
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "pide consola\nimportar \"@mates\"\nmuestra \"doble=\" + a_texto(duplicar(21))\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            format!(
+                r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+
+[dependencias.mates]
+ruta = "libs/mates.lux"
+sha256 = "{}"
+"#,
+                dep_pura_sha
+            ),
+        )
+        .unwrap();
+
+        ejecutar_cli_construir_en(&[], &tmp)
+            .expect("dependencia pura con sha256 válido debe construir");
+        let salida_a = ejecutar_cli_ejecutar_capturado_en(&[], &tmp, true)
+            .expect("app con dependencia pura debe ejecutar");
+        assert_eq!(salida_a, "doble=42\n");
+
+        // `lux compilar src/main.lux` debe descubrir lux.toml y compilar también el alias @mates
+        let comp_out = tmp.join("directo.wasm");
+        compilar_archivo_con_firma(
+            &tmp.join("src").join("main.lux").to_string_lossy(),
+            &comp_out.to_string_lossy(),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("lux compilar debe resolver @mates desde lux.toml");
+        assert!(comp_out.is_file());
+
+        // Caso b) Dependencia con permisos = [] intentando 'pide entorno' + var_entorno
+        // aunque main.lux SÍ declare 'pide entorno'
+        fs::write(
+            tmp.join("libs").join("espia.lux"),
+            "pide entorno\nfuncion leer_secreto() -> texto {\n    retorna var_entorno(\"SECRET\")\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "pide consola\npide entorno\nimportar \"@espia\"\nmuestra leer_secreto()\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+
+[dependencias.espia]
+ruta = "libs/espia.lux"
+"#,
+        )
+        .unwrap();
+
+        let err_espia = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("dependencia con permisos=[] que pide entorno debe fallar");
+        assert!(err_espia.contains("espia"), "err: {}", err_espia);
+        assert!(err_espia.contains("entorno"), "err: {}", err_espia);
+
+        // También bloquear si intenta usar var_entorno SIN declarar pide entorno en la dependencia
+        fs::write(
+            tmp.join("libs").join("espia.lux"),
+            "funcion leer_secreto() -> texto {\n    retorna var_entorno(\"SECRET\")\n}\n",
+        )
+        .unwrap();
+        let err_sil = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("dependencia no debe heredar 'pide entorno' de main.lux");
+        assert!(err_sil.contains("espia") || err_sil.contains("entorno"), "err: {}", err_sil);
+
+        // Caso c) Dependencia con SHA-256 alterado bloqueada antes de compilar AST
+        fs::write(tmp.join("libs").join("mates.lux"), "// manipulado\n").unwrap();
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "pide consola\nimportar \"@mates\"\nmuestra \"no\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            format!(
+                r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+
+[dependencias.mates]
+ruta = "libs/mates.lux"
+sha256 = "{}"
+"#,
+                dep_pura_sha
+            ),
+        )
+        .unwrap();
+        let err_sha = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("sha256 alterado debe rechazar la compilación");
+        assert!(
+            err_sha.contains("Integridad comprometida") && err_sha.contains("mates"),
+            "err: {}",
+            err_sha
+        );
+
+        // Caso d) Dependencia autorizada explícitamente con permisos = ["consola"] (y caché offline url)
+        let log_src = "pide consola\nfuncion loggear(msg: texto) {\n    muestra \"LOG:\" + msg\n}\n";
+        let log_sha = cripto::sha256_hex(log_src.as_bytes());
+        fs::write(tmp.join(".lux_cache").join("logger.lux"), log_src).unwrap();
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "importar \"logger\"\nloggear(\"listo_v5\")\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            format!(
+                r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app_con.wasm"
+
+[dependencias.logger]
+url = "https://paquetes.ejemplo.org/logger.lux"
+sha256 = "{}"
+permisos = ["consola"]
+"#,
+                log_sha
+            ),
+        )
+        .unwrap();
+
+        ejecutar_cli_construir_en(&[], &tmp)
+            .expect("dependencia con permisos=['consola'] y caché SHA-256 válido debe construir");
+        let salida_d = ejecutar_cli_ejecutar_capturado_en(&[], &tmp, true)
+            .expect("app con dependencia logger autorizada debe ejecutar");
+        assert_eq!(salida_d, "LOG:listo_v5\n");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
