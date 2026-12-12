@@ -305,6 +305,10 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         ("kernel_recibir", vec![Tipo::Entero], Tipo::Mapa(Box::new(Tipo::Texto))),
         ("kernel_llamar", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Texto),
         ("kernel_responder", vec![Tipo::Entero, Tipo::Texto], Tipo::Booleano),
+        ("kernel_abrir", vec![Tipo::Texto], Tipo::Entero),
+        ("kernel_cerrar", vec![Tipo::Entero], Tipo::Booleano),
+        ("kernel_enviar_id", vec![Tipo::Entero, Tipo::Entero, Tipo::Texto], Tipo::Booleano),
+        ("kernel_llamar_id", vec![Tipo::Entero, Tipo::Entero, Tipo::Texto, Tipo::Entero], Tipo::Texto),
         ("kernel_mem_crear", vec![Tipo::Texto, Tipo::Entero], Tipo::Vacio),
         ("kernel_mem_otorgar", vec![Tipo::Texto, Tipo::Entero, Tipo::Booleano], Tipo::Vacio),
         ("kernel_mem_escribir", vec![Tipo::Texto, Tipo::Entero, Tipo::Bytes], Tipo::Entero),
@@ -2387,6 +2391,10 @@ impl Verificador {
                     | "kernel_recibir"
                     | "kernel_llamar"
                     | "kernel_responder"
+                    | "kernel_abrir"
+                    | "kernel_cerrar"
+                    | "kernel_enviar_id"
+                    | "kernel_llamar_id"
                     | "kernel_mem_crear"
                     | "kernel_mem_otorgar"
                     | "kernel_mem_escribir"

@@ -9,6 +9,7 @@ const MAX_SALTOS_MONTAJE: usize = 8;
 const MAX_EVENTOS_KERNEL: usize = 256;
 const MAX_HISTORIAL_PROCESOS: usize = 256;
 const MAX_MONTAJES: usize = 256;
+const MAX_HANDLES_POR_PROCESO: usize = 256;
 
 fn lock_seguro<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -697,12 +698,30 @@ pub struct EventoKernel {
     pub detalle: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum DestinoHandle {
+    Local {
+        destino_pid: u64,
+    },
+    Remoto {
+        nodo: String,
+        destino_remoto: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct HandleIpc {
+    direccion_canonica: String,
+    destino: DestinoHandle,
+}
+
 struct MetaProceso {
     estado: EstadoProceso,
     fuel_consumido: u64,
     reinicios_recientes: Vec<Instant>,
     total_reinicios: u64,
     contextos_rpc: Vec<(u64, Instant)>,
+    handles: Vec<Option<HandleIpc>>,
 }
 
 pub struct RegistroProceso {
@@ -990,6 +1009,7 @@ impl NucleoLux {
                 reinicios_recientes: Vec::new(),
                 total_reinicios: 0,
                 contextos_rpc: Vec::new(),
+                handles: Vec::new(),
             }),
         });
 
@@ -1057,6 +1077,7 @@ impl NucleoLux {
                 let mut meta = lock_seguro(&proc.meta);
                 meta.estado = EstadoProceso::Iniciando;
                 meta.contextos_rpc.clear();
+                meta.handles.clear();
             }
             lock_seguro(&self.circuit_breakers).remove(&pid);
             let mut rpcs = lock_seguro(&self.rpcs);
@@ -1108,6 +1129,7 @@ impl NucleoLux {
             let mut meta = lock_seguro(&proc.meta);
             meta.estado = estado_final.clone();
             meta.contextos_rpc.clear();
+            meta.handles.clear();
         }
         proc.buzon.cerrar();
         lock_seguro(&self.circuit_breakers).remove(&pid);
@@ -1195,7 +1217,145 @@ impl NucleoLux {
         Ok(())
     }
 
-    // ==================== 3. BUS IPC ASÍNCRONO Y RPC SÍNCRONO ====================
+    // ==================== 3. BUS IPC ASÍNCRONO, HANDLES Y RPC SÍNCRONO ====================
+
+    /// Resuelve y valida una URI de destino una sola vez, devolviendo un descriptor numérico base 1.
+    pub fn abrir_handle(&self, origen_pid: u64, direccion_str: &str) -> Result<u32, String> {
+        let origen_proc = self
+            .obtener_proceso(origen_pid)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", origen_pid))?;
+        if !origen_proc.estado().esta_activo() {
+            return Err(format!(
+                "El proceso origen @{} no está activo",
+                origen_pid
+            ));
+        }
+
+        let dir = self.resolver_direccion(direccion_str)?;
+        let direccion_canonica = dir.canonica();
+        let destino = if let Some((nodo, destino_remoto)) = dir.extraer_destino_remoto()? {
+            DestinoHandle::Remoto {
+                nodo,
+                destino_remoto,
+            }
+        } else {
+            let destino_pid = match dir {
+                DireccionKernel::Pid(pid) => pid,
+                DireccionKernel::Logica {
+                    espacio: EspacioKernel::Proc,
+                    ruta,
+                } => {
+                    let canon = format!("lux://proc/{}", ruta);
+                    read_seguro(&self.rutas_proc)
+                        .get(&canon)
+                        .copied()
+                        .ok_or_else(|| format!("No existe ningún proceso activo en '{}'", canon))?
+                }
+                otra => {
+                    return Err(format!(
+                        "La dirección '{}' resolvió a '{}', que no apunta a un proceso",
+                        direccion_str, otra
+                    ));
+                }
+            };
+            let proc_dest = self
+                .obtener_proceso(destino_pid)
+                .ok_or_else(|| format!("Proceso destino @{} no encontrado", destino_pid))?;
+            if !proc_dest.estado().esta_activo() {
+                return Err(format!(
+                    "El proceso destino @{} ('{}') no está activo ({})",
+                    destino_pid,
+                    direccion_canonica,
+                    proc_dest.estado().etiqueta()
+                ));
+            }
+            DestinoHandle::Local { destino_pid }
+        };
+
+        let mut meta = lock_seguro(&origen_proc.meta);
+        if !meta.estado.esta_activo() {
+            return Err(format!(
+                "El proceso origen @{} no está activo",
+                origen_pid
+            ));
+        }
+        let entrada = HandleIpc {
+            direccion_canonica,
+            destino,
+        };
+        if let Some(pos) = meta.handles.iter().position(|slot| slot.is_none()) {
+            meta.handles[pos] = Some(entrada);
+            return Ok((pos + 1) as u32);
+        }
+        if meta.handles.len() >= MAX_HANDLES_POR_PROCESO {
+            return Err(format!(
+                "Límite de handles IPC por proceso alcanzado ({})",
+                MAX_HANDLES_POR_PROCESO
+            ));
+        }
+        meta.handles.push(Some(entrada));
+        Ok(meta.handles.len() as u32)
+    }
+
+    /// Libera el descriptor numérico en O(1), dejando el slot disponible para reutilización.
+    pub fn cerrar_handle(&self, origen_pid: u64, handle: u32) -> Result<bool, String> {
+        let origen_proc = self
+            .obtener_proceso(origen_pid)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", origen_pid))?;
+        if handle == 0 {
+            return Ok(false);
+        }
+        let mut meta = lock_seguro(&origen_proc.meta);
+        let Some(slot) = meta.handles.get_mut((handle - 1) as usize) else {
+            return Ok(false);
+        };
+        if slot.is_none() {
+            return Ok(false);
+        }
+        *slot = None;
+        Ok(true)
+    }
+
+    pub(crate) fn resolver_handle(
+        &self,
+        origen_pid: u64,
+        handle: u32,
+    ) -> Result<(String, DestinoHandle), String> {
+        if handle == 0 {
+            return Err("Handle IPC inválido: 0".to_string());
+        }
+        let origen_proc = self
+            .obtener_proceso(origen_pid)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", origen_pid))?;
+        let meta = lock_seguro(&origen_proc.meta);
+        let slot = meta
+            .handles
+            .get((handle - 1) as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| format!("Handle IPC inválido o cerrado: {}", handle))?;
+        Ok((slot.direccion_canonica.clone(), slot.destino.clone()))
+    }
+
+    /// Envía un mensaje IPC en O(1) usando un descriptor numérico pre-resuelto.
+    pub fn enviar_por_handle(
+        &self,
+        origen_pid: u64,
+        handle: u32,
+        op_id: u32,
+        carga: &str,
+    ) -> Result<bool, String> {
+        let (canon, destino) = self.resolver_handle(origen_pid, handle)?;
+        match destino {
+            DestinoHandle::Local { destino_pid } => {
+                let asunto = format!("op:{}", op_id);
+                self.enviar_a_pid(origen_pid, destino_pid, &asunto, carga)
+            }
+            DestinoHandle::Remoto { .. } => Err(format!(
+                "El handle {} ('{}') apunta a un destino remoto 'lux://red/*' y requiere transporte del host",
+                handle, canon
+            )),
+        }
+    }
 
     pub fn enviar(
         &self,
@@ -1205,6 +1365,16 @@ impl NucleoLux {
         carga: &str,
     ) -> Result<bool, String> {
         let destino_pid = self.resolver_pid(destino_str)?;
+        self.enviar_a_pid(origen_pid, destino_pid, asunto, carga)
+    }
+
+    pub(crate) fn enviar_a_pid(
+        &self,
+        origen_pid: u64,
+        destino_pid: u64,
+        asunto: &str,
+        carga: &str,
+    ) -> Result<bool, String> {
         let proc_dest = self
             .obtener_proceso(destino_pid)
             .ok_or_else(|| format!("Proceso destino @{} no encontrado", destino_pid))?;
@@ -1396,6 +1566,47 @@ impl NucleoLux {
             .map_err(|e| e.mensaje)
     }
 
+    /// Ejecuta una llamada RPC síncrona en O(1) usando un descriptor numérico pre-resuelto.
+    #[allow(dead_code)]
+    pub fn llamar_por_handle(
+        &self,
+        origen_pid: u64,
+        handle: u32,
+        op_id: u32,
+        carga: &str,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
+        self.llamar_por_handle_detallado(origen_pid, handle, op_id, carga, timeout_ms)
+            .map_err(|e| e.mensaje)
+    }
+
+    pub fn llamar_por_handle_detallado(
+        &self,
+        origen_pid: u64,
+        handle: u32,
+        op_id: u32,
+        carga: &str,
+        timeout_ms: u64,
+    ) -> Result<String, ErrorRpc> {
+        let err_otro = |mensaje: String| ErrorRpc {
+            motivo: MotivoFalloRpc::Otro,
+            mensaje,
+        };
+        let (canon, destino) = self
+            .resolver_handle(origen_pid, handle)
+            .map_err(&err_otro)?;
+        match destino {
+            DestinoHandle::Local { destino_pid } => {
+                let asunto = format!("op:{}", op_id);
+                self.llamar_detallado_pid(origen_pid, destino_pid, &asunto, carga, timeout_ms)
+            }
+            DestinoHandle::Remoto { .. } => Err(err_otro(format!(
+                "El handle {} ('{}') apunta a un destino remoto 'lux://red/*' y requiere transporte del host",
+                handle, canon
+            ))),
+        }
+    }
+
     pub fn llamar_detallado(
         &self,
         origen_pid: u64,
@@ -1409,6 +1620,21 @@ impl NucleoLux {
             mensaje,
         };
         let destino_pid = self.resolver_pid(destino_str).map_err(&err_otro)?;
+        self.llamar_detallado_pid(origen_pid, destino_pid, asunto, carga, timeout_ms)
+    }
+
+    pub(crate) fn llamar_detallado_pid(
+        &self,
+        origen_pid: u64,
+        destino_pid: u64,
+        asunto: &str,
+        carga: &str,
+        timeout_ms: u64,
+    ) -> Result<String, ErrorRpc> {
+        let err_otro = |mensaje: String| ErrorRpc {
+            motivo: MotivoFalloRpc::Otro,
+            mensaje,
+        };
         if destino_pid == origen_pid && origen_pid != 0 {
             self.ciclos_rpc_bloqueados.fetch_add(1, Ordering::Relaxed);
             return Err(ErrorRpc {
@@ -3197,5 +3423,131 @@ mod tests {
         k.finalizar_proceso(pid, EstadoProceso::Terminado).unwrap();
         let eventos = k.inspeccionar("lux://sistema/eventos").unwrap();
         assert!(eventos.contains("proceso_finalizado"));
+    }
+
+    #[test]
+    fn test_v480_handles_ipc_abrir_enviar_llamar_cerrar_y_reutilizar() {
+        let k = NucleoLux::por_defecto();
+        let pid_a = k
+            .registrar_proceso(
+                None,
+                "lux://proc/cli",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_b = k
+            .registrar_proceso(
+                Some(pid_a),
+                "lux://proc/srv",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.montar("lux://servicio/fast", "lux://proc/srv").unwrap();
+
+        let h1 = k.abrir_handle(pid_a, "lux://servicio/fast").unwrap();
+        let h2 = k.abrir_handle(pid_a, &format!("@{}", pid_b)).unwrap();
+        assert_eq!(h1, 1);
+        assert_eq!(h2, 2);
+
+        // Envío asíncrono O(1) por handle
+        assert!(k.enviar_por_handle(pid_a, h1, 7, "msg_async").unwrap());
+        let msg = k.recibir(pid_b, 200).unwrap().expect("srv recibe msg_async");
+        assert_eq!(msg.asunto, "op:7");
+        assert_eq!(msg.carga, "msg_async");
+
+        // RPC síncrono O(1) por handle
+        let kb = Arc::clone(&k);
+        let hilo = thread::spawn(move || {
+            let req = kb.recibir(pid_b, 500).unwrap().expect("srv recibe rpc");
+            kb.responder_como(
+                pid_b,
+                req.corr_id.unwrap(),
+                &format!("{}:{}", req.asunto, req.carga),
+            )
+            .unwrap();
+        });
+        let resp = k
+            .llamar_por_handle(pid_a, h2, 42, "rpc_fast", 500)
+            .unwrap();
+        assert_eq!(resp, "op:42:rpc_fast");
+        hilo.join().unwrap();
+
+        // Protección anti-ciclos preservada en llamar_por_handle
+        let h_self = k.abrir_handle(pid_a, "lux://proc/cli").unwrap();
+        assert_eq!(h_self, 3);
+        let err_ciclo = k
+            .llamar_por_handle_detallado(pid_a, h_self, 1, "auto", 200)
+            .unwrap_err();
+        assert_eq!(err_ciclo.motivo, MotivoFalloRpc::CicloDetectado);
+
+        // Cerrar h1 libera slot 1 y el siguiente abrir_handle lo reutiliza
+        assert!(k.cerrar_handle(pid_a, h1).unwrap());
+        assert!(!k.cerrar_handle(pid_a, h1).unwrap());
+        assert!(k.enviar_por_handle(pid_a, h1, 1, "cerrado").is_err());
+        assert!(k.llamar_por_handle(pid_a, h1, 1, "cerrado", 100).is_err());
+
+        let h_reuso = k.abrir_handle(pid_a, "lux://proc/srv").unwrap();
+        assert_eq!(h_reuso, 1);
+    }
+
+    #[test]
+    fn test_v480_handles_ipc_invalidos_tope_y_limpieza() {
+        let k = NucleoLux::por_defecto();
+        let pid_a = k
+            .registrar_proceso(
+                None,
+                "lux://proc/origen",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let _pid_b = k
+            .registrar_proceso(
+                None,
+                "lux://proc/destino",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+
+        // Handles inválidos (0 o fuera de rango)
+        assert!(k.enviar_por_handle(pid_a, 0, 1, "x").is_err());
+        assert!(k.llamar_por_handle(pid_a, 0, 1, "x", 50).is_err());
+        assert!(k.enviar_por_handle(pid_a, 999, 1, "x").is_err());
+        assert!(k.llamar_por_handle(pid_a, 999, 1, "x", 50).is_err());
+        assert!(!k.cerrar_handle(pid_a, 0).unwrap());
+        assert!(!k.cerrar_handle(pid_a, 999).unwrap());
+
+        // Direcciones inválidas o que no apuntan a un proceso
+        assert!(k.abrir_handle(pid_a, "invalida").is_err());
+        assert!(k.abrir_handle(pid_a, "lux://mem/buf").is_err());
+        assert!(k.abrir_handle(pid_a, "lux://proc/inexistente").is_err());
+
+        // Tope MAX_HANDLES_POR_PROCESO
+        for i in 1..=MAX_HANDLES_POR_PROCESO {
+            let h = k.abrir_handle(pid_a, "lux://proc/destino").unwrap();
+            assert_eq!(h as usize, i);
+        }
+        let err_tope = k.abrir_handle(pid_a, "lux://proc/destino").unwrap_err();
+        assert!(
+            err_tope.contains("Límite de handles IPC por proceso alcanzado"),
+            "error inesperado: {}",
+            err_tope
+        );
+
+        // Finalizar limpia todos los handles en MetaProceso
+        let proc_a = k.obtener_proceso(pid_a).unwrap();
+        k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
+        assert!(lock_seguro(&proc_a.meta).handles.is_empty());
     }
 }

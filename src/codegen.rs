@@ -7,17 +7,521 @@ use crate::runtime::{
 use crate::runtime_json;
 use crate::runtime_texto;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use wasm_encoder::{
     BlockType, CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
     FunctionSection, ImportSection, Instruction, MemorySection, MemoryType, Module, TypeSection,
     ValType,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+enum RtId {
+    Alloc = 0,
+    I64ToStr,
+    F64ToStr,
+    BoolToStr,
+    StrConcat,
+    StrEq,
+    StrLen,
+    StrToI64,
+    StrToF64,
+    ListNew,
+    ListPush,
+    ListPop,
+    ListGet,
+    ListSet,
+    MapNew,
+    MapSet,
+    MapGet,
+    MapHas,
+    MapDel,
+    MapKeys,
+    BytesNew,
+    BytesClone,
+    BytesFromList,
+    BytesGet,
+    BytesSet,
+    StrContains,
+    StrStartsWith,
+    StrEndsWith,
+    StrTrim,
+    StrToUpper,
+    StrToLower,
+    StrSlice,
+    StrReplace,
+    StrSplit,
+    StrJoin,
+    JsonSkipWs,
+    JsonParseStr,
+    JsonParseVal,
+    JsonEscapeStr,
+    JsonAMapa,
+    JsonALista,
+    JsonRuta,
+    MapaAJson,
+    ListaAJson,
+    MemMark,
+    MemUsed,
+    MemRestore,
+    PrintBytes,
+    PrintStr,
+    PrintI64,
+    PrintF64,
+    PrintBool,
+    ReadLine,
+    ReadAll,
+}
+
+const NUM_RT_IDS: usize = 54;
+
+const RT_CORE: [RtId; 47] = [
+    RtId::Alloc,
+    RtId::I64ToStr,
+    RtId::F64ToStr,
+    RtId::BoolToStr,
+    RtId::StrConcat,
+    RtId::StrEq,
+    RtId::StrLen,
+    RtId::StrToI64,
+    RtId::StrToF64,
+    RtId::ListNew,
+    RtId::ListPush,
+    RtId::ListPop,
+    RtId::ListGet,
+    RtId::ListSet,
+    RtId::MapNew,
+    RtId::MapSet,
+    RtId::MapGet,
+    RtId::MapHas,
+    RtId::MapDel,
+    RtId::MapKeys,
+    RtId::BytesNew,
+    RtId::BytesClone,
+    RtId::BytesFromList,
+    RtId::BytesGet,
+    RtId::BytesSet,
+    RtId::StrContains,
+    RtId::StrStartsWith,
+    RtId::StrEndsWith,
+    RtId::StrTrim,
+    RtId::StrToUpper,
+    RtId::StrToLower,
+    RtId::StrSlice,
+    RtId::StrReplace,
+    RtId::StrSplit,
+    RtId::StrJoin,
+    RtId::JsonSkipWs,
+    RtId::JsonParseStr,
+    RtId::JsonParseVal,
+    RtId::JsonEscapeStr,
+    RtId::JsonAMapa,
+    RtId::JsonALista,
+    RtId::JsonRuta,
+    RtId::MapaAJson,
+    RtId::ListaAJson,
+    RtId::MemMark,
+    RtId::MemUsed,
+    RtId::MemRestore,
+];
+
+impl RtId {
+    const fn idx(self) -> usize {
+        self as usize
+    }
+
+    const fn tipo_base(self) -> u32 {
+        match self {
+            RtId::Alloc
+            | RtId::BoolToStr
+            | RtId::ListNew
+            | RtId::MapNew
+            | RtId::MapKeys
+            | RtId::BytesClone
+            | RtId::BytesFromList
+            | RtId::StrTrim
+            | RtId::StrToUpper
+            | RtId::StrToLower
+            | RtId::JsonEscapeStr
+            | RtId::JsonAMapa
+            | RtId::JsonALista
+            | RtId::MapaAJson
+            | RtId::ListaAJson => 2,
+            RtId::I64ToStr | RtId::BytesNew => 5,
+            RtId::F64ToStr => 10,
+            RtId::StrConcat
+            | RtId::StrEq
+            | RtId::MapHas
+            | RtId::MapDel
+            | RtId::StrContains
+            | RtId::StrStartsWith
+            | RtId::StrEndsWith
+            | RtId::StrSplit
+            | RtId::StrJoin
+            | RtId::JsonSkipWs
+            | RtId::JsonRuta => 6,
+            RtId::StrLen | RtId::StrToI64 | RtId::ListPop => 8,
+            RtId::StrToF64 => 11,
+            RtId::ListPush => 12,
+            RtId::ListGet | RtId::BytesGet => 13,
+            RtId::ListSet | RtId::BytesSet => 14,
+            RtId::MapSet => 17,
+            RtId::MapGet | RtId::JsonParseStr | RtId::JsonParseVal => 18,
+            RtId::StrSlice => 19,
+            RtId::StrReplace => 20,
+            RtId::MemMark | RtId::MemUsed => 16,
+            RtId::MemRestore | RtId::PrintI64 => 7,
+            RtId::PrintBytes => 3,
+            RtId::PrintStr | RtId::PrintBool => 4,
+            RtId::PrintF64 => 15,
+            RtId::ReadLine | RtId::ReadAll => 9,
+        }
+    }
+
+    const fn deps(self) -> &'static [RtId] {
+        match self {
+            RtId::Alloc
+            | RtId::BoolToStr
+            | RtId::StrEq
+            | RtId::StrLen
+            | RtId::StrToI64
+            | RtId::StrToF64
+            | RtId::ListPop
+            | RtId::ListGet
+            | RtId::ListSet
+            | RtId::BytesGet
+            | RtId::BytesSet
+            | RtId::StrContains
+            | RtId::StrStartsWith
+            | RtId::StrEndsWith
+            | RtId::JsonSkipWs
+            | RtId::MemMark
+            | RtId::MemUsed
+            | RtId::PrintBytes => &[],
+            RtId::I64ToStr
+            | RtId::StrConcat
+            | RtId::ListNew
+            | RtId::ListPush
+            | RtId::MapNew
+            | RtId::BytesNew
+            | RtId::BytesClone
+            | RtId::BytesFromList
+            | RtId::StrTrim
+            | RtId::StrToUpper
+            | RtId::StrToLower
+            | RtId::StrSlice
+            | RtId::StrReplace
+            | RtId::JsonParseStr
+            | RtId::JsonEscapeStr
+            | RtId::MemRestore
+            | RtId::ReadLine
+            | RtId::ReadAll => &[RtId::Alloc],
+            RtId::F64ToStr => &[RtId::Alloc, RtId::I64ToStr],
+            RtId::MapSet => &[RtId::Alloc, RtId::StrEq],
+            RtId::MapGet | RtId::MapHas | RtId::MapDel => &[RtId::StrEq],
+            RtId::MapKeys => &[RtId::ListNew, RtId::ListPush],
+            RtId::StrSplit => &[RtId::Alloc, RtId::ListNew, RtId::ListPush],
+            RtId::StrJoin => &[RtId::Alloc, RtId::ListGet],
+            RtId::JsonParseVal => &[RtId::Alloc, RtId::JsonSkipWs, RtId::JsonParseStr],
+            RtId::JsonAMapa => &[
+                RtId::Alloc,
+                RtId::MapNew,
+                RtId::MapSet,
+                RtId::JsonSkipWs,
+                RtId::JsonParseStr,
+                RtId::JsonParseVal,
+            ],
+            RtId::JsonALista => &[
+                RtId::Alloc,
+                RtId::ListNew,
+                RtId::ListPush,
+                RtId::JsonSkipWs,
+                RtId::JsonParseVal,
+            ],
+            RtId::JsonRuta => &[
+                RtId::Alloc,
+                RtId::JsonSkipWs,
+                RtId::JsonAMapa,
+                RtId::JsonALista,
+                RtId::MapHas,
+                RtId::MapGet,
+                RtId::ListGet,
+                RtId::StrToI64,
+            ],
+            RtId::MapaAJson => &[
+                RtId::Alloc,
+                RtId::MapKeys,
+                RtId::MapGet,
+                RtId::ListNew,
+                RtId::ListPush,
+                RtId::ListGet,
+                RtId::StrConcat,
+                RtId::StrJoin,
+                RtId::JsonEscapeStr,
+            ],
+            RtId::ListaAJson => &[
+                RtId::Alloc,
+                RtId::ListNew,
+                RtId::ListPush,
+                RtId::ListGet,
+                RtId::StrConcat,
+                RtId::StrJoin,
+                RtId::JsonEscapeStr,
+            ],
+            RtId::PrintStr => &[RtId::PrintBytes],
+            RtId::PrintI64 => &[RtId::I64ToStr, RtId::PrintStr],
+            RtId::PrintF64 => &[RtId::F64ToStr, RtId::PrintStr],
+            RtId::PrintBool => &[RtId::BoolToStr, RtId::PrintStr],
+        }
+    }
+
+    fn construir(
+        self,
+        rt_final: &[Option<u32>; NUM_RT_IDS],
+        fd_write: Option<u32>,
+        fd_read: Option<u32>,
+    ) -> Function {
+        let g = |id: RtId| rt_final[id.idx()].expect("dependencia runtime faltante");
+        match self {
+            RtId::Alloc => runtime::runtime_alloc(),
+            RtId::I64ToStr => runtime::runtime_i64_to_str(g(RtId::Alloc)),
+            RtId::F64ToStr => runtime::runtime_f64_to_str(g(RtId::Alloc), g(RtId::I64ToStr)),
+            RtId::BoolToStr => runtime::runtime_bool_to_str(),
+            RtId::StrConcat => runtime::runtime_str_concat(g(RtId::Alloc)),
+            RtId::StrEq => runtime::runtime_str_eq(),
+            RtId::StrLen => runtime::runtime_str_len(),
+            RtId::StrToI64 => runtime::runtime_str_to_i64(),
+            RtId::StrToF64 => runtime::runtime_str_to_f64(),
+            RtId::ListNew => runtime::runtime_list_new(g(RtId::Alloc)),
+            RtId::ListPush => runtime::runtime_list_push(g(RtId::Alloc)),
+            RtId::ListPop => runtime::runtime_list_pop(),
+            RtId::ListGet => runtime::runtime_list_get(),
+            RtId::ListSet => runtime::runtime_list_set(),
+            RtId::MapNew => runtime::runtime_map_new(g(RtId::Alloc)),
+            RtId::MapSet => runtime::runtime_map_set(g(RtId::Alloc), g(RtId::StrEq)),
+            RtId::MapGet => runtime::runtime_map_get(g(RtId::StrEq)),
+            RtId::MapHas => runtime::runtime_map_has(g(RtId::StrEq)),
+            RtId::MapDel => runtime::runtime_map_del(g(RtId::StrEq)),
+            RtId::MapKeys => runtime::runtime_map_keys(g(RtId::ListNew), g(RtId::ListPush)),
+            RtId::BytesNew => runtime::runtime_bytes_new(g(RtId::Alloc)),
+            RtId::BytesClone => runtime::runtime_bytes_clone(g(RtId::Alloc)),
+            RtId::BytesFromList => runtime::runtime_bytes_from_list(g(RtId::Alloc)),
+            RtId::BytesGet => runtime::runtime_bytes_get(),
+            RtId::BytesSet => runtime::runtime_bytes_set(),
+            RtId::StrContains => runtime_texto::runtime_str_contains(),
+            RtId::StrStartsWith => runtime_texto::runtime_str_starts_with(),
+            RtId::StrEndsWith => runtime_texto::runtime_str_ends_with(),
+            RtId::StrTrim => runtime_texto::runtime_str_trim(g(RtId::Alloc)),
+            RtId::StrToUpper => runtime_texto::runtime_str_to_upper(g(RtId::Alloc)),
+            RtId::StrToLower => runtime_texto::runtime_str_to_lower(g(RtId::Alloc)),
+            RtId::StrSlice => runtime_texto::runtime_str_slice(g(RtId::Alloc)),
+            RtId::StrReplace => runtime_texto::runtime_str_replace(g(RtId::Alloc)),
+            RtId::StrSplit => {
+                runtime_texto::runtime_str_split(g(RtId::Alloc), g(RtId::ListNew), g(RtId::ListPush))
+            }
+            RtId::StrJoin => runtime_texto::runtime_str_join(g(RtId::Alloc), g(RtId::ListGet)),
+            RtId::JsonSkipWs => runtime_json::runtime_json_skip_ws(),
+            RtId::JsonParseStr => runtime_json::runtime_json_parse_str(g(RtId::Alloc)),
+            RtId::JsonParseVal => runtime_json::runtime_json_parse_val(
+                g(RtId::Alloc),
+                g(RtId::JsonSkipWs),
+                g(RtId::JsonParseStr),
+            ),
+            RtId::JsonEscapeStr => runtime_json::runtime_json_escape_str(g(RtId::Alloc)),
+            RtId::JsonAMapa => runtime_json::runtime_json_to_map(
+                g(RtId::Alloc),
+                g(RtId::MapNew),
+                g(RtId::MapSet),
+                g(RtId::JsonSkipWs),
+                g(RtId::JsonParseStr),
+                g(RtId::JsonParseVal),
+            ),
+            RtId::JsonALista => runtime_json::runtime_json_to_list(
+                g(RtId::Alloc),
+                g(RtId::ListNew),
+                g(RtId::ListPush),
+                g(RtId::JsonSkipWs),
+                g(RtId::JsonParseVal),
+            ),
+            RtId::JsonRuta => runtime_json::runtime_json_path(
+                g(RtId::Alloc),
+                g(RtId::JsonSkipWs),
+                g(RtId::JsonAMapa),
+                g(RtId::JsonALista),
+                g(RtId::MapHas),
+                g(RtId::MapGet),
+                g(RtId::ListGet),
+                g(RtId::StrToI64),
+            ),
+            RtId::MapaAJson => runtime_json::runtime_map_to_json(
+                g(RtId::Alloc),
+                g(RtId::MapKeys),
+                g(RtId::MapGet),
+                g(RtId::ListNew),
+                g(RtId::ListPush),
+                g(RtId::ListGet),
+                g(RtId::StrConcat),
+                g(RtId::StrJoin),
+                g(RtId::JsonEscapeStr),
+            ),
+            RtId::ListaAJson => runtime_json::runtime_list_to_json(
+                g(RtId::Alloc),
+                g(RtId::ListNew),
+                g(RtId::ListPush),
+                g(RtId::ListGet),
+                g(RtId::StrConcat),
+                g(RtId::StrJoin),
+                g(RtId::JsonEscapeStr),
+            ),
+            RtId::MemMark => runtime::runtime_mem_mark(),
+            RtId::MemUsed => runtime::runtime_mem_used(),
+            RtId::MemRestore => runtime::runtime_mem_restore(g(RtId::Alloc)),
+            RtId::PrintBytes => runtime::runtime_print_bytes(fd_write.expect("fd_write requerido")),
+            RtId::PrintStr => runtime::runtime_print_str(g(RtId::PrintBytes)),
+            RtId::PrintI64 => runtime::runtime_print_i64(g(RtId::I64ToStr), g(RtId::PrintStr)),
+            RtId::PrintF64 => runtime::runtime_print_f64(g(RtId::F64ToStr), g(RtId::PrintStr)),
+            RtId::PrintBool => runtime::runtime_print_bool(g(RtId::BoolToStr), g(RtId::PrintStr)),
+            RtId::ReadLine => {
+                runtime::runtime_read_line(g(RtId::Alloc), fd_read.expect("fd_read requerido"))
+            }
+            RtId::ReadAll => {
+                runtime::runtime_read_all(g(RtId::Alloc), fd_read.expect("fd_read requerido"))
+            }
+        }
+    }
+}
+
+fn firma_tipo_base(id: u32) -> (&'static [ValType], &'static [ValType]) {
+    use ValType::{F64, I32, I64};
+    match id {
+        0 => (&[I32, I32, I32, I32], &[I32]),
+        1 => (&[], &[]),
+        2 | 32 | 55 => (&[I32], &[I32]),
+        3 => (&[I32, I32], &[]),
+        4 => (&[I32], &[]),
+        5 => (&[I64], &[I32]),
+        6 | 57 => (&[I32, I32], &[I32]),
+        7 => (&[I64], &[]),
+        8 | 45 => (&[I32], &[I64]),
+        9 | 46 => (&[], &[I32]),
+        10 => (&[F64], &[I32]),
+        11 => (&[I32], &[F64]),
+        12 => (&[I32, I64], &[]),
+        13 => (&[I32, I64], &[I64]),
+        14 => (&[I32, I64, I64], &[]),
+        15 => (&[F64], &[]),
+        16 => (&[], &[I64]),
+        17 => (&[I32, I32, I64], &[]),
+        18 => (&[I32, I32], &[I64]),
+        19 => (&[I32, I64, I64], &[I32]),
+        20 => (&[I32, I32, I32], &[I32]),
+        21 => (&[I64], &[I64]),
+        22 => (&[I64, I32], &[]),
+        23 => (&[I64, I64], &[I32]),
+        24 => (&[I64, I32], &[I64]),
+        25 => (&[I64, I64], &[]),
+        26 | 54 => (&[I32, I32, I32], &[I64]),
+        27 => (&[I32, I32, I32, I32], &[I32]),
+        28 => (&[I32, I64, I32, I32], &[]),
+        29 => (&[I64, I32, I32], &[I64]),
+        30 => (&[I64, I32, I32], &[I32]),
+        31 => (&[I32, I32], &[]),
+        33 => (&[I64, I32, I64], &[]),
+        34 => (&[I32, I64, I64], &[I64]),
+        35 | 56 => (&[I32, I32, I32, I64], &[I32]),
+        36 => (&[I64, I64, I64], &[]),
+        37 => (&[I64, I32, I64, I32, I32, I64], &[]),
+        38 => (&[I32, I64, I64], &[]),
+        39 | 53 => (&[I32, I64], &[I32]),
+        40 => (&[I32, I64, I32], &[I64]),
+        41 => (&[I32, I32, I32, I64, I32], &[I32]),
+        42 => (&[I32, I32, I64, I32], &[I64]),
+        43 | 63 => (&[I64, I32], &[I32]),
+        44 => (&[I32, I64, I32], &[]),
+        47 => (&[I64, I64], &[I64]),
+        48 => (&[I64, I32, I64, I32, I32, I32], &[I32]),
+        49 => (&[I64, I64], &[I32]),
+        50 => (&[I64, I64, I64, I32, I32], &[I32]),
+        51 => (&[I64, I64, I32, I32], &[I32]),
+        52 => (&[I32, I64, I64], &[I32]),
+        58 => (&[I32, I32, I64], &[I32]),
+        59 => (&[I32, I32, I32, I32, I64], &[I32]),
+        60 => (&[I32, I32, I32, I32], &[I64]),
+        61 => (&[I64, I32, I32, I64, I32], &[I32]),
+        62 => (&[I64, I32, I64], &[I32]),
+        64 => (&[I32, I32, I32, I32, I32], &[I64]),
+        65 => (&[I64, I64, I32], &[I32]),
+        66 => (&[I64, I64, I32, I64], &[I32]),
+        otro => unreachable!("tipo base desconocido: {}", otro),
+    }
+}
+
+struct CompresorTipos {
+    types: TypeSection,
+    mapa: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
+    siguiente: u32,
+}
+
+impl CompresorTipos {
+    fn nuevo() -> Self {
+        Self {
+            types: TypeSection::new(),
+            mapa: HashMap::new(),
+            siguiente: 0,
+        }
+    }
+
+    fn registrar(&mut self, params: &[ValType], results: &[ValType]) -> u32 {
+        let clave = (params.to_vec(), results.to_vec());
+        if let Some(&idx) = self.mapa.get(&clave) {
+            return idx;
+        }
+        let idx = self.siguiente;
+        self.types
+            .ty()
+            .function(params.iter().copied(), results.iter().copied());
+        self.mapa.insert(clave, idx);
+        self.siguiente += 1;
+        idx
+    }
+
+    fn registrar_base(&mut self, base_id: u32) -> u32 {
+        let (params, results) = firma_tipo_base(base_id);
+        self.registrar(params, results)
+    }
+}
+
+fn registrar_llamadas_vivas(
+    instrs: &[Instruction<'static>],
+    rt_prov_inicio: u32,
+    prov_a_rt: &[RtId],
+    vivas: &mut [bool; NUM_RT_IDS],
+    cola: &mut VecDeque<RtId>,
+) {
+    let rt_prov_fin = rt_prov_inicio + prov_a_rt.len() as u32;
+    for instr in instrs {
+        if let Instruction::Call(idx) = instr {
+            if *idx >= rt_prov_inicio && *idx < rt_prov_fin {
+                let rt_id = prov_a_rt[(*idx - rt_prov_inicio) as usize];
+                if !vivas[rt_id.idx()] {
+                    vivas[rt_id.idx()] = true;
+                    cola.push_back(rt_id);
+                }
+            }
+        }
+    }
+}
+
+fn remapea_llamadas(instrs: &mut [Instruction<'static>], remap_fn: &[u32]) {
+    for instr in instrs {
+        if let Instruction::Call(idx) = instr {
+            *idx = remap_fn[*idx as usize];
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct IndicesRuntime {
-    fd_write: Option<u32>,
-    fd_read: Option<u32>,
     alloc: u32,
     i64_to_str: u32,
     f64_to_str: u32,
@@ -53,10 +557,6 @@ struct IndicesRuntime {
     str_replace: u32,
     str_split: u32,
     str_join: u32,
-    json_skip_ws: u32,
-    json_parse_str: u32,
-    json_parse_val: u32,
-    json_escape_str: u32,
     json_a_mapa: u32,
     json_a_lista: u32,
     json_ruta: u32,
@@ -65,7 +565,6 @@ struct IndicesRuntime {
     mem_mark: u32,
     mem_used: u32,
     mem_restore: u32,
-    print_bytes: Option<u32>,
     print_str: Option<u32>,
     print_i64: Option<u32>,
     print_f64: Option<u32>,
@@ -214,6 +713,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("kernel_recibir", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("kernel_llamar", 35, Tipo::Texto);
         add_host("kernel_responder", 43, Tipo::Booleano);
+        add_host("kernel_abrir", 8, Tipo::Entero);
+        add_host("kernel_cerrar", 5, Tipo::Booleano);
+        add_host("kernel_enviar_id", 65, Tipo::Booleano);
+        add_host("kernel_llamar_id", 66, Tipo::Texto);
         add_host("kernel_mem_crear", 12, Tipo::Vacio);
         add_host("kernel_mem_otorgar", 44, Tipo::Vacio);
         add_host("kernel_mem_escribir", 40, Tipo::Entero);
@@ -369,183 +872,80 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("mqtt_cerrar", 5, Tipo::Booleano);
     }
 
-    let alloc = siguiente_fn;
-    siguiente_fn += 1;
-    let i64_to_str = siguiente_fn;
-    siguiente_fn += 1;
-    let f64_to_str = siguiente_fn;
-    siguiente_fn += 1;
-    let bool_to_str = siguiente_fn;
-    siguiente_fn += 1;
-    let str_concat = siguiente_fn;
-    siguiente_fn += 1;
-    let str_eq = siguiente_fn;
-    siguiente_fn += 1;
-    let str_len = siguiente_fn;
-    siguiente_fn += 1;
-    let str_to_i64 = siguiente_fn;
-    siguiente_fn += 1;
-    let str_to_f64 = siguiente_fn;
-    siguiente_fn += 1;
-    let list_new = siguiente_fn;
-    siguiente_fn += 1;
-    let list_push = siguiente_fn;
-    siguiente_fn += 1;
-    let list_pop = siguiente_fn;
-    siguiente_fn += 1;
-    let list_get = siguiente_fn;
-    siguiente_fn += 1;
-    let list_set = siguiente_fn;
-    siguiente_fn += 1;
-    let map_new = siguiente_fn;
-    siguiente_fn += 1;
-    let map_set = siguiente_fn;
-    siguiente_fn += 1;
-    let map_get = siguiente_fn;
-    siguiente_fn += 1;
-    let map_has = siguiente_fn;
-    siguiente_fn += 1;
-    let map_del = siguiente_fn;
-    siguiente_fn += 1;
-    let map_keys = siguiente_fn;
-    siguiente_fn += 1;
-    let bytes_new = siguiente_fn;
-    siguiente_fn += 1;
-    let bytes_clone = siguiente_fn;
-    siguiente_fn += 1;
-    let bytes_from_list = siguiente_fn;
-    siguiente_fn += 1;
-    let bytes_get = siguiente_fn;
-    siguiente_fn += 1;
-    let bytes_set = siguiente_fn;
-    siguiente_fn += 1;
-    let str_contains = siguiente_fn;
-    siguiente_fn += 1;
-    let str_starts_with = siguiente_fn;
-    siguiente_fn += 1;
-    let str_ends_with = siguiente_fn;
-    siguiente_fn += 1;
-    let str_trim = siguiente_fn;
-    siguiente_fn += 1;
-    let str_to_upper = siguiente_fn;
-    siguiente_fn += 1;
-    let str_to_lower = siguiente_fn;
-    siguiente_fn += 1;
-    let str_slice = siguiente_fn;
-    siguiente_fn += 1;
-    let str_replace = siguiente_fn;
-    siguiente_fn += 1;
-    let str_split = siguiente_fn;
-    siguiente_fn += 1;
-    let str_join = siguiente_fn;
-    siguiente_fn += 1;
-    let json_skip_ws = siguiente_fn;
-    siguiente_fn += 1;
-    let json_parse_str = siguiente_fn;
-    siguiente_fn += 1;
-    let json_parse_val = siguiente_fn;
-    siguiente_fn += 1;
-    let json_escape_str = siguiente_fn;
-    siguiente_fn += 1;
-    let json_a_mapa = siguiente_fn;
-    siguiente_fn += 1;
-    let json_a_lista = siguiente_fn;
-    siguiente_fn += 1;
-    let json_ruta = siguiente_fn;
-    siguiente_fn += 1;
-    let mapa_a_json = siguiente_fn;
-    siguiente_fn += 1;
-    let lista_a_json = siguiente_fn;
-    siguiente_fn += 1;
-    let mem_mark = siguiente_fn;
-    siguiente_fn += 1;
-    let mem_used = siguiente_fn;
-    siguiente_fn += 1;
-    let mem_restore = siguiente_fn;
-    siguiente_fn += 1;
+    let num_imports = siguiente_fn;
+    let mut rt_candidatos: Vec<RtId> = RT_CORE.to_vec();
+    if caps.consola {
+        rt_candidatos.extend([
+            RtId::PrintBytes,
+            RtId::PrintStr,
+            RtId::PrintI64,
+            RtId::PrintF64,
+            RtId::PrintBool,
+        ]);
+    }
+    if caps.teclado {
+        rt_candidatos.extend([RtId::ReadLine, RtId::ReadAll]);
+    }
 
-    let (print_bytes, print_str, print_i64, print_f64, print_bool) = if caps.consola {
-        let pb = siguiente_fn;
+    let mut rt_prov: [Option<u32>; NUM_RT_IDS] = [None; NUM_RT_IDS];
+    let mut prov_a_rt: Vec<RtId> = Vec::with_capacity(rt_candidatos.len());
+    for &rt_id in &rt_candidatos {
+        rt_prov[rt_id.idx()] = Some(siguiente_fn);
+        prov_a_rt.push(rt_id);
         siguiente_fn += 1;
-        let ps = siguiente_fn;
-        siguiente_fn += 1;
-        let pi = siguiente_fn;
-        siguiente_fn += 1;
-        let pf = siguiente_fn;
-        siguiente_fn += 1;
-        let pbo = siguiente_fn;
-        siguiente_fn += 1;
-        (Some(pb), Some(ps), Some(pi), Some(pf), Some(pbo))
-    } else {
-        (None, None, None, None, None)
-    };
+    }
 
-    let (read_line, read_all) = if caps.teclado {
-        let i_line = siguiente_fn;
-        let i_all = siguiente_fn + 1;
-        siguiente_fn += 2;
-        (Some(i_line), Some(i_all))
-    } else {
-        (None, None)
-    };
-
+    let p = |id: RtId| rt_prov[id.idx()].unwrap();
     let rt = IndicesRuntime {
-        fd_write,
-        fd_read,
-        alloc,
-        i64_to_str,
-        f64_to_str,
-        bool_to_str,
-        str_concat,
-        str_eq,
-        str_len,
-        str_to_i64,
-        str_to_f64,
-        list_new,
-        list_push,
-        list_pop,
-        list_get,
-        list_set,
-        map_new,
-        map_set,
-        map_get,
-        map_has,
-        map_del,
-        map_keys,
-        bytes_new,
-        bytes_clone,
-        bytes_from_list,
-        bytes_get,
-        bytes_set,
-        str_contains,
-        str_starts_with,
-        str_ends_with,
-        str_trim,
-        str_to_upper,
-        str_to_lower,
-        str_slice,
-        str_replace,
-        str_split,
-        str_join,
-        json_skip_ws,
-        json_parse_str,
-        json_parse_val,
-        json_escape_str,
-        json_a_mapa,
-        json_a_lista,
-        json_ruta,
-        mapa_a_json,
-        lista_a_json,
-        mem_mark,
-        mem_used,
-        mem_restore,
-        print_bytes,
-        print_str,
-        print_i64,
-        print_f64,
-        print_bool,
-        read_line,
-        read_all,
+        alloc: p(RtId::Alloc),
+        i64_to_str: p(RtId::I64ToStr),
+        f64_to_str: p(RtId::F64ToStr),
+        bool_to_str: p(RtId::BoolToStr),
+        str_concat: p(RtId::StrConcat),
+        str_eq: p(RtId::StrEq),
+        str_len: p(RtId::StrLen),
+        str_to_i64: p(RtId::StrToI64),
+        str_to_f64: p(RtId::StrToF64),
+        list_new: p(RtId::ListNew),
+        list_push: p(RtId::ListPush),
+        list_pop: p(RtId::ListPop),
+        list_get: p(RtId::ListGet),
+        list_set: p(RtId::ListSet),
+        map_new: p(RtId::MapNew),
+        map_set: p(RtId::MapSet),
+        map_get: p(RtId::MapGet),
+        map_has: p(RtId::MapHas),
+        map_del: p(RtId::MapDel),
+        map_keys: p(RtId::MapKeys),
+        bytes_new: p(RtId::BytesNew),
+        bytes_clone: p(RtId::BytesClone),
+        bytes_from_list: p(RtId::BytesFromList),
+        bytes_get: p(RtId::BytesGet),
+        bytes_set: p(RtId::BytesSet),
+        str_contains: p(RtId::StrContains),
+        str_starts_with: p(RtId::StrStartsWith),
+        str_ends_with: p(RtId::StrEndsWith),
+        str_trim: p(RtId::StrTrim),
+        str_to_upper: p(RtId::StrToUpper),
+        str_to_lower: p(RtId::StrToLower),
+        str_slice: p(RtId::StrSlice),
+        str_replace: p(RtId::StrReplace),
+        str_split: p(RtId::StrSplit),
+        str_join: p(RtId::StrJoin),
+        json_a_mapa: p(RtId::JsonAMapa),
+        json_a_lista: p(RtId::JsonALista),
+        json_ruta: p(RtId::JsonRuta),
+        mapa_a_json: p(RtId::MapaAJson),
+        lista_a_json: p(RtId::ListaAJson),
+        mem_mark: p(RtId::MemMark),
+        mem_used: p(RtId::MemUsed),
+        mem_restore: p(RtId::MemRestore),
+        print_str: rt_prov[RtId::PrintStr.idx()],
+        print_i64: rt_prov[RtId::PrintI64.idx()],
+        print_f64: rt_prov[RtId::PrintF64.idx()],
+        print_bool: rt_prov[RtId::PrintBool.idx()],
+        read_line: rt_prov[RtId::ReadLine.idx()],
+        read_all: rt_prov[RtId::ReadAll.idx()],
     };
 
     let mut gen = Generador {
@@ -656,218 +1056,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         }
     }
 
-    // 2. Sección de tipos (0..18 fijos del runtime/host, 19.. funciones de usuario)
-    let mut types = TypeSection::new();
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-        [ValType::I32],
-    ); // 0: fd_write / fd_read
-    types.ty().function([], []); // 1: () -> ()
-    types.ty().function([ValType::I32], [ValType::I32]); // 2: alloc / bool_to_str / list_new / map_new / map_keys
-    types.ty().function([ValType::I32, ValType::I32], []); // 3: print_bytes
-    types.ty().function([ValType::I32], []); // 4: print_str / print_bool
-    types.ty().function([ValType::I64], [ValType::I32]); // 5: i64_to_str
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32], [ValType::I32]); // 6: str_concat / str_eq / map_has / map_del
-    types.ty().function([ValType::I64], []); // 7: print_i64 / dormir
-    types.ty().function([ValType::I32], [ValType::I64]); // 8: str_len / str_to_i64 / list_pop
-    types.ty().function([], [ValType::I32]); // 9: read_line / argumentos
-    types.ty().function([ValType::F64], [ValType::I32]); // 10: f64_to_str
-    types.ty().function([ValType::I32], [ValType::F64]); // 11: str_to_f64
-    types.ty().function([ValType::I32, ValType::I64], []); // 12: list_push
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64], [ValType::I64]); // 13: list_get
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I64], []); // 14: list_set
-    types.ty().function([ValType::F64], []); // 15: print_f64
-    types.ty().function([], [ValType::I64]); // 16: ahora_ms
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32, ValType::I64], []); // 17: map_set
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32], [ValType::I64]); // 18: map_get
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I64], [ValType::I32]); // 19: str_slice
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]); // 20: str_replace
-    types.ty().function([ValType::I64], [ValType::I64]); // 21: ws_puerto / ws_aceptar
-    types.ty().function([ValType::I64, ValType::I32], []); // 22: ws_enviar / ws_enviar_bytes
-    types.ty().function([ValType::I64, ValType::I64], [ValType::I32]); // 23: tcp_leer
-    types.ty().function([ValType::I64, ValType::I32], [ValType::I64]); // 24: tcp_escribir
-    types.ty().function([ValType::I64, ValType::I64], []); // 25: tcp_timeout / tcp_puente / ws_puente_tcp
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I64]); // 26: tls_escuchar
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-        [ValType::I32],
-    ); // 27: http_enviar
-    types.ty().function(
-        [ValType::I32, ValType::I64, ValType::I32, ValType::I32],
-        [],
-    ); // 28: http_responder
-
-    types.ty().function(
-        [ValType::I64, ValType::I32, ValType::I32],
-        [ValType::I64],
-    ); // 29: db_ejecutar
-    types.ty().function(
-        [ValType::I64, ValType::I32, ValType::I32],
-        [ValType::I32],
-    ); // 30: db_consultar
-
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32], []); // 31: estado_guardar
-    types
-        .ty()
-        .function([ValType::I32], [ValType::I32]); // 32: estado_leer / estado_existe / estado_borrar
-    types
-        .ty()
-        .function([ValType::I64, ValType::I32, ValType::I64], []); // 33: http_servir_con
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I64], [ValType::I64]); // 34: kv_incrementar
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32, ValType::I32, ValType::I64], [ValType::I32]); // 35: kv_cas
-    types
-        .ty()
-        .function([ValType::I64, ValType::I64, ValType::I64], []); // 36: http_cache_activar
-    types
-        .ty()
-        .function(
-            [ValType::I64, ValType::I32, ValType::I64, ValType::I32, ValType::I32, ValType::I64],
-            [],
-        ); // 37: http_responder_cache
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I64], []); // 38: cola_crear
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64], [ValType::I32]); // 39: cola_dlq_leer
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I32], [ValType::I64]); // 40: tarea_cada
-    types
-        .ty()
-        .function(
-            [ValType::I32, ValType::I32, ValType::I32, ValType::I64, ValType::I32],
-            [ValType::I32],
-        ); // 41: traza_otlp_enviar
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I64, ValType::I32],
-        [ValType::I64],
-    ); // 42: kernel_lanzar
-    types
-        .ty()
-        .function([ValType::I64, ValType::I32], [ValType::I32]); // 43: kernel_responder
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I32], []); // 44: kernel_mem_otorgar
-    types
-        .ty()
-        .function([ValType::I32], [ValType::I64]); // 45: kernel_mem_presentar
-    types.ty().function([], [ValType::I32]); // 46: luxnet_mi_id
-    types
-        .ty()
-        .function([ValType::I64, ValType::I64], [ValType::I64]); // 47: luxnet_aceptar
-    types.ty().function(
-        [
-            ValType::I64,
-            ValType::I32,
-            ValType::I64,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-        ],
-        [ValType::I32],
-    ); // 48: luxnet_enviar
-    types
-        .ty()
-        .function([ValType::I64, ValType::I64], [ValType::I32]); // 49: luxnet_recibir / recibir_respuesta
-    types.ty().function(
-        [
-            ValType::I64,
-            ValType::I64,
-            ValType::I64,
-            ValType::I32,
-            ValType::I32,
-        ],
-        [ValType::I32],
-    ); // 50: luxnet_responder
-    types.ty().function(
-        [ValType::I64, ValType::I64, ValType::I32, ValType::I32],
-        [ValType::I32],
-    ); // 51: luxnet_emitir
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64, ValType::I64], [ValType::I32]); // 52: luxnet_sala_unir
-    types
-        .ty()
-        .function([ValType::I32, ValType::I64], [ValType::I32]); // 53: luxnet_sala_salir / sala_recibir
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32, ValType::I32], [ValType::I64]); // 54: luxnet_sala_difundir
-    types.ty().function([ValType::I32], [ValType::I32]); // 55: puente_disponible / puente_detener
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I32, ValType::I64],
-        [ValType::I32],
-    ); // 56: puente_ejecutar / puente_llamar
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32], [ValType::I32]); // 57: docker_listar / docker_detener
-    types
-        .ty()
-        .function([ValType::I32, ValType::I32, ValType::I64], [ValType::I32]); // 58: docker_logs
-    types.ty().function(
-        [
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I64,
-        ],
-        [ValType::I32],
-    ); // 59: docker_ejecutar
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-        [ValType::I64],
-    ); // 60: puente_lanzar_politica
-    types.ty().function(
-        [
-            ValType::I64,
-            ValType::I32,
-            ValType::I32,
-            ValType::I64,
-            ValType::I32,
-        ],
-        [ValType::I32],
-    ); // 61: mqtt_publicar_opciones
-    types
-        .ty()
-        .function([ValType::I64, ValType::I32, ValType::I64], [ValType::I32]); // 62: mqtt_suscribir
-    types
-        .ty()
-        .function([ValType::I64, ValType::I32], [ValType::I32]); // 63: mqtt_desuscribir
-    types.ty().function(
-        [
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-        ],
-        [ValType::I64],
-    ); // 64: mqtt_conectar_opciones
-
-    let base_tipos_usuario = types.len();
+    // 2. Registrar firmas provisionales de funciones de usuario
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
         if let Sentencia::Funcion {
@@ -884,7 +1073,6 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
                 Tipo::Vacio => vec![],
                 t => vec![valtype(t)],
             };
-            types.ty().function(params_wasm, res_wasm);
 
             gen.funciones.insert(
                 nombre.clone(),
@@ -896,6 +1084,8 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             defs_usuario.push((
                 nombre.clone(),
                 siguiente_fn,
+                params_wasm,
+                res_wasm,
                 parametros.clone(),
                 ret,
                 cuerpo.clone(),
@@ -920,9 +1110,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         }
     }
 
-    // 4. Compilar funciones de usuario
-    let mut funciones_compiladas = Vec::new();
-    for (_, _, params, ret, cuerpo) in &defs_usuario {
+    // 4. Compilar funciones de usuario (guardando instrucciones antes del remapeo)
+    let mut funciones_usuario = Vec::with_capacity(defs_usuario.len());
+    for (nombre, prov_idx, params_wasm, res_wasm, params, ret, cuerpo) in &defs_usuario {
         let mut ctx = ContextoFn::nuevo(false, params.len() as u32, ret.clone());
         for (i, p) in params.iter().enumerate() {
             ctx.ambitos[0].insert(
@@ -944,108 +1134,161 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
             Tipo::Vacio => {}
         }
         ctx.instrs.push(Instruction::End);
+        funciones_usuario.push((
+            nombre.as_str(),
+            *prov_idx,
+            params_wasm.as_slice(),
+            res_wasm.as_slice(),
+            ctx,
+        ));
+    }
 
+    // 5. Tree-shaking del runtime: cerradura transitiva y remapeo compacto de índices WASM
+    let mut vivas = [false; NUM_RT_IDS];
+    let mut cola = VecDeque::new();
+    registrar_llamadas_vivas(&ctx_start.instrs, num_imports, &prov_a_rt, &mut vivas, &mut cola);
+    for (_, _, _, _, ctx) in &funciones_usuario {
+        registrar_llamadas_vivas(&ctx.instrs, num_imports, &prov_a_rt, &mut vivas, &mut cola);
+    }
+    if caps.usa_host_lux() {
+        for id in [
+            RtId::Alloc,
+            RtId::ListNew,
+            RtId::ListPush,
+            RtId::MapNew,
+            RtId::MapSet,
+        ] {
+            if !vivas[id.idx()] {
+                vivas[id.idx()] = true;
+                cola.push_back(id);
+            }
+        }
+    }
+    while let Some(id) = cola.pop_front() {
+        for &dep in id.deps() {
+            if !vivas[dep.idx()] {
+                vivas[dep.idx()] = true;
+                cola.push_back(dep);
+            }
+        }
+    }
+
+    let mut remap_fn = vec![0u32; (fn_start_idx + 1) as usize];
+    for (i, slot) in remap_fn.iter_mut().enumerate().take(num_imports as usize) {
+        *slot = i as u32;
+    }
+    let mut next_fn = num_imports;
+    let mut rt_final: [Option<u32>; NUM_RT_IDS] = [None; NUM_RT_IDS];
+    let mut rt_vivas_ordenadas: Vec<RtId> = Vec::new();
+    for &rt_id in &rt_candidatos {
+        if vivas[rt_id.idx()] {
+            let prov = rt_prov[rt_id.idx()].unwrap();
+            remap_fn[prov as usize] = next_fn;
+            rt_final[rt_id.idx()] = Some(next_fn);
+            rt_vivas_ordenadas.push(rt_id);
+            next_fn += 1;
+        }
+    }
+    for &(_, prov_idx, _, _, _) in &funciones_usuario {
+        remap_fn[prov_idx as usize] = next_fn;
+        next_fn += 1;
+    }
+    let fn_start_final = next_fn;
+    remap_fn[fn_start_idx as usize] = fn_start_final;
+
+    // 6. Construir secciones compactadas (solo tipos y funciones alcanzables)
+    let mut comp_tipos = CompresorTipos::nuevo();
+    let mut imports_sec = if caps.consola || caps.teclado || caps.usa_host_lux() {
+        let mut imports = ImportSection::new();
+        if caps.consola {
+            let ty = comp_tipos.registrar_base(0);
+            imports.import("wasi_snapshot_preview1", "fd_write", EntityType::Function(ty));
+        }
+        if caps.teclado {
+            let ty = comp_tipos.registrar_base(0);
+            imports.import("wasi_snapshot_preview1", "fd_read", EntityType::Function(ty));
+        }
+        for &(modulo, nombre, base_ty, _, _) in &host_imports {
+            let ty = comp_tipos.registrar_base(base_ty);
+            imports.import(modulo, nombre, EntityType::Function(ty));
+        }
+        Some(imports)
+    } else {
+        None
+    };
+
+    let mut funcs = FunctionSection::new();
+    let mut code = CodeSection::new();
+    for &rt_id in &rt_vivas_ordenadas {
+        let ty = comp_tipos.registrar_base(rt_id.tipo_base());
+        funcs.function(ty);
+        code.function(&rt_id.construir(&rt_final, fd_write, fd_read));
+    }
+
+    let mut exports = ExportSection::new();
+    exports.export("memory", ExportKind::Memory, 0);
+    exports.export("_start", ExportKind::Func, fn_start_final);
+    if caps.usa_host_lux() {
+        exports.export("__lux_alloc", ExportKind::Func, rt_final[RtId::Alloc.idx()].unwrap());
+        exports.export(
+            "__lux_list_new",
+            ExportKind::Func,
+            rt_final[RtId::ListNew.idx()].unwrap(),
+        );
+        exports.export(
+            "__lux_list_push",
+            ExportKind::Func,
+            rt_final[RtId::ListPush.idx()].unwrap(),
+        );
+        exports.export(
+            "__lux_map_new",
+            ExportKind::Func,
+            rt_final[RtId::MapNew.idx()].unwrap(),
+        );
+        exports.export(
+            "__lux_map_set",
+            ExportKind::Func,
+            rt_final[RtId::MapSet.idx()].unwrap(),
+        );
+    }
+
+    for (nombre, prov_idx, params_wasm, res_wasm, mut ctx) in funciones_usuario {
+        let ty = comp_tipos.registrar(params_wasm, res_wasm);
+        funcs.function(ty);
+        remapea_llamadas(&mut ctx.instrs, &remap_fn);
         let mut f = Function::new(ctx.locales_extra);
         for instr in &ctx.instrs {
             f.instruction(instr);
         }
-        funciones_compiladas.push(f);
+        code.function(&f);
+        exports.export(nombre, ExportKind::Func, remap_fn[prov_idx as usize]);
     }
 
-    // 5. Armar _start con inicialización de memoria estática + heap_ptr
+    // Armar _start con inicialización de memoria estática (solo constantes usadas) + heap_ptr
+    let ty_start = comp_tipos.registrar_base(1);
+    funcs.function(ty_start);
+    remapea_llamadas(&mut ctx_start.instrs, &remap_fn);
     let heap_inicio = (gen.cursor_estatico + 7) & !7;
     let mut f_start = Function::new(ctx_start.locales_extra);
-    gen.emitir_init_memoria(&mut f_start, heap_inicio);
+    gen.emitir_init_memoria(
+        &mut f_start,
+        heap_inicio,
+        vivas[RtId::PrintStr.idx()],
+        vivas[RtId::BoolToStr.idx()],
+        vivas[RtId::F64ToStr.idx()],
+    );
     for instr in &ctx_start.instrs {
         f_start.instruction(instr);
     }
     f_start.instruction(&Instruction::End);
+    code.function(&f_start);
 
-    // 6. Ensamblar módulo WASM
+    // 7. Ensamblar módulo WASM
     let mut module = Module::new();
-    module.section(&types);
-
-    if caps.consola || caps.teclado || caps.usa_host_lux() {
-        let mut imports = ImportSection::new();
-        if caps.consola {
-            imports.import(
-                "wasi_snapshot_preview1",
-                "fd_write",
-                EntityType::Function(0),
-            );
-        }
-        if caps.teclado {
-            imports.import("wasi_snapshot_preview1", "fd_read", EntityType::Function(0));
-        }
-        for &(modulo, nombre, ty, _, _) in &host_imports {
-            imports.import(modulo, nombre, EntityType::Function(ty));
-        }
-        module.section(&imports);
+    module.section(&comp_tipos.types);
+    if let Some(ref mut imports) = imports_sec.take() {
+        module.section(imports);
     }
-
-    let mut funcs = FunctionSection::new();
-    funcs.function(2); // alloc
-    funcs.function(5); // i64_to_str
-    funcs.function(10); // f64_to_str
-    funcs.function(2); // bool_to_str
-    funcs.function(6); // str_concat
-    funcs.function(6); // str_eq
-    funcs.function(8); // str_len
-    funcs.function(8); // str_to_i64
-    funcs.function(11); // str_to_f64
-    funcs.function(2); // list_new
-    funcs.function(12); // list_push
-    funcs.function(8); // list_pop
-    funcs.function(13); // list_get
-    funcs.function(14); // list_set
-    funcs.function(2); // map_new
-    funcs.function(17); // map_set
-    funcs.function(18); // map_get
-    funcs.function(6); // map_has
-    funcs.function(6); // map_del
-    funcs.function(2); // map_keys
-    funcs.function(5); // bytes_new
-    funcs.function(2); // bytes_clone
-    funcs.function(2); // bytes_from_list
-    funcs.function(13); // bytes_get
-    funcs.function(14); // bytes_set
-    funcs.function(6); // str_contains
-    funcs.function(6); // str_starts_with
-    funcs.function(6); // str_ends_with
-    funcs.function(2); // str_trim
-    funcs.function(2); // str_to_upper
-    funcs.function(2); // str_to_lower
-    funcs.function(19); // str_slice
-    funcs.function(20); // str_replace
-    funcs.function(6); // str_split
-    funcs.function(6); // str_join
-    funcs.function(6); // json_skip_ws
-    funcs.function(18); // json_parse_str
-    funcs.function(18); // json_parse_val
-    funcs.function(2); // json_escape_str
-    funcs.function(2); // json_a_mapa
-    funcs.function(2); // json_a_lista
-    funcs.function(6); // json_ruta
-    funcs.function(2); // mapa_a_json
-    funcs.function(2); // lista_a_json
-    funcs.function(16); // mem_mark
-    funcs.function(16); // mem_used
-    funcs.function(7); // mem_restore
-    if caps.consola {
-        funcs.function(3); // print_bytes
-        funcs.function(4); // print_str
-        funcs.function(7); // print_i64
-        funcs.function(15); // print_f64
-        funcs.function(4); // print_bool
-    }
-    if caps.teclado {
-        funcs.function(9); // read_line
-        funcs.function(9); // read_all
-    }
-    for (i, _) in defs_usuario.iter().enumerate() {
-        funcs.function(base_tipos_usuario + i as u32);
-    }
-    funcs.function(1); // _start
     module.section(&funcs);
 
     let mut memory = MemorySection::new();
@@ -1057,133 +1300,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         page_size_log2: None,
     });
     module.section(&memory);
-
-    let mut exports = ExportSection::new();
-    exports.export("memory", ExportKind::Memory, 0);
-    exports.export("_start", ExportKind::Func, fn_start_idx);
-    if caps.usa_host_lux() {
-        exports.export("__lux_alloc", ExportKind::Func, rt.alloc);
-        exports.export("__lux_list_new", ExportKind::Func, rt.list_new);
-        exports.export("__lux_list_push", ExportKind::Func, rt.list_push);
-        exports.export("__lux_map_new", ExportKind::Func, rt.map_new);
-        exports.export("__lux_map_set", ExportKind::Func, rt.map_set);
-    }
-    for (nombre, idx, _, _, _) in &defs_usuario {
-        exports.export(nombre, ExportKind::Func, *idx);
-    }
     module.section(&exports);
-
-    let mut code = CodeSection::new();
-    code.function(&runtime::runtime_alloc());
-    code.function(&runtime::runtime_i64_to_str(rt.alloc));
-    code.function(&runtime::runtime_f64_to_str(rt.alloc, rt.i64_to_str));
-    code.function(&runtime::runtime_bool_to_str());
-    code.function(&runtime::runtime_str_concat(rt.alloc));
-    code.function(&runtime::runtime_str_eq());
-    code.function(&runtime::runtime_str_len());
-    code.function(&runtime::runtime_str_to_i64());
-    code.function(&runtime::runtime_str_to_f64());
-    code.function(&runtime::runtime_list_new(rt.alloc));
-    code.function(&runtime::runtime_list_push(rt.alloc));
-    code.function(&runtime::runtime_list_pop());
-    code.function(&runtime::runtime_list_get());
-    code.function(&runtime::runtime_list_set());
-    code.function(&runtime::runtime_map_new(rt.alloc));
-    code.function(&runtime::runtime_map_set(rt.alloc, rt.str_eq));
-    code.function(&runtime::runtime_map_get(rt.str_eq));
-    code.function(&runtime::runtime_map_has(rt.str_eq));
-    code.function(&runtime::runtime_map_del(rt.str_eq));
-    code.function(&runtime::runtime_map_keys(rt.list_new, rt.list_push));
-    code.function(&runtime::runtime_bytes_new(rt.alloc));
-    code.function(&runtime::runtime_bytes_clone(rt.alloc));
-    code.function(&runtime::runtime_bytes_from_list(rt.alloc));
-    code.function(&runtime::runtime_bytes_get());
-    code.function(&runtime::runtime_bytes_set());
-    code.function(&runtime_texto::runtime_str_contains());
-    code.function(&runtime_texto::runtime_str_starts_with());
-    code.function(&runtime_texto::runtime_str_ends_with());
-    code.function(&runtime_texto::runtime_str_trim(rt.alloc));
-    code.function(&runtime_texto::runtime_str_to_upper(rt.alloc));
-    code.function(&runtime_texto::runtime_str_to_lower(rt.alloc));
-    code.function(&runtime_texto::runtime_str_slice(rt.alloc));
-    code.function(&runtime_texto::runtime_str_replace(rt.alloc));
-    code.function(&runtime_texto::runtime_str_split(
-        rt.alloc,
-        rt.list_new,
-        rt.list_push,
-    ));
-    code.function(&runtime_texto::runtime_str_join(rt.alloc, rt.list_get));
-    code.function(&runtime_json::runtime_json_skip_ws());
-    code.function(&runtime_json::runtime_json_parse_str(rt.alloc));
-    code.function(&runtime_json::runtime_json_parse_val(
-        rt.alloc,
-        rt.json_skip_ws,
-        rt.json_parse_str,
-    ));
-    code.function(&runtime_json::runtime_json_escape_str(rt.alloc));
-    code.function(&runtime_json::runtime_json_to_map(
-        rt.alloc,
-        rt.map_new,
-        rt.map_set,
-        rt.json_skip_ws,
-        rt.json_parse_str,
-        rt.json_parse_val,
-    ));
-    code.function(&runtime_json::runtime_json_to_list(
-        rt.alloc,
-        rt.list_new,
-        rt.list_push,
-        rt.json_skip_ws,
-        rt.json_parse_val,
-    ));
-    code.function(&runtime_json::runtime_json_path(
-        rt.alloc,
-        rt.json_skip_ws,
-        rt.json_a_mapa,
-        rt.json_a_lista,
-        rt.map_has,
-        rt.map_get,
-        rt.list_get,
-        rt.str_to_i64,
-    ));
-    code.function(&runtime_json::runtime_map_to_json(
-        rt.alloc,
-        rt.map_keys,
-        rt.map_get,
-        rt.list_new,
-        rt.list_push,
-        rt.list_get,
-        rt.str_concat,
-        rt.str_join,
-        rt.json_escape_str,
-    ));
-    code.function(&runtime_json::runtime_list_to_json(
-        rt.alloc,
-        rt.list_new,
-        rt.list_push,
-        rt.list_get,
-        rt.str_concat,
-        rt.str_join,
-        rt.json_escape_str,
-    ));
-    code.function(&runtime::runtime_mem_mark());
-    code.function(&runtime::runtime_mem_used());
-    code.function(&runtime::runtime_mem_restore(rt.alloc));
-    if let (Some(fd_w), Some(pb), Some(ps)) = (rt.fd_write, rt.print_bytes, rt.print_str) {
-        code.function(&runtime::runtime_print_bytes(fd_w));
-        code.function(&runtime::runtime_print_str(pb));
-        code.function(&runtime::runtime_print_i64(rt.i64_to_str, ps));
-        code.function(&runtime::runtime_print_f64(rt.f64_to_str, ps));
-        code.function(&runtime::runtime_print_bool(rt.bool_to_str, ps));
-    }
-    if let Some(fd_r) = rt.fd_read {
-        code.function(&runtime::runtime_read_line(rt.alloc, fd_r));
-        code.function(&runtime::runtime_read_all(rt.alloc, fd_r));
-    }
-    for f in &funciones_compiladas {
-        code.function(f);
-    }
-    code.function(&f_start);
     module.section(&code);
 
     // Sección auditable "lux.permisos" incrustada en el binario WASM
@@ -2677,17 +2794,30 @@ impl Generador {
         }
     }
 
-    fn emitir_init_memoria(&self, f: &mut Function, heap_inicio: u32) {
-        f.instruction(&Instruction::I32Const(ADDR_NEWLINE));
-        f.instruction(&Instruction::I32Const(10));
-        f.instruction(&Instruction::I32Store8(mem(0)));
+    fn emitir_init_memoria(
+        &self,
+        f: &mut Function,
+        heap_inicio: u32,
+        necesita_newline: bool,
+        necesita_bool_strs: bool,
+        necesita_float_strs: bool,
+    ) {
+        if necesita_newline {
+            f.instruction(&Instruction::I32Const(ADDR_NEWLINE));
+            f.instruction(&Instruction::I32Const(10));
+            f.instruction(&Instruction::I32Store8(mem(0)));
+        }
 
         escribir_texto_estatico(f, ADDR_EMPTY_STR as u32, "");
-        escribir_texto_estatico(f, ADDR_VERDADERO as u32, "verdadero");
-        escribir_texto_estatico(f, ADDR_FALSO as u32, "falso");
-        escribir_texto_estatico(f, ADDR_NAN as u32, "NaN");
-        escribir_texto_estatico(f, ADDR_INF as u32, "Inf");
-        escribir_texto_estatico(f, ADDR_NEG_INF as u32, "-Inf");
+        if necesita_bool_strs {
+            escribir_texto_estatico(f, ADDR_VERDADERO as u32, "verdadero");
+            escribir_texto_estatico(f, ADDR_FALSO as u32, "falso");
+        }
+        if necesita_float_strs {
+            escribir_texto_estatico(f, ADDR_NAN as u32, "NaN");
+            escribir_texto_estatico(f, ADDR_INF as u32, "Inf");
+            escribir_texto_estatico(f, ADDR_NEG_INF as u32, "-Inf");
+        }
 
         for (addr, texto) in &self.textos_estaticos {
             escribir_texto_estatico(f, *addr, texto);
@@ -2719,5 +2849,137 @@ fn valtype(t: &Tipo) -> ValType {
         | Tipo::Mapa(_)
         | Tipo::Estructura(_)
         | Tipo::Vacio => ValType::I32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ejecutor;
+    use crate::runtime::STATIC_START;
+    use wasmi::{Engine, Linker, Module, Store};
+
+    #[test]
+    fn test_v480_programa_minimo_compacto_y_ejecutable() {
+        let (bytes, caps) = crate::compilar_fuente("sea x = 42\n").expect("compilación mínima");
+        assert!(
+            bytes.len() < 1024,
+            "sea x = 42 debe pesar < 1024 bytes tras tree-shaking, pesó {} bytes",
+            bytes.len()
+        );
+        assert!(
+            bytes.len() < 512,
+            "sea x = 42 debe pesar < 512 bytes tras compactar tipos/runtime, pesó {} bytes",
+            bytes.len()
+        );
+
+        let engine = Engine::default();
+        let module = Module::new(&engine, &bytes).expect("WASM mínimo válido");
+        let linker = Linker::new(&engine);
+        let mut store = Store::new(&engine, ());
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .expect("instanciación limpia en wasmi");
+        let start = instance
+            .get_typed_func::<(), ()>(&store, "_start")
+            .expect("export _start");
+        start.call(&mut store, ()).expect("ejecución limpia de _start");
+
+        let mem = instance
+            .get_memory(&store, "memory")
+            .expect("export memory");
+        let mut buf = [0u8; 8];
+        mem.read(&store, STATIC_START as usize, &mut buf)
+            .expect("lectura de global x");
+        assert_eq!(i64::from_le_bytes(buf), 42);
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecutor debe correr limpio");
+        assert!(salida.is_empty());
+    }
+
+    #[test]
+    fn test_v480_tree_shaking_texto_y_json_dependencias_transitivas() {
+        let codigo = r#"
+            pide consola
+            funcion envolver(etiqueta: texto, valor: texto) -> texto {
+                retorna "[" + a_mayusculas(etiqueta) + ":" + valor + "]"
+            }
+
+            sea bruto = "  hola lux mundo  "
+            sea limpio = recortar(bruto)
+            sea reempl = reemplazar(limpio, "lux", "WASM")
+            sea partes = dividir("uno,dos,tres", ",")
+            sea unido = unir(partes, "-")
+            sea trozo = subcadena(a_minusculas(reempl), 0, 4)
+
+            sea payload = "{\"usuario\":{\"nombre\":\"ana\",\"tags\":[\"sec\",\"edge\"]}}"
+            sea mapa_u = json_a_mapa(payload)
+            sea nombre = json_ruta(payload, "usuario.nombre")
+            sea tag1 = json_ruta(payload, "usuario.tags.1")
+            sea lista_j = json_a_lista("[\"a\",\"b\"]")
+            sea mapa_out: mapa<texto> = {}
+            mapa_out["n"] = nombre
+            mapa_out["t"] = tag1
+
+            muestra envolver(trozo, unido)
+            muestra "c=" + a_texto(contiene_texto(reempl, "WASM")) + ",e=" + a_texto(empieza_con(limpio, "hola")) + ",f=" + a_texto(termina_con(limpio, "mundo"))
+            muestra "m=" + a_texto(longitud(mapa_u)) + ",l=" + a_texto(longitud(lista_j))
+            muestra "mj=" + json_ruta(mapa_a_json(mapa_out), "t")
+            muestra "lj=" + lista_a_json(lista_j)
+        "#;
+
+        let (bytes, caps) = crate::compilar_fuente(codigo).expect("compila texto + json");
+        assert!(
+            bytes.len() < 22_689,
+            "debe podar funciones runtime no usadas (peso actual: {} bytes)",
+            bytes.len()
+        );
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("ejecución en wasmi con texto y json");
+        assert_eq!(
+            salida,
+            concat!(
+                "[HOLA:uno-dos-tres]\n",
+                "c=verdadero,e=verdadero,f=verdadero\n",
+                "m=1,l=2\n",
+                "mj=edge\n",
+                "lj=[\"a\",\"b\"]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_v480_tree_shaking_conserva_runtime_de_funcion_usuario_exportada() {
+        let codigo = r#"
+            sea listo = 1
+
+            funcion extraer_valor() -> entero {
+                sea j = "{\"meta\":{\"clave\":\"42\"}}"
+                sea txt = a_mayusculas(recortar("  " + json_ruta(j, "meta.clave") + "  "))
+                retorna a_entero(txt) + 8
+            }
+        "#;
+
+        let (bytes, _) =
+            crate::compilar_fuente(codigo).expect("compila función exportada con json/texto");
+        let engine = Engine::default();
+        let module = Module::new(&engine, &bytes).expect("módulo WASM válido");
+        let linker = Linker::new(&engine);
+        let mut store = Store::new(&engine, ());
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .expect("instanciación en wasmi");
+        instance
+            .get_typed_func::<(), ()>(&store, "_start")
+            .unwrap()
+            .call(&mut store, ())
+            .unwrap();
+        let res = instance
+            .get_typed_func::<(), i64>(&store, "extraer_valor")
+            .expect("export extraer_valor")
+            .call(&mut store, ())
+            .expect("llamada directa a extraer_valor");
+        assert_eq!(res, 50);
     }
 }

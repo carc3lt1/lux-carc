@@ -5149,6 +5149,72 @@ cfg["host"] = "b"
     }
 
     #[test]
+    fn test_v480_handles_ipc_wasm_e2e_multiproceso() {
+        let err = compilar_fuente("sea h = kernel_abrir(\"lux://proc/worker\")\n").unwrap_err();
+        assert!(err.contains("pide kernel"), "err: {}", err);
+
+        let (wasm_min, _) = compilar_fuente("sea x = 42\n").unwrap();
+        assert!(
+            wasm_min.len() < 512,
+            "las nuevas nativas kernel_* no deben inflar el binario mínimo ({} bytes)",
+            wasm_min.len()
+        );
+
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            fijo CODIGO_HIJO = "pide kernel\nsea h_padre = kernel_abrir(\"@1\")\nmientras verdadero {\n    sea req = kernel_recibir(3000)\n    si no contiene(req, \"asunto\") { romper }\n    si req[\"asunto\"] == \"op:7\" {\n        sea _ = kernel_enviar_id(h_padre, 99, \"ack:\" + req[\"carga\"])\n    } sino {\n        kernel_responder(a_entero(req[\"corr_id\"]), req[\"asunto\"] + \":\" + req[\"carga\"] + \":@\" + a_texto(kernel_mi_pid()))\n        romper\n    }\n}\nsea _ = kernel_cerrar(h_padre)\n"
+            fijo PID_HIJO = kernel_lanzar("lux://proc/worker_h", CODIGO_HIJO, 5000000, "nunca")
+            kernel_montar("lux://servicio/fast", "lux://proc/worker_h")
+
+            sea h = kernel_abrir("lux://servicio/fast")
+            muestra "h=" + a_texto(h)
+
+            sea ok_async = kernel_enviar_id(h, 7, "hola_async")
+            muestra "ok_async=" + a_texto(ok_async)
+
+            sea ack = kernel_recibir(3000)
+            muestra "ack=" + ack["asunto"] + "|" + ack["carga"]
+
+            sea resp = kernel_llamar_id(h, 42, "rpc_fast", 3000)
+            muestra "resp=" + resp + "|hijo=" + a_texto(PID_HIJO)
+
+            sea c1 = kernel_cerrar(h)
+            sea c2 = kernel_cerrar(h)
+            muestra "c1=" + a_texto(c1) + ",c2=" + a_texto(c2)
+
+            sea err_cerrado = "no"
+            intentar {
+                sea _x = kernel_llamar_id(h, 1, "despues_cerrar", 200)
+            } capturar e {
+                err_cerrado = "si"
+            }
+            muestra "err_cerrado=" + err_cerrado
+
+            sea err_cero = "no"
+            intentar {
+                sea _y = kernel_enviar_id(0, 1, "cero")
+            } capturar e2 {
+                err_cero = "si"
+            }
+            muestra "err_cero=" + err_cero
+        "#;
+
+        let (wasm, caps) =
+            compilar_fuente(codigo).expect("programa E2E de handles IPC debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa E2E de handles IPC debe ejecutarse");
+        assert!(salida.contains("h=1\n"), "salida: {}", salida);
+        assert!(salida.contains("ok_async=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("ack=op:99|ack:hola_async\n"), "salida: {}", salida);
+        assert!(salida.contains("resp=op:42:rpc_fast:@2|hijo=2\n"), "salida: {}", salida);
+        assert!(salida.contains("c1=verdadero,c2=falso\n"), "salida: {}", salida);
+        assert!(salida.contains("err_cerrado=si\n"), "salida: {}", salida);
+        assert!(salida.contains("err_cero=si\n"), "salida: {}", salida);
+    }
+
+    #[test]
     fn test_v46_kernel_mem_integridad_y_ultimo_escritor_wasm() {
         let codigo = r#"
             pide consola
