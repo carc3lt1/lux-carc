@@ -1,8 +1,10 @@
 use crate::ast::Capacidades;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_SALTOS_MONTAJE: usize = 8;
@@ -449,6 +451,10 @@ impl BuzonIpc {
         Ok(n)
     }
 
+    pub fn esta_cerrado(&self) -> bool {
+        lock_seguro(&self.estado).cerrado
+    }
+
     pub fn cerrar(&self) {
         let mut st = lock_seguro(&self.estado);
         st.cerrado = true;
@@ -552,13 +558,32 @@ impl SenalSegmento {
         self.condvar.notify_all();
     }
 
+    fn despertar(&self) {
+        let _est = lock_seguro(&self.estado);
+        self.condvar.notify_all();
+    }
+
     fn esperar_cambio(&self, version_conocida: u64, timeout_ms: u64) -> u64 {
+        self.esperar_cambio_con_proceso(version_conocida, timeout_ms, None)
+    }
+
+    fn esperar_cambio_con_proceso(
+        &self,
+        version_conocida: u64,
+        timeout_ms: u64,
+        activo: Option<&AtomicBool>,
+    ) -> u64 {
         let mut est = lock_seguro(&self.estado);
-        if est.frame_version > version_conocida || est.cerrado || timeout_ms == 0 {
+        let sigue_activo = || activo.map(|a| a.load(Ordering::Acquire)).unwrap_or(true);
+        if est.frame_version > version_conocida
+            || est.cerrado
+            || timeout_ms == 0
+            || !sigue_activo()
+        {
             return est.frame_version;
         }
         let limite = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        while est.frame_version <= version_conocida && !est.cerrado {
+        while est.frame_version <= version_conocida && !est.cerrado && sigue_activo() {
             let ahora = std::time::Instant::now();
             if ahora >= limite {
                 break;
@@ -822,6 +847,9 @@ struct MetaProceso {
     total_reinicios: u64,
     contextos_rpc: Vec<(u64, Instant)>,
     handles: Vec<Option<HandleIpc>>,
+    hotswap_en_curso: bool,
+    candidato_hotswap: bool,
+    senales_esperando: Vec<Weak<SenalSegmento>>,
 }
 
 pub struct RegistroProceso {
@@ -832,6 +860,7 @@ pub struct RegistroProceso {
     pub max_fuel: u64,
     pub politica: PoliticaReinicio,
     pub buzon: BuzonIpc,
+    activo: AtomicBool,
     meta: Mutex<MetaProceso>,
 }
 
@@ -1074,6 +1103,7 @@ impl NucleoLux {
             max_fuel,
             politica,
             buzon: BuzonIpc::nuevo(self.config.capacidad_buzon),
+            activo: AtomicBool::new(true),
             meta: Mutex::new(MetaProceso {
                 estado: EstadoProceso::Iniciando,
                 fuel_consumido: 0,
@@ -1081,6 +1111,9 @@ impl NucleoLux {
                 total_reinicios: 0,
                 contextos_rpc: Vec::new(),
                 handles: Vec::new(),
+                hotswap_en_curso: false,
+                candidato_hotswap: false,
+                senales_esperando: Vec::new(),
             }),
         })
     }
@@ -1227,18 +1260,36 @@ impl NucleoLux {
             let mut rutas = write_seguro(&self.rutas_proc);
             let mut procs = write_seguro(&self.procesos);
 
-            if !proc_viejo.estado().esta_activo() {
-                return Err(format!(
-                    "El proceso '{}' (@{}) ya no está activo para hot-swap",
-                    canon, pid_viejo
-                ));
-            }
             let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
             if activos > self.config.max_procesos {
                 return Err(format!(
                     "Límite de procesos activos alcanzado para hot-swap ({})",
                     self.config.max_procesos
                 ));
+            }
+            {
+                let mut meta_v = lock_seguro(&proc_viejo.meta);
+                if !meta_v.estado.esta_activo() {
+                    return Err(format!(
+                        "El proceso '{}' (@{}) ya no está activo para hot-swap",
+                        canon, pid_viejo
+                    ));
+                }
+                if meta_v.hotswap_en_curso || meta_v.candidato_hotswap {
+                    return Err(format!(
+                        "Ya existe un hot-swap en curso sobre '{}' (@{})",
+                        canon, pid_viejo
+                    ));
+                }
+                if let Some(&pid_ruta) = rutas.get(&canon) {
+                    if pid_ruta != pid_viejo {
+                        return Err(format!(
+                            "Ya existe un hot-swap o relevo activo sobre '{}' (@{})",
+                            canon, pid_ruta
+                        ));
+                    }
+                }
+                meta_v.hotswap_en_curso = true;
             }
 
             let pid_nuevo = self.siguiente_pid.fetch_add(1, Ordering::Relaxed);
@@ -1250,6 +1301,7 @@ impl NucleoLux {
                 max_fuel,
                 politica_nueva,
             );
+            lock_seguro(&reg_nuevo.meta).candidato_hotswap = true;
             proc_viejo.buzon.pausar();
             reg_nuevo.buzon.pausar();
             procs.insert(pid_nuevo, reg_nuevo);
@@ -1278,7 +1330,14 @@ impl NucleoLux {
         let proc_nuevo = self
             .obtener_proceso(prep.pid_nuevo)
             .ok_or_else(|| format!("Proceso nuevo @{} no encontrado", prep.pid_nuevo))?;
-        if !proc_nuevo.estado().esta_activo() {
+        if !proc_viejo.estado().esta_activo() {
+            return Err(format!(
+                "No se puede confirmar hot-swap: el proceso origen @{} ya no está activo ({})",
+                prep.pid_viejo,
+                proc_viejo.estado().etiqueta()
+            ));
+        }
+        if !proc_nuevo.estado().esta_activo() || proc_nuevo.buzon.esta_cerrado() {
             return Err(format!(
                 "No se puede confirmar hot-swap: @{} no está activo ({})",
                 prep.pid_nuevo,
@@ -1307,6 +1366,7 @@ impl NucleoLux {
             }
         };
         proc_nuevo.buzon.reanudar();
+        lock_seguro(&proc_nuevo.meta).candidato_hotswap = false;
 
         self.registrar_evento(
             "hotswap",
@@ -1376,8 +1436,10 @@ impl NucleoLux {
             self.remapear_rpcs_mensajes(&pendientes, prep.pid_viejo);
             let _ = proc_viejo.buzon.reinyectar_al_final(pendientes);
             proc_viejo.buzon.reanudar();
+            lock_seguro(&proc_viejo.meta).hotswap_en_curso = false;
         } else if let Some(proc_viejo) = self.obtener_proceso(prep.pid_viejo) {
             proc_viejo.buzon.reanudar();
+            lock_seguro(&proc_viejo.meta).hotswap_en_curso = false;
         }
 
         let _ = self.finalizar_proceso_interno(
@@ -1505,13 +1567,22 @@ impl NucleoLux {
             otro => otro.etiqueta().to_string(),
         };
 
-        {
+        proc.activo.store(false, Ordering::SeqCst);
+        let senales_wait = {
             let mut meta = lock_seguro(&proc.meta);
             meta.estado = estado_final.clone();
+            meta.hotswap_en_curso = false;
+            meta.candidato_hotswap = false;
             meta.contextos_rpc.clear();
             meta.handles.clear();
-        }
+            std::mem::take(&mut meta.senales_esperando)
+        };
         proc.buzon.cerrar();
+        for w in senales_wait {
+            if let Some(s) = w.upgrade() {
+                s.despertar();
+            }
+        }
         lock_seguro(&self.circuit_breakers).remove(&pid);
 
         // Liberar ruta lógica si sigue apuntando a este PID
@@ -2419,7 +2490,43 @@ impl NucleoLux {
             }
             Arc::clone(&seg.senal)
         };
-        Ok(senal.esperar_cambio(version_conocida, timeout_ms))
+        if pid == 0 {
+            return Ok(senal.esperar_cambio(version_conocida, timeout_ms));
+        }
+        let Some(proc) = self.obtener_proceso(pid) else {
+            return Ok(senal.esperar_cambio(version_conocida, timeout_ms));
+        };
+
+        struct GuardiaEspera<'a> {
+            proc: &'a RegistroProceso,
+            weak: Weak<SenalSegmento>,
+        }
+        impl Drop for GuardiaEspera<'_> {
+            fn drop(&mut self) {
+                let mut meta = lock_seguro(&self.proc.meta);
+                meta.senales_esperando
+                    .retain(|w| !Weak::ptr_eq(w, &self.weak) && w.strong_count() > 0);
+            }
+        }
+
+        let weak_reg = Arc::downgrade(&senal);
+        {
+            let mut meta = lock_seguro(&proc.meta);
+            if !meta.estado.esta_activo() {
+                return Ok(senal.esperar_cambio_con_proceso(
+                    version_conocida,
+                    0,
+                    Some(&proc.activo),
+                ));
+            }
+            meta.senales_esperando.retain(|w| w.strong_count() > 0);
+            meta.senales_esperando.push(weak_reg.clone());
+        }
+        let _guardia = GuardiaEspera {
+            proc: proc.as_ref(),
+            weak: weak_reg,
+        };
+        Ok(senal.esperar_cambio_con_proceso(version_conocida, timeout_ms, Some(&proc.activo)))
     }
 
     pub fn mem_delta(
@@ -4502,5 +4609,159 @@ mod tests {
 
         let evs = k.inspeccionar("lux://sistema/eventos").unwrap();
         assert!(evs.contains("hotswap_revertido"), "eventos: {}", evs);
+    }
+
+    #[test]
+    fn test_v500_audit_hotswap_seguido_concurrencia_y_terminado() {
+        let k = NucleoLux::por_defecto();
+        let pid_padre = k
+            .registrar_proceso(
+                None,
+                "lux://proc/sup",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_v1 = k
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/srv",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        k.actualizar_estado(pid_v1, EstadoProceso::Ejecutando).unwrap();
+        k.mem_crear(pid_v1, "lux://mem/estado", 16).unwrap();
+        k.mem_escribir(pid_v1, "lux://mem/estado", 0, b"V1")
+            .unwrap();
+
+        // Swap concurrente duplicado mientras el primero sigue en curso debe rechazarse
+        let prep1 = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                "lux://proc/srv",
+                Capacidades::default(),
+                0,
+                None,
+            )
+            .unwrap();
+        let err_conc = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                "lux://proc/srv",
+                Capacidades::default(),
+                0,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err_conc.contains("hot-swap en curso") || err_conc.contains("ya está"),
+            "err: {}",
+            err_conc
+        );
+
+        let pid_v2 = prep1.pid_nuevo;
+        k.actualizar_estado(pid_v2, EstadoProceso::Ejecutando).unwrap();
+        k.confirmar_hotswap(&prep1).unwrap();
+
+        // Confirmar dos veces el mismo prep1 debe fallar cleanly sin tocar v2
+        let err_doble_conf = k.confirmar_hotswap(&prep1).unwrap_err();
+        assert!(err_doble_conf.contains("no está activo"), "{}", err_doble_conf);
+
+        // Segundo hot-swap consecutivo v2 -> v3 en el mismo servicio
+        let (leido_v2, _) = k.mem_leer(pid_v2, "lux://mem/estado", 0, 2).unwrap();
+        assert_eq!(&leido_v2, b"V1");
+        k.mem_escribir(pid_v2, "lux://mem/estado", 0, b"V2")
+            .unwrap();
+
+        let prep2 = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                "lux://proc/srv",
+                Capacidades::default(),
+                0,
+                None,
+            )
+            .unwrap();
+        let pid_v3 = prep2.pid_nuevo;
+        k.actualizar_estado(pid_v3, EstadoProceso::Ejecutando).unwrap();
+        k.confirmar_hotswap(&prep2).unwrap();
+
+        assert_eq!(k.resolver_pid("lux://proc/srv").unwrap(), pid_v3);
+        let (leido_v3, _) = k.mem_leer(pid_v3, "lux://mem/estado", 0, 2).unwrap();
+        assert_eq!(&leido_v3, b"V2");
+
+        // Hot-swap sobre proceso ya terminado debe fallar limpiamente
+        k.finalizar_proceso(pid_v3, EstadoProceso::Terminado)
+            .unwrap();
+        let err_dead = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                &format!("@{}", pid_v3),
+                Capacidades::default(),
+                0,
+                None,
+            )
+            .unwrap_err();
+        assert!(err_dead.contains("no está activo"), "{}", err_dead);
+    }
+
+    #[test]
+    fn test_v500_audit_hotswap_despierta_mem_esperar_en_pid_viejo() {
+        let k = std::sync::Arc::new(NucleoLux::por_defecto());
+        let pid_padre = k
+            .registrar_proceso(
+                None,
+                "lux://proc/sup_mem",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_v1 = k
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/worker_mem",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        k.actualizar_estado(pid_v1, EstadoProceso::Ejecutando).unwrap();
+        k.mem_crear(pid_v1, "lux://mem/latido", 16).unwrap();
+
+        let (tx_listo, rx_listo) = std::sync::mpsc::channel();
+        let k_hilo = std::sync::Arc::clone(&k);
+        let hilo_v1 = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            tx_listo.send(()).unwrap();
+            let v = k_hilo
+                .mem_esperar(pid_v1, "lux://mem/latido", 0, 15_000)
+                .unwrap();
+            (v, t0.elapsed())
+        });
+        rx_listo.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let prep = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                "lux://proc/worker_mem",
+                Capacidades::default(),
+                0,
+                None,
+            )
+            .unwrap();
+        k.actualizar_estado(prep.pid_nuevo, EstadoProceso::Ejecutando).unwrap();
+        k.confirmar_hotswap(&prep).unwrap();
+
+        let (_ver, duracion) = hilo_v1.join().unwrap();
+        assert!(
+            duracion < Duration::from_secs(2),
+            "pid_viejo bloqueado en mem_esperar debe despertar inmediatamente tras confirmar hotswap (tardó {:?})",
+            duracion
+        );
     }
 }

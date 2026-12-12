@@ -69,21 +69,39 @@ fn main() {
     }
 }
 
-fn ejecutar_si_embebido() -> Result<bool, String> {
-    let Ok(exe) = env::current_exe() else {
-        return Ok(false);
-    };
-    let Some((wasm_bytes, caps)) = empaquetar::detectar_payload_embebido(&exe)? else {
-        return Ok(false);
-    };
-    let rep = inspeccionar_wasm(&wasm_bytes)?;
+fn validar_caps_binario_autonomo(
+    ruta_desc: &str,
+    wasm_bytes: &[u8],
+    caps: &ast::Capacidades,
+) -> Result<(), String> {
+    let rep = inspeccionar_wasm(wasm_bytes)?;
     if !rep.inconsistencias_permisos.is_empty() {
         return Err(format!(
             "Inconsistencia/manipulación de capacidades detectada en binario autónomo '{}': {}",
-            exe.display(),
+            ruta_desc,
             rep.inconsistencias_permisos.join("; ")
         ));
     }
+    let caps_wasm = permisos_a_capacidades(rep.permisos_lux.as_deref());
+    if let Err(violaciones) = caps.es_subconjunto_de(&caps_wasm) {
+        return Err(format!(
+            "Manipulación de capacidades detectada en binario autónomo '{}': {}",
+            ruta_desc,
+            violaciones.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+fn ejecutar_si_embebido() -> Result<bool, String> {
+    let Ok(exe_raw) = env::current_exe() else {
+        return Ok(false);
+    };
+    let exe = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
+    let Some((wasm_bytes, caps)) = empaquetar::detectar_payload_embebido(&exe)? else {
+        return Ok(false);
+    };
+    validar_caps_binario_autonomo(&exe.display().to_string(), &wasm_bytes, &caps)?;
     let prog_args: Vec<String> = env::args().skip(1).collect();
     let limites = ejecutor::LimitesEjecucion::desde_entorno();
     ejecutor::ejecutar_wasm_con_limites(&wasm_bytes, &caps, prog_args, limites)?;
@@ -1212,8 +1230,9 @@ fn ejecutar_cli_empaquetar_autonomo(
         }
     };
 
-    let exe_actual = env::current_exe()
+    let exe_actual_raw = env::current_exe()
         .map_err(|e| format!("No se pudo localizar el ejecutable actual de lux: {}", e))?;
+    let exe_actual = fs::canonicalize(&exe_actual_raw).unwrap_or(exe_actual_raw);
     let total = empaquetar::empaquetar_ejecutable(&exe_actual, &wasm_bytes, &caps, &ruta_salida)?;
 
     println!(
@@ -6136,6 +6155,24 @@ permisos = ["consola"]
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v500_audit_empaquetar_rechaza_escalada_capacidades_en_trailer() {
+        let (wasm_restringido, caps_ok) =
+            compilar_fuente("pide archivos \"./datos.txt\"\nsea x = 1\n").unwrap();
+        assert!(validar_caps_binario_autonomo("ok_app", &wasm_restringido, &caps_ok).is_ok());
+
+        let mut caps_escaladas = ast::Capacidades::default();
+        caps_escaladas.agregar_archivos(None); // Intenta ampliar ./datos.txt -> libre
+        caps_escaladas.agregar_entorno(None);
+        let err = validar_caps_binario_autonomo("tampered_app", &wasm_restringido, &caps_escaladas)
+            .unwrap_err();
+        assert!(
+            err.contains("Manipulación de capacidades"),
+            "debe rechazar caps LUXPACK1 más amplias que lux.permisos: {}",
+            err
+        );
     }
 
     #[test]

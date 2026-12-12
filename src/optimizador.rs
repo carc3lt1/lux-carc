@@ -796,4 +796,173 @@ mientras falso {
             otro => panic!("se esperaba función demo, obtenido {:?}", otro),
         }
     }
+
+    #[test]
+    fn test_v500_audit_opt_i64_min_shifts_nan_neg_zero_y_shadowing() {
+        use crate::{codegen, ejecutor, parser, verificador};
+
+        // 1. i64::MIN / -1, i64::MIN % -1 y -i64::MIN NO deben provocar pánico ni plegarse erróneamente
+        let prog_min = parser::parsear(
+            r#"
+pide consola
+sea min_v = -9223372036854775807 - 1
+sea neg_min = -min_v
+sea rem_min = min_v % -1
+sea div_min = (-9223372036854775807 - 1) / -1
+"#,
+        )
+        .unwrap();
+        let opt_min = optimizar(&prog_min);
+        let div_ast = opt_min
+            .sentencias
+            .iter()
+            .find_map(|s| match s {
+                Sentencia::Declaracion { nombre, valor, .. } if nombre == "div_min" => {
+                    Some(valor.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                div_ast,
+                Expr::Binaria {
+                    op: OpBinario::Div,
+                    ..
+                }
+            ),
+            "i64::MIN / -1 debe diferirse a runtime: {:?}",
+            div_ast
+        );
+
+        // Construir AST directo con literal i64::MIN para validar plegado seguro de unario y módulo
+        let prog_lit_min = Programa {
+            sentencias: vec![
+                Sentencia::Declaracion {
+                    nombre: "neg_lit".to_string(),
+                    tipo: None,
+                    valor: Expr::Unaria {
+                        op: OpUnario::Negar,
+                        expr: Box::new(Expr::Entero(i64::MIN, 1)),
+                        linea: 1,
+                    },
+                    inmutable: false,
+                    linea: 1,
+                },
+                Sentencia::Declaracion {
+                    nombre: "div_lit".to_string(),
+                    tipo: None,
+                    valor: Expr::Binaria {
+                        izq: Box::new(Expr::Entero(i64::MIN, 2)),
+                        op: OpBinario::Div,
+                        der: Box::new(Expr::Entero(-1, 2)),
+                        linea: 2,
+                    },
+                    inmutable: false,
+                    linea: 2,
+                },
+                Sentencia::Declaracion {
+                    nombre: "rem_lit".to_string(),
+                    tipo: None,
+                    valor: Expr::Binaria {
+                        izq: Box::new(Expr::Entero(i64::MIN, 3)),
+                        op: OpBinario::Mod,
+                        der: Box::new(Expr::Entero(-1, 3)),
+                        linea: 3,
+                    },
+                    inmutable: false,
+                    linea: 3,
+                },
+            ],
+        };
+        let opt_lit = optimizar(&prog_lit_min);
+        assert!(matches!(
+            &opt_lit.sentencias[0],
+            Sentencia::Declaracion {
+                valor: Expr::Unaria { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &opt_lit.sentencias[1],
+            Sentencia::Declaracion {
+                valor: Expr::Binaria { op: OpBinario::Div, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &opt_lit.sentencias[2],
+            Sentencia::Declaracion {
+                valor: Expr::Binaria { op: OpBinario::Mod, .. },
+                ..
+            }
+        ));
+
+        // 2. Desplazamientos negativos y >= 64, NaN, Inf, -0.0, shadowing y efectos secundarios en wasmi
+        let codigo_sem = r#"
+pide consola
+
+funcion con_efecto() -> booleano {
+    muestra "EFECTO"
+    retorna verdadero
+}
+
+muestra "SHL_NEG=" + a_texto(1 << -1)
+muestra "SHL_64=" + a_texto(1 << 64)
+muestra "SHR_65=" + a_texto((-8) >> 65)
+muestra "SHR_NEG2=" + a_texto((-8) >> -2)
+
+sea zero_neg = -0.0
+muestra "NEG0_EQ=" + a_texto(zero_neg == 0.0)
+sea nan_v = 0.0 / 0.0
+muestra "NAN_EQ=" + a_texto(nan_v == nan_v)
+muestra "NAN_NEQ=" + a_texto(nan_v != nan_v)
+sea inf_v = 1.0 / 0.0
+muestra "INF_GT=" + a_texto(inf_v > 1000.0)
+
+sea sh = 10
+si verdadero {
+    sea sh = 99
+    muestra "IN_SH=" + a_texto(sh)
+}
+muestra "OUT_SH=" + a_texto(sh)
+
+sea sc_ok = falso y con_efecto()
+si falso {
+    muestra "NO1"
+} sino si con_efecto() {
+    muestra "ELIF_OK"
+}
+"#;
+        let prog_sem = cargador::cargar_desde_codigo(codigo_sem, None).unwrap();
+        let caps_sem = verificador::verificar(&prog_sem).unwrap();
+        let wasm_sem = codegen::compilar(&prog_sem, &caps_sem).unwrap();
+        let stdout = ejecutor::ejecutar_wasm_capturado(&wasm_sem, &caps_sem, vec![], "")
+            .expect("debe ejecutar en wasmi sin error");
+        let esperado_shl_neg = format!("SHL_NEG={}", i64::MIN);
+        assert!(stdout.contains(&esperado_shl_neg), "{}", stdout);
+        assert!(stdout.contains("SHL_64=1\n"), "{}", stdout);
+        assert!(stdout.contains("SHR_65=-4\n"), "{}", stdout);
+        assert!(stdout.contains("SHR_NEG2=-1\n"), "{}", stdout);
+        assert!(stdout.contains("NEG0_EQ=verdadero\n"), "{}", stdout);
+        assert!(stdout.contains("NAN_EQ=falso\n"), "{}", stdout);
+        assert!(stdout.contains("NAN_NEQ=verdadero\n"), "{}", stdout);
+        assert!(stdout.contains("INF_GT=verdadero\n"), "{}", stdout);
+        assert!(stdout.contains("IN_SH=99\n"), "{}", stdout);
+        assert!(stdout.contains("OUT_SH=10\n"), "{}", stdout);
+        // Solo la rama `sino si con_efecto()` imprime EFECTO; `falso y con_efecto()` hace cortocircuito
+        assert_eq!(stdout.matches("EFECTO\n").count(), 1, "{}", stdout);
+        assert!(stdout.contains("ELIF_OK\n"), "{}", stdout);
+
+        // 3. Verificar que i64::MIN / -1 sigue disparando trap en wasmi
+        let prog_trap = cargador::cargar_desde_codigo(
+            "sea x = (-9223372036854775807 - 1) / -1\n",
+            None,
+        )
+        .unwrap();
+        let caps_trap = verificador::verificar(&prog_trap).unwrap();
+        let wasm_trap = codegen::compilar(&prog_trap, &caps_trap).unwrap();
+        let res_trap = ejecutor::ejecutar_wasm_capturado(&wasm_trap, &caps_trap, vec![], "");
+        assert!(res_trap.is_err(), "i64::MIN / -1 debe mantener trap runtime");
+    }
 }

@@ -43,7 +43,8 @@ fn construir_trailer(wasm_len: u64, caps_len: u32, sha256: &[u8; 32]) -> [u8; TR
 /// Detecta en O(1) si `exe` contiene un trailer `LUXPACK1` al final, valida límites
 /// y verifica la integridad SHA-256 sobre `wasm_bytes || caps_bytes`.
 pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacidades)>, String> {
-    let mut file = File::open(exe)
+    let canon_exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let mut file = File::open(&canon_exe)
         .map_err(|e| format!("No se pudo abrir ejecutable '{}': {}", exe.display(), e))?;
     let file_len = file
         .metadata()
@@ -65,7 +66,9 @@ pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacida
     caps_len_arr.copy_from_slice(&trailer[8..12]);
     let caps_len = u32::from_le_bytes(caps_len_arr);
 
-    let max_payload_area = file_len - TRAILER_LEN as u64;
+    let max_payload_area = file_len.checked_sub(TRAILER_LEN as u64).ok_or_else(|| {
+        "Integridad comprometida en binario autónomo: tamaño menor al trailer LUXPACK1".to_string()
+    })?;
     let total_payload = wasm_len.checked_add(caps_len as u64).ok_or_else(|| {
         "Integridad comprometida: desbordamiento de longitud LUXPACK1".to_string()
     })?;
@@ -80,7 +83,9 @@ pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacida
         );
     }
 
-    let offset_payload = max_payload_area - total_payload;
+    let offset_payload = max_payload_area.checked_sub(total_payload).ok_or_else(|| {
+        "Integridad comprometida en binario autónomo: offset negativo LUXPACK1".to_string()
+    })?;
     file.seek(SeekFrom::Start(offset_payload)).map_err(|e| {
         format!(
             "Error buscando payload embebido en '{}': {}",
@@ -89,11 +94,18 @@ pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacida
         )
     })?;
 
-    let mut wasm_bytes = vec![0u8; wasm_len as usize];
+    let wasm_len_usize = usize::try_from(wasm_len).map_err(|_| {
+        "Integridad comprometida: longitud WASM excede usize de la plataforma".to_string()
+    })?;
+    let mut wasm_bytes = vec![0u8; wasm_len_usize];
     file.read_exact(&mut wasm_bytes)
         .map_err(|e| format!("Error leyendo payload WASM embebido: {}", e))?;
 
-    let mut caps_bytes = vec![0u8; caps_len as usize];
+    let caps_len_usize = usize::try_from(caps_len).map_err(|_| {
+        "Integridad comprometida: metadatos de capacidades exceden usize de la plataforma"
+            .to_string()
+    })?;
+    let mut caps_bytes = vec![0u8; caps_len_usize];
     file.read_exact(&mut caps_bytes)
         .map_err(|e| format!("Error leyendo capacidades embebidas: {}", e))?;
 
@@ -120,8 +132,11 @@ pub fn empaquetar_ejecutable(
     caps: &Capacidades,
     salida: &Path,
 ) -> Result<usize, String> {
-    if wasm_bytes.is_empty() {
-        return Err("El módulo WASM a empaquetar no puede estar vacío".to_string());
+    if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\0asm" {
+        return Err(
+            "El payload a empaquetar no corresponde a un módulo WebAssembly válido (\\0asm)"
+                .to_string(),
+        );
     }
     let wasm_len = wasm_bytes.len() as u64;
     if wasm_len > MAX_WASM_EMBEBIDO {
@@ -150,7 +165,8 @@ pub fn empaquetar_ejecutable(
         }
     }
 
-    let mut stub_file = File::open(stub_exe).map_err(|e| {
+    let stub_resuelto = fs::canonicalize(stub_exe).unwrap_or_else(|_| stub_exe.to_path_buf());
+    let mut stub_file = File::open(&stub_resuelto).map_err(|e| {
         format!(
             "No se pudo abrir ejecutable base '{}': {}",
             stub_exe.display(),
@@ -330,6 +346,36 @@ mod tests {
         fs::write(&corrupto_len, &bytes_len).unwrap();
         let err_len = detectar_payload_embebido(&corrupto_len).unwrap_err();
         assert!(err_len.contains("Integridad comprometida"), "{}", err_len);
+
+        // Probar symlink hacia binario LUXPACK1 y overflow/underflow en trailer
+        #[cfg(unix)]
+        {
+            let link_pack = tmp.join("link_mi_app");
+            std::os::unix::fs::symlink(&empaquetado, &link_pack).unwrap();
+            let (w_link, c_link) = detectar_payload_embebido(&link_pack)
+                .unwrap()
+                .expect("symlink a binario LUXPACK1 debe resolver payload");
+            assert_eq!(w_link, wasm);
+            assert_eq!(c_link, caps);
+        }
+
+        let overflow_trailer = tmp.join("overflow_trailer");
+        let mut bytes_ovf = stub_bytes.to_vec();
+        bytes_ovf.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes_ovf.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes_ovf.extend_from_slice(&[0u8; 32]);
+        bytes_ovf.extend_from_slice(MAGIC_LUXPACK);
+        fs::write(&overflow_trailer, &bytes_ovf).unwrap();
+        let err_ovf = detectar_payload_embebido(&overflow_trailer).unwrap_err();
+        assert!(
+            err_ovf.contains("desbordamiento") || err_ovf.contains("Integridad"),
+            "{}",
+            err_ovf
+        );
+
+        let err_no_wasm =
+            empaquetar_ejecutable(&stub, b"NOT_WASM", &caps, &tmp.join("mal_wasm")).unwrap_err();
+        assert!(err_no_wasm.contains("WebAssembly"), "{}", err_no_wasm);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -152,5 +152,87 @@ fn test_v500_empaquetar_e2e_autonomo_argumentos_y_integridad() {
         corr_stderr
     );
 
+    // 4. Symlink hacia el binario autónomo debe arrancar correctamente
+    #[cfg(unix)]
+    {
+        let link_bin = dir.join("mi_cli_symlink");
+        std::os::unix::fs::symlink(&bin_defecto, &link_bin).unwrap();
+        let sym_out = Command::new(&link_bin)
+            .args(["sym", "ok"])
+            .output()
+            .expect("ejecutar vía symlink");
+        assert!(
+            sym_out.status.success(),
+            "falló symlink:\n{}",
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&sym_out.stdout), "ARGS:2|sym|ok\n");
+    }
+
+    // 5. .wasm con imports WASI sin sección lux.permisos debe ser rechazado; .wasm puro sin lux.permisos es seguro
+    let mut wasm_sin_permisos = fs::read(&wasm_path).unwrap();
+    if let Some(pos) = wasm_sin_permisos
+        .windows(b"lux.permisos".len())
+        .position(|w| w == b"lux.permisos")
+    {
+        wasm_sin_permisos[pos..pos + 3].copy_from_slice(b"foo");
+    }
+    let wasm_sin_p_path = dir.join("sin_permisos.wasm");
+    fs::write(&wasm_sin_p_path, &wasm_sin_permisos).unwrap();
+    let pack_sin_p = Command::new(lux_bin())
+        .args([
+            "empaquetar",
+            &wasm_sin_p_path.to_string_lossy(),
+            "-o",
+            &dir.join("no_debe_crearse").to_string_lossy(),
+        ])
+        .output()
+        .expect("intentar empaquetar wasm sin lux.permisos");
+    assert!(
+        !pack_sin_p.status.success(),
+        ".wasm con imports WASI sin lux.permisos debe rechazarse"
+    );
+
+    let pure_src = dir.join("puro.lux");
+    fs::write(&pure_src, "sea res = 21 + 21\n").unwrap();
+    let pure_wasm_path = dir.join("puro.wasm");
+    assert!(Command::new(lux_bin())
+        .args([
+            "compilar",
+            &pure_src.to_string_lossy(),
+            "-o",
+            &pure_wasm_path.to_string_lossy(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let mut pure_wasm_bytes = fs::read(&pure_wasm_path).unwrap();
+    if let Some(pos) = pure_wasm_bytes
+        .windows(b"lux.permisos".len())
+        .position(|w| w == b"lux.permisos")
+    {
+        pure_wasm_bytes[pos..pos + 3].copy_from_slice(b"foo");
+    }
+    let pure_sin_p = dir.join("puro_sin_permisos.wasm");
+    fs::write(&pure_sin_p, &pure_wasm_bytes).unwrap();
+    let bin_puro = dir.join(if cfg!(windows) {
+        "bin_puro.exe"
+    } else {
+        "bin_puro"
+    });
+    assert!(Command::new(lux_bin())
+        .args([
+            "empaquetar",
+            &pure_sin_p.to_string_lossy(),
+            "-o",
+            &bin_puro.to_string_lossy(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(&bin_puro).output().unwrap().status.success());
+
     let _ = fs::remove_dir_all(&dir);
 }

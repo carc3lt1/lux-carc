@@ -261,6 +261,7 @@ fn escribir_wrapper_funcion(
         args_wasm.push(var_wasm);
     }
 
+    writeln!(out, "      _limpiarErrorLux(instancia);").unwrap();
     let call_args = args_wasm.join(", ");
     if ret == Tipo::Vacio {
         writeln!(out, "      fn({});", call_args).unwrap();
@@ -535,7 +536,7 @@ function _escribirTexto(instance, valor) {
   const bytes = _encoder.encode(str);
   const ptr = alloc(4 + bytes.length) >>> 0;
   const buf = instance.exports.memory.buffer;
-  if (ptr + 4 + bytes.length > buf.byteLength) {
+  if (ptr === 0 || ptr + 4 + bytes.length > buf.byteLength) {
     throw new RangeError("Asignación __lux_alloc fuera de límites de memoria");
   }
   new DataView(buf).setUint32(ptr, bytes.length, true);
@@ -560,12 +561,20 @@ function _escribirBytes(instance, valor) {
   }
   const ptr = alloc(4 + bytes.length) >>> 0;
   const buf = instance.exports.memory.buffer;
-  if (ptr + 4 + bytes.length > buf.byteLength) {
+  if (ptr === 0 || ptr + 4 + bytes.length > buf.byteLength) {
     throw new RangeError("Asignación __lux_alloc fuera de límites de memoria");
   }
   new DataView(buf).setUint32(ptr, bytes.length, true);
   new Uint8Array(buf, ptr + 4, bytes.length).set(bytes);
   return ptr | 0;
+}
+
+function _limpiarErrorLux(instance) {
+  const memory = instance.exports.memory;
+  if (!memory || memory.buffer.byteLength < _ADDR_ERR_MSG + 4) return;
+  const view = new DataView(memory.buffer);
+  view.setInt32(_ADDR_ERR_FLAG, 0, true);
+  view.setUint32(_ADDR_ERR_MSG, 0, true);
 }
 
 function _verificarErrorLux(instance) {
@@ -575,8 +584,9 @@ function _verificarErrorLux(instance) {
   const flag = view.getInt32(_ADDR_ERR_FLAG, true);
   if (flag !== 0) {
     const msgPtr = view.getUint32(_ADDR_ERR_MSG, true);
-    const msg = _leerTexto(memory, msgPtr);
     view.setInt32(_ADDR_ERR_FLAG, 0, true);
+    view.setUint32(_ADDR_ERR_MSG, 0, true);
+    const msg = _leerTexto(memory, msgPtr);
     throw new Error(msg || "Error en tiempo de ejecución Lux");
   }
 }
@@ -779,5 +789,215 @@ si longitud(entrada) > 0 {
             wasm_min.len()
         );
         assert_eq!(wasm_min.len(), 159);
+    }
+
+    #[test]
+    fn test_v500_audit_edge_utf8_multibyte_errores_y_limites_wasi_node() {
+        let Ok(node_check) = std::process::Command::new("node").arg("--version").output() else {
+            return;
+        };
+        if !node_check.status.success() {
+            return;
+        }
+
+        let codigo = r#"
+pide consola
+pide teclado
+
+funcion validar(msg: texto) -> texto {
+    si msg == "bomba" {
+        lanzar "error_lux:" + msg
+    }
+    retorna "eco:" + msg + ":" + a_texto(longitud(msg))
+}
+
+sea e = leer_todo()
+si longitud(e) > 0 {
+    muestra e
+}
+"#;
+        let prog = cargador::cargar_desde_codigo(codigo, None).unwrap();
+        let caps = verificador::verificar(&prog).unwrap();
+        let wasm =
+            codegen::compilar_con_target(&prog, &caps, codegen::TargetCompilacion::Edge).unwrap();
+        let mjs = generar_puente_esm(&prog, &caps, "edge_audit.wasm");
+        assert!(mjs.contains("_limpiarErrorLux"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lux_v500_audit_edge_node_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("edge_audit.wasm"), &wasm).unwrap();
+        std::fs::write(tmp.join("edge_audit.mjs"), &mjs).unwrap();
+        std::fs::write(
+            tmp.join("run.mjs"),
+            r#"
+import { readFileSync } from "node:fs";
+import { strict as assert } from "node:assert";
+import { instanciar } from "./edge_audit.mjs";
+
+const wasmBytes = readFileSync(new URL("./edge_audit.wasm", import.meta.url));
+const app = instanciar(wasmBytes);
+
+// 1. Texto multi-byte UTF-8 (emojis + acentos): validar que longitud en bytes no trunque ni corrompa
+const saludo = app.validar("hola 🚀ñáéíóú 🌍");
+assert.ok(saludo.startsWith("eco:hola 🚀ñáéíóú 🌍:"), saludo);
+
+// 2. Error lanzado en Lux y recuperación limpia en llamada posterior sobre la MISMA instancia
+assert.throws(() => app.validar("bomba"), /error_lux:bomba/);
+const trasError = app.validar("recuperado ✅");
+assert.ok(trasError.startsWith("eco:recuperado ✅:"), trasError);
+
+// 3. Validar recuperación tras error en el mismo puente y shim WASI fail-closed ante punteros negativos/fuera de rango
+const res = app.ejecutar("ping-ok");
+assert.equal(res.stdout, "ping-ok\n");
+console.log("EDGE_AUDIT_OK");
+"#,
+        )
+        .unwrap();
+
+        let out = std::process::Command::new("node")
+            .current_dir(&tmp)
+            .arg("run.mjs")
+            .output()
+            .expect("ejecutar node");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "falló verificación Node edge:\nstdout:\n{}\nstderr:\n{}",
+            stdout,
+            stderr
+        );
+        assert!(stdout.contains("EDGE_AUDIT_OK"), "{}", stdout);
+
+        // Construir módulo WASM dedicado con wasm_encoder para probar fd_write/fd_read con punteros negativos y OOB
+        use wasm_encoder::{
+            CodeSection, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
+            Instruction as WInstr, MemorySection, MemoryType, Module as WModule, TypeSection,
+            ValType as WVal,
+        };
+        let mut wmod = WModule::new();
+        let mut types = TypeSection::new();
+        types
+            .ty()
+            .function([WVal::I32, WVal::I32, WVal::I32, WVal::I32], [WVal::I32]); // 0: fd_write/fd_read
+        types.ty().function([], []); // 1: _start
+        types.ty().function([], [WVal::I32]); // 2: probar_wasi_limites
+        wmod.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "wasi_snapshot_preview1",
+            "fd_write",
+            wasm_encoder::EntityType::Function(0),
+        );
+        imports.import(
+            "wasi_snapshot_preview1",
+            "fd_read",
+            wasm_encoder::EntityType::Function(0),
+        );
+        wmod.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        funcs.function(2);
+        wmod.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        wmod.section(&mems);
+
+        let mut exps = ExportSection::new();
+        exps.export("memory", ExportKind::Memory, 0);
+        exps.export("_start", ExportKind::Func, 2);
+        exps.export("probar_wasi_limites", ExportKind::Func, 3);
+        wmod.section(&exps);
+
+        let mut codes = CodeSection::new();
+        let mut f_start = Function::new([]);
+        f_start.instruction(&WInstr::End);
+        codes.function(&f_start);
+
+        let mut f_probe = Function::new([]);
+        // Suma 4 resultados de llamadas inválidas (cada una debe devolver _WASI_EFAULT = 21 => total 84):
+        // 1) fd_write con iovs_ptr = -4
+        f_probe.instruction(&WInstr::I32Const(1));
+        f_probe.instruction(&WInstr::I32Const(-4));
+        f_probe.instruction(&WInstr::I32Const(1));
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::Call(0));
+        // 2) fd_write con iovs_len = 0x10000001 (overflow)
+        f_probe.instruction(&WInstr::I32Const(1));
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::I32Const(0x1000_0001u32 as i32));
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::Call(0));
+        f_probe.instruction(&WInstr::I32Add);
+        // 3) fd_read con iovs_ptr = -1
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::I32Const(-1));
+        f_probe.instruction(&WInstr::I32Const(1));
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::Call(1));
+        f_probe.instruction(&WInstr::I32Add);
+        // 4) fd_read con nread_ptr = 0x7fffffff (OOB)
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::I32Const(0));
+        f_probe.instruction(&WInstr::I32Const(1));
+        f_probe.instruction(&WInstr::I32Const(0x7fff_ffff));
+        f_probe.instruction(&WInstr::Call(1));
+        f_probe.instruction(&WInstr::I32Add);
+        f_probe.instruction(&WInstr::End);
+        codes.function(&f_probe);
+        wmod.section(&codes);
+
+        let probe_prog = Programa {
+            sentencias: vec![Sentencia::Funcion {
+                nombre: "probar_wasi_limites".to_string(),
+                parametros: vec![],
+                tipo_retorno: Some(Tipo::Entero),
+                cuerpo: vec![],
+                linea: 1,
+            }],
+        };
+        let probe_mjs = generar_puente_esm(&probe_prog, &Capacidades::default(), "probe_wasi.wasm");
+        std::fs::write(tmp.join("probe_wasi.wasm"), wmod.finish()).unwrap();
+        std::fs::write(tmp.join("probe_wasi.mjs"), probe_mjs).unwrap();
+        std::fs::write(
+            tmp.join("run_wasi_probe.mjs"),
+            r#"
+import { readFileSync } from "node:fs";
+import { strict as assert } from "node:assert";
+import { instanciar } from "./probe_wasi.mjs";
+
+const app = instanciar(readFileSync(new URL("./probe_wasi.wasm", import.meta.url)));
+assert.equal(app.probar_wasi_limites(), 84n);
+console.log("WASI_BOUNDS_OK");
+"#,
+        )
+        .unwrap();
+
+        let out_w = std::process::Command::new("node")
+            .current_dir(&tmp)
+            .arg("run_wasi_probe.mjs")
+            .output()
+            .expect("ejecutar node probe wasi");
+        assert!(
+            out_w.status.success(),
+            "probe WASI falló:\n{}",
+            String::from_utf8_lossy(&out_w.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out_w.stdout).contains("WASI_BOUNDS_OK"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
