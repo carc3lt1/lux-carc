@@ -18,6 +18,7 @@ mod cripto;
 mod diagnostico;
 mod edge;
 mod ejecutor;
+mod empaquetar;
 mod sandbox_fs;
 mod firewall;
 mod cache;
@@ -53,10 +54,39 @@ use std::fs;
 use std::process;
 
 fn main() {
+    match ejecutar_si_embebido() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            diagnostico::imprimir_error_stderr(&e);
+            process::exit(1);
+        }
+    }
     if let Err(e) = ejecutar_cli() {
         diagnostico::imprimir_error_stderr(&e);
         process::exit(1);
     }
+}
+
+fn ejecutar_si_embebido() -> Result<bool, String> {
+    let Ok(exe) = env::current_exe() else {
+        return Ok(false);
+    };
+    let Some((wasm_bytes, caps)) = empaquetar::detectar_payload_embebido(&exe)? else {
+        return Ok(false);
+    };
+    let rep = inspeccionar_wasm(&wasm_bytes)?;
+    if !rep.inconsistencias_permisos.is_empty() {
+        return Err(format!(
+            "Inconsistencia/manipulación de capacidades detectada en binario autónomo '{}': {}",
+            exe.display(),
+            rep.inconsistencias_permisos.join("; ")
+        ));
+    }
+    let prog_args: Vec<String> = env::args().skip(1).collect();
+    let limites = ejecutor::LimitesEjecucion::desde_entorno();
+    ejecutor::ejecutar_wasm_con_limites(&wasm_bytes, &caps, prog_args, limites)?;
+    Ok(true)
 }
 
 pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
@@ -787,8 +817,11 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 2;
                     }
                     "--ayuda" | "-h" => {
-                        println!("Uso: lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
-                        println!("  Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
+                        println!("Uso:");
+                        println!("  lux empaquetar <archivo.lux|.wasm> [-o <salida>]");
+                        println!("    Empaqueta un programa en un binario nativo autónomo con verificación SHA-256.");
+                        println!("  lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
+                        println!("    Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
                         return Ok(());
                     }
                     otro if !otro.starts_with('-') && archivo.is_none() => {
@@ -801,7 +834,10 @@ fn ejecutar_cli() -> Result<(), String> {
                 }
             }
             if !usar_docker {
-                return Err("Especifica el formato de empaquetado: 'lux empaquetar --docker <archivo.lux>'".to_string());
+                if puerto.is_some() {
+                    return Err("La opción --puerto en 'lux empaquetar' solo aplica con '--docker'".to_string());
+                }
+                return ejecutar_cli_empaquetar_autonomo(archivo, dir_salida);
             }
             let ruta_str = archivo
                 .ok_or("Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>")?;
@@ -996,6 +1032,8 @@ fn mostrar_ayuda() {
            lux probar [ruta] [--json] [--filtro txt]  Ejecuta pruebas en sandbox y funciones prueba_*()\n\
            lux compilar <archivo.lux> [salida] [-o <salida>] [--target <wasm|edge>] [--firmar] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave ruta] [--autor texto]\n\
                                                       Compila a WebAssembly nativo (.wasm), edge ESM (.wasm + .mjs) o bóveda (.luxb)\n\
+           lux empaquetar <archivo.lux|.wasm> [-o <salida>]\n\
+                                                      Empaqueta un programa en ejecutable nativo autónomo (LUXPACK1)\n\
            lux firmar <archivo.wasm> [--clave ruta] [--autor texto] [--salida ruta]\n\
                                                       Firma criptográficamente un .wasm con Ed25519 (lux.sello)\n\
            lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]\n\
@@ -1038,9 +1076,70 @@ fn mostrar_ayuda() {
     println!();
     println!("Ecosistema Políglota y OCI v4.0.0:");
     println!("  lux vnc <destino>                                       Visor gráfico LVNC/1 (celdas + RGBA 24-bit)");
+    println!("  lux empaquetar <app.lux|.wasm> [-o salida]          Genera binario nativo autónomo con SHA-256");
     println!("  lux empaquetar --docker <app.lux> [-o dir] [-p puerto]  Genera .wasm auditable + Dockerfile OCI");
     println!("  lux puente [--socket ruta.sock]                         Sidecar NDJSON para Python, PHP, Bash y Java");
     println!("  lux puente --sdk <python|php|bash|java|todos> [-o dir]  Genera conectores de cero dependencias");
+}
+
+fn ejecutar_cli_empaquetar_autonomo(
+    archivo: Option<String>,
+    salida_opt: Option<String>,
+) -> Result<(), String> {
+    let ruta_str = archivo.ok_or_else(|| {
+        "Falta el archivo fuente .lux o .wasm. Uso: lux empaquetar <archivo.lux|.wasm> [-o <salida>]"
+            .to_string()
+    })?;
+    let ruta_entrada = std::path::Path::new(&ruta_str);
+    let es_wasm = ruta_entrada
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wasm"));
+
+    let (wasm_bytes, caps) = if es_wasm {
+        let bytes =
+            fs::read(ruta_entrada).map_err(|e| format!("No se pudo leer '{}': {}", ruta_str, e))?;
+        let rep = inspeccionar_wasm(&bytes)?;
+        if !rep.inconsistencias_permisos.is_empty() {
+            return Err(format!(
+                "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                ruta_str,
+                rep.inconsistencias_permisos.join("; ")
+            ));
+        }
+        let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        (bytes, caps)
+    } else {
+        compilar_desde_archivo(&ruta_str)?
+    };
+
+    let ruta_salida = match salida_opt {
+        Some(s) => std::path::PathBuf::from(s),
+        None => {
+            let stem = ruta_entrada
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app_lux");
+            #[cfg(windows)]
+            let nombre = format!("{}.exe", stem);
+            #[cfg(not(windows))]
+            let nombre = stem.to_string();
+            std::path::PathBuf::from(nombre)
+        }
+    };
+
+    let exe_actual = env::current_exe()
+        .map_err(|e| format!("No se pudo localizar el ejecutable actual de lux: {}", e))?;
+    let total = empaquetar::empaquetar_ejecutable(&exe_actual, &wasm_bytes, &caps, &ruta_salida)?;
+
+    println!(
+        "¡Listo! Binario autónomo generado en {} ({} bytes | WASM: {} bytes | Permisos: {})",
+        ruta_salida.display(),
+        total,
+        wasm_bytes.len(),
+        caps.serializar_permisos()
+    );
+    Ok(())
 }
 
 fn formatear_ruta(

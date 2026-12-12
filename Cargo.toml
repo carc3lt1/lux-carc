@@ -1,6 +1,6 @@
 [package]
 name = "lux-compiler"
-version = "4.8.0"
+version = "5.0.0"
 edition = "2021"
 description = "Lenguaje de programación en español compilado a WebAssembly nativo con sandbox por capacidades"
 license = "MIT"
@@ -26,3 +26,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
