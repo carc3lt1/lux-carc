@@ -148,6 +148,7 @@ pub struct DependenciaManifiesto {
 pub struct DependenciaResuelta {
     pub alias: String,
     pub archivo_local: PathBuf,
+    pub raiz_proyecto: PathBuf,
     pub url: Option<String>,
     pub sha256: Option<String>,
     pub permisos: Vec<String>,
@@ -2314,6 +2315,7 @@ pub fn resolver_dependencias_manifiesto(
             DependenciaResuelta {
                 alias: alias.clone(),
                 archivo_local,
+                raiz_proyecto: raiz_proyecto.to_path_buf(),
                 url: dep.url.clone(),
                 sha256: dep.sha256.clone(),
                 permisos: dep.permisos.clone(),

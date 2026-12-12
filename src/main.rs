@@ -107,7 +107,10 @@ pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capaci
 
 fn descubrir_dependencias_cercanas(
     ruta: &str,
-) -> Result<std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>, String> {
+) -> (
+    std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>,
+    Option<String>,
+) {
     let abs = fs::canonicalize(ruta).unwrap_or_else(|_| std::path::PathBuf::from(ruta));
     let mut candidatos = Vec::new();
     if let Some(p1) = abs.parent() {
@@ -118,23 +121,46 @@ fn descubrir_dependencias_cercanas(
     }
     for dir in candidatos {
         if let Some(ruta_man) = manifiesto::buscar_manifiesto(dir) {
-            let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
-            let raiz = ruta_man_abs
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            return manifiesto::resolver_dependencias_manifiesto(&man, raiz);
+            return match manifiesto::cargar_manifiesto_desde_archivo(&ruta_man) {
+                Ok((man, ruta_man_abs)) => {
+                    let raiz = ruta_man_abs
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    match manifiesto::resolver_dependencias_manifiesto(&man, raiz) {
+                        Ok(deps) => (deps, None),
+                        Err(e) => (std::collections::BTreeMap::new(), Some(e)),
+                    }
+                }
+                Err(e) => (std::collections::BTreeMap::new(), Some(e)),
+            };
         }
     }
-    Ok(std::collections::BTreeMap::new())
+    (std::collections::BTreeMap::new(), None)
 }
 
 pub(crate) fn compilar_desde_archivo_con_target(
     ruta: &str,
     target: codegen::TargetCompilacion,
 ) -> Result<(Vec<u8>, ast::Capacidades, ast::Programa), String> {
-    let deps = descubrir_dependencias_cercanas(ruta)?;
-    compilar_desde_archivo_con_dependencias(ruta, target, &deps)
+    let (deps, err_manifiesto) = descubrir_dependencias_cercanas(ruta);
+    match compilar_desde_archivo_con_dependencias(ruta, target, &deps) {
+        Ok(ok) => Ok(ok),
+        Err(err) => {
+            if let Some(err_man) = err_manifiesto {
+                if err.contains("no se encontró el módulo")
+                    || err.contains("alias de dependencia")
+                    || err.contains("dependencia '@")
+                {
+                    return Err(format!(
+                        "{}\nNota: además falló la carga del manifiesto cercano: {}",
+                        err, err_man
+                    ));
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn compilar_desde_archivo_con_dependencias(
@@ -5932,6 +5958,43 @@ permisos = ["consola"]
         assert_eq!(salida_d, "LOG:listo_v5\n");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v500_audit_manifiesto_padre_malformado_archivo_suelto() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux_v500_audit_man_mal_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("sueltos");
+        fs::create_dir_all(&sub).unwrap();
+
+        fs::write(dir.join("lux.toml"), "[proyecto\nesto_no_es_toml_valido ===\n").unwrap();
+        let suelto = sub.join("hola.lux");
+        fs::write(&suelto, "pide consola\nmuestra 42\n").unwrap();
+
+        let (wasm, _caps, _prog) = compilar_desde_archivo_con_target(
+            suelto.to_str().unwrap(),
+            codegen::TargetCompilacion::Wasm,
+        )
+        .expect("archivo suelto sin alias no debe fallar por lux.toml malformado en dir padre");
+        assert!(!wasm.is_empty());
+
+        let con_dep = sub.join("con_dep.lux");
+        fs::write(&con_dep, "importar \"@inexistente\"\n").unwrap();
+        let err = compilar_desde_archivo_con_target(
+            con_dep.to_str().unwrap(),
+            codegen::TargetCompilacion::Wasm,
+        )
+        .expect_err("archivo que sí usa alias debe informar fallo del manifiesto cercano");
+        assert!(
+            err.contains("manifiesto cercano"),
+            "debe incluir contexto del manifiesto malformado: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
