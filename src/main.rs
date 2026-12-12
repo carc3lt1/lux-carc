@@ -8323,7 +8323,7 @@ sea r_py = puente_ejecutar("python3", ["-c", "import sys,json; d=json.loads(sys.
 sea r_php = puente_ejecutar("php", ["-r", "echo strtoupper(trim(fgets(STDIN)));"], "lux_php\n", 4000)
 sea r_bash = puente_ejecutar("bash", ["-c", "read x; printf 'B:%s' \"$x\""], "ok_bash\n", 4000)
 sea hay_java = puente_disponible("java")
-sea r_java = puente_ejecutar("java", ["-version"], "", 5000)
+sea r_java = puente_ejecutar("java", ["-version"], "", 15000)
 
 muestra "py=" + r_py["salida"] + "|php=" + r_php["salida"] + "|bash=" + r_bash["salida"] + "|java=" + a_texto(hay_java) + "," + r_java["ok"]
 "#;
