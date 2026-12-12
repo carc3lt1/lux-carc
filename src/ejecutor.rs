@@ -170,6 +170,7 @@ pub(crate) struct EstadoHost {
     kernel_pid: u64,
     luxnet: std::sync::Arc<crate::lxp::GestorLuxNet>,
     puente: std::sync::Arc<crate::puente::GestorPuente>,
+    hotswap_arranque: Option<std::sync::Arc<SenalArranqueHotswap>>,
 }
 
 fn exigir_permiso_archivos(caller: &Caller<'_, EstadoHost>) -> Result<Vec<String>, String> {
@@ -274,6 +275,7 @@ pub(crate) fn capacidades_requeridas_import(
             "kernel_mi_pid"
             | "kernel_lanzar"
             | "kernel_detener"
+            | "kernel_recargar"
             | "kernel_montar"
             | "kernel_desmontar"
             | "kernel_enviar"
@@ -548,6 +550,7 @@ pub(crate) fn crear_estado_worker(
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
+        hotswap_arranque: None,
     }
 }
 
@@ -620,6 +623,7 @@ fn construir_estado_host_ejecucion(
         kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
+        hotswap_arranque: None,
     };
     (estado, limites)
 }
@@ -773,6 +777,7 @@ impl SesionHotSwap {
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
+        hotswap_arranque: None,
         };
         Self {
             estado: Some(estado),
@@ -930,6 +935,7 @@ pub fn ejecutar_wasm_desde_paquete(
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
+        hotswap_arranque: None,
     };
     let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -985,6 +991,7 @@ pub fn ejecutar_wasm_grabando(
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
+        hotswap_arranque: None,
     };
     let (estado_final, _res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
     match estado_final.caja_negra {
@@ -1038,6 +1045,7 @@ pub fn rebobinar_wasm(
             kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
+        hotswap_arranque: None,
     };
     let (estado_final, res) =
         ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
@@ -2440,49 +2448,16 @@ pub(crate) fn construir_linker(
                     };
 
                     // Si parece archivo .lux (una línea), requiere permiso 'pide archivos'
-                    let fuente = if !fuente_o_ruta.contains('\n')
-                        && fuente_o_ruta.trim().ends_with(".lux")
-                    {
-                        let caps_padre = &caller.data().caps;
-                        if !caps_padre.archivos {
-                            lanzar_error_host(
-                                &mut caller,
-                                "Cargar un archivo .lux con kernel_lanzar() requiere 'pide archivos' (o pasa código Lux inline)",
-                            );
+                    let fuente = match resolver_codigo_o_archivo_kernel(
+                        &caller,
+                        &fuente_o_ruta,
+                        "kernel_lanzar",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
                             return -1;
                         }
-                        let ruta_segura = if caps_padre.archivos_libre {
-                            match resolver_ruta_segura(Path::new(fuente_o_ruta.trim())) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    lanzar_error_host(&mut caller, &e);
-                                    return -1;
-                                }
-                            }
-                        } else {
-                            match validar_ruta_archivo(
-                                fuente_o_ruta.trim(),
-                                &caller.data().rutas_archivos,
-                            ) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    lanzar_error_host(&mut caller, &e);
-                                    return -1;
-                                }
-                            }
-                        };
-                        match std::fs::read_to_string(&ruta_segura) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                lanzar_error_host(
-                                    &mut caller,
-                                    &format!("No se pudo leer '{}': {}", fuente_o_ruta, e),
-                                );
-                                return -1;
-                            }
-                        }
-                    } else {
-                        fuente_o_ruta
                     };
 
                     let (wasm_hijo, caps_hijo) = match crate::compilar_fuente(&fuente) {
@@ -2552,6 +2527,122 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando kernel_detener: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_recargar",
+                |mut caller: Caller<'_, EstadoHost>,
+                 dest_ptr: i32,
+                 codigo_ptr: i32,
+                 max_fuel: i64|
+                 -> i64 {
+                    let destino = leer_texto_wasm(&caller, dest_ptr);
+                    let fuente_o_ruta = leer_texto_wasm(&caller, codigo_ptr);
+
+                    if let Err(e) = verificar_acceso_kernel(&caller, &destino) {
+                        lanzar_error_host(&mut caller, &e);
+                        return -1;
+                    }
+
+                    let fuente = match resolver_codigo_o_archivo_kernel(
+                        &caller,
+                        &fuente_o_ruta,
+                        "kernel_recargar",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
+
+                    // 1. Compilar y validar módulo WASM ANTES de tocar o pausar el proceso vivo
+                    let (wasm_nuevo, caps_nuevo) = match crate::compilar_fuente(&fuente) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("Error compilando hot-swap para '{}': {}", destino, e),
+                            );
+                            return -1;
+                        }
+                    };
+                    if let Err(e) = validar_wasm_kernel(&wasm_nuevo, &caps_nuevo) {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!("Módulo WASM inválido en hot-swap para '{}': {}", destino, e),
+                        );
+                        return -1;
+                    }
+
+                    let fuel_nuevo = if max_fuel > 0 {
+                        max_fuel as u64
+                    } else {
+                        LimitesEjecucion::default().max_combustible
+                    };
+                    let padre_pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    let entorno_hijo = std::sync::Arc::clone(&caller.data().entorno_proyecto);
+
+                    // 2. Preparar relevo atómico (pausa buzón previo, reserva ruta y transfiere segmentos)
+                    let prep = match nucleo.preparar_hotswap(
+                        if padre_pid > 0 { Some(padre_pid) } else { None },
+                        &destino,
+                        caps_nuevo.clone(),
+                        fuel_nuevo,
+                        None,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
+
+                    // 3. Arrancar el proceso nuevo supervisando su inicio
+                    let senal = SenalArranqueHotswap::nueva();
+                    lanzar_hilo_proceso_kernel_con_senal(
+                        std::sync::Arc::clone(&nucleo),
+                        prep.pid_nuevo,
+                        wasm_nuevo,
+                        caps_nuevo,
+                        fuel_nuevo,
+                        entorno_hijo,
+                        Some(std::sync::Arc::clone(&senal)),
+                    );
+
+                    // 4. Confirmar arranque o revertir automáticamente sin derribar el servicio
+                    if let Err(err_arr) =
+                        senal.esperar_arranque(std::time::Duration::from_millis(35))
+                    {
+                        let _ = nucleo.revertir_hotswap(&prep, &err_arr);
+                        senal.resolver_transaccion(false, Some(&err_arr));
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!(
+                                "Hot-swap revertido para '{}': el nuevo proceso @{} falló al iniciar ({})",
+                                prep.direccion, prep.pid_nuevo, err_arr
+                            ),
+                        );
+                        return -1;
+                    }
+
+                    match nucleo.confirmar_hotswap(&prep) {
+                        Ok(_) => {
+                            senal.resolver_transaccion(true, None);
+                            prep.pid_nuevo as i64
+                        }
+                        Err(e) => {
+                            let _ = nucleo.revertir_hotswap(&prep, &e);
+                            senal.resolver_transaccion(false, Some(&e));
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_recargar: {}", e))?;
 
         linker
             .func_wrap(
@@ -2660,6 +2751,9 @@ pub(crate) fn construir_linker(
                 "lux",
                 "kernel_recibir",
                 |mut caller: Caller<'_, EstadoHost>, timeout_ms: i64| -> i32 {
+                    if let Some(ref senal) = caller.data().hotswap_arranque {
+                        senal.marcar_listo();
+                    }
                     let pid = caller.data().kernel_pid;
                     let t_ms = timeout_ms.max(0) as u64;
                     let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
@@ -3153,6 +3247,9 @@ pub(crate) fn construir_linker(
                     if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
                         lanzar_error_host(&mut caller, &e);
                         return -1;
+                    }
+                    if let Some(ref senal) = caller.data().hotswap_arranque {
+                        senal.marcar_listo();
                     }
                     let pid = caller.data().kernel_pid;
                     let ver_conocida = version_conocida.max(0) as u64;
@@ -6695,6 +6792,142 @@ fn obtener_clave_puente_kernel() -> Result<String, String> {
         })
 }
 
+struct EstadoArranqueHotswap {
+    resultado: Option<Result<(), String>>,
+    resuelto: bool,
+    confirmado: bool,
+}
+
+pub(crate) struct SenalArranqueHotswap {
+    estado: std::sync::Mutex<EstadoArranqueHotswap>,
+    cv: std::sync::Condvar,
+}
+
+impl SenalArranqueHotswap {
+    fn nueva() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            estado: std::sync::Mutex::new(EstadoArranqueHotswap {
+                resultado: None,
+                resuelto: false,
+                confirmado: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn marcar_listo(&self) {
+        let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+        if st.resultado.is_none() {
+            st.resultado = Some(Ok(()));
+            self.cv.notify_all();
+        }
+    }
+
+    fn esperar_confirmacion_si_aplica(&self) -> bool {
+        let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+        if st.resultado.is_none() {
+            st.resultado = Some(Ok(()));
+            self.cv.notify_all();
+        }
+        while !st.resuelto {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.confirmado
+    }
+
+    fn reportar_error_o_continuar(&self, err: &str) -> bool {
+        let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+        if st.resuelto {
+            return st.confirmado;
+        }
+        if st.resultado.is_none() {
+            st.resultado = Some(Err(err.to_string()));
+            self.cv.notify_all();
+        }
+        while !st.resuelto {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.confirmado
+    }
+
+    fn esperar_arranque(&self, timeout: std::time::Duration) -> Result<(), String> {
+        let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref res) = st.resultado {
+            return res.clone();
+        }
+        let limite = std::time::Instant::now() + timeout;
+        while st.resultado.is_none() {
+            let ahora = std::time::Instant::now();
+            if ahora >= limite {
+                st.resultado = Some(Ok(()));
+                self.cv.notify_all();
+                return Ok(());
+            }
+            let (nuevo, _) = self
+                .cv
+                .wait_timeout(st, limite - ahora)
+                .unwrap_or_else(|e| e.into_inner());
+            st = nuevo;
+        }
+        st.resultado.clone().unwrap_or(Ok(()))
+    }
+
+    fn resolver_transaccion(&self, confirmado: bool, motivo_err: Option<&str>) {
+        let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+        st.confirmado = confirmado;
+        st.resuelto = true;
+        if let Some(m) = motivo_err {
+            st.resultado = Some(Err(m.to_string()));
+        }
+        self.cv.notify_all();
+    }
+}
+
+fn resolver_codigo_o_archivo_kernel(
+    caller: &Caller<'_, EstadoHost>,
+    fuente_o_ruta: &str,
+    operacion: &str,
+) -> Result<String, String> {
+    if !fuente_o_ruta.contains('\n') && fuente_o_ruta.trim().ends_with(".lux") {
+        let caps_padre = &caller.data().caps;
+        if !caps_padre.archivos {
+            return Err(format!(
+                "Cargar un archivo .lux con {}() requiere 'pide archivos' (o pasa código Lux inline)",
+                operacion
+            ));
+        }
+        let ruta_segura = if caps_padre.archivos_libre {
+            resolver_ruta_segura(Path::new(fuente_o_ruta.trim()))?
+        } else {
+            validar_ruta_archivo(fuente_o_ruta.trim(), &caller.data().rutas_archivos)?
+        };
+        std::fs::read_to_string(&ruta_segura)
+            .map_err(|e| format!("No se pudo leer '{}': {}", fuente_o_ruta, e))
+    } else {
+        Ok(fuente_o_ruta.to_string())
+    }
+}
+
+fn validar_wasm_kernel(wasm_bytes: &[u8], caps: &Capacidades) -> Result<(), String> {
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|e| format!("Error al cargar módulo WASM: {}", e))?;
+    validar_imports_modulo_wasm(&module, caps)?;
+    let _ = construir_linker(&engine, caps)?;
+    let tiene_start = module.exports().any(|e| {
+        e.name() == "_start"
+            && e.ty()
+                .func()
+                .is_some_and(|ft| ft.params().is_empty() && ft.results().is_empty())
+    });
+    if !tiene_start {
+        return Err("El módulo WASM no exporta '_start() -> ()'".to_string());
+    }
+    Ok(())
+}
+
 fn lanzar_hilo_proceso_kernel(
     nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
     pid: u64,
@@ -6703,6 +6936,26 @@ fn lanzar_hilo_proceso_kernel(
     max_fuel: u64,
     entorno_proyecto: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 ) {
+    lanzar_hilo_proceso_kernel_con_senal(
+        nucleo,
+        pid,
+        wasm_hijo,
+        caps_hijo,
+        max_fuel,
+        entorno_proyecto,
+        None,
+    );
+}
+
+fn lanzar_hilo_proceso_kernel_con_senal(
+    nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
+    pid: u64,
+    wasm_hijo: Vec<u8>,
+    caps_hijo: Capacidades,
+    max_fuel: u64,
+    entorno_proyecto: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    senal_hotswap: Option<std::sync::Arc<SenalArranqueHotswap>>,
+) {
     let _ = std::thread::Builder::new()
         .name(format!("lux-proc-{}", pid))
         .spawn(move || {
@@ -6710,6 +6963,7 @@ fn lanzar_hilo_proceso_kernel(
                 max_memoria_bytes: LimitesEjecucion::default().max_memoria_bytes,
                 max_combustible: max_fuel,
             };
+            let mut senal_pendiente = senal_hotswap;
             while let Some(proc) = nucleo.obtener_proceso(pid) {
                 // Si el proceso fue detenido externamente antes de arrancar, salir sin reiniciar
                 if !proc.estado().esta_activo() {
@@ -6736,12 +6990,14 @@ fn lanzar_hilo_proceso_kernel(
                 );
                 estado_hijo.nucleo = std::sync::Arc::clone(&nucleo);
                 estado_hijo.kernel_pid = pid;
+                estado_hijo.hotswap_arranque = senal_pendiente.clone();
 
                 let resultado =
                     match ejecutar_interno_con_estado(&wasm_hijo, &caps_hijo, estado_hijo, limites) {
                         Ok((_, res_exec)) => res_exec,
                         Err(e) => Err(e),
                     };
+                let senal_actual = senal_pendiente.take();
 
                 // Si fue detenido explícitamente durante su ejecución, no reiniciar
                 if let Some(proc) = nucleo.obtener_proceso(pid) {
@@ -6754,6 +7010,11 @@ fn lanzar_hilo_proceso_kernel(
 
                 match resultado {
                     Ok(()) => {
+                        if let Some(ref senal) = senal_actual {
+                            if !senal.esperar_confirmacion_si_aplica() {
+                                break;
+                            }
+                        }
                         if nucleo.evaluar_reinicio(pid, false) {
                             nucleo.registrar_reinicio(pid, "reinicio por política 'siempre'");
                             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -6763,6 +7024,11 @@ fn lanzar_hilo_proceso_kernel(
                         break;
                     }
                     Err(err_msg) => {
+                        if let Some(ref senal) = senal_actual {
+                            if !senal.reportar_error_o_continuar(&err_msg) {
+                                break;
+                            }
+                        }
                         if nucleo.evaluar_reinicio(pid, true) {
                             nucleo.registrar_reinicio(pid, &err_msg);
                             std::thread::sleep(std::time::Duration::from_millis(10));

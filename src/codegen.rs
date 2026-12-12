@@ -452,6 +452,7 @@ fn firma_tipo_base(id: u32) -> (&'static [ValType], &'static [ValType]) {
         64 => (&[I32, I32, I32, I32, I32], &[I64]),
         65 => (&[I64, I64, I32], &[I32]),
         66 => (&[I64, I64, I32, I64], &[I32]),
+        67 => (&[I32, I32, I64], &[I64]),
         otro => unreachable!("tipo base desconocido: {}", otro),
     }
 }
@@ -629,7 +630,59 @@ impl ContextoFn {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetCompilacion {
+    #[default]
+    Wasm,
+    Edge,
+}
+
+impl TargetCompilacion {
+    pub fn desde_str(valor: &str) -> Result<Self, String> {
+        match valor.trim().to_ascii_lowercase().as_str() {
+            "wasm" => Ok(Self::Wasm),
+            "edge" => Ok(Self::Edge),
+            otro => Err(format!(
+                "Target desconocido '{}'. Opciones válidas: wasm, edge",
+                otro
+            )),
+        }
+    }
+
+    pub fn como_str(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::Edge => "edge",
+        }
+    }
+}
+
 pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, String> {
+    compilar_con_target(programa, caps, TargetCompilacion::Wasm)
+}
+
+pub fn compilar_con_target(
+    programa: &Programa,
+    caps: &Capacidades,
+    target: TargetCompilacion,
+) -> Result<Vec<u8>, String> {
+    let programa_opt = crate::optimizador::optimizar(programa);
+    compilar_con_target_interno(&programa_opt, caps, target)
+}
+
+#[cfg(test)]
+pub(crate) fn compilar_sin_optimizar(
+    programa: &Programa,
+    caps: &Capacidades,
+) -> Result<Vec<u8>, String> {
+    compilar_con_target_interno(programa, caps, TargetCompilacion::Wasm)
+}
+
+fn compilar_con_target_interno(
+    programa: &Programa,
+    caps: &Capacidades,
+    target: TargetCompilacion,
+) -> Result<Vec<u8>, String> {
     // 1. Asignar índices de funciones según capacidades (0 imports si no pide nada)
     let mut siguiente_fn = 0u32;
 
@@ -707,6 +760,7 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("kernel_mi_pid", 16, Tipo::Entero);
         add_host("kernel_lanzar", 42, Tipo::Entero);
         add_host("kernel_detener", 2, Tipo::Booleano);
+        add_host("kernel_recargar", 67, Tipo::Entero);
         add_host("kernel_montar", 31, Tipo::Vacio);
         add_host("kernel_desmontar", 2, Tipo::Booleano);
         add_host("kernel_enviar", 20, Tipo::Booleano);
@@ -1143,6 +1197,13 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         ));
     }
 
+    let edge_necesita_alloc = target == TargetCompilacion::Edge
+        && defs_usuario.iter().any(|(_, _, _, _, params, _, _)| {
+            params
+                .iter()
+                .any(|p| matches!(p.tipo, Tipo::Texto | Tipo::Bytes))
+        });
+
     // 5. Tree-shaking del runtime: cerradura transitiva y remapeo compacto de índices WASM
     let mut vivas = [false; NUM_RT_IDS];
     let mut cola = VecDeque::new();
@@ -1163,6 +1224,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
                 cola.push_back(id);
             }
         }
+    } else if edge_necesita_alloc && !vivas[RtId::Alloc.idx()] {
+        vivas[RtId::Alloc.idx()] = true;
+        cola.push_back(RtId::Alloc);
     }
     while let Some(id) = cola.pop_front() {
         for &dep in id.deps() {
@@ -1228,8 +1292,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
     exports.export("_start", ExportKind::Func, fn_start_final);
+    if caps.usa_host_lux() || edge_necesita_alloc {
+        exports.export(
+            "__lux_alloc",
+            ExportKind::Func,
+            rt_final[RtId::Alloc.idx()].unwrap(),
+        );
+    }
     if caps.usa_host_lux() {
-        exports.export("__lux_alloc", ExportKind::Func, rt_final[RtId::Alloc.idx()].unwrap());
         exports.export(
             "__lux_list_new",
             ExportKind::Func,
@@ -2981,5 +3051,168 @@ mod tests {
             .call(&mut store, ())
             .expect("llamada directa a extraer_valor");
         assert_eq!(res, 50);
+    }
+
+    #[test]
+    fn test_v500_opt_wasm_mas_pequeno_sin_muerto_ni_str_concat_y_ejecutable() {
+        let (min_bytes, _) = crate::compilar_fuente("sea x = 42\n").unwrap();
+        assert!(
+            min_bytes.len() <= 159,
+            "sea x = 42 debe seguir <= 159 bytes (actual: {})",
+            min_bytes.len()
+        );
+
+        let codigo = r#"
+            pide consola
+            sea saludo = "hola " + "lux " + "v5"
+            si falso {
+                muestra "muerto"
+            }
+            muestra saludo
+        "#;
+        let prog = crate::cargador::cargar_desde_codigo(codigo, None).unwrap();
+        let caps = crate::verificador::verificar(&prog).unwrap();
+
+        let wasm_opt = super::compilar(&prog, &caps).expect("compila optimizado");
+        let wasm_sin_opt =
+            super::compilar_sin_optimizar(&prog, &caps).expect("compila sin optimizar");
+
+        let contar_funciones_wasm = |bytes: &[u8]| -> usize {
+            let mut pos = 8usize;
+            while pos < bytes.len() {
+                let sec_id = bytes[pos];
+                pos += 1;
+                let mut sec_len = 0u32;
+                let mut shift = 0u32;
+                loop {
+                    let b = bytes[pos];
+                    pos += 1;
+                    sec_len |= ((b & 0x7f) as u32) << shift;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                if sec_id == 3 {
+                    let mut fn_cnt = 0usize;
+                    let mut p = pos;
+                    let mut sh = 0u32;
+                    loop {
+                        let b = bytes[p];
+                        p += 1;
+                        fn_cnt |= ((b & 0x7f) as usize) << sh;
+                        if b & 0x80 == 0 {
+                            break;
+                        }
+                        sh += 7;
+                    }
+                    return fn_cnt;
+                }
+                pos += sec_len as usize;
+            }
+            0
+        };
+
+        assert!(
+            contar_funciones_wasm(&wasm_opt) < contar_funciones_wasm(&wasm_sin_opt),
+            "plegar texto y podar rama muerta debe eliminar str_concat/alloc ({} vs {} fns)",
+            contar_funciones_wasm(&wasm_opt),
+            contar_funciones_wasm(&wasm_sin_opt)
+        );
+
+        assert!(
+            wasm_opt.len() < wasm_sin_opt.len(),
+            "el WASM optimizado ({} bytes) debe ser estrictamente menor que sin optimizar ({} bytes)",
+            wasm_opt.len(),
+            wasm_sin_opt.len()
+        );
+        assert!(
+            !wasm_opt.windows(b"muerto".len()).any(|w| w == b"muerto"),
+            "el WASM optimizado no debe contener la cadena 'muerto'"
+        );
+
+        let engine = Engine::default();
+        let mod_opt = Module::new(&engine, &wasm_opt).unwrap();
+        let mod_sin_opt = Module::new(&engine, &wasm_sin_opt).unwrap();
+        assert!(mod_opt.exports().count() == mod_sin_opt.exports().count());
+
+        let mem_estatica_module = |module: &Module| -> Vec<u8> {
+            use wasmi::Linker;
+            let mut linker: Linker<()> = Linker::new(&engine);
+            linker
+                .func_wrap(
+                    "wasi_snapshot_preview1",
+                    "fd_write",
+                    |mut caller: wasmi::Caller<'_, ()>,
+                     _fd: i32,
+                     iovs_ptr: i32,
+                     iovs_len: i32,
+                     nwritten_ptr: i32|
+                     -> i32 {
+                        let Some(wasmi::Extern::Memory(mem)) = caller.get_export("memory") else {
+                            return 0;
+                        };
+                        let mut total = 0u32;
+                        for i in 0..iovs_len.max(0) as u32 {
+                            let mut b = [0u8; 4];
+                            let _ = mem.read(&caller, (iovs_ptr as u32 + i * 8 + 4) as usize, &mut b);
+                            total += u32::from_le_bytes(b);
+                        }
+                        let _ = mem.write(&mut caller, nwritten_ptr as usize, &total.to_le_bytes());
+                        0
+                    },
+                )
+                .unwrap();
+            let mut store = Store::new(&engine, ());
+            let inst = linker.instantiate_and_start(&mut store, module).unwrap();
+            inst.get_typed_func::<(), ()>(&store, "_start")
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap();
+            let mem = inst.get_memory(&store, "memory").unwrap();
+            let mut base_b = [0u8; 4];
+            mem.read(&store, crate::runtime::ADDR_HEAP_BASE as usize, &mut base_b)
+                .unwrap();
+            let heap_base = u32::from_le_bytes(base_b) as usize;
+            let mut snap = vec![0u8; heap_base];
+            mem.read(&store, 0, &mut snap).unwrap();
+            snap
+        };
+
+        let snap_opt = mem_estatica_module(&mod_opt);
+        let snap_sin_opt = mem_estatica_module(&mod_sin_opt);
+        assert!(
+            snap_sin_opt.windows(b"muerto".len()).any(|w| w == b"muerto"),
+            "control: la memoria lineal sin optimizar sí materializa 'muerto'"
+        );
+        assert!(
+            !snap_opt.windows(b"muerto".len()).any(|w| w == b"muerto"),
+            "la memoria lineal optimizada no debe materializar 'muerto'"
+        );
+        assert!(
+            snap_opt.windows(b"hola lux v5".len()).any(|w| w == b"hola lux v5"),
+            "la memoria lineal optimizada debe materializar directamente 'hola lux v5'"
+        );
+        assert!(
+            snap_opt.len() < snap_sin_opt.len(),
+            "heap_base optimizado ({}) debe ser menor que sin optimizar ({})",
+            snap_opt.len(),
+            snap_sin_opt.len()
+        );
+
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm_opt, &caps, vec![], "")
+            .expect("ejecución optimizada en wasmi");
+        assert_eq!(salida, "hola lux v5\n");
+
+        // Verificar que división por cero sigue atrapando en tiempo de ejecución
+        let (wasm_div0, caps_div0) = crate::compilar_fuente("sea x = 10 / 0\n").unwrap();
+        let err_div0 = ejecutor::ejecutar_wasm_capturado(&wasm_div0, &caps_div0, vec![], "")
+            .expect_err("10 / 0 debe seguir lanzando error en runtime");
+        assert!(
+            err_div0.to_ascii_lowercase().contains("cero")
+                || err_div0.to_ascii_lowercase().contains("div"),
+            "error inesperado en div0: {}",
+            err_div0
+        );
     }
 }

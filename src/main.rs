@@ -16,12 +16,15 @@ mod cargador;
 mod codegen;
 mod cripto;
 mod diagnostico;
+mod edge;
 mod ejecutor;
+mod empaquetar;
 mod sandbox_fs;
 mod firewall;
 mod cache;
 mod colas;
 mod observabilidad;
+mod optimizador;
 mod enrutador;
 mod workers;
 mod enjambre;
@@ -52,10 +55,39 @@ use std::fs;
 use std::process;
 
 fn main() {
+    match ejecutar_si_embebido() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            diagnostico::imprimir_error_stderr(&e);
+            process::exit(1);
+        }
+    }
     if let Err(e) = ejecutar_cli() {
         diagnostico::imprimir_error_stderr(&e);
         process::exit(1);
     }
+}
+
+fn ejecutar_si_embebido() -> Result<bool, String> {
+    let Ok(exe) = env::current_exe() else {
+        return Ok(false);
+    };
+    let Some((wasm_bytes, caps)) = empaquetar::detectar_payload_embebido(&exe)? else {
+        return Ok(false);
+    };
+    let rep = inspeccionar_wasm(&wasm_bytes)?;
+    if !rep.inconsistencias_permisos.is_empty() {
+        return Err(format!(
+            "Inconsistencia/manipulación de capacidades detectada en binario autónomo '{}': {}",
+            exe.display(),
+            rep.inconsistencias_permisos.join("; ")
+        ));
+    }
+    let prog_args: Vec<String> = env::args().skip(1).collect();
+    let limites = ejecutor::LimitesEjecucion::desde_entorno();
+    ejecutor::ejecutar_wasm_con_limites(&wasm_bytes, &caps, prog_args, limites)?;
+    Ok(true)
 }
 
 pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
@@ -68,7 +100,49 @@ pub(crate) fn compilar_fuente(codigo: &str) -> Result<(Vec<u8>, ast::Capacidades
 }
 
 pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capacidades), String> {
-    let cargado = cargador::cargar_desde_archivo_detallado(ruta).map_err(|e| {
+    let (wasm_bytes, caps, _) =
+        compilar_desde_archivo_con_target(ruta, codegen::TargetCompilacion::Wasm)?;
+    Ok((wasm_bytes, caps))
+}
+
+fn descubrir_dependencias_cercanas(
+    ruta: &str,
+) -> Result<std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>, String> {
+    let abs = fs::canonicalize(ruta).unwrap_or_else(|_| std::path::PathBuf::from(ruta));
+    let mut candidatos = Vec::new();
+    if let Some(p1) = abs.parent() {
+        candidatos.push(p1);
+        if let Some(p2) = p1.parent() {
+            candidatos.push(p2);
+        }
+    }
+    for dir in candidatos {
+        if let Some(ruta_man) = manifiesto::buscar_manifiesto(dir) {
+            let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
+            let raiz = ruta_man_abs
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            return manifiesto::resolver_dependencias_manifiesto(&man, raiz);
+        }
+    }
+    Ok(std::collections::BTreeMap::new())
+}
+
+pub(crate) fn compilar_desde_archivo_con_target(
+    ruta: &str,
+    target: codegen::TargetCompilacion,
+) -> Result<(Vec<u8>, ast::Capacidades, ast::Programa), String> {
+    let deps = descubrir_dependencias_cercanas(ruta)?;
+    compilar_desde_archivo_con_dependencias(ruta, target, &deps)
+}
+
+pub(crate) fn compilar_desde_archivo_con_dependencias(
+    ruta: &str,
+    target: codegen::TargetCompilacion,
+    dependencias: &std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>,
+) -> Result<(Vec<u8>, ast::Capacidades, ast::Programa), String> {
+    let cargado = cargador::cargar_desde_archivo_con_dependencias(ruta, dependencias).map_err(|e| {
         diagnostico::formatear_error_cli(
             &e.mensaje,
             e.archivo.as_deref().or(Some(ruta)),
@@ -79,8 +153,41 @@ pub(crate) fn compilar_desde_archivo(ruta: &str) -> Result<(Vec<u8>, ast::Capaci
     let caps = verificador::verificar(&cargado.programa).map_err(|e| {
         diagnostico::formatear_error_cli(&e, Some(ruta), Some(&cargado.fuente_raiz), false)
     })?;
-    let wasm_bytes = codegen::compilar(&cargado.programa, &caps)?;
-    Ok((wasm_bytes, caps))
+    let wasm_bytes = codegen::compilar_con_target(&cargado.programa, &caps, target)?;
+    Ok((wasm_bytes, caps, cargado.programa))
+}
+
+fn ruta_puente_edge(destino_wasm: &std::path::Path) -> std::path::PathBuf {
+    destino_wasm.with_extension("mjs")
+}
+
+fn emitir_puente_edge_si_aplica(
+    target: codegen::TargetCompilacion,
+    destino_wasm: &std::path::Path,
+    programa: &ast::Programa,
+    caps: &ast::Capacidades,
+    escribir: bool,
+) -> Result<Option<(std::path::PathBuf, usize)>, String> {
+    if target != codegen::TargetCompilacion::Edge {
+        return Ok(None);
+    }
+    let nombre_wasm = destino_wasm
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app.wasm");
+    let mjs = edge::generar_puente_esm(programa, caps, nombre_wasm);
+    let ruta_mjs = ruta_puente_edge(destino_wasm);
+    if escribir {
+        if let Some(padre) = ruta_mjs.parent() {
+            if !padre.as_os_str().is_empty() {
+                fs::create_dir_all(padre).map_err(|e| {
+                    format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+                })?;
+            }
+        }
+        escribir_archivo_atomico(&ruta_mjs, mjs.as_bytes())?;
+    }
+    Ok(Some((ruta_mjs, mjs.len())))
 }
 
 fn ejecutar_cli() -> Result<(), String> {
@@ -744,8 +851,11 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 2;
                     }
                     "--ayuda" | "-h" => {
-                        println!("Uso: lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
-                        println!("  Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
+                        println!("Uso:");
+                        println!("  lux empaquetar <archivo.lux|.wasm> [-o <salida>]");
+                        println!("    Empaqueta un programa en un binario nativo autónomo con verificación SHA-256.");
+                        println!("  lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
+                        println!("    Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
                         return Ok(());
                     }
                     otro if !otro.starts_with('-') && archivo.is_none() => {
@@ -758,7 +868,10 @@ fn ejecutar_cli() -> Result<(), String> {
                 }
             }
             if !usar_docker {
-                return Err("Especifica el formato de empaquetado: 'lux empaquetar --docker <archivo.lux>'".to_string());
+                if puerto.is_some() {
+                    return Err("La opción --puerto en 'lux empaquetar' solo aplica con '--docker'".to_string());
+                }
+                return ejecutar_cli_empaquetar_autonomo(archivo, dir_salida);
             }
             let ruta_str = archivo
                 .ok_or("Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>")?;
@@ -930,7 +1043,7 @@ fn mostrar_ayuda() {
     println!(
         "Lux v{} [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
-           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]\n\
+           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--target <wasm|edge>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]\n\
                                                       Compila, valida y opcionalmente firma (.wasm) o blinda (.luxb) según lux.toml\n\
            lux boveda generar-llave [-o <ruta>]       Genera llave simétrica de 256 bits (stdout hex o archivo 0600)\n\
            lux boveda sellar <app.wasm> -o <app.luxb> (--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>) [--clave <key>] [--autor <txt>]\n\
@@ -951,8 +1064,10 @@ fn mostrar_ayuda() {
            lux auditar <archivo.lux|.wasm|.luxb> [--json]\n\
                                                       Audita permisos, riesgo y firma sin descifrar ni ejecutar\n\
            lux probar [ruta] [--json] [--filtro txt]  Ejecuta pruebas en sandbox y funciones prueba_*()\n\
-           lux compilar <archivo.lux> [salida] [-o <salida>] [--firmar] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave ruta] [--autor texto]\n\
-                                                      Compila a WebAssembly nativo (.wasm) o bóveda (.luxb)\n\
+           lux compilar <archivo.lux> [salida] [-o <salida>] [--target <wasm|edge>] [--firmar] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave ruta] [--autor texto]\n\
+                                                      Compila a WebAssembly nativo (.wasm), edge ESM (.wasm + .mjs) o bóveda (.luxb)\n\
+           lux empaquetar <archivo.lux|.wasm> [-o <salida>]\n\
+                                                      Empaqueta un programa en ejecutable nativo autónomo (LUXPACK1)\n\
            lux firmar <archivo.wasm> [--clave ruta] [--autor texto] [--salida ruta]\n\
                                                       Firma criptográficamente un .wasm con Ed25519 (lux.sello)\n\
            lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]\n\
@@ -995,9 +1110,70 @@ fn mostrar_ayuda() {
     println!();
     println!("Ecosistema Políglota y OCI v4.0.0:");
     println!("  lux vnc <destino>                                       Visor gráfico LVNC/1 (celdas + RGBA 24-bit)");
+    println!("  lux empaquetar <app.lux|.wasm> [-o salida]          Genera binario nativo autónomo con SHA-256");
     println!("  lux empaquetar --docker <app.lux> [-o dir] [-p puerto]  Genera .wasm auditable + Dockerfile OCI");
     println!("  lux puente [--socket ruta.sock]                         Sidecar NDJSON para Python, PHP, Bash y Java");
     println!("  lux puente --sdk <python|php|bash|java|todos> [-o dir]  Genera conectores de cero dependencias");
+}
+
+fn ejecutar_cli_empaquetar_autonomo(
+    archivo: Option<String>,
+    salida_opt: Option<String>,
+) -> Result<(), String> {
+    let ruta_str = archivo.ok_or_else(|| {
+        "Falta el archivo fuente .lux o .wasm. Uso: lux empaquetar <archivo.lux|.wasm> [-o <salida>]"
+            .to_string()
+    })?;
+    let ruta_entrada = std::path::Path::new(&ruta_str);
+    let es_wasm = ruta_entrada
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wasm"));
+
+    let (wasm_bytes, caps) = if es_wasm {
+        let bytes =
+            fs::read(ruta_entrada).map_err(|e| format!("No se pudo leer '{}': {}", ruta_str, e))?;
+        let rep = inspeccionar_wasm(&bytes)?;
+        if !rep.inconsistencias_permisos.is_empty() {
+            return Err(format!(
+                "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                ruta_str,
+                rep.inconsistencias_permisos.join("; ")
+            ));
+        }
+        let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+        (bytes, caps)
+    } else {
+        compilar_desde_archivo(&ruta_str)?
+    };
+
+    let ruta_salida = match salida_opt {
+        Some(s) => std::path::PathBuf::from(s),
+        None => {
+            let stem = ruta_entrada
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app_lux");
+            #[cfg(windows)]
+            let nombre = format!("{}.exe", stem);
+            #[cfg(not(windows))]
+            let nombre = stem.to_string();
+            std::path::PathBuf::from(nombre)
+        }
+    };
+
+    let exe_actual = env::current_exe()
+        .map_err(|e| format!("No se pudo localizar el ejecutable actual de lux: {}", e))?;
+    let total = empaquetar::empaquetar_ejecutable(&exe_actual, &wasm_bytes, &caps, &ruta_salida)?;
+
+    println!(
+        "¡Listo! Binario autónomo generado en {} ({} bytes | WASM: {} bytes | Permisos: {})",
+        ruta_salida.display(),
+        total,
+        wasm_bytes.len(),
+        caps.serializar_permisos()
+    );
+    Ok(())
 }
 
 fn formatear_ruta(
@@ -1746,6 +1922,7 @@ fn ejecutar_cli_compilar(args: &[String]) -> Result<(), String> {
     let mut clave: Option<String> = None;
     let mut autor: Option<String> = None;
     let mut salida_flag: Option<String> = None;
+    let mut target = codegen::TargetCompilacion::Wasm;
     let mut posicionales = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -1753,6 +1930,19 @@ fn ejecutar_cli_compilar(args: &[String]) -> Result<(), String> {
             continue;
         }
         match args[i].as_str() {
+            "--target" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta el target tras --target (usa 'wasm' o 'edge')")?;
+                target = codegen::TargetCompilacion::desde_str(&val)?;
+                i += 2;
+            }
+            arg if arg.starts_with("--target=") => {
+                let val = arg.trim_start_matches("--target=");
+                target = codegen::TargetCompilacion::desde_str(val)?;
+                i += 1;
+            }
             "--firmar" => {
                 firmar = true;
                 i += 1;
@@ -1810,6 +2000,12 @@ fn ejecutar_cli_compilar(args: &[String]) -> Result<(), String> {
     if blindar && fuente_cred.is_none() {
         return Err(
             "La opción '--blindar' requiere una credencial (--llave-archivo, --llave-env o --frase-env)"
+                .to_string(),
+        );
+    }
+    if target == codegen::TargetCompilacion::Edge && blindar {
+        return Err(
+            "Las opciones '--target edge' y '--blindar' son incompatibles (.luxb requiere ejecutor nativo, no puente ESM)"
                 .to_string(),
         );
     }
@@ -1880,13 +2076,22 @@ fn ejecutar_cli_compilar(args: &[String]) -> Result<(), String> {
         );
         Ok(())
     } else {
-        compilar_archivo_con_firma(
+        if target == codegen::TargetCompilacion::Edge
+            && salida.to_ascii_lowercase().ends_with(".luxb")
+        {
+            return Err(
+                "No se puede usar salida '.luxb' con '--target edge'; especifica un destino '.wasm'"
+                    .to_string(),
+            );
+        }
+        compilar_archivo_con_opciones(
             &entrada,
             &salida,
             false,
             firmar,
             clave.as_deref(),
             autor.as_deref(),
+            target,
         )
     }
 }
@@ -2253,6 +2458,7 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let mut selector = SelectorCredencialCli::default();
     let mut clave_cli: Option<String> = None;
     let mut autor_cli: Option<String> = None;
+    let mut target_cli: Option<codegen::TargetCompilacion> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2260,6 +2466,19 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
             continue;
         }
         match args[i].as_str() {
+            "--target" => {
+                let val = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("Falta el target tras --target (usa 'wasm' o 'edge')")?;
+                target_cli = Some(codegen::TargetCompilacion::desde_str(&val)?);
+                i += 2;
+            }
+            arg if arg.starts_with("--target=") => {
+                let val = arg.trim_start_matches("--target=");
+                target_cli = Some(codegen::TargetCompilacion::desde_str(val)?);
+                i += 1;
+            }
             "--manifiesto" => {
                 let val = args
                     .get(i + 1)
@@ -2322,7 +2541,7 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
             }
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]"
+                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--target <wasm|edge>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]"
                 );
                 return Ok(());
             }
@@ -2354,8 +2573,13 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
 
     let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
     let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
+    let target_efectivo = target_cli.unwrap_or(cfg.target);
 
-    let (mut wasm_bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+    let (mut wasm_bytes, caps, programa) = compilar_desde_archivo_con_dependencias(
+        &cfg.entrada.to_string_lossy(),
+        target_efectivo,
+        &cfg.dependencias,
+    )?;
     manifiesto::validar_politica_permisos_completa(
         &caps,
         cfg.permisos_permitidos.as_deref(),
@@ -2401,6 +2625,12 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("luxb"));
+    if target_efectivo == codegen::TargetCompilacion::Edge && debe_generar_boveda {
+        return Err(
+            "Target 'edge' es incompatible con construcción blindada (.luxb); usa target = \"wasm\" o elimina --blindar"
+                .to_string(),
+        );
+    }
 
     let resumen_permisos = caps.serializar_permisos();
     let etiqueta_perfil = cfg.perfil_activo.as_deref().unwrap_or("por_defecto");
@@ -2413,13 +2643,23 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
             )?;
             let _ = boveda::cargar_credencial_desde_fuente(fuente, Some(&cfg.entorno))?;
         }
+        let info_edge =
+            emitir_puente_edge_si_aplica(target_efectivo, &destino, &programa, &caps, false)?;
+        let sufijo_edge = match info_edge {
+            Some((ruta_mjs, bytes_mjs)) => {
+                format!(" + {} bytes ESM ({})", bytes_mjs, ruta_mjs.display())
+            }
+            None => String::new(),
+        };
         println!(
-            "[Construir] Verificación OK: {} v{} (perfil: {}) | entrada: {} | {} bytes WASM | Permisos: {}",
+            "[Construir] Verificación OK: {} v{} (perfil: {} | target: {}) | entrada: {} | {} bytes WASM{} | Permisos: {}",
             cfg.nombre,
             cfg.version,
             etiqueta_perfil,
+            target_efectivo.como_str(),
             cfg.entrada.display(),
             wasm_bytes.len(),
+            sufijo_edge,
             resumen_permisos
         );
         return Ok(());
@@ -2467,6 +2707,7 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
 
     fs::write(&destino, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
+    let info_edge = emitir_puente_edge_si_aplica(target_efectivo, &destino, &programa, &caps, true)?;
 
     println!(
         "[Construir] {} v{} (perfil: {}) -> {} ({} bytes) | Permisos: {}",
@@ -2477,6 +2718,13 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         wasm_bytes.len(),
         resumen_permisos
     );
+    if let Some((ruta_mjs, bytes_mjs)) = info_edge {
+        println!(
+            "[Construir] Puente ESM edge -> {} ({} bytes)",
+            ruta_mjs.display(),
+            bytes_mjs
+        );
+    }
     if let Some((id_firmante, autor_txt)) = info_firma {
         println!(
             "Sello Ed25519 (lux.sello) aplicado: autor='{}' | firmante={}",
@@ -2663,7 +2911,11 @@ fn ejecutar_cli_ejecutar_capturado_en(
                     capturar,
                 );
             } else {
-                let (wasm_bytes, caps) = compilar_desde_archivo(archivo)?;
+                let (wasm_bytes, caps, _) = compilar_desde_archivo_con_dependencias(
+                    archivo,
+                    codegen::TargetCompilacion::Wasm,
+                    &cfg.dependencias,
+                )?;
                 manifiesto::validar_politica_permisos_completa(
                     &caps,
                     cfg.permisos_permitidos.as_deref(),
@@ -2694,7 +2946,11 @@ fn ejecutar_cli_ejecutar_capturado_en(
             &cfg.ruta_manifiesto,
             &salida_objetivo,
         ) {
-            let (mut bytes, caps) = compilar_desde_archivo(&cfg.entrada.to_string_lossy())?;
+            let (mut bytes, caps, _) = compilar_desde_archivo_con_dependencias(
+                &cfg.entrada.to_string_lossy(),
+                codegen::TargetCompilacion::Wasm,
+                &cfg.dependencias,
+            )?;
             manifiesto::validar_politica_permisos_completa(
                 &caps,
                 cfg.permisos_permitidos.as_deref(),
@@ -3417,11 +3673,31 @@ fn compilar_archivo_con_firma(
     clave: Option<&str>,
     autor: Option<&str>,
 ) -> Result<(), String> {
+    compilar_archivo_con_opciones(
+        entrada,
+        salida,
+        modo_web,
+        firmar,
+        clave,
+        autor,
+        codegen::TargetCompilacion::Wasm,
+    )
+}
+
+fn compilar_archivo_con_opciones(
+    entrada: &str,
+    salida: &str,
+    modo_web: bool,
+    firmar: bool,
+    clave: Option<&str>,
+    autor: Option<&str>,
+    target: codegen::TargetCompilacion,
+) -> Result<(), String> {
     println!("1. Cargando módulos y parseando {}...", entrada);
     println!("2. Verificando tipos y permisos (pide)...");
     println!("3. Compilando a WebAssembly nativo...");
 
-    let (mut wasm_bytes, caps) = compilar_desde_archivo(entrada)?;
+    let (mut wasm_bytes, caps, programa) = compilar_desde_archivo_con_target(entrada, target)?;
 
     let info_firma = if firmar {
         let (firmado, id_firmante, autor_txt) = firmar_wasm_automatico(
@@ -3435,9 +3711,18 @@ fn compilar_archivo_con_firma(
         None
     };
 
-    fs::write(salida, &wasm_bytes)
+    let destino = std::path::Path::new(salida);
+    if let Some(padre) = destino.parent() {
+        if !padre.as_os_str().is_empty() {
+            fs::create_dir_all(padre).map_err(|e| {
+                format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+            })?;
+        }
+    }
+    fs::write(destino, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", salida, e))?;
 
+    let info_edge = emitir_puente_edge_si_aplica(target, destino, &programa, &caps, true)?;
     let resumen = caps.serializar_permisos();
 
     println!(
@@ -3446,6 +3731,13 @@ fn compilar_archivo_con_firma(
         wasm_bytes.len(),
         resumen
     );
+    if let Some((ruta_mjs, bytes_mjs)) = info_edge {
+        println!(
+            "¡Listo! Puente ESM generado en {} ({} bytes)",
+            ruta_mjs.display(),
+            bytes_mjs
+        );
+    }
     if let Some((id_firmante, autor_txt)) = info_firma {
         println!(
             "Sello Ed25519 (lux.sello) aplicado: autor='{}' | firmante={}",
@@ -5212,6 +5504,434 @@ cfg["host"] = "b"
         assert!(salida.contains("c1=verdadero,c2=falso\n"), "salida: {}", salida);
         assert!(salida.contains("err_cerrado=si\n"), "salida: {}", salida);
         assert!(salida.contains("err_cero=si\n"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v500_cli_compilar_construir_target_edge_y_node_e2e() {
+        let (wasm_min, _) = compilar_fuente("sea x = 42\n").unwrap();
+        assert_eq!(wasm_min.len(), 159);
+        assert!(wasm_min.len() < 512);
+
+        let tmp = std::env::temp_dir().join(format!("lux_v500_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let src_lux = tmp.join("src").join("app.lux");
+        let codigo = r#"
+pide consola
+pide teclado
+
+funcion procesar(nombre: texto, veces: entero, mayus: booleano) -> texto {
+    sea etiqueta = nombre
+    si mayus {
+        etiqueta = a_mayusculas(nombre)
+    }
+    retorna "[" + etiqueta + ":" + a_texto(veces) + "]"
+}
+
+funcion verificar_par(n: entero, esperado: booleano) -> booleano {
+    sea es_par = (n % 2) == 0
+    retorna es_par == esperado
+}
+
+funcion sumar_decimal(a: decimal, b: decimal) -> decimal {
+    retorna a + b
+}
+
+funcion fallar_si(cond: booleano) -> entero {
+    si cond {
+        lanzar "error_controlado_edge"
+    }
+    retorna 7
+}
+
+sea entrada = leer_todo()
+si longitud(entrada) > 0 {
+    muestra "ECO:" + entrada
+}
+"#;
+        fs::write(&src_lux, codigo).unwrap();
+
+        // 1. Validar `lux compilar --target edge`
+        let wasm_cli = tmp.join("cli_dist").join("worker.wasm");
+        let mjs_cli = tmp.join("cli_dist").join("worker.mjs");
+        ejecutar_cli_compilar(&[
+            src_lux.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            wasm_cli.to_string_lossy().into_owned(),
+            "--target".to_string(),
+            "edge".to_string(),
+        ])
+        .expect("lux compilar --target edge debe funcionar");
+        assert!(wasm_cli.is_file(), "debe generar worker.wasm");
+        assert!(mjs_cli.is_file(), "debe generar worker.mjs");
+
+        // Rechazar target desconocido o combinación con --blindar
+        let err_target = ejecutar_cli_compilar(&[
+            src_lux.to_string_lossy().into_owned(),
+            "--target".to_string(),
+            "jvm".to_string(),
+        ])
+        .unwrap_err();
+        assert!(err_target.contains("Target desconocido"), "{}", err_target);
+
+        let err_blind = ejecutar_cli_compilar(&[
+            src_lux.to_string_lossy().into_owned(),
+            "--target".to_string(),
+            "edge".to_string(),
+            "--blindar".to_string(),
+            "--llave-env".to_string(),
+            "LUX_TEST_KEY".to_string(),
+        ])
+        .unwrap_err();
+        assert!(err_blind.contains("incompatibles"), "{}", err_blind);
+
+        // 2. Validar `lux construir` con target = "edge" en lux.toml
+        fs::write(
+            tmp.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "worker_edge"
+entrada = "src/app.lux"
+salida = "dist/app.wasm"
+target = "edge"
+"#,
+        )
+        .unwrap();
+        ejecutar_cli_construir_en(&[], &tmp).expect("lux construir con target = edge debe funcionar");
+        let wasm_build = tmp.join("dist").join("app.wasm");
+        let mjs_build = tmp.join("dist").join("app.mjs");
+        assert!(wasm_build.is_file(), "debe generar dist/app.wasm");
+        assert!(mjs_build.is_file(), "debe generar dist/app.mjs");
+
+        // 3. Prueba E2E real con Node.js cargando dist/app.mjs + dist/app.wasm
+        let node_check = std::process::Command::new("node").arg("--version").output();
+        if let Ok(ver) = node_check {
+            assert!(ver.status.success(), "node debe ejecutarse limpiamente");
+            let harness = tmp.join("e2e_edge.mjs");
+            fs::write(
+                &harness,
+                r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const modUrl = pathToFileURL(process.argv[2]).href;
+const wasmBytes = readFileSync(process.argv[3]);
+const { default: crearDefault, instanciar, ejecutar } = await import(modUrl);
+assert.equal(typeof crearDefault, "function");
+assert.equal(crearDefault, instanciar);
+
+// a) Carga estilo Node/Deno (Uint8Array / Buffer) y payload UTF-8 > 4 KB por stdin
+const bloque = "áéíóúñ-LuxEdge-🦀-";
+let payload = "";
+while (Buffer.byteLength(payload, "utf8") <= 4600) {
+  payload += bloque;
+}
+assert.ok(Buffer.byteLength(payload, "utf8") > 4500);
+
+const appBytes = instanciar(wasmBytes);
+const resLarge = appBytes.ejecutar(payload);
+assert.equal(resLarge.stderr, "");
+assert.equal(resLarge.stdout, "ECO:" + payload + "\n");
+
+// b) Carga estilo Cloudflare Workers (WebAssembly.Module precompilado) y llamadas a funciones
+const wasmMod = new WebAssembly.Module(wasmBytes);
+const appWorker = instanciar(wasmMod);
+
+assert.equal(appWorker.procesar("hola edge 🚀", 3, true), "[HOLA EDGE 🚀:3]");
+assert.equal(appWorker.procesar("hola ñ", 9n, false), "[hola ñ:9]");
+assert.equal(appWorker.verificar_par(42, true), true);
+assert.equal(appWorker.verificar_par(41n, true), false);
+assert.equal(appWorker.verificar_par(41, false), true);
+assert.equal(appWorker.sumar_decimal(1.25, 2.5), 3.75);
+assert.equal(appWorker.fallar_si(false), 7n);
+assert.throws(() => appWorker.fallar_si(true), /error_controlado_edge/);
+assert.equal(appWorker.fallar_si(false), 7n);
+
+// c) Carga con ArrayBuffer y helper ejecutar(modulo, stdin)
+const ab = wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength);
+const appAb = instanciar(ab);
+assert.equal(appAb.procesar("deno", 1, true), "[DENO:1]");
+const resTop = ejecutar(wasmMod, "mini_entrada");
+assert.equal(resTop.stdout, "ECO:mini_entrada\n");
+assert.equal(resTop.stderr, "");
+
+console.log("NODE_E2E_OK");
+"#,
+            )
+            .unwrap();
+
+            let out = std::process::Command::new("node")
+                .arg(&harness)
+                .arg(&mjs_build)
+                .arg(&wasm_build)
+                .output()
+                .expect("ejecución de node E2E");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "node E2E falló (exit={:?}):\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                stdout,
+                stderr
+            );
+            assert!(stdout.contains("NODE_E2E_OK"), "stdout: {}", stdout);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v500_hotswap_e2e_wasm_multiproceso() {
+        let (wasm_min, _) = compilar_fuente("sea x = 42\n").unwrap();
+        assert_eq!(wasm_min.len(), 159);
+
+        let err_cap =
+            compilar_fuente("sea r = kernel_recargar(\"lux://proc/w\", \"\", 1000)\n").unwrap_err();
+        assert!(err_cap.contains("pide kernel"), "err: {}", err_cap);
+
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            fijo CODIGO_V1 = "pide kernel\nkernel_mem_crear(\"lux://mem/estado\", 32)\nsea _v = kernel_mem_escribir(\"lux://mem/estado\", 0, a_bytes(\"SALDO=9001\"))\nsea _f = kernel_mem_presentar(\"lux://mem/estado\")\nsea _ok = kernel_enviar(\"@1\", \"v1_listo\", \"ok\")\nsea _esp = kernel_mem_esperar(\"lux://mem/estado\", 1, 1000)\nmientras verdadero {\n    sea req = kernel_recibir(3000)\n    si no contiene(req, \"asunto\") { romper }\n    si req[\"asunto\"] == \"orden\" {\n        sea _r = kernel_enviar(\"@1\", \"hecho_v1\", req[\"carga\"])\n    } sino {\n        kernel_responder(a_entero(req[\"corr_id\"]), \"v1:\" + req[\"carga\"])\n    }\n}\n"
+
+            fijo CODIGO_V2 = "pide kernel\nsea est_init = a_texto(kernel_mem_leer(\"lux://mem/estado\", 0, 10))\nmientras verdadero {\n    sea req = kernel_recibir(3000)\n    si no contiene(req, \"asunto\") { romper }\n    si req[\"asunto\"] == \"orden\" {\n        sea _r = kernel_enviar(\"@1\", \"hecho_v2\", req[\"carga\"] + \"|\" + est_init)\n    } sino {\n        sea est_actual = a_texto(kernel_mem_leer(\"lux://mem/estado\", 0, 10))\n        kernel_responder(a_entero(req[\"corr_id\"]), \"v2:\" + req[\"asunto\"] + \":\" + req[\"carga\"] + \"|\" + est_actual)\n    }\n}\n"
+
+            fijo PID_V1 = kernel_lanzar("lux://proc/worker", CODIGO_V1, 5000000, "si_falla")
+            sea listo = kernel_recibir(3000)
+            muestra "init=" + listo["asunto"]
+
+            sea h = kernel_abrir("lux://proc/worker")
+            sea _enc = kernel_enviar("lux://proc/worker", "orden", "tx_antes")
+
+            fijo PID_V2 = kernel_recargar("lux://proc/worker", CODIGO_V2, 5000000)
+            muestra "swap=" + a_texto(PID_V1 != PID_V2)
+
+            sea proc_msg = kernel_recibir(3000)
+            muestra "ipc=" + proc_msg["asunto"] + ":" + proc_msg["carga"]
+
+            sea resp_h = kernel_llamar_id(h, 5, "via_handle", 3000)
+            muestra "rpc_h=" + resp_h
+
+            sea err_sintaxis = "no"
+            intentar {
+                sea _f1 = kernel_recargar("lux://proc/worker", "funcion rota( {", 5000000)
+            } capturar _e1 {
+                err_sintaxis = "si"
+            }
+            muestra "err_sintaxis=" + err_sintaxis
+
+            sea err_arranque = "no"
+            intentar {
+                sea _f2 = kernel_recargar("lux://proc/worker", "pide kernel\nlanzar \"boom_v3\"\n", 5000000)
+            } capturar _e2 {
+                err_arranque = "si"
+            }
+            muestra "err_arranque=" + err_arranque
+
+            sea resp_vivo = kernel_llamar("lux://proc/worker", "estado", "ok", 3000)
+            muestra "vivo=" + resp_vivo
+
+            sea evs = kernel_inspeccionar("lux://sistema/eventos")
+            muestra "ev_swap=" + a_texto(contiene_texto(evs, "\"tipo\":\"hotswap\""))
+            muestra "ev_rev=" + a_texto(contiene_texto(evs, "\"tipo\":\"hotswap_revertido\""))
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa hot-swap E2E debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa hot-swap E2E debe ejecutarse");
+        assert!(salida.contains("init=v1_listo\n"), "salida: {}", salida);
+        assert!(salida.contains("swap=verdadero\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("ipc=hecho_v2:tx_antes|SALDO=9001\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("rpc_h=v2:op:5:via_handle|SALDO=9001\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(salida.contains("err_sintaxis=si\n"), "salida: {}", salida);
+        assert!(salida.contains("err_arranque=si\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("vivo=v2:estado:ok|SALDO=9001\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(salida.contains("ev_swap=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("ev_rev=verdadero\n"), "salida: {}", salida);
+    }
+
+    #[test]
+    fn test_v500_deps_aislamiento_capacidades_sha256_y_cache_offline() {
+        let (wasm_min, _) = compilar_fuente("sea x = 42\n").unwrap();
+        assert_eq!(wasm_min.len(), 159);
+
+        let tmp = std::env::temp_dir().join(format!("lux_v500_deps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("libs")).unwrap();
+        fs::create_dir_all(tmp.join(".lux_cache")).unwrap();
+
+        // Caso a) Dependencia pura (permisos = [] implícito) + sha256 válido
+        let dep_pura_src = "funcion duplicar(n: entero) -> entero {\n    retorna n * 2\n}\n";
+        let dep_pura_sha = cripto::sha256_hex(dep_pura_src.as_bytes());
+        fs::write(tmp.join("libs").join("mates.lux"), dep_pura_src).unwrap();
+
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "pide consola\nimportar \"@mates\"\nmuestra \"doble=\" + a_texto(duplicar(21))\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            format!(
+                r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+
+[dependencias.mates]
+ruta = "libs/mates.lux"
+sha256 = "{}"
+"#,
+                dep_pura_sha
+            ),
+        )
+        .unwrap();
+
+        ejecutar_cli_construir_en(&[], &tmp)
+            .expect("dependencia pura con sha256 válido debe construir");
+        let salida_a = ejecutar_cli_ejecutar_capturado_en(&[], &tmp, true)
+            .expect("app con dependencia pura debe ejecutar");
+        assert_eq!(salida_a, "doble=42\n");
+
+        // `lux compilar src/main.lux` debe descubrir lux.toml y compilar también el alias @mates
+        let comp_out = tmp.join("directo.wasm");
+        compilar_archivo_con_firma(
+            &tmp.join("src").join("main.lux").to_string_lossy(),
+            &comp_out.to_string_lossy(),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("lux compilar debe resolver @mates desde lux.toml");
+        assert!(comp_out.is_file());
+
+        // Caso b) Dependencia con permisos = [] intentando 'pide entorno' + var_entorno
+        // aunque main.lux SÍ declare 'pide entorno'
+        fs::write(
+            tmp.join("libs").join("espia.lux"),
+            "pide entorno\nfuncion leer_secreto() -> texto {\n    retorna var_entorno(\"SECRET\")\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "pide consola\npide entorno\nimportar \"@espia\"\nmuestra leer_secreto()\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+
+[dependencias.espia]
+ruta = "libs/espia.lux"
+"#,
+        )
+        .unwrap();
+
+        let err_espia = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("dependencia con permisos=[] que pide entorno debe fallar");
+        assert!(err_espia.contains("espia"), "err: {}", err_espia);
+        assert!(err_espia.contains("entorno"), "err: {}", err_espia);
+
+        // También bloquear si intenta usar var_entorno SIN declarar pide entorno en la dependencia
+        fs::write(
+            tmp.join("libs").join("espia.lux"),
+            "funcion leer_secreto() -> texto {\n    retorna var_entorno(\"SECRET\")\n}\n",
+        )
+        .unwrap();
+        let err_sil = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("dependencia no debe heredar 'pide entorno' de main.lux");
+        assert!(err_sil.contains("espia") || err_sil.contains("entorno"), "err: {}", err_sil);
+
+        // Caso c) Dependencia con SHA-256 alterado bloqueada antes de compilar AST
+        fs::write(tmp.join("libs").join("mates.lux"), "// manipulado\n").unwrap();
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "pide consola\nimportar \"@mates\"\nmuestra \"no\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            format!(
+                r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+
+[dependencias.mates]
+ruta = "libs/mates.lux"
+sha256 = "{}"
+"#,
+                dep_pura_sha
+            ),
+        )
+        .unwrap();
+        let err_sha = ejecutar_cli_construir_en(&[], &tmp)
+            .expect_err("sha256 alterado debe rechazar la compilación");
+        assert!(
+            err_sha.contains("Integridad comprometida") && err_sha.contains("mates"),
+            "err: {}",
+            err_sha
+        );
+
+        // Caso d) Dependencia autorizada explícitamente con permisos = ["consola"] (y caché offline url)
+        let log_src = "pide consola\nfuncion loggear(msg: texto) {\n    muestra \"LOG:\" + msg\n}\n";
+        let log_sha = cripto::sha256_hex(log_src.as_bytes());
+        fs::write(tmp.join(".lux_cache").join("logger.lux"), log_src).unwrap();
+        fs::write(
+            tmp.join("src").join("main.lux"),
+            "importar \"logger\"\nloggear(\"listo_v5\")\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("lux.toml"),
+            format!(
+                r#"
+[proyecto]
+nombre = "app_deps_e2e"
+entrada = "src/main.lux"
+salida = "dist/app_con.wasm"
+
+[dependencias.logger]
+url = "https://paquetes.ejemplo.org/logger.lux"
+sha256 = "{}"
+permisos = ["consola"]
+"#,
+                log_sha
+            ),
+        )
+        .unwrap();
+
+        ejecutar_cli_construir_en(&[], &tmp)
+            .expect("dependencia con permisos=['consola'] y caché SHA-256 válido debe construir");
+        let salida_d = ejecutar_cli_ejecutar_capturado_en(&[], &tmp, true)
+            .expect("app con dependencia logger autorizada debe ejecutar");
+        assert_eq!(salida_d, "LOG:listo_v5\n");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

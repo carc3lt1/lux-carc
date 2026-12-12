@@ -295,6 +295,7 @@ pub struct MensajeIpc {
 
 struct EstadoBuzon {
     cola: VecDeque<MensajeIpc>,
+    pausado: bool,
     cerrado: bool,
     enviados: u64,
     recibidos: u64,
@@ -313,6 +314,7 @@ impl BuzonIpc {
             capacidad: capacidad.max(1),
             estado: Mutex::new(EstadoBuzon {
                 cola: VecDeque::new(),
+                pausado: false,
                 cerrado: false,
                 enviados: 0,
                 recibidos: 0,
@@ -334,25 +336,31 @@ impl BuzonIpc {
         }
         st.cola.push_back(msg);
         st.enviados += 1;
-        self.cv.notify_one();
+        if !st.pausado {
+            self.cv.notify_one();
+        }
         Ok(true)
     }
 
     /// Recibe el siguiente mensaje bloqueando hasta `timeout_ms` (0 = no bloqueante).
     pub fn recibir(&self, timeout_ms: u64) -> Option<MensajeIpc> {
         let mut st = lock_seguro(&self.estado);
-        if let Some(m) = st.cola.pop_front() {
-            st.recibidos += 1;
-            return Some(m);
+        if !st.pausado {
+            if let Some(m) = st.cola.pop_front() {
+                st.recibidos += 1;
+                return Some(m);
+            }
         }
         if timeout_ms == 0 || st.cerrado {
             return None;
         }
         let limite = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            if let Some(m) = st.cola.pop_front() {
-                st.recibidos += 1;
-                return Some(m);
+            if !st.pausado {
+                if let Some(m) = st.cola.pop_front() {
+                    st.recibidos += 1;
+                    return Some(m);
+                }
             }
             if st.cerrado {
                 return None;
@@ -369,9 +377,73 @@ impl BuzonIpc {
         }
     }
 
+    pub fn pausar(&self) {
+        let mut st = lock_seguro(&self.estado);
+        st.pausado = true;
+    }
+
+    pub fn reanudar(&self) {
+        let mut st = lock_seguro(&self.estado);
+        st.pausado = false;
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn esta_pausado(&self) -> bool {
+        lock_seguro(&self.estado).pausado
+    }
+
+    pub fn drenar_y_cerrar(&self) -> VecDeque<MensajeIpc> {
+        let mut st = lock_seguro(&self.estado);
+        let drained = std::mem::take(&mut st.cola);
+        st.cerrado = true;
+        st.pausado = false;
+        self.cv.notify_all();
+        drained
+    }
+
+    pub fn reinyectar_al_frente(&self, previos: VecDeque<MensajeIpc>) -> Result<usize, VecDeque<MensajeIpc>> {
+        if previos.is_empty() {
+            return Ok(0);
+        }
+        let mut st = lock_seguro(&self.estado);
+        if st.cerrado {
+            return Err(previos);
+        }
+        let n = previos.len();
+        for msg in previos.into_iter().rev() {
+            st.cola.push_front(msg);
+        }
+        st.enviados += n as u64;
+        if !st.pausado {
+            self.cv.notify_all();
+        }
+        Ok(n)
+    }
+
+    pub fn reinyectar_al_final(&self, nuevos: VecDeque<MensajeIpc>) -> Result<usize, VecDeque<MensajeIpc>> {
+        if nuevos.is_empty() {
+            return Ok(0);
+        }
+        let mut st = lock_seguro(&self.estado);
+        if st.cerrado {
+            return Err(nuevos);
+        }
+        let n = nuevos.len();
+        for msg in nuevos {
+            st.cola.push_back(msg);
+        }
+        st.enviados += n as u64;
+        if !st.pausado {
+            self.cv.notify_all();
+        }
+        Ok(n)
+    }
+
     pub fn cerrar(&self) {
         let mut st = lock_seguro(&self.estado);
         st.cerrado = true;
+        st.pausado = false;
         self.cv.notify_all();
     }
 
@@ -382,7 +454,7 @@ impl BuzonIpc {
 }
 
 struct EstadoRpc {
-    destino_pid: u64,
+    destino_pid: AtomicU64,
     resultado: Mutex<Option<Result<String, String>>>,
     cv: Condvar,
 }
@@ -689,6 +761,24 @@ impl SegmentoMemoria {
 }
 
 #[derive(Debug, Clone)]
+pub struct PreparacionHotswap {
+    pub pid_viejo: u64,
+    pub pid_nuevo: u64,
+    pub direccion: String,
+    segmentos_propios: Vec<String>,
+    permisos_compartidos: Vec<(String, PermisoMem)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultadoHotswap {
+    pub pid_viejo: u64,
+    pub pid_nuevo: u64,
+    pub direccion: String,
+    pub mensajes_transferidos: usize,
+    pub segmentos_preservados: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct EventoKernel {
     pub seq: u64,
     pub marca_ms: u64,
@@ -926,6 +1016,63 @@ impl NucleoLux {
 
     // ==================== 2. REGISTRO DE PROCESOS Y ATENUACIÓN ====================
 
+    fn validar_atenuacion_padre(
+        &self,
+        padre_pid: Option<u64>,
+        canon: &str,
+        capacidades: &Capacidades,
+    ) -> Result<(), String> {
+        let Some(ppid) = padre_pid else {
+            return Ok(());
+        };
+        let padre = self
+            .obtener_proceso(ppid)
+            .ok_or_else(|| format!("El proceso padre @{} no existe", ppid))?;
+        if !padre.estado().esta_activo() {
+            return Err(format!(
+                "El proceso padre @{} no está activo (estado: {})",
+                ppid,
+                padre.estado().etiqueta()
+            ));
+        }
+        if let Err(violaciones) = capacidades.es_subconjunto_de(&padre.capacidades) {
+            return Err(format!(
+                "Atenuación de capacidades violada al lanzar '{}': {}",
+                canon,
+                violaciones.join("; ")
+            ));
+        }
+        Ok(())
+    }
+
+    fn construir_registro_proceso(
+        &self,
+        pid: u64,
+        padre_pid: Option<u64>,
+        canon: String,
+        capacidades: Capacidades,
+        max_fuel: u64,
+        politica: PoliticaReinicio,
+    ) -> Arc<RegistroProceso> {
+        Arc::new(RegistroProceso {
+            pid,
+            padre_pid,
+            direccion: canon,
+            capacidades,
+            max_fuel,
+            politica,
+            buzon: BuzonIpc::nuevo(self.config.capacidad_buzon),
+            meta: Mutex::new(MetaProceso {
+                estado: EstadoProceso::Iniciando,
+                fuel_consumido: 0,
+                reinicios_recientes: Vec::new(),
+                total_reinicios: 0,
+                contextos_rpc: Vec::new(),
+                handles: Vec::new(),
+            }),
+        })
+    }
+
     /// Registra un nuevo proceso en `lux://proc/<nombre>` aplicando atenuación estricta de capacidades.
     pub fn registrar_proceso(
         &self,
@@ -949,27 +1096,7 @@ impl NucleoLux {
             ));
         }
         let canon = dir.canonica();
-
-        // Validar atenuación de capacidades respecto al padre
-        if let Some(ppid) = padre_pid {
-            let padre = self
-                .obtener_proceso(ppid)
-                .ok_or_else(|| format!("El proceso padre @{} no existe", ppid))?;
-            if !padre.estado().esta_activo() {
-                return Err(format!(
-                    "El proceso padre @{} no está activo (estado: {})",
-                    ppid,
-                    padre.estado().etiqueta()
-                ));
-            }
-            if let Err(violaciones) = capacidades.es_subconjunto_de(&padre.capacidades) {
-                return Err(format!(
-                    "Atenuación de capacidades violada al lanzar '{}': {}",
-                    canon,
-                    violaciones.join("; ")
-                ));
-            }
-        }
+        self.validar_atenuacion_padre(padre_pid, &canon, &capacidades)?;
 
         // Reservar ruta lógica y verificar cuota de forma atómica (orden: rutas_proc -> procesos)
         let mut rutas = write_seguro(&self.rutas_proc);
@@ -995,23 +1122,14 @@ impl NucleoLux {
         }
 
         let pid = self.siguiente_pid.fetch_add(1, Ordering::Relaxed);
-        let reg = Arc::new(RegistroProceso {
+        let reg = self.construir_registro_proceso(
             pid,
             padre_pid,
-            direccion: canon.clone(),
+            canon.clone(),
             capacidades,
             max_fuel,
             politica,
-            buzon: BuzonIpc::nuevo(self.config.capacidad_buzon),
-            meta: Mutex::new(MetaProceso {
-                estado: EstadoProceso::Iniciando,
-                fuel_consumido: 0,
-                reinicios_recientes: Vec::new(),
-                total_reinicios: 0,
-                contextos_rpc: Vec::new(),
-                handles: Vec::new(),
-            }),
-        });
+        );
 
         procs.insert(pid, reg);
         rutas.insert(canon.clone(), pid);
@@ -1025,6 +1143,242 @@ impl NucleoLux {
             &format!("padre={:?}, max_fuel={}, politica={}", padre_pid, max_fuel, politica.como_str()),
         );
         Ok(pid)
+    }
+
+    fn remapear_handles_destino(&self, pid_origen_dest: u64, pid_nuevo_dest: u64) {
+        let lista_procs: Vec<Arc<RegistroProceso>> = {
+            let procs = read_seguro(&self.procesos);
+            procs
+                .values()
+                .filter(|p| p.estado().esta_activo())
+                .cloned()
+                .collect()
+        };
+        for proc in lista_procs {
+            let mut meta = lock_seguro(&proc.meta);
+            for slot in meta.handles.iter_mut().flatten() {
+                if let DestinoHandle::Local { destino_pid } = &mut slot.destino {
+                    if *destino_pid == pid_origen_dest {
+                        *destino_pid = pid_nuevo_dest;
+                    }
+                }
+            }
+        }
+    }
+
+    fn remapear_rpcs_mensajes(&self, mensajes: &VecDeque<MensajeIpc>, pid_nuevo: u64) {
+        let cids: Vec<u64> = mensajes.iter().filter_map(|m| m.corr_id).collect();
+        if cids.is_empty() {
+            return;
+        }
+        let rpcs = lock_seguro(&self.rpcs);
+        for cid in cids {
+            if let Some(est) = rpcs.get(&cid) {
+                est.destino_pid.store(pid_nuevo, Ordering::Release);
+            }
+        }
+    }
+
+    /// Prepara un hot-swap atómico sin caída: pausa el buzón del proceso actual, registra el nuevo PID
+    /// en `lux://proc/<nombre>` y transfiere sus segmentos `lux://mem/*` manteniendo posibilidad de rollback.
+    pub fn preparar_hotswap(
+        &self,
+        padre_pid: Option<u64>,
+        destino_str: &str,
+        capacidades: Capacidades,
+        max_fuel: u64,
+        politica: Option<PoliticaReinicio>,
+    ) -> Result<PreparacionHotswap, String> {
+        let pid_viejo = self.resolver_pid(destino_str)?;
+        if padre_pid == Some(pid_viejo) {
+            return Err(format!(
+                "Un proceso (@{}) no puede recargarse a sí mismo en caliente",
+                pid_viejo
+            ));
+        }
+
+        let proc_viejo = self
+            .obtener_proceso(pid_viejo)
+            .ok_or_else(|| format!("Proceso @{} no encontrado", pid_viejo))?;
+        let canon = proc_viejo.direccion.clone();
+        self.validar_atenuacion_padre(padre_pid, &canon, &capacidades)?;
+
+        let padre_nuevo = proc_viejo.padre_pid.or(padre_pid);
+        let politica_nueva = politica.unwrap_or(proc_viejo.politica);
+
+        let pid_nuevo = {
+            let mut rutas = write_seguro(&self.rutas_proc);
+            let mut procs = write_seguro(&self.procesos);
+
+            if !proc_viejo.estado().esta_activo() {
+                return Err(format!(
+                    "El proceso '{}' (@{}) ya no está activo para hot-swap",
+                    canon, pid_viejo
+                ));
+            }
+            let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
+            if activos > self.config.max_procesos {
+                return Err(format!(
+                    "Límite de procesos activos alcanzado para hot-swap ({})",
+                    self.config.max_procesos
+                ));
+            }
+
+            let pid_nuevo = self.siguiente_pid.fetch_add(1, Ordering::Relaxed);
+            let reg_nuevo = self.construir_registro_proceso(
+                pid_nuevo,
+                padre_nuevo,
+                canon.clone(),
+                capacidades,
+                max_fuel,
+                politica_nueva,
+            );
+            proc_viejo.buzon.pausar();
+            reg_nuevo.buzon.pausar();
+            procs.insert(pid_nuevo, reg_nuevo);
+            rutas.insert(canon.clone(), pid_nuevo);
+            pid_nuevo
+        };
+
+        let (segmentos_propios, permisos_compartidos) =
+            self.transferir_segmentos_con_snapshot(pid_viejo, pid_nuevo);
+
+        Ok(PreparacionHotswap {
+            pid_viejo,
+            pid_nuevo,
+            direccion: canon,
+            segmentos_propios,
+            permisos_compartidos,
+        })
+    }
+
+    /// Confirma un hot-swap preparado: transfiere handles IPC y cola del buzón sin pérdida,
+    /// reanuda la entrega en `pid_nuevo`, registra evento `"hotswap"` y detiene limpiamente `pid_viejo`.
+    pub fn confirmar_hotswap(&self, prep: &PreparacionHotswap) -> Result<ResultadoHotswap, String> {
+        let proc_viejo = self
+            .obtener_proceso(prep.pid_viejo)
+            .ok_or_else(|| format!("Proceso origen @{} no encontrado", prep.pid_viejo))?;
+        let proc_nuevo = self
+            .obtener_proceso(prep.pid_nuevo)
+            .ok_or_else(|| format!("Proceso nuevo @{} no encontrado", prep.pid_nuevo))?;
+        if !proc_nuevo.estado().esta_activo() {
+            return Err(format!(
+                "No se puede confirmar hot-swap: @{} no está activo ({})",
+                prep.pid_nuevo,
+                proc_nuevo.estado().etiqueta()
+            ));
+        }
+
+        {
+            let mut rutas = write_seguro(&self.rutas_proc);
+            rutas.insert(prep.direccion.clone(), prep.pid_nuevo);
+        }
+        self.remapear_handles_destino(prep.pid_viejo, prep.pid_nuevo);
+
+        let extras = self.transferir_segmentos(prep.pid_viejo, prep.pid_nuevo);
+        let segmentos_preservados = prep.segmentos_propios.len() + extras;
+
+        let mensajes_viejos = proc_viejo.buzon.drenar_y_cerrar();
+        self.remapear_rpcs_mensajes(&mensajes_viejos, prep.pid_nuevo);
+        let mensajes_transferidos = match proc_nuevo.buzon.reinyectar_al_frente(mensajes_viejos) {
+            Ok(n) => n,
+            Err(_) => {
+                return Err(format!(
+                    "El buzón del nuevo proceso @{} se cerró antes de confirmar",
+                    prep.pid_nuevo
+                ));
+            }
+        };
+        proc_nuevo.buzon.reanudar();
+
+        self.registrar_evento(
+            "hotswap",
+            prep.pid_nuevo,
+            &prep.direccion,
+            &format!(
+                "pid_viejo={}, pid_nuevo={}, mensajes_transferidos={}, segmentos_preservados={}",
+                prep.pid_viejo, prep.pid_nuevo, mensajes_transferidos, segmentos_preservados
+            ),
+        );
+
+        let _ = self.finalizar_proceso_interno(prep.pid_viejo, EstadoProceso::Detenido, false);
+
+        Ok(ResultadoHotswap {
+            pid_viejo: prep.pid_viejo,
+            pid_nuevo: prep.pid_nuevo,
+            direccion: prep.direccion.clone(),
+            mensajes_transferidos,
+            segmentos_preservados,
+        })
+    }
+
+    /// Revierte un hot-swap fallido devolviendo ruta, segmentos, handles y mensajes a `pid_viejo` sin caída.
+    pub fn revertir_hotswap(&self, prep: &PreparacionHotswap, motivo: &str) -> Result<(), String> {
+        {
+            let mut rutas = write_seguro(&self.rutas_proc);
+            match rutas.get(&prep.direccion).copied() {
+                Some(actual) if actual == prep.pid_nuevo => {
+                    rutas.insert(prep.direccion.clone(), prep.pid_viejo);
+                }
+                None => {
+                    rutas.insert(prep.direccion.clone(), prep.pid_viejo);
+                }
+                _ => {}
+            }
+        }
+
+        self.remapear_handles_destino(prep.pid_nuevo, prep.pid_viejo);
+
+        {
+            let mut segs = write_seguro(&self.segmentos);
+            for canon in &prep.segmentos_propios {
+                if let Some(seg) = segs.get_mut(canon) {
+                    if seg.propietario_pid == prep.pid_nuevo {
+                        seg.propietario_pid = prep.pid_viejo;
+                        if let Some(p) = seg.permisos.remove(&prep.pid_nuevo) {
+                            seg.permisos.entry(prep.pid_viejo).or_insert(p);
+                        }
+                    }
+                }
+            }
+            for (canon, perm) in &prep.permisos_compartidos {
+                if let Some(seg) = segs.get_mut(canon) {
+                    if seg.propietario_pid != prep.pid_viejo {
+                        seg.permisos.remove(&prep.pid_nuevo);
+                        seg.permisos.entry(prep.pid_viejo).or_insert(*perm);
+                    }
+                }
+            }
+        }
+
+        if let (Some(proc_nuevo), Some(proc_viejo)) = (
+            self.obtener_proceso(prep.pid_nuevo),
+            self.obtener_proceso(prep.pid_viejo),
+        ) {
+            let pendientes = proc_nuevo.buzon.drenar_y_cerrar();
+            self.remapear_rpcs_mensajes(&pendientes, prep.pid_viejo);
+            let _ = proc_viejo.buzon.reinyectar_al_final(pendientes);
+            proc_viejo.buzon.reanudar();
+        } else if let Some(proc_viejo) = self.obtener_proceso(prep.pid_viejo) {
+            proc_viejo.buzon.reanudar();
+        }
+
+        let _ = self.finalizar_proceso_interno(
+            prep.pid_nuevo,
+            EstadoProceso::Fallido(motivo.to_string()),
+            false,
+        );
+
+        self.registrar_evento(
+            "hotswap_revertido",
+            prep.pid_viejo,
+            &prep.direccion,
+            &format!(
+                "pid_viejo={}, pid_fallido={}, motivo={}",
+                prep.pid_viejo, prep.pid_nuevo, motivo
+            ),
+        );
+        Ok(())
     }
 
     pub fn obtener_proceso(&self, pid: u64) -> Option<Arc<RegistroProceso>> {
@@ -1083,7 +1437,7 @@ impl NucleoLux {
             let mut rpcs = lock_seguro(&self.rpcs);
             let huerfanos: Vec<u64> = rpcs
                 .iter()
-                .filter(|(_, e)| e.destino_pid == pid)
+                .filter(|(_, e)| e.destino_pid.load(Ordering::Acquire) == pid)
                 .map(|(&cid, _)| cid)
                 .collect();
             for cid in huerfanos {
@@ -1117,6 +1471,15 @@ impl NucleoLux {
 
     /// Termina un proceso, reclama sus segmentos `lux://mem/*`, desbloquea RPCs pendientes y notifica al padre.
     pub fn finalizar_proceso(&self, pid: u64, estado_final: EstadoProceso) -> Result<(), String> {
+        self.finalizar_proceso_interno(pid, estado_final, true)
+    }
+
+    fn finalizar_proceso_interno(
+        &self,
+        pid: u64,
+        estado_final: EstadoProceso,
+        notificar_padre: bool,
+    ) -> Result<(), String> {
         let proc = self
             .obtener_proceso(pid)
             .ok_or_else(|| format!("Proceso @{} no encontrado", pid))?;
@@ -1150,7 +1513,7 @@ impl NucleoLux {
             let mut rpcs = lock_seguro(&self.rpcs);
             let huérfanos: Vec<u64> = rpcs
                 .iter()
-                .filter(|(_, e)| e.destino_pid == pid)
+                .filter(|(_, e)| e.destino_pid.load(Ordering::Acquire) == pid)
                 .map(|(&cid, _)| cid)
                 .collect();
             for cid in huérfanos {
@@ -1165,28 +1528,30 @@ impl NucleoLux {
         }
 
         // Notificar al proceso padre si está vivo
-        if let Some(ppid) = proc.padre_pid {
-            if let Some(padre) = self.obtener_proceso(ppid) {
-                if padre.estado().esta_activo() {
-                    let msg = MensajeIpc {
-                        id: self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed),
-                        corr_id: None,
-                        origen_pid: 0,
-                        origen_uri: "lux://sistema/eventos".to_string(),
-                        destino: padre.direccion.clone(),
-                        asunto: "proceso_finalizado".to_string(),
-                        carga: format!(
-                            "{{\"pid\":{},\"direccion\":{},\"estado\":{},\"detalle\":{},\"segmentos_reclamados\":{}}}",
-                            pid,
-                            json_esc(&proc.direccion),
-                            json_esc(estado_final.etiqueta()),
-                            json_esc(&detalle),
-                            liberados
-                        ),
-                        marca_ms: ahora_ms(),
-                        deadline: None,
-                    };
-                    let _ = padre.buzon.enviar(msg);
+        if notificar_padre {
+            if let Some(ppid) = proc.padre_pid {
+                if let Some(padre) = self.obtener_proceso(ppid) {
+                    if padre.estado().esta_activo() {
+                        let msg = MensajeIpc {
+                            id: self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed),
+                            corr_id: None,
+                            origen_pid: 0,
+                            origen_uri: "lux://sistema/eventos".to_string(),
+                            destino: padre.direccion.clone(),
+                            asunto: "proceso_finalizado".to_string(),
+                            carga: format!(
+                                "{{\"pid\":{},\"direccion\":{},\"estado\":{},\"detalle\":{},\"segmentos_reclamados\":{}}}",
+                                pid,
+                                json_esc(&proc.direccion),
+                                json_esc(estado_final.etiqueta()),
+                                json_esc(&detalle),
+                                liberados
+                            ),
+                            marca_ms: ahora_ms(),
+                            deadline: None,
+                        };
+                        let _ = padre.buzon.enviar(msg);
+                    }
                 }
             }
         }
@@ -1733,7 +2098,7 @@ impl NucleoLux {
 
         let corr_id = self.siguiente_msg_id.fetch_add(1, Ordering::Relaxed);
         let estado_rpc = Arc::new(EstadoRpc {
-            destino_pid,
+            destino_pid: AtomicU64::new(destino_pid),
             resultado: Mutex::new(None),
             cv: Condvar::new(),
         });
@@ -1816,7 +2181,7 @@ impl NucleoLux {
         let Some(estado_rpc) = lock_seguro(&self.rpcs).remove(&corr_id) else {
             return Ok(false);
         };
-        let destino_pid = estado_rpc.destino_pid;
+        let destino_pid = estado_rpc.destino_pid.load(Ordering::Acquire);
         *lock_seguro(&estado_rpc.resultado) = Some(Ok(carga.to_string()));
         estado_rpc.cv.notify_all();
         if let Some(proc) = self.obtener_proceso(destino_pid) {
@@ -2194,6 +2559,37 @@ impl NucleoLux {
         let mut usada = lock_seguro(&self.mem_usada_bytes);
         *usada = usada.saturating_sub(tam);
         Ok(true)
+    }
+
+    /// Transfiere atómicamente la propiedad y permisos de los segmentos `lux://mem/*` de `pid_viejo` a `pid_nuevo`.
+    pub fn transferir_segmentos(&self, pid_viejo: u64, pid_nuevo: u64) -> usize {
+        self.transferir_segmentos_con_snapshot(pid_viejo, pid_nuevo).0.len()
+    }
+
+    fn transferir_segmentos_con_snapshot(
+        &self,
+        pid_viejo: u64,
+        pid_nuevo: u64,
+    ) -> (Vec<String>, Vec<(String, PermisoMem)>) {
+        if pid_viejo == pid_nuevo {
+            return (Vec::new(), Vec::new());
+        }
+        let mut propios = Vec::new();
+        let mut compartidos = Vec::new();
+        let mut segs = write_seguro(&self.segmentos);
+        for (canon, seg) in segs.iter_mut() {
+            if seg.propietario_pid == pid_viejo {
+                seg.propietario_pid = pid_nuevo;
+                if let Some(perm) = seg.permisos.remove(&pid_viejo) {
+                    seg.permisos.entry(pid_nuevo).or_insert(perm);
+                }
+                propios.push(canon.clone());
+            } else if let Some(perm) = seg.permisos.remove(&pid_viejo) {
+                seg.permisos.entry(pid_nuevo).or_insert(perm);
+                compartidos.push((canon.clone(), perm));
+            }
+        }
+        (propios, compartidos)
     }
 
     fn reclamar_segmentos_de(&self, pid: u64) -> usize {
@@ -3549,5 +3945,210 @@ mod tests {
         let proc_a = k.obtener_proceso(pid_a).unwrap();
         k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
         assert!(lock_seguro(&proc_a.meta).handles.is_empty());
+    }
+
+    #[test]
+    fn test_v500_hotswap_transferencia_cola_ipc_segmentos_y_handles() {
+        let k = NucleoLux::por_defecto();
+        let mut caps_padre = Capacidades::default();
+        caps_padre.agregar_kernel(None);
+
+        let pid_padre = k
+            .registrar_proceso(
+                None,
+                "lux://proc/init",
+                caps_padre.clone(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_v1 = k
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/worker",
+                caps_padre.clone(),
+                5000,
+                PoliticaReinicio::SiFalla,
+            )
+            .unwrap();
+        let pid_cli = k
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/cliente",
+                caps_padre.clone(),
+                5000,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+
+        let h_cli = k.abrir_handle(pid_cli, "lux://proc/worker").unwrap();
+
+        // v1 crea segmento propio + otorga lectura al cliente; padre comparte otro segmento con v1
+        k.mem_crear(pid_v1, "lux://mem/estado", 32).unwrap();
+        k.mem_escribir(pid_v1, "lux://mem/estado", 0, b"SALDO=9001").unwrap();
+        k.mem_otorgar(pid_v1, "lux://mem/estado", pid_cli, PermisoMem::Lectura)
+            .unwrap();
+
+        k.mem_crear(pid_padre, "lux://mem/config", 16).unwrap();
+        k.mem_otorgar_modo(pid_padre, "lux://mem/config", pid_v1, "rw")
+            .unwrap();
+
+        // Encolar mensaje antes del relevo
+        assert!(k
+            .enviar(pid_cli, "lux://proc/worker", "cmd", "antes")
+            .unwrap());
+
+        let prep = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                "lux://proc/worker",
+                caps_padre.clone(),
+                5000,
+                None,
+            )
+            .unwrap();
+        let pid_v2 = prep.pid_nuevo;
+        assert_ne!(pid_v1, pid_v2);
+
+        // El buzón del PID viejo queda pausado y no entrega nuevos mensajes
+        let proc_v1 = k.obtener_proceso(pid_v1).unwrap();
+        assert!(proc_v1.buzon.esta_pausado());
+        assert!(k.recibir(pid_v1, 0).unwrap().is_none());
+
+        // Mensajes enviados por handle pre-abierto y por ruta durante el relevo quedan en cola
+        assert!(k.enviar_por_handle(pid_cli, h_cli, 10, "durante_h").unwrap());
+        assert!(k
+            .enviar(pid_cli, "lux://proc/worker", "cmd", "durante_ruta")
+            .unwrap());
+
+        let k_rpc = Arc::clone(&k);
+        let rpc_thread = std::thread::spawn(move || {
+            k_rpc.llamar_por_handle(pid_cli, h_cli, 77, "rpc_en_vuelo", 2000)
+        });
+
+        // Esperar determinísticamente a que la llamada RPC entre al buzón de v1 antes de confirmar
+        let inicio_esp = Instant::now();
+        while proc_v1.buzon.metricas().0 < 2 && inicio_esp.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let res = k.confirmar_hotswap(&prep).unwrap();
+        assert_eq!(res.pid_viejo, pid_v1);
+        assert_eq!(res.pid_nuevo, pid_v2);
+        assert_eq!(res.segmentos_preservados, 1);
+        assert_eq!(res.mensajes_transferidos, 2); // "antes" + "durante_h" (más rpc si cayó en v1 o v2)
+
+        assert_eq!(k.resolver_pid("lux://proc/worker").unwrap(), pid_v2);
+        assert_eq!(proc_v1.estado(), EstadoProceso::Detenido);
+        assert!(k.recibir(pid_v1, 0).unwrap().is_none());
+
+        // Segmentos preservados intactos con propietario pid_v2 tras finalizar pid_v1
+        let (datos, _) = k.mem_leer(pid_v2, "lux://mem/estado", 0, 10).unwrap();
+        assert_eq!(&datos, b"SALDO=9001");
+        let (datos_cli, _) = k.mem_leer(pid_cli, "lux://mem/estado", 0, 10).unwrap();
+        assert_eq!(&datos_cli, b"SALDO=9001");
+        assert!(k.mem_leer(pid_v1, "lux://mem/estado", 0, 10).is_err());
+        assert!(k
+            .mem_escribir(pid_v2, "lux://mem/config", 0, b"CFG2")
+            .is_ok());
+
+        // Recibir en v2 toda la cola sin pérdida y responder al RPC en vuelo
+        let mut recibidos = Vec::new();
+        while let Some(m) = k.recibir(pid_v2, 200).unwrap() {
+            if let Some(cid) = m.corr_id {
+                k.responder_como(pid_v2, cid, "rpc_ok_v2").unwrap();
+            }
+            recibidos.push((m.asunto, m.carga));
+            if recibidos.len() >= 4 {
+                break;
+            }
+        }
+        assert_eq!(rpc_thread.join().unwrap().unwrap(), "rpc_ok_v2");
+        assert!(recibidos.contains(&("cmd".to_string(), "antes".to_string())));
+        assert!(recibidos.contains(&("op:10".to_string(), "durante_h".to_string())));
+        assert!(recibidos.contains(&("cmd".to_string(), "durante_ruta".to_string())));
+        assert!(recibidos.contains(&("op:77".to_string(), "rpc_en_vuelo".to_string())));
+
+        // El handle numérico pre-abierto apunta ahora en O(1) a pid_v2
+        assert!(k.enviar_por_handle(pid_cli, h_cli, 99, "post_swap").unwrap());
+        let post = k.recibir(pid_v2, 100).unwrap().unwrap();
+        assert_eq!(post.asunto, "op:99");
+        assert_eq!(post.carga, "post_swap");
+
+        let evs = k.inspeccionar("lux://sistema/eventos").unwrap();
+        assert!(evs.contains("\"tipo\":\"hotswap\""), "eventos: {}", evs);
+        assert!(evs.contains("mensajes_transferidos=2"), "eventos: {}", evs);
+        assert!(evs.contains("segmentos_preservados=1"), "eventos: {}", evs);
+    }
+
+    #[test]
+    fn test_v500_hotswap_transferir_segmentos_directo_y_rollback() {
+        let k = NucleoLux::por_defecto();
+        let pid_padre = k
+            .registrar_proceso(
+                None,
+                "lux://proc/sup",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_a = k
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/seg",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_b = k
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/seg_b",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+
+        k.mem_crear(pid_a, "lux://mem/directo", 16).unwrap();
+        k.mem_escribir(pid_a, "lux://mem/directo", 0, b"CRITICO").unwrap();
+        assert_eq!(k.transferir_segmentos(pid_a, pid_b), 1);
+        k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
+        let (buf, _) = k.mem_leer(pid_b, "lux://mem/directo", 0, 7).unwrap();
+        assert_eq!(&buf, b"CRITICO");
+
+        // Probar rollback ante fallo de arranque del candidato
+        assert!(k.enviar(pid_padre, "lux://proc/seg_b", "msg", "previo").unwrap());
+        let prep = k
+            .preparar_hotswap(
+                Some(pid_padre),
+                "lux://proc/seg_b",
+                Capacidades::default(),
+                0,
+                None,
+            )
+            .unwrap();
+        let pid_fallido = prep.pid_nuevo;
+        assert!(k.enviar(pid_padre, "lux://proc/seg_b", "msg", "durante").unwrap());
+
+        k.revertir_hotswap(&prep, "fallo_arranque_simulado").unwrap();
+
+        assert_eq!(k.resolver_pid("lux://proc/seg_b").unwrap(), pid_b);
+        let (buf_rev, _) = k.mem_leer(pid_b, "lux://mem/directo", 0, 7).unwrap();
+        assert_eq!(&buf_rev, b"CRITICO");
+        assert!(k.mem_leer(pid_fallido, "lux://mem/directo", 0, 7).is_err());
+
+        let m1 = k.recibir(pid_b, 50).unwrap().unwrap();
+        let m2 = k.recibir(pid_b, 50).unwrap().unwrap();
+        assert_eq!(m1.carga, "previo");
+        assert_eq!(m2.carga, "durante");
+
+        let proc_fail = k.obtener_proceso(pid_fallido).unwrap();
+        assert!(matches!(proc_fail.estado(), EstadoProceso::Fallido(ref e) if e.contains("fallo_arranque_simulado")));
+
+        let evs = k.inspeccionar("lux://sistema/eventos").unwrap();
+        assert!(evs.contains("hotswap_revertido"), "eventos: {}", evs);
     }
 }

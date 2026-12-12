@@ -43,6 +43,7 @@ pub struct ProyectoManifiesto {
     pub entrada: String,
     pub salida: String,
     pub env_archivo: Option<String>,
+    pub target: crate::codegen::TargetCompilacion,
     pub boveda: BovedaManifiesto,
 }
 
@@ -84,6 +85,7 @@ pub struct PerfilManifiesto {
     pub entrada: Option<String>,
     pub salida: Option<String>,
     pub env_archivo: Option<String>,
+    pub target: Option<crate::codegen::TargetCompilacion>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
     pub permisos_bloqueados: Option<Vec<String>>,
@@ -134,15 +136,35 @@ pub struct ServicioManifiesto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependenciaManifiesto {
+    pub alias: String,
+    pub ruta: Option<String>,
+    pub url: Option<String>,
+    pub sha256: Option<String>,
+    pub permisos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependenciaResuelta {
+    pub alias: String,
+    pub archivo_local: PathBuf,
+    pub url: Option<String>,
+    pub sha256: Option<String>,
+    pub permisos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifiestoLux {
     pub proyecto: ProyectoManifiesto,
     pub construccion: BovedaManifiesto,
+    pub construccion_target: Option<crate::codegen::TargetCompilacion>,
     pub limites: LimitesManifiesto,
     pub seguridad: SeguridadManifiesto,
     pub entorno: BTreeMap<String, String>,
     pub perfiles: BTreeMap<String, PerfilManifiesto>,
     pub servicios: Vec<ServicioManifiesto>,
     pub orden_arranque_servicios: Vec<String>,
+    pub dependencias: BTreeMap<String, DependenciaManifiesto>,
 }
 
 /// Valida que una dirección TCP tenga formato `host:puerto` válido (IPv4/hostname o `[ipv6]:puerto`, puerto 1..=65535).
@@ -383,6 +405,7 @@ pub struct ConfigResueltaProyecto {
     pub entrada: PathBuf,
     pub salida: PathBuf,
     pub env_archivo: Option<PathBuf>,
+    pub target: crate::codegen::TargetCompilacion,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
     pub permisos_bloqueados: Option<Vec<String>>,
@@ -399,6 +422,7 @@ pub struct ConfigResueltaProyecto {
     pub identidad_nodo: Option<PathBuf>,
     pub relay_boveda: Option<String>,
     pub entorno: BTreeMap<String, String>,
+    pub dependencias: BTreeMap<String, DependenciaResuelta>,
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +462,7 @@ enum SeccionActiva {
     Perfil(String),
     PerfilLimites(String),
     PerfilEntorno(String),
+    Dependencia(String),
     Servicio(usize),
 }
 
@@ -452,9 +477,104 @@ impl SeccionActiva {
             SeccionActiva::Perfil(n) => format!("[perfil.{}]", n),
             SeccionActiva::PerfilLimites(n) => format!("[perfil.{}.limites]", n),
             SeccionActiva::PerfilEntorno(n) => format!("[perfil.{}.entorno]", n),
+            SeccionActiva::Dependencia(a) => format!("[dependencias.{}]", a),
             SeccionActiva::Servicio(i) => format!("[[servicio]] #{}", i + 1),
         }
     }
+}
+
+fn es_alias_dependencia_valido(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parsear_tabla_dependencias(
+    tablas: BTreeMap<String, TablaToml>,
+) -> Result<BTreeMap<String, DependenciaManifiesto>, String> {
+    let mut deps = BTreeMap::new();
+    for (alias, tabla) in tablas {
+        let sec_label = format!("[dependencias.{}]", alias);
+        let mut ruta: Option<String> = None;
+        let mut url: Option<String> = None;
+        let mut sha256: Option<String> = None;
+        let mut permisos: Option<Vec<String>> = None;
+
+        for (k, ent) in &tabla {
+            match k.as_str() {
+                "ruta" => ruta = Some(as_cadena_no_vacia(ent, k)?),
+                "url" => {
+                    let u = as_cadena_no_vacia(ent, k)?;
+                    if u.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || (!u.starts_with("https://") && !u.starts_with("http://"))
+                    {
+                        return Err(format!(
+                            "Línea {}: 'url' inválida '{}' en {} (debe comenzar con 'https://' o 'http://' sin espacios)",
+                            ent.linea, u, sec_label
+                        ));
+                    }
+                    url = Some(u);
+                }
+                "sha256" => {
+                    let raw = as_cadena_no_vacia(ent, k)?;
+                    let hex = raw.trim().to_ascii_lowercase();
+                    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!(
+                            "Línea {}: 'sha256' inválido '{}' en {} (se requieren 64 dígitos hexadecimales)",
+                            ent.linea, raw, sec_label
+                        ));
+                    }
+                    sha256 = Some(hex);
+                }
+                "permisos" => {
+                    let lista = as_lista_cadenas(ent, k)?;
+                    validar_lista_permisos(&lista, ent.linea)?;
+                    permisos = Some(lista);
+                }
+                otro => {
+                    return Err(format!(
+                        "Línea {}: clave desconocida '{}' en {}",
+                        ent.linea, otro, sec_label
+                    ));
+                }
+            }
+        }
+
+        match (&ruta, &url) {
+            (None, None) => {
+                return Err(format!(
+                    "Falta el origen en {}: especifica exactamente 'ruta' o 'url'",
+                    sec_label
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "Configuración ambigua en {}: no puedes especificar 'ruta' y 'url' a la vez",
+                    sec_label
+                ));
+            }
+            (None, Some(_)) if sha256.is_none() => {
+                return Err(format!(
+                    "La dependencia remota {} con 'url' requiere el campo obligatorio 'sha256'",
+                    sec_label
+                ));
+            }
+            _ => {}
+        }
+
+        deps.insert(
+            alias.clone(),
+            DependenciaManifiesto {
+                alias,
+                ruta,
+                url,
+                sha256,
+                permisos: permisos.unwrap_or_default(),
+            },
+        );
+    }
+    Ok(deps)
 }
 
 struct CursorToml<'a> {
@@ -1245,6 +1365,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     let mut tablas_perfiles: BTreeMap<String, TablaToml> = BTreeMap::new();
     let mut tablas_perfiles_limites: BTreeMap<String, TablaToml> = BTreeMap::new();
     let mut tablas_perfiles_entorno: BTreeMap<String, TablaToml> = BTreeMap::new();
+    let mut tablas_dependencias: BTreeMap<String, TablaToml> = BTreeMap::new();
     let mut tablas_servicios: Vec<TablaToml> = Vec::new();
 
     while !cursor.fin() {
@@ -1295,6 +1416,19 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                         [s] if s == "entorno" => {
                             tabla_entorno.get_or_insert_with(BTreeMap::new);
                             (SeccionActiva::Entorno, "[entorno]".to_string())
+                        }
+                        [d, alias] if d == "dependencias" => {
+                            if !es_alias_dependencia_valido(alias) {
+                                return Err(format!(
+                                    "Línea {}: alias de dependencia inválido '{}' en '[dependencias.{}]' (usa [A-Za-z0-9_-])",
+                                    linea_enc, alias, alias
+                                ));
+                            }
+                            tablas_dependencias.entry(alias.clone()).or_default();
+                            (
+                                SeccionActiva::Dependencia(alias.clone()),
+                                format!("[dependencias.{}]", alias),
+                            )
                         }
                         [p, nombre] if p == "perfil" => {
                             if nombre.trim().is_empty() {
@@ -1414,6 +1548,10 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                         let t = tablas_perfiles_entorno.entry(n.clone()).or_default();
                         insertar_clave_unica(t, clave, entrada, &etiqueta)?;
                     }
+                    SeccionActiva::Dependencia(alias) => {
+                        let t = tablas_dependencias.entry(alias.clone()).or_default();
+                        insertar_clave_unica(t, clave, entrada, &etiqueta)?;
+                    }
                     SeccionActiva::Servicio(idx) => {
                         let t = &mut tablas_servicios[*idx];
                         insertar_clave_unica(t, clave, entrada, &etiqueta)?;
@@ -1426,11 +1564,18 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     // [proyecto] (obligatorio)
     let t_proy = tabla_proyecto
         .ok_or_else(|| "Línea 1: falta la sección obligatoria [proyecto] en lux.toml".to_string())?;
+    let parsear_target_entrada = |ent: &EntradaToml, clave: &str| {
+        let val = as_cadena_no_vacia(ent, clave)?;
+        crate::codegen::TargetCompilacion::desde_str(&val)
+            .map_err(|e| format!("Línea {}: {}", ent.linea, e))
+    };
+
     let mut nombre: Option<String> = None;
     let mut version: Option<String> = None;
     let mut entrada: Option<String> = None;
     let mut salida: Option<String> = None;
     let mut env_archivo: Option<String> = None;
+    let mut target_proyecto: Option<crate::codegen::TargetCompilacion> = None;
     let mut boveda_proyecto = BovedaManifiesto::default();
     for (k, ent) in &t_proy {
         match k.as_str() {
@@ -1448,6 +1593,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             "entrada" => entrada = Some(as_cadena_no_vacia(ent, k)?),
             "salida" => salida = Some(as_cadena_no_vacia(ent, k)?),
             "env_archivo" => env_archivo = Some(as_cadena_no_vacia(ent, k)?),
+            "target" => target_proyecto = Some(parsear_target_entrada(ent, k)?),
             clave if aplicar_campo_boveda(&mut boveda_proyecto, clave, ent)? => {}
             otro => {
                 return Err(format!(
@@ -1467,14 +1613,18 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         version: version.unwrap_or_else(|| "0.1.0".to_string()),
         entrada: entrada.unwrap_or_else(|| "main.lux".to_string()),
         env_archivo,
+        target: target_proyecto.unwrap_or_default(),
         boveda: boveda_proyecto,
     };
 
     // [construccion]
     let mut construccion = BovedaManifiesto::default();
+    let mut construccion_target: Option<crate::codegen::TargetCompilacion> = None;
     if let Some(ref t) = tabla_construccion {
         for (k, ent) in t {
-            if !aplicar_campo_boveda(&mut construccion, k.as_str(), ent)? {
+            if k == "target" {
+                construccion_target = Some(parsear_target_entrada(ent, k)?);
+            } else if !aplicar_campo_boveda(&mut construccion, k.as_str(), ent)? {
                 return Err(format!(
                     "Línea {}: clave desconocida '{}' en [construccion]",
                     ent.linea, k
@@ -1545,6 +1695,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 "entrada" => perf.entrada = Some(as_cadena_no_vacia(ent, k)?),
                 "salida" => perf.salida = Some(as_cadena_no_vacia(ent, k)?),
                 "env_archivo" => perf.env_archivo = Some(as_cadena_no_vacia(ent, k)?),
+                "target" => perf.target = Some(parsear_target_entrada(ent, k)?),
                 "max_memoria_mb" => {
                     perf.limites.max_memoria_mb = Some(as_memoria_mb_positiva(ent, k)?)
                 }
@@ -1731,17 +1882,20 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         servicios.push(srv);
     }
 
+    let dependencias = parsear_tabla_dependencias(tablas_dependencias)?;
     let orden_arranque_servicios = orden_arranque_servicios(&servicios)?;
 
     Ok(ManifiestoLux {
         proyecto,
         construccion,
+        construccion_target,
         limites,
         seguridad,
         entorno,
         perfiles,
         servicios,
         orden_arranque_servicios,
+        dependencias,
     })
 }
 
@@ -2022,6 +2176,12 @@ pub fn resolver_proyecto(
         None => None,
     };
 
+    let target = perf_opt
+        .as_ref()
+        .and_then(|(_, p)| p.target)
+        .or(manifiesto.construccion_target)
+        .unwrap_or(manifiesto.proyecto.target);
+
     let mut limites = manifiesto.limites.clone();
     if let Some((_, p)) = &perf_opt {
         if let Some(mb) = p.limites.max_memoria_mb {
@@ -2102,6 +2262,8 @@ pub fn resolver_proyecto(
         }
     }
 
+    let dependencias = resolver_dependencias_manifiesto(manifiesto, &raiz_proyecto)?;
+
     Ok(ConfigResueltaProyecto {
         raiz_proyecto,
         ruta_manifiesto: ruta_manifiesto.to_path_buf(),
@@ -2111,6 +2273,7 @@ pub fn resolver_proyecto(
         entrada,
         salida,
         env_archivo,
+        target,
         limites,
         permisos_permitidos,
         permisos_bloqueados,
@@ -2127,7 +2290,37 @@ pub fn resolver_proyecto(
         identidad_nodo,
         relay_boveda: boveda_resuelta.relay_boveda,
         entorno,
+        dependencias,
     })
+}
+
+pub fn resolver_dependencias_manifiesto(
+    manifiesto: &ManifiestoLux,
+    raiz_proyecto: &Path,
+) -> Result<BTreeMap<String, DependenciaResuelta>, String> {
+    let mut dependencias = BTreeMap::new();
+    for (alias, dep) in &manifiesto.dependencias {
+        let archivo_local = if let Some(ref rel) = dep.ruta {
+            resolver_ruta_segura(raiz_proyecto, rel, &format!("dependencias.{}.ruta", alias))?
+        } else {
+            resolver_ruta_segura(
+                raiz_proyecto,
+                &format!(".lux_cache/{}.lux", alias),
+                &format!("dependencias.{}.cache", alias),
+            )?
+        };
+        dependencias.insert(
+            alias.clone(),
+            DependenciaResuelta {
+                alias: alias.clone(),
+                archivo_local,
+                url: dep.url.clone(),
+                sha256: dep.sha256.clone(),
+                permisos: dep.permisos.clone(),
+            },
+        );
+    }
+    Ok(dependencias)
 }
 
 pub fn capacidades_solicitadas(caps: &Capacidades) -> Vec<&'static str> {
@@ -2838,5 +3031,137 @@ llave_remota = "127.0.0.1:7443"
                 toml
             );
         }
+    }
+
+    #[test]
+    fn test_v500_manifiesto_target_edge_y_precedencia() {
+        let toml_def = "[proyecto]\nnombre = \"base\"\n";
+        let m_def = parsear_manifiesto(toml_def).unwrap();
+        assert_eq!(m_def.proyecto.target, crate::codegen::TargetCompilacion::Wasm);
+        let cfg_def = resolver_proyecto(&m_def, Path::new("/tmp/p/lux.toml"), None).unwrap();
+        assert_eq!(cfg_def.target, crate::codegen::TargetCompilacion::Wasm);
+
+        let toml_edge = r#"
+[proyecto]
+nombre = "edge_app"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+target = "edge"
+
+[perfil.nativo]
+target = "wasm"
+
+[perfil.worker]
+target = "edge"
+"#;
+        let m_edge = parsear_manifiesto(toml_edge).expect("debe parsear target edge");
+        let cfg_edge = resolver_proyecto(&m_edge, Path::new("/tmp/p/lux.toml"), None).unwrap();
+        assert_eq!(cfg_edge.target, crate::codegen::TargetCompilacion::Edge);
+
+        let cfg_nat =
+            resolver_proyecto(&m_edge, Path::new("/tmp/p/lux.toml"), Some("nativo")).unwrap();
+        assert_eq!(cfg_nat.target, crate::codegen::TargetCompilacion::Wasm);
+
+        let toml_cons = r#"
+[proyecto]
+nombre = "edge_cons"
+
+[construccion]
+target = "edge"
+"#;
+        let m_cons = parsear_manifiesto(toml_cons).expect("debe aceptar target en [construccion]");
+        let cfg_cons = resolver_proyecto(&m_cons, Path::new("/tmp/p/lux.toml"), None).unwrap();
+        assert_eq!(cfg_cons.target, crate::codegen::TargetCompilacion::Edge);
+
+        let toml_bad = "[proyecto]\nnombre = \"bad\"\ntarget = \"desconocido\"\n";
+        let err = parsear_manifiesto(toml_bad).expect_err("target inválido debe fallar");
+        assert!(err.contains("Target desconocido"), "{}", err);
+    }
+
+    #[test]
+    fn test_v500_deps_parseo_y_validacion_fail_closed() {
+        let hash_valido = "A".repeat(64);
+        let toml_ok = format!(
+            r#"
+[proyecto]
+nombre = "app_deps"
+
+[dependencias.fechas]
+ruta = "libs/fechas.lux"
+
+[dependencias.logger]
+ruta = "libs/logger.lux"
+sha256 = "{hash}"
+permisos = ["consola", "tiempo"]
+
+[dependencias.remota]
+url = "https://paquetes.ejemplo.org/remota.lux"
+sha256 = "{hash}"
+"#,
+            hash = hash_valido
+        );
+        let m = parsear_manifiesto(&toml_ok).expect("debe parsear [dependencias.*]");
+        assert_eq!(m.dependencias.len(), 3);
+
+        // Por defecto permisos = [] (caja cerrada pura / fail-closed)
+        let d_fechas = m.dependencias.get("fechas").unwrap();
+        assert!(d_fechas.permisos.is_empty());
+        assert_eq!(d_fechas.ruta.as_deref(), Some("libs/fechas.lux"));
+
+        let d_logger = m.dependencias.get("logger").unwrap();
+        assert_eq!(d_logger.permisos, vec!["consola", "tiempo"]);
+        assert_eq!(d_logger.sha256.as_deref(), Some("a".repeat(64).as_str()));
+
+        let res = resolver_proyecto(&m, Path::new("/tmp/proy/lux.toml"), None).unwrap();
+        assert_eq!(
+            res.dependencias["fechas"].archivo_local,
+            PathBuf::from("/tmp/proy/libs/fechas.lux")
+        );
+        assert_eq!(
+            res.dependencias["remota"].archivo_local,
+            PathBuf::from("/tmp/proy/.lux_cache/remota.lux")
+        );
+
+        // Rechazar dependencia sin ruta ni url
+        assert!(parsear_manifiesto(
+            "[proyecto]\nnombre = \"x\"\n[dependencias.vacia]\npermisos = []\n"
+        )
+        .is_err());
+
+        // Rechazar ruta y url simultáneas
+        assert!(parsear_manifiesto(
+            &format!(
+                "[proyecto]\nnombre = \"x\"\n[dependencias.doble]\nruta = \"a.lux\"\nurl = \"https://ejemplo.org/a.lux\"\nsha256 = \"{}\"\n",
+                "b".repeat(64)
+            )
+        )
+        .is_err());
+
+        // Rechazar url sin sha256
+        let err_url_sin_sha = parsear_manifiesto(
+            "[proyecto]\nnombre = \"x\"\n[dependencias.rem]\nurl = \"https://ejemplo.org/a.lux\"\n",
+        )
+        .unwrap_err();
+        assert!(err_url_sin_sha.contains("sha256"), "{}", err_url_sin_sha);
+
+        // Rechazar permiso desconocido
+        let err_perm = parsear_manifiesto(
+            "[proyecto]\nnombre = \"x\"\n[dependencias.badp]\nruta = \"a.lux\"\npermisos = [\"superpoder\"]\n",
+        )
+        .unwrap_err();
+        assert!(err_perm.contains("superpoder"), "{}", err_perm);
+
+        // Rechazar sha256 inválido
+        assert!(parsear_manifiesto(
+            "[proyecto]\nnombre = \"x\"\n[dependencias.badsha]\nruta = \"a.lux\"\nsha256 = \"1234\"\n"
+        )
+        .is_err());
+
+        // Rechazar traversal en ruta de dependencia
+        let m_trav = parsear_manifiesto(
+            "[proyecto]\nnombre = \"x\"\n[dependencias.trav]\nruta = \"../fuera.lux\"\n",
+        )
+        .unwrap();
+        assert!(resolver_proyecto(&m_trav, Path::new("/tmp/proy/lux.toml"), None).is_err());
     }
 }
