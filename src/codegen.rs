@@ -629,7 +629,42 @@ impl ContextoFn {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetCompilacion {
+    #[default]
+    Wasm,
+    Edge,
+}
+
+impl TargetCompilacion {
+    pub fn desde_str(valor: &str) -> Result<Self, String> {
+        match valor.trim().to_ascii_lowercase().as_str() {
+            "wasm" => Ok(Self::Wasm),
+            "edge" => Ok(Self::Edge),
+            otro => Err(format!(
+                "Target desconocido '{}'. Opciones válidas: wasm, edge",
+                otro
+            )),
+        }
+    }
+
+    pub fn como_str(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::Edge => "edge",
+        }
+    }
+}
+
 pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, String> {
+    compilar_con_target(programa, caps, TargetCompilacion::Wasm)
+}
+
+pub fn compilar_con_target(
+    programa: &Programa,
+    caps: &Capacidades,
+    target: TargetCompilacion,
+) -> Result<Vec<u8>, String> {
     // 1. Asignar índices de funciones según capacidades (0 imports si no pide nada)
     let mut siguiente_fn = 0u32;
 
@@ -1143,6 +1178,13 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         ));
     }
 
+    let edge_necesita_alloc = target == TargetCompilacion::Edge
+        && defs_usuario.iter().any(|(_, _, _, _, params, _, _)| {
+            params
+                .iter()
+                .any(|p| matches!(p.tipo, Tipo::Texto | Tipo::Bytes))
+        });
+
     // 5. Tree-shaking del runtime: cerradura transitiva y remapeo compacto de índices WASM
     let mut vivas = [false; NUM_RT_IDS];
     let mut cola = VecDeque::new();
@@ -1163,6 +1205,9 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
                 cola.push_back(id);
             }
         }
+    } else if edge_necesita_alloc && !vivas[RtId::Alloc.idx()] {
+        vivas[RtId::Alloc.idx()] = true;
+        cola.push_back(RtId::Alloc);
     }
     while let Some(id) = cola.pop_front() {
         for &dep in id.deps() {
@@ -1228,8 +1273,14 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
     exports.export("_start", ExportKind::Func, fn_start_final);
+    if caps.usa_host_lux() || edge_necesita_alloc {
+        exports.export(
+            "__lux_alloc",
+            ExportKind::Func,
+            rt_final[RtId::Alloc.idx()].unwrap(),
+        );
+    }
     if caps.usa_host_lux() {
-        exports.export("__lux_alloc", ExportKind::Func, rt_final[RtId::Alloc.idx()].unwrap());
         exports.export(
             "__lux_list_new",
             ExportKind::Func,

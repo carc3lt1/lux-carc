@@ -43,6 +43,7 @@ pub struct ProyectoManifiesto {
     pub entrada: String,
     pub salida: String,
     pub env_archivo: Option<String>,
+    pub target: crate::codegen::TargetCompilacion,
     pub boveda: BovedaManifiesto,
 }
 
@@ -84,6 +85,7 @@ pub struct PerfilManifiesto {
     pub entrada: Option<String>,
     pub salida: Option<String>,
     pub env_archivo: Option<String>,
+    pub target: Option<crate::codegen::TargetCompilacion>,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
     pub permisos_bloqueados: Option<Vec<String>>,
@@ -137,6 +139,7 @@ pub struct ServicioManifiesto {
 pub struct ManifiestoLux {
     pub proyecto: ProyectoManifiesto,
     pub construccion: BovedaManifiesto,
+    pub construccion_target: Option<crate::codegen::TargetCompilacion>,
     pub limites: LimitesManifiesto,
     pub seguridad: SeguridadManifiesto,
     pub entorno: BTreeMap<String, String>,
@@ -383,6 +386,7 @@ pub struct ConfigResueltaProyecto {
     pub entrada: PathBuf,
     pub salida: PathBuf,
     pub env_archivo: Option<PathBuf>,
+    pub target: crate::codegen::TargetCompilacion,
     pub limites: LimitesManifiesto,
     pub permisos_permitidos: Option<Vec<String>>,
     pub permisos_bloqueados: Option<Vec<String>>,
@@ -1426,11 +1430,18 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     // [proyecto] (obligatorio)
     let t_proy = tabla_proyecto
         .ok_or_else(|| "Línea 1: falta la sección obligatoria [proyecto] en lux.toml".to_string())?;
+    let parsear_target_entrada = |ent: &EntradaToml, clave: &str| {
+        let val = as_cadena_no_vacia(ent, clave)?;
+        crate::codegen::TargetCompilacion::desde_str(&val)
+            .map_err(|e| format!("Línea {}: {}", ent.linea, e))
+    };
+
     let mut nombre: Option<String> = None;
     let mut version: Option<String> = None;
     let mut entrada: Option<String> = None;
     let mut salida: Option<String> = None;
     let mut env_archivo: Option<String> = None;
+    let mut target_proyecto: Option<crate::codegen::TargetCompilacion> = None;
     let mut boveda_proyecto = BovedaManifiesto::default();
     for (k, ent) in &t_proy {
         match k.as_str() {
@@ -1448,6 +1459,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             "entrada" => entrada = Some(as_cadena_no_vacia(ent, k)?),
             "salida" => salida = Some(as_cadena_no_vacia(ent, k)?),
             "env_archivo" => env_archivo = Some(as_cadena_no_vacia(ent, k)?),
+            "target" => target_proyecto = Some(parsear_target_entrada(ent, k)?),
             clave if aplicar_campo_boveda(&mut boveda_proyecto, clave, ent)? => {}
             otro => {
                 return Err(format!(
@@ -1467,14 +1479,18 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         version: version.unwrap_or_else(|| "0.1.0".to_string()),
         entrada: entrada.unwrap_or_else(|| "main.lux".to_string()),
         env_archivo,
+        target: target_proyecto.unwrap_or_default(),
         boveda: boveda_proyecto,
     };
 
     // [construccion]
     let mut construccion = BovedaManifiesto::default();
+    let mut construccion_target: Option<crate::codegen::TargetCompilacion> = None;
     if let Some(ref t) = tabla_construccion {
         for (k, ent) in t {
-            if !aplicar_campo_boveda(&mut construccion, k.as_str(), ent)? {
+            if k == "target" {
+                construccion_target = Some(parsear_target_entrada(ent, k)?);
+            } else if !aplicar_campo_boveda(&mut construccion, k.as_str(), ent)? {
                 return Err(format!(
                     "Línea {}: clave desconocida '{}' en [construccion]",
                     ent.linea, k
@@ -1545,6 +1561,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 "entrada" => perf.entrada = Some(as_cadena_no_vacia(ent, k)?),
                 "salida" => perf.salida = Some(as_cadena_no_vacia(ent, k)?),
                 "env_archivo" => perf.env_archivo = Some(as_cadena_no_vacia(ent, k)?),
+                "target" => perf.target = Some(parsear_target_entrada(ent, k)?),
                 "max_memoria_mb" => {
                     perf.limites.max_memoria_mb = Some(as_memoria_mb_positiva(ent, k)?)
                 }
@@ -1736,6 +1753,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     Ok(ManifiestoLux {
         proyecto,
         construccion,
+        construccion_target,
         limites,
         seguridad,
         entorno,
@@ -2022,6 +2040,12 @@ pub fn resolver_proyecto(
         None => None,
     };
 
+    let target = perf_opt
+        .as_ref()
+        .and_then(|(_, p)| p.target)
+        .or(manifiesto.construccion_target)
+        .unwrap_or(manifiesto.proyecto.target);
+
     let mut limites = manifiesto.limites.clone();
     if let Some((_, p)) = &perf_opt {
         if let Some(mb) = p.limites.max_memoria_mb {
@@ -2111,6 +2135,7 @@ pub fn resolver_proyecto(
         entrada,
         salida,
         env_archivo,
+        target,
         limites,
         permisos_permitidos,
         permisos_bloqueados,
@@ -2838,5 +2863,50 @@ llave_remota = "127.0.0.1:7443"
                 toml
             );
         }
+    }
+
+    #[test]
+    fn test_v500_manifiesto_target_edge_y_precedencia() {
+        let toml_def = "[proyecto]\nnombre = \"base\"\n";
+        let m_def = parsear_manifiesto(toml_def).unwrap();
+        assert_eq!(m_def.proyecto.target, crate::codegen::TargetCompilacion::Wasm);
+        let cfg_def = resolver_proyecto(&m_def, Path::new("/tmp/p/lux.toml"), None).unwrap();
+        assert_eq!(cfg_def.target, crate::codegen::TargetCompilacion::Wasm);
+
+        let toml_edge = r#"
+[proyecto]
+nombre = "edge_app"
+entrada = "src/main.lux"
+salida = "dist/app.wasm"
+target = "edge"
+
+[perfil.nativo]
+target = "wasm"
+
+[perfil.worker]
+target = "edge"
+"#;
+        let m_edge = parsear_manifiesto(toml_edge).expect("debe parsear target edge");
+        let cfg_edge = resolver_proyecto(&m_edge, Path::new("/tmp/p/lux.toml"), None).unwrap();
+        assert_eq!(cfg_edge.target, crate::codegen::TargetCompilacion::Edge);
+
+        let cfg_nat =
+            resolver_proyecto(&m_edge, Path::new("/tmp/p/lux.toml"), Some("nativo")).unwrap();
+        assert_eq!(cfg_nat.target, crate::codegen::TargetCompilacion::Wasm);
+
+        let toml_cons = r#"
+[proyecto]
+nombre = "edge_cons"
+
+[construccion]
+target = "edge"
+"#;
+        let m_cons = parsear_manifiesto(toml_cons).expect("debe aceptar target en [construccion]");
+        let cfg_cons = resolver_proyecto(&m_cons, Path::new("/tmp/p/lux.toml"), None).unwrap();
+        assert_eq!(cfg_cons.target, crate::codegen::TargetCompilacion::Edge);
+
+        let toml_bad = "[proyecto]\nnombre = \"bad\"\ntarget = \"desconocido\"\n";
+        let err = parsear_manifiesto(toml_bad).expect_err("target inválido debe fallar");
+        assert!(err.contains("Target desconocido"), "{}", err);
     }
 }
