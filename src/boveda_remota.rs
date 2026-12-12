@@ -743,7 +743,7 @@ mod tests {
             Duration::from_secs(3),
         )
         .expect_err("clave de servidor distinta debe abortar handshake");
-        assert!(!err_mitm.contains("403"), "debió abortar antes de HTTP/LXP: {}", err_mitm);
+        assert!(err_mitm.contains("Identidad remota no coincide"), "debió abortar antes de HTTP/LXP: {}", err_mitm);
         let stats_tras_mitm = srv.estadisticas();
         assert_eq!(stats_tras_mitm.peticiones_ok, 0);
         assert_eq!(stats_tras_mitm.peticiones_rechazadas, 0);
