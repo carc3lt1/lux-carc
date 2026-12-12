@@ -452,6 +452,7 @@ fn firma_tipo_base(id: u32) -> (&'static [ValType], &'static [ValType]) {
         64 => (&[I32, I32, I32, I32, I32], &[I64]),
         65 => (&[I64, I64, I32], &[I32]),
         66 => (&[I64, I64, I32, I64], &[I32]),
+        67 => (&[I32, I32, I64], &[I64]),
         otro => unreachable!("tipo base desconocido: {}", otro),
     }
 }
@@ -742,6 +743,7 @@ pub fn compilar_con_target(
         add_host("kernel_mi_pid", 16, Tipo::Entero);
         add_host("kernel_lanzar", 42, Tipo::Entero);
         add_host("kernel_detener", 2, Tipo::Booleano);
+        add_host("kernel_recargar", 67, Tipo::Entero);
         add_host("kernel_montar", 31, Tipo::Vacio);
         add_host("kernel_desmontar", 2, Tipo::Booleano);
         add_host("kernel_enviar", 20, Tipo::Booleano);

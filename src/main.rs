@@ -5540,6 +5540,89 @@ console.log("NODE_E2E_OK");
     }
 
     #[test]
+    fn test_v500_hotswap_e2e_wasm_multiproceso() {
+        let (wasm_min, _) = compilar_fuente("sea x = 42\n").unwrap();
+        assert_eq!(wasm_min.len(), 159);
+
+        let err_cap =
+            compilar_fuente("sea r = kernel_recargar(\"lux://proc/w\", \"\", 1000)\n").unwrap_err();
+        assert!(err_cap.contains("pide kernel"), "err: {}", err_cap);
+
+        let codigo = r#"
+            pide consola
+            pide kernel
+
+            fijo CODIGO_V1 = "pide kernel\nkernel_mem_crear(\"lux://mem/estado\", 32)\nsea _v = kernel_mem_escribir(\"lux://mem/estado\", 0, a_bytes(\"SALDO=9001\"))\nsea _f = kernel_mem_presentar(\"lux://mem/estado\")\nsea _ok = kernel_enviar(\"@1\", \"v1_listo\", \"ok\")\nsea _esp = kernel_mem_esperar(\"lux://mem/estado\", 1, 1000)\nmientras verdadero {\n    sea req = kernel_recibir(3000)\n    si no contiene(req, \"asunto\") { romper }\n    si req[\"asunto\"] == \"orden\" {\n        sea _r = kernel_enviar(\"@1\", \"hecho_v1\", req[\"carga\"])\n    } sino {\n        kernel_responder(a_entero(req[\"corr_id\"]), \"v1:\" + req[\"carga\"])\n    }\n}\n"
+
+            fijo CODIGO_V2 = "pide kernel\nsea est_init = a_texto(kernel_mem_leer(\"lux://mem/estado\", 0, 10))\nmientras verdadero {\n    sea req = kernel_recibir(3000)\n    si no contiene(req, \"asunto\") { romper }\n    si req[\"asunto\"] == \"orden\" {\n        sea _r = kernel_enviar(\"@1\", \"hecho_v2\", req[\"carga\"] + \"|\" + est_init)\n    } sino {\n        sea est_actual = a_texto(kernel_mem_leer(\"lux://mem/estado\", 0, 10))\n        kernel_responder(a_entero(req[\"corr_id\"]), \"v2:\" + req[\"asunto\"] + \":\" + req[\"carga\"] + \"|\" + est_actual)\n    }\n}\n"
+
+            fijo PID_V1 = kernel_lanzar("lux://proc/worker", CODIGO_V1, 5000000, "si_falla")
+            sea listo = kernel_recibir(3000)
+            muestra "init=" + listo["asunto"]
+
+            sea h = kernel_abrir("lux://proc/worker")
+            sea _enc = kernel_enviar("lux://proc/worker", "orden", "tx_antes")
+
+            fijo PID_V2 = kernel_recargar("lux://proc/worker", CODIGO_V2, 5000000)
+            muestra "swap=" + a_texto(PID_V1 != PID_V2)
+
+            sea proc_msg = kernel_recibir(3000)
+            muestra "ipc=" + proc_msg["asunto"] + ":" + proc_msg["carga"]
+
+            sea resp_h = kernel_llamar_id(h, 5, "via_handle", 3000)
+            muestra "rpc_h=" + resp_h
+
+            sea err_sintaxis = "no"
+            intentar {
+                sea _f1 = kernel_recargar("lux://proc/worker", "funcion rota( {", 5000000)
+            } capturar _e1 {
+                err_sintaxis = "si"
+            }
+            muestra "err_sintaxis=" + err_sintaxis
+
+            sea err_arranque = "no"
+            intentar {
+                sea _f2 = kernel_recargar("lux://proc/worker", "pide kernel\nlanzar \"boom_v3\"\n", 5000000)
+            } capturar _e2 {
+                err_arranque = "si"
+            }
+            muestra "err_arranque=" + err_arranque
+
+            sea resp_vivo = kernel_llamar("lux://proc/worker", "estado", "ok", 3000)
+            muestra "vivo=" + resp_vivo
+
+            sea evs = kernel_inspeccionar("lux://sistema/eventos")
+            muestra "ev_swap=" + a_texto(contiene_texto(evs, "\"tipo\":\"hotswap\""))
+            muestra "ev_rev=" + a_texto(contiene_texto(evs, "\"tipo\":\"hotswap_revertido\""))
+        "#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("programa hot-swap E2E debe compilar");
+        let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+            .expect("programa hot-swap E2E debe ejecutarse");
+        assert!(salida.contains("init=v1_listo\n"), "salida: {}", salida);
+        assert!(salida.contains("swap=verdadero\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("ipc=hecho_v2:tx_antes|SALDO=9001\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("rpc_h=v2:op:5:via_handle|SALDO=9001\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(salida.contains("err_sintaxis=si\n"), "salida: {}", salida);
+        assert!(salida.contains("err_arranque=si\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("vivo=v2:estado:ok|SALDO=9001\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(salida.contains("ev_swap=verdadero\n"), "salida: {}", salida);
+        assert!(salida.contains("ev_rev=verdadero\n"), "salida: {}", salida);
+    }
+
+    #[test]
     fn test_v46_kernel_mem_integridad_y_ultimo_escritor_wasm() {
         let codigo = r#"
             pide consola
