@@ -140,7 +140,11 @@ fn escribir_wrapper_funcion(
     let mut usados = HashSet::new();
     let mut params_js = Vec::with_capacity(parametros.len());
     for (i, p) in parametros.iter().enumerate() {
-        params_js.push((sanitizar_param_js(&p.nombre, i, &mut usados), &p.tipo, &p.nombre));
+        params_js.push((
+            sanitizar_param_js(&p.nombre, i, &mut usados),
+            &p.tipo,
+            &p.nombre,
+        ));
     }
 
     let firma_lux_params = parametros
@@ -190,8 +194,17 @@ fn escribir_wrapper_funcion(
     }
 
     let nombre_esc = escapar_cadena_js(nombre);
-    writeln!(out, "      const instancia = _asegurarInstanciaFunciones();").unwrap();
-    writeln!(out, "      const fn = instancia.exports[\"{}\"];", nombre_esc).unwrap();
+    writeln!(
+        out,
+        "      const instancia = _asegurarInstanciaFunciones();"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "      const fn = instancia.exports[\"{}\"];",
+        nombre_esc
+    )
+    .unwrap();
     writeln!(out, "      if (typeof fn !== \"function\") {{").unwrap();
     writeln!(
         out,
@@ -270,10 +283,18 @@ fn escribir_wrapper_funcion(
                 writeln!(out, "      return _res !== 0;").unwrap();
             }
             Tipo::Texto => {
-                writeln!(out, "      return _leerTexto(instancia.exports.memory, _res);").unwrap();
+                writeln!(
+                    out,
+                    "      return _leerTexto(instancia.exports.memory, _res);"
+                )
+                .unwrap();
             }
             Tipo::Bytes => {
-                writeln!(out, "      return _leerBytes(instancia.exports.memory, _res);").unwrap();
+                writeln!(
+                    out,
+                    "      return _leerBytes(instancia.exports.memory, _res);"
+                )
+                .unwrap();
             }
             Tipo::Lista(_) | Tipo::Mapa(_) | Tipo::Estructura(_) => {
                 writeln!(out, "      return _res | 0;").unwrap();
@@ -301,12 +322,7 @@ pub fn generar_puente_esm(programa: &Programa, caps: &Capacidades, nombre_wasm: 
         sanitizar_comentario(nombre_wasm)
     )
     .unwrap();
-    writeln!(
-        out,
-        "// Capacidades: {}",
-        sanitizar_comentario(&permisos)
-    )
-    .unwrap();
+    writeln!(out, "// Capacidades: {}", sanitizar_comentario(&permisos)).unwrap();
     writeln!(out).unwrap();
     out.push_str(
         r#"const _encoder = new TextEncoder();

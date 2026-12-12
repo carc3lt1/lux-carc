@@ -123,7 +123,9 @@ impl GuardiaTunel {
 
 impl Drop for GuardiaTunel {
     fn drop(&mut self) {
-        self.contadores.tuneles_activos.fetch_sub(1, Ordering::AcqRel);
+        self.contadores
+            .tuneles_activos
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -133,7 +135,8 @@ fn carga_desafio_relay(
     clave_pub: &[u8; TAM_CLAVE_PUB],
     desafio: &[u8; TAM_DESAFIO_RELAY],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(DOMINIO_REGISTRO_RELAY.len() + TAM_CLAVE_PUB + TAM_DESAFIO_RELAY);
+    let mut out =
+        Vec::with_capacity(DOMINIO_REGISTRO_RELAY.len() + TAM_CLAVE_PUB + TAM_DESAFIO_RELAY);
     out.extend_from_slice(DOMINIO_REGISTRO_RELAY);
     out.extend_from_slice(clave_pub);
     out.extend_from_slice(desafio);
@@ -143,7 +146,12 @@ fn carga_desafio_relay(
 fn conectar_tcp_timeout(direccion: &str, timeout: Duration) -> Result<TcpStream, String> {
     let addr = direccion
         .to_socket_addrs()
-        .map_err(|e| format!("No se pudo resolver dirección de relay '{}': {}", direccion, e))?
+        .map_err(|e| {
+            format!(
+                "No se pudo resolver dirección de relay '{}': {}",
+                direccion, e
+            )
+        })?
         .next()
         .ok_or_else(|| format!("Dirección de relay '{}' sin IPs resolubles", direccion))?;
     let stream = TcpStream::connect_timeout(&addr, timeout)
@@ -270,7 +278,11 @@ fn registrar_servidor_en_relay(
     if rng.fill(&mut desafio).is_err() {
         return;
     }
-    if stream.write_all(&desafio).and_then(|_| stream.flush()).is_err() {
+    if stream
+        .write_all(&desafio)
+        .and_then(|_| stream.flush())
+        .is_err()
+    {
         return;
     }
 
@@ -325,7 +337,8 @@ fn emparejar_cliente_en_relay(
     contadores: Arc<ContadoresRelay>,
     config: Arc<ConfigRelay>,
 ) {
-    let Some(guardia_tunel) = GuardiaTunel::intentar_adquirir(&contadores, config.max_tuneles_activos)
+    let Some(guardia_tunel) =
+        GuardiaTunel::intentar_adquirir(&contadores, config.max_tuneles_activos)
     else {
         contadores
             .rechazos_limite_tuneles
@@ -539,13 +552,7 @@ fn puente_ciego(
 
     let h = thread::spawn(move || {
         copiar_direccion_blindada(
-            &mut cli_r,
-            &mut srv_w,
-            inicio,
-            &ult_a,
-            &cerrar_a,
-            &cnt_a,
-            &cfg_a,
+            &mut cli_r, &mut srv_w, inicio, &ult_a, &cerrar_a, &cnt_a, &cfg_a,
         );
     });
 
@@ -631,9 +638,12 @@ pub fn abrir_ranura_servidor(
         .map_err(|e| format!("Error enviando firma al relay '{}': {}", relay_addr, e))?;
 
     let mut estado = [0u8; 1];
-    stream
-        .read_exact(&mut estado)
-        .map_err(|e| format!("Error leyendo confirmación del relay '{}': {}", relay_addr, e))?;
+    stream.read_exact(&mut estado).map_err(|e| {
+        format!(
+            "Error leyendo confirmación del relay '{}': {}",
+            relay_addr, e
+        )
+    })?;
 
     match estado[0] {
         ESTADO_REGISTRADO => Ok(stream),
@@ -709,17 +719,16 @@ fn lanzar_hilo_ranura(
             while !detener.load(Ordering::Relaxed) {
                 let stream = match inicial.take() {
                     Some(s) => s,
-                    None => match abrir_ranura_servidor(
-                        &relay_addr,
-                        &identidad,
-                        Duration::from_secs(5),
-                    ) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            thread::sleep(Duration::from_millis(50));
-                            continue;
+                    None => {
+                        match abrir_ranura_servidor(&relay_addr, &identidad, Duration::from_secs(5))
+                        {
+                            Ok(s) => s,
+                            Err(_) => {
+                                thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
                         }
-                    },
+                    }
                 };
 
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
@@ -748,12 +757,9 @@ fn lanzar_hilo_ranura(
                     let id_srv = Arc::clone(&identidad);
                     let handler = Arc::clone(&manejador);
                     let _ = thread::spawn(move || {
-                        if let Ok(mut canal) = CanalLxp::aceptar(
-                            stream_espera,
-                            &id_srv,
-                            None,
-                            Duration::from_secs(10),
-                        ) {
+                        if let Ok(mut canal) =
+                            CanalLxp::aceptar(stream_espera, &id_srv, None, Duration::from_secs(10))
+                        {
                             let par_id = canal.par_remoto_id();
                             while let Ok(pet) = canal.recibir_peticion() {
                                 let respuestas = handler(&par_id, pet);
@@ -788,23 +794,24 @@ mod tests {
         let srv_id = Arc::new(IdentidadLux::generar().unwrap());
         let cli_id = IdentidadLux::generar().unwrap();
 
-        let manejador: ManejadorLxp = Arc::new(|par_id, pet| match (pet.verbo, pet.ruta.as_str()) {
-            (VerboLxp::Obtener, "/saludo") => vec![RespuestaLxp::ok(
-                pet.id_flujo,
-                "text/plain",
-                format!("hola-via-relay:{}", par_id).into_bytes(),
-            )],
-            (VerboLxp::Invocar, "/eco") => vec![RespuestaLxp::ok(
-                pet.id_flujo,
-                pet.tipo_contenido,
-                pet.cuerpo,
-            )],
-            _ => vec![RespuestaLxp::error(
-                pet.id_flujo,
-                EstadoLxp::NoEncontrado,
-                "no encontrado",
-            )],
-        });
+        let manejador: ManejadorLxp =
+            Arc::new(|par_id, pet| match (pet.verbo, pet.ruta.as_str()) {
+                (VerboLxp::Obtener, "/saludo") => vec![RespuestaLxp::ok(
+                    pet.id_flujo,
+                    "text/plain",
+                    format!("hola-via-relay:{}", par_id).into_bytes(),
+                )],
+                (VerboLxp::Invocar, "/eco") => vec![RespuestaLxp::ok(
+                    pet.id_flujo,
+                    pet.tipo_contenido,
+                    pet.cuerpo,
+                )],
+                _ => vec![RespuestaLxp::error(
+                    pet.id_flujo,
+                    EstadoLxp::NoEncontrado,
+                    "no encontrado",
+                )],
+            });
 
         let _agente = AgenteRelay::iniciar(&relay_ep, Arc::clone(&srv_id), manejador, 2).unwrap();
 
@@ -939,14 +946,20 @@ mod tests {
                 let mut canal =
                     CanalLxp::conectar(&ep, &cli, Some(&srv_pub), Duration::from_secs(3)).unwrap();
                 let ruta = format!("/cliente/{}", idx);
-                let resp = canal.solicitar(&PeticionLxp::obtener(idx + 1, &ruta)).unwrap();
+                let resp = canal
+                    .solicitar(&PeticionLxp::obtener(idx + 1, &ruta))
+                    .unwrap();
                 assert_eq!(resp.estado, EstadoLxp::Ok);
-                assert_eq!(String::from_utf8(resp.cuerpo).unwrap(), format!("ok:{}", ruta));
+                assert_eq!(
+                    String::from_utf8(resp.cuerpo).unwrap(),
+                    format!("ok:{}", ruta)
+                );
             }));
         }
 
         for h in hilos {
-            h.join().expect("hilo cliente relay no debe entrar en pánico");
+            h.join()
+                .expect("hilo cliente relay no debe entrar en pánico");
         }
 
         assert_eq!(relay.estadisticas().tuneles_emparejados, 3);
@@ -954,7 +967,9 @@ mod tests {
 
     fn esperar_ranura_servidor_emparejada(srv_stream: &mut TcpStream) {
         let mut estado = [0u8; 1];
-        srv_stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        srv_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         srv_stream.read_exact(&mut estado).unwrap();
         assert_eq!(estado[0], ESTADO_EMPAREJADO);
     }
@@ -975,9 +990,11 @@ mod tests {
         let mut s2 = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
         let mut s3 = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
 
-        let c1 = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        let c1 =
+            conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
         esperar_ranura_servidor_emparejada(&mut s1);
-        let c2 = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        let c2 =
+            conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
         esperar_ranura_servidor_emparejada(&mut s2);
 
         assert_eq!(relay.estadisticas().tuneles_activos, 2);
@@ -985,7 +1002,11 @@ mod tests {
         // 3er túnel simultáneo debe ser rechazado por límite de capacidad
         let err = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2))
             .unwrap_err();
-        assert!(err.contains("capacidad") || err.contains("rechazó"), "{}", err);
+        assert!(
+            err.contains("capacidad") || err.contains("rechazó"),
+            "{}",
+            err
+        );
         assert_eq!(relay.estadisticas().rechazos_limite_tuneles, 1);
 
         // Cerrar el 1er túnel debe liberar el slot mediante Drop RAII
@@ -1001,7 +1022,8 @@ mod tests {
         assert_eq!(relay.estadisticas().tuneles_activos, 1);
 
         // Con el slot liberado, el 3er túnel ahora sí conecta
-        let c3 = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        let c3 =
+            conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
         esperar_ranura_servidor_emparejada(&mut s3);
         assert_eq!(relay.estadisticas().tuneles_activos, 2);
 
@@ -1024,7 +1046,8 @@ mod tests {
         let srv_id = IdentidadLux::generar().unwrap();
 
         let mut s = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
-        let mut c = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        let mut c =
+            conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
         esperar_ranura_servidor_emparejada(&mut s);
 
         // Enviar 1 paquete válido para confirmar el paso ciego
@@ -1043,7 +1066,8 @@ mod tests {
         assert!(stats.cierres_inactividad >= 1, "{:?}", stats);
 
         let mut tmp = [0u8; 8];
-        c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
         assert!(matches!(c.read(&mut tmp), Ok(0) | Err(_)));
     }
 
@@ -1061,7 +1085,8 @@ mod tests {
         let srv_id = IdentidadLux::generar().unwrap();
 
         let mut s = abrir_ranura_servidor(&relay_ep, &srv_id, Duration::from_secs(2)).unwrap();
-        let mut c = conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
+        let mut c =
+            conectar_por_relay(&relay_ep, srv_id.clave_publica(), Duration::from_secs(2)).unwrap();
         esperar_ranura_servidor_emparejada(&mut s);
 
         // El servidor deja de leer por completo; el cliente inunda tráfico hasta saturar buffers TCP

@@ -121,10 +121,8 @@ impl Capacidades {
                             pol_ok && norm_ruta(ruta_padre) == rn
                         });
                         if !autorizado {
-                            violaciones.push(format!(
-                                "recurso no autorizado en 'pide archivos': '{}'",
-                                r
-                            ));
+                            violaciones
+                                .push(format!("recurso no autorizado en 'pide archivos': '{}'", r));
                         }
                     }
                 }
@@ -197,10 +195,8 @@ impl Capacidades {
                             }
                         });
                         if !autorizado {
-                            violaciones.push(format!(
-                                "recurso no autorizado en 'pide kernel': '{}'",
-                                r
-                            ));
+                            violaciones
+                                .push(format!("recurso no autorizado en 'pide kernel': '{}'", r));
                         }
                     }
                 }
@@ -229,10 +225,8 @@ impl Capacidades {
                             }
                         });
                         if !autorizado {
-                            violaciones.push(format!(
-                                "destino no autorizado en 'pide luxnet': '{}'",
-                                r
-                            ));
+                            violaciones
+                                .push(format!("destino no autorizado en 'pide luxnet': '{}'", r));
                         }
                     }
                 }
@@ -255,10 +249,8 @@ impl Capacidades {
                             on == "*" || on == rn
                         });
                         if !autorizado {
-                            violaciones.push(format!(
-                                "runtime no autorizado en 'pide puente': '{}'",
-                                r
-                            ));
+                            violaciones
+                                .push(format!("runtime no autorizado en 'pide puente': '{}'", r));
                         }
                     }
                 }
@@ -289,10 +281,8 @@ impl Capacidades {
                             }
                         });
                         if !autorizado {
-                            violaciones.push(format!(
-                                "imagen no autorizada en 'pide docker': '{}'",
-                                img
-                            ));
+                            violaciones
+                                .push(format!("imagen no autorizada en 'pide docker': '{}'", img));
                         }
                     }
                 }
@@ -307,7 +297,18 @@ impl Capacidades {
     }
 
     pub fn usa_host_lux(&self) -> bool {
-        self.archivos || self.sistema || self.entorno || self.tiempo || self.cripto || self.red || self.base_datos || self.estado || self.kernel || self.luxnet || self.puente || self.docker
+        self.archivos
+            || self.sistema
+            || self.entorno
+            || self.tiempo
+            || self.cripto
+            || self.red
+            || self.base_datos
+            || self.estado
+            || self.kernel
+            || self.luxnet
+            || self.puente
+            || self.docker
     }
 
     pub fn agregar_kernel(&mut self, recurso: Option<&str>) {
@@ -600,30 +601,26 @@ impl Capacidades {
                     c.estado = true;
                 } else if it == "kernel" {
                     c.agregar_kernel(None);
-                } else if let Some(ruta) = it
-                    .strip_prefix("kernel(")
-                    .and_then(|s| s.strip_suffix(')'))
+                } else if let Some(ruta) =
+                    it.strip_prefix("kernel(").and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_kernel(Some(ruta));
                 } else if it == "luxnet" {
                     c.agregar_luxnet(None);
-                } else if let Some(dest) = it
-                    .strip_prefix("luxnet(")
-                    .and_then(|s| s.strip_suffix(')'))
+                } else if let Some(dest) =
+                    it.strip_prefix("luxnet(").and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_luxnet(Some(dest));
                 } else if it == "puente" {
                     c.agregar_puente(None);
-                } else if let Some(rt) = it
-                    .strip_prefix("puente(")
-                    .and_then(|s| s.strip_suffix(')'))
+                } else if let Some(rt) =
+                    it.strip_prefix("puente(").and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_puente(Some(rt));
                 } else if it == "docker" {
                     c.agregar_docker(None);
-                } else if let Some(img) = it
-                    .strip_prefix("docker(")
-                    .and_then(|s| s.strip_suffix(')'))
+                } else if let Some(img) =
+                    it.strip_prefix("docker(").and_then(|s| s.strip_suffix(')'))
                 {
                     c.agregar_docker(Some(img));
                 }

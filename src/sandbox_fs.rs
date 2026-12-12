@@ -382,8 +382,8 @@ mod imp {
         None
     }
 
-#[allow(dead_code)]
-pub fn backend_kernel() -> &'static str {
+    #[allow(dead_code)]
+    pub fn backend_kernel() -> &'static str {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             if let Ok(cwd) = std::env::current_dir() {
@@ -423,9 +423,8 @@ pub fn backend_kernel() -> &'static str {
     fn mapear_error_dir(dirfd: libc::c_int, c_name: &CStr, err: io::Error) -> ErrorSandbox {
         if err.raw_os_error() == Some(libc::ENOTDIR) {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe {
-                libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
-            } == 0
+            if unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+                == 0
                 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
             {
                 return ErrorSandbox::PermisoDenegado(
@@ -698,10 +697,7 @@ pub fn backend_kernel() -> &'static str {
                         libc::openat(
                             cur.raw(),
                             c_seg.as_ptr(),
-                            libc::O_RDONLY
-                                | libc::O_NOFOLLOW
-                                | libc::O_CLOEXEC
-                                | libc::O_NONBLOCK,
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                         )
                     };
                     if raw >= 0 {
@@ -883,7 +879,11 @@ pub fn backend_kernel() -> &'static str {
             0
         } else {
             let ms_secs = (secs as u64).saturating_mul(1000);
-            let ms_nsec = if nsec > 0 { (nsec as u64) / 1_000_000 } else { 0 };
+            let ms_nsec = if nsec > 0 {
+                (nsec as u64) / 1_000_000
+            } else {
+                0
+            };
             ms_secs.saturating_add(ms_nsec)
         };
         let solo_lectura = (st.st_mode & 0o222) == 0;
@@ -955,12 +955,7 @@ pub fn backend_kernel() -> &'static str {
                     let padre = caminar_directorios(base_fd, dirs, false)?;
                     let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
                     let raw = unsafe {
-                        libc::openat(
-                            padre.raw(),
-                            c_ultimo.as_ptr(),
-                            flags,
-                            0o666 as libc::c_uint,
-                        )
+                        libc::openat(padre.raw(), c_ultimo.as_ptr(), flags, 0o666 as libc::c_uint)
                     };
                     if raw < 0 {
                         return Err(mapear_error_apertura(
@@ -1146,7 +1141,8 @@ pub fn backend_kernel() -> &'static str {
                     &cwd_canon,
                     false,
                 )?;
-                let fd = abrir_archivo_en_base(&base_fd, &rel_comps, libc::O_RDONLY, false, politica)?;
+                let fd =
+                    abrir_archivo_en_base(&base_fd, &rel_comps, libc::O_RDONLY, false, politica)?;
                 leer_desde_fd(fd)
             }
         }
@@ -1251,10 +1247,7 @@ pub fn backend_kernel() -> &'static str {
                 ) {
                     Ok(fd) => fd,
                     Err(ErrorSandbox::Io(e))
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(libc::ENOENT) | Some(libc::ENOTDIR)
-                        ) =>
+                        if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) =>
                     {
                         return Ok(false);
                     }
@@ -1297,10 +1290,7 @@ pub fn backend_kernel() -> &'static str {
                 let padre = match caminar_directorios(&base_fd, dirs, false) {
                     Ok(fd) => fd,
                     Err(ErrorSandbox::Io(e))
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(libc::ENOENT) | Some(libc::ENOTDIR)
-                        ) =>
+                        if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) =>
                     {
                         return Ok(false);
                     }
@@ -1371,10 +1361,7 @@ pub fn backend_kernel() -> &'static str {
                 ) {
                     Ok(fd) => fd,
                     Err(ErrorSandbox::Io(e))
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(libc::ENOENT) | Some(libc::ENOTDIR)
-                        ) =>
+                        if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) =>
                     {
                         return Ok(InfoArchivo::inexistente());
                     }
@@ -1417,10 +1404,7 @@ pub fn backend_kernel() -> &'static str {
                 let padre = match caminar_directorios(&base_fd, dirs, false) {
                     Ok(fd) => fd,
                     Err(ErrorSandbox::Io(e))
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(libc::ENOENT) | Some(libc::ENOTDIR)
-                        ) =>
+                        if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) =>
                     {
                         return Ok(InfoArchivo::inexistente());
                     }
@@ -1813,19 +1797,11 @@ pub fn leer_texto(ruta: &str, permitidas: &[String]) -> Result<String, ErrorSand
         .map_err(|e| ErrorSandbox::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
 }
 
-pub fn escribir_bytes(
-    ruta: &str,
-    datos: &[u8],
-    permitidas: &[String],
-) -> Result<(), ErrorSandbox> {
+pub fn escribir_bytes(ruta: &str, datos: &[u8], permitidas: &[String]) -> Result<(), ErrorSandbox> {
     imp::escribir_bytes(ruta, datos, permitidas, false)
 }
 
-pub fn agregar_bytes(
-    ruta: &str,
-    datos: &[u8],
-    permitidas: &[String],
-) -> Result<(), ErrorSandbox> {
+pub fn agregar_bytes(ruta: &str, datos: &[u8], permitidas: &[String]) -> Result<(), ErrorSandbox> {
     imp::escribir_bytes(ruta, datos, permitidas, true)
 }
 
@@ -1857,11 +1833,8 @@ mod tests {
     use std::fs;
 
     fn dir_prueba(etiqueta: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "lux_v33_sfs_{}_{}",
-            etiqueta,
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lux_v33_sfs_{}_{}", etiqueta, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         fs::canonicalize(&base).unwrap()
@@ -1886,7 +1859,10 @@ mod tests {
         escribir_bytes(&arch_s, b"hola ", &permitidas).unwrap();
         agregar_bytes(&arch_s, b"lux v3.3", &permitidas).unwrap();
         assert_eq!(leer_texto(&arch_s, &permitidas).unwrap(), "hola lux v3.3");
-        assert_eq!(listar_carpeta(&sub_s, &permitidas).unwrap(), vec!["datos.txt"]);
+        assert_eq!(
+            listar_carpeta(&sub_s, &permitidas).unwrap(),
+            vec!["datos.txt"]
+        );
 
         borrar(&arch_s, &permitidas).unwrap();
         assert!(!existe(&arch_s, &permitidas).unwrap());
@@ -1994,11 +1970,17 @@ mod tests {
         symlink(&externo, &caja_falsa).unwrap();
         let perm_falso = vec![caja_falsa.to_string_lossy().into_owned()];
         assert!(matches!(
-            leer_texto(&caja_falsa.join("secreto.txt").to_string_lossy(), &perm_falso),
+            leer_texto(
+                &caja_falsa.join("secreto.txt").to_string_lossy(),
+                &perm_falso
+            ),
             Err(ErrorSandbox::PermisoDenegado(_))
         ));
 
-        assert_eq!(fs::read_to_string(externo.join("secreto.txt")).unwrap(), "NO_TOCAR");
+        assert_eq!(
+            fs::read_to_string(externo.join("secreto.txt")).unwrap(),
+            "NO_TOCAR"
+        );
         let _ = fs::remove_dir_all(&raiz);
     }
 
@@ -2189,7 +2171,10 @@ mod tests {
         // 7) FIFO por symlink interno
         let fifo = sub.join("tubo.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
         let link_fifo = caja.join("link_fifo.pipe");
         symlink("sub/tubo.pipe", &link_fifo).unwrap();
 
@@ -2338,12 +2323,18 @@ mod tests {
             crear_carpeta(&link_dir.join("nueva_sub").to_string_lossy(), &perm_enlaces),
             Err(ErrorSandbox::PermisoDenegado(_))
         ));
-        assert_eq!(fs::read_to_string(sub.join("real.txt")).unwrap(), "contenido interno");
+        assert_eq!(
+            fs::read_to_string(sub.join("real.txt")).unwrap(),
+            "contenido interno"
+        );
 
         // borrar elimina solo el enlace sin tocar el objetivo
         borrar(&link_rel.to_string_lossy(), &perm_enlaces).unwrap();
         assert!(fs::symlink_metadata(&link_rel).is_err());
-        assert_eq!(fs::read_to_string(sub.join("real.txt")).unwrap(), "contenido interno");
+        assert_eq!(
+            fs::read_to_string(sub.join("real.txt")).unwrap(),
+            "contenido interno"
+        );
 
         borrar(&link_dir.to_string_lossy(), &perm_enlaces).unwrap();
         assert!(fs::symlink_metadata(&link_dir).is_err());
@@ -2391,15 +2382,17 @@ mod tests {
         // FIFO interno
         let fifo = sub.join("pipe.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
         symlink("sub/pipe.fifo", caja.join("link_fifo")).unwrap();
 
         let cwd_canon = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let base_fd = imp::anclar_base(&caja, None, &cwd_canon, false).unwrap();
 
-        let comps = |partes: &[&str]| -> Vec<OsString> {
-            partes.iter().map(OsString::from).collect()
-        };
+        let comps =
+            |partes: &[&str]| -> Vec<OsString> { partes.iter().map(OsString::from).collect() };
 
         // Lectura archivo por symlink, cadena y límite exacto de 16 saltos (s15 = 16 saltos: s15->...->s0->real.txt)
         let fd_alias = imp::abrir_archivo_lectura_manual(&base_fd, &comps(&["alias.txt"])).unwrap();
@@ -2531,7 +2524,8 @@ mod tests {
         assert_eq!(info_base.tamano, 0);
 
         // 4) Inexistente (directo y bajo carpeta inexistente)
-        let info_no = info_archivo(&sub.join("no_existe.txt").to_string_lossy(), &permitidas).unwrap();
+        let info_no =
+            info_archivo(&sub.join("no_existe.txt").to_string_lossy(), &permitidas).unwrap();
         assert_eq!(info_no, InfoArchivo::inexistente());
         assert!(!info_no.existe);
         assert_eq!(info_no.tipo, "inexistente");
@@ -2539,11 +2533,8 @@ mod tests {
         assert_eq!(info_no.modificado_ms, 0);
         assert!(!info_no.solo_lectura);
 
-        let info_no_dir = info_archivo(
-            &caja.join("fantasma/a.txt").to_string_lossy(),
-            &permitidas,
-        )
-        .unwrap();
+        let info_no_dir =
+            info_archivo(&caja.join("fantasma/a.txt").to_string_lossy(), &permitidas).unwrap();
         assert_eq!(info_no_dir, InfoArchivo::inexistente());
 
         // 5) Fuera del sandbox bloqueado
@@ -2605,7 +2596,10 @@ mod tests {
 
         let fifo = sub.join("tubo.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
         let link_fifo = caja.join("link_fifo.pipe");
         symlink("sub/tubo.pipe", &link_fifo).unwrap();
 
@@ -2703,20 +2697,25 @@ mod tests {
         // FIFO directo y vía symlink
         let fifo = sub.join("pipe.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
         symlink("sub/pipe.fifo", caja.join("link_fifo")).unwrap();
 
         let cwd_canon = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let base_fd = imp::anclar_base(&caja, None, &cwd_canon, false).unwrap();
         let perm_enlaces = vec![format!("enlaces:{}", caja.display())];
 
-        let comps = |partes: &[&str]| -> Vec<OsString> {
-            partes.iter().map(OsString::from).collect()
-        };
+        let comps =
+            |partes: &[&str]| -> Vec<OsString> { partes.iter().map(OsString::from).collect() };
 
         // Paridad archivo regular, carpeta y raíz vacía
         let m_base = imp::info_archivo_manual(&base_fd, &[]).unwrap();
-        assert_eq!(m_base, info_archivo(&caja.to_string_lossy(), &perm_enlaces).unwrap());
+        assert_eq!(
+            m_base,
+            info_archivo(&caja.to_string_lossy(), &perm_enlaces).unwrap()
+        );
         assert_eq!(m_base.tipo, "carpeta");
         assert_eq!(m_base.tamano, 0);
 
@@ -2824,7 +2823,8 @@ mod tests {
             Err(ErrorSandbox::PermisoDenegado(_))
         ));
 
-        let ruta_larga_en_caja = format!("{}/{}", caja.to_string_lossy(), "c".repeat(MAX_RUTA_BYTES));
+        let ruta_larga_en_caja =
+            format!("{}/{}", caja.to_string_lossy(), "c".repeat(MAX_RUTA_BYTES));
         assert!(ruta_larga_en_caja.len() > MAX_RUTA_BYTES);
 
         for ruta_caso in [&excedida, &ruta_larga_en_caja] {

@@ -425,8 +425,13 @@ pub fn crear_proyecto_en(
         .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_lux.display(), e))?;
     fs::write(&archivo_readme, readme_proyecto(tipo, nombre))
         .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_readme.display(), e))?;
-    fs::write(&archivo_manifiesto, manifiesto_proyecto(tipo, nombre))
-        .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_manifiesto.display(), e))?;
+    fs::write(&archivo_manifiesto, manifiesto_proyecto(tipo, nombre)).map_err(|e| {
+        format!(
+            "No se pudo escribir '{}': {}",
+            archivo_manifiesto.display(),
+            e
+        )
+    })?;
 
     let mut creados = vec![
         archivo_lux,
@@ -436,8 +441,17 @@ pub fn crear_proyecto_en(
     ];
 
     if tipo == TipoPlantilla::Edge {
-        fs::write(&archivo_gitignore, "dist/\n*.wasm\n*.luxrec\n*.bak\n.wrangler/\n")
-            .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_gitignore.display(), e))?;
+        fs::write(
+            &archivo_gitignore,
+            "dist/\n*.wasm\n*.luxrec\n*.bak\n.wrangler/\n",
+        )
+        .map_err(|e| {
+            format!(
+                "No se pudo escribir '{}': {}",
+                archivo_gitignore.display(),
+                e
+            )
+        })?;
 
         let worker = raiz.join("src/worker.js");
         let wrangler = raiz.join("wrangler.toml");
@@ -468,8 +482,13 @@ pub fn crear_proyecto_en(
         creados.push(build_sh);
         creados.push(workflow);
     } else {
-        fs::write(&archivo_gitignore, "*.wasm\n*.luxrec\n*.bak\n")
-            .map_err(|e| format!("No se pudo escribir '{}': {}", archivo_gitignore.display(), e))?;
+        fs::write(&archivo_gitignore, "*.wasm\n*.luxrec\n*.bak\n").map_err(|e| {
+            format!(
+                "No se pudo escribir '{}': {}",
+                archivo_gitignore.display(),
+                e
+            )
+        })?;
     }
 
     Ok(creados)

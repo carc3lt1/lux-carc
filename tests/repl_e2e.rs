@@ -13,7 +13,12 @@ fn dir_temp_repl(nombre: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let p = std::env::temp_dir().join(format!("lux_repl_e2e_{}_{}_{}", nombre, std::process::id(), ts));
+    let p = std::env::temp_dir().join(format!(
+        "lux_repl_e2e_{}_{}_{}",
+        nombre,
+        std::process::id(),
+        ts
+    ));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p

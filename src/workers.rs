@@ -1,5 +1,8 @@
 use crate::ast::Capacidades;
-use crate::ejecutor::{construir_linker, crear_estado_worker, CachesHttp, ColasMapa, EnrutadoresRed, KvCompartido, LimitesEjecucion, PoolsWorkers, TareasCronMapa};
+use crate::ejecutor::{
+    construir_linker, crear_estado_worker, CachesHttp, ColasMapa, EnrutadoresRed, KvCompartido,
+    LimitesEjecucion, PoolsWorkers, TareasCronMapa,
+};
 use crate::firewall::FiltroFirewall;
 use crate::red::{preparar_peticion_http_entrante, ServidorHttpExtraido};
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_BASE, ADDR_HEAP_PTR};
@@ -105,7 +108,11 @@ pub struct ConfigPoolWorkers {
     pub entorno_proyecto: Arc<std::collections::BTreeMap<String, String>>,
 }
 
-fn reiniciar_arena_worker(store: &mut Store<crate::ejecutor::EstadoHost>, memory: &Memory, heap_base: u32) {
+fn reiniciar_arena_worker(
+    store: &mut Store<crate::ejecutor::EstadoHost>,
+    memory: &Memory,
+    heap_base: u32,
+) {
     let data = memory.data_mut(store);
     let escribir_i32 = |buf: &mut [u8], addr: i32, val: i32| {
         let off = addr as usize;
@@ -308,10 +315,8 @@ pub fn ejecutar_pool_http(
                     let faltan = mem_estatica_w.len() - actual;
                     let paginas = faltan.div_ceil(65536);
                     if let Err(e) = memory.grow(&mut store, paginas as u64) {
-                        let _ = tx_init_w.send(Err(format!(
-                            "Error memoria estática worker {}: {}",
-                            idx, e
-                        )));
+                        let _ = tx_init_w
+                            .send(Err(format!("Error memoria estática worker {}: {}", idx, e)));
                         return;
                     }
                 }
@@ -341,17 +346,16 @@ pub fn ejecutar_pool_http(
                         return;
                     }
                 };
-            let func_manejador =
-                match instance.get_typed_func::<i32, ()>(&store, &nombre_fn_w) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = tx_init_w.send(Err(format!(
+            let func_manejador = match instance.get_typed_func::<i32, ()>(&store, &nombre_fn_w) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx_init_w.send(Err(format!(
                             "La función manejadora '{}' no existe o no tiene firma '(mapa<texto>) -> vacio': {}",
                             nombre_fn_w, e
                         )));
-                        return;
-                    }
-                };
+                    return;
+                }
+            };
 
             let _ = tx_init_w.send(Ok(()));
             drop(tx_init_w);
@@ -680,10 +684,21 @@ http_cerrar(srv)
 
         let r_parar = enviar_http_crudo(puerto, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r_parar.contains("200 OK"), "parar ok: {}", r_parar);
-        assert!(r_parar.contains("\"workers\":\"4\""), "4 workers: {}", r_parar);
-        assert!(r_parar.contains("\"errores\":\"0\""), "0 errores: {}", r_parar);
+        assert!(
+            r_parar.contains("\"workers\":\"4\""),
+            "4 workers: {}",
+            r_parar
+        );
+        assert!(
+            r_parar.contains("\"errores\":\"0\""),
+            "0 errores: {}",
+            r_parar
+        );
 
-        hilo_srv.join().expect("hilo servidor").expect("servidor ok");
+        hilo_srv
+            .join()
+            .expect("hilo servidor")
+            .expect("servidor ok");
     }
 
     #[test]
@@ -750,19 +765,38 @@ http_cerrar(srv)
 
         // Error no capturado -> 500 automático sin tumbar el pool
         let r3 = enviar_http_crudo(puerto, "GET /fallar HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r3.contains("500 Internal Server Error"), "error aislado: {}", r3);
+        assert!(
+            r3.contains("500 Internal Server Error"),
+            "error aislado: {}",
+            r3
+        );
 
         // Bucle infinito -> combustible por petición corta -> 500 automático sin tumbar el pool
         let r4 = enviar_http_crudo(puerto, "GET /colgar HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r4.contains("500 Internal Server Error"), "combustible aislado: {}", r4);
+        assert!(
+            r4.contains("500 Internal Server Error"),
+            "combustible aislado: {}",
+            r4
+        );
 
         // El pool sigue sano y reporta exactamente 2 errores aislados
         let r5 = enviar_http_crudo(puerto, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r5.contains("200 OK"), "pool vivo: {}", r5);
-        assert!(r5.contains("\"errores\":\"2\""), "2 errores registrados: {}", r5);
-        assert!(r5.contains("\"procesadas\":\"2\""), "2 previas procesadas: {}", r5);
+        assert!(
+            r5.contains("\"errores\":\"2\""),
+            "2 errores registrados: {}",
+            r5
+        );
+        assert!(
+            r5.contains("\"procesadas\":\"2\""),
+            "2 previas procesadas: {}",
+            r5
+        );
 
-        hilo_srv.join().expect("hilo servidor").expect("servidor ok");
+        hilo_srv
+            .join()
+            .expect("hilo servidor")
+            .expect("servidor ok");
     }
 
     #[test]
@@ -814,15 +848,30 @@ http_cerrar(srv)
             puerto,
             "GET /../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
-        assert!(r_malo.is_empty(), "WAF debía cortar socket antes del pool: {:?}", r_malo);
+        assert!(
+            r_malo.is_empty(),
+            "WAF debía cortar socket antes del pool: {:?}",
+            r_malo
+        );
 
         // Tráfico limpio atendido por un worker con métricas en vivo del firewall
         let r_ok = enviar_http_crudo(puerto, "GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r_ok.contains("200 OK"), "worker debía responder: {}", r_ok);
-        assert!(r_ok.contains("\"bloqueadas\":\"1\""), "stats bloqueadas: {}", r_ok);
-        assert!(r_ok.contains("\"permitidas\":\"1\""), "stats permitidas: {}", r_ok);
+        assert!(
+            r_ok.contains("\"bloqueadas\":\"1\""),
+            "stats bloqueadas: {}",
+            r_ok
+        );
+        assert!(
+            r_ok.contains("\"permitidas\":\"1\""),
+            "stats permitidas: {}",
+            r_ok
+        );
 
-        hilo_srv.join().expect("hilo servidor").expect("servidor ok");
+        hilo_srv
+            .join()
+            .expect("hilo servidor")
+            .expect("servidor ok");
     }
 
     #[test]

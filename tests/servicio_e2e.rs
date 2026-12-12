@@ -341,20 +341,17 @@ entrada = "prohibido.lux"
     let mut guardia = GuardiaHijo::nuevo(child, dir_estado.clone());
 
     let estado = esperar_estado(&dir_estado, Duration::from_secs(5), |txt| {
-        extraer_campo_str_servicio(txt, "srv_restringido", "estado").as_deref()
-            == Some("rechazado")
+        extraer_campo_str_servicio(txt, "srv_restringido", "estado").as_deref() == Some("rechazado")
     });
     assert_eq!(
         extraer_campo_num_servicio(&estado, "srv_restringido", "pid"),
         None
     );
-    let err = extraer_campo_str_servicio(&estado, "srv_restringido", "ultimo_error")
-        .unwrap_or_default();
+    let err =
+        extraer_campo_str_servicio(&estado, "srv_restringido", "ultimo_error").unwrap_or_default();
     assert!(err.contains("red"), "error esperado sobre 'red': {}", err);
     assert!(
-        !tmp
-            .join(".lux/servicios/bin/srv_restringido.wasm")
-            .exists(),
+        !tmp.join(".lux/servicios/bin/srv_restringido.wasm").exists(),
         "no debe escribir .wasm si falla la política de seguridad"
     );
 
@@ -573,7 +570,10 @@ env_archivo = ".env.srv1"
                 break;
             }
         }
-        assert!(Instant::now() < limite_log, "svc1 no escribió su entorno en el log");
+        assert!(
+            Instant::now() < limite_log,
+            "svc1 no escribió su entorno en el log"
+        );
         thread::sleep(Duration::from_millis(25));
     }
 
@@ -1034,7 +1034,10 @@ intervalo_ms = 50
                 break;
             }
         }
-        assert!(Instant::now() < limite_orden, "No se escribió orden.txt a tiempo");
+        assert!(
+            Instant::now() < limite_orden,
+            "No se escribió orden.txt a tiempo"
+        );
         thread::sleep(Duration::from_millis(25));
     }
 
@@ -1142,7 +1145,11 @@ fn e2e_servicio_logs_seguir_rotacion_y_sigterm() {
             .truncate(true)
             .open(&ruta_log)
             .unwrap();
-        writeln!(f, "linea_06_rotada_con_longitud_suficiente_para_probar_truncado").unwrap();
+        writeln!(
+            f,
+            "linea_06_rotada_con_longitud_suficiente_para_probar_truncado"
+        )
+        .unwrap();
         f.flush().unwrap();
     }
     recibir("linea_06_rotada_con_longitud_suficiente_para_probar_truncado");
@@ -1169,7 +1176,10 @@ fn e2e_servicio_logs_seguir_rotacion_y_sigterm() {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                assert!(Instant::now() < limite, "lux servicio logs -f no salió con SIGTERM");
+                assert!(
+                    Instant::now() < limite,
+                    "lux servicio logs -f no salió con SIGTERM"
+                );
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => panic!("error esperando fin de logs -f: {}", e),
@@ -1192,7 +1202,12 @@ fn e2e_servicio_luxb_arranca_y_permisos_bloqueados_rechaza_antes_de_descifrar() 
     // 1. Generar llave 0600 y compilar servicio .luxb válido
     let ruta_llave = tmp.join("srv.key");
     let out_key = Command::new(lux_bin())
-        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .args([
+            "boveda",
+            "generar-llave",
+            "-o",
+            &ruta_llave.to_string_lossy(),
+        ])
         .env("HOME", &home_aislado)
         .output()
         .expect("generar llave srv");
@@ -1280,7 +1295,10 @@ reiniciar = "en_fallo"
                 break;
             }
         }
-        assert!(Instant::now() < limite_log, "el servicio .luxb no escribió su salida esperada");
+        assert!(
+            Instant::now() < limite_log,
+            "el servicio .luxb no escribió su salida esperada"
+        );
         thread::sleep(Duration::from_millis(25));
     }
 
@@ -1441,7 +1459,10 @@ llave_env = "LUX_E2E_SRV_LLAVE"
                 break;
             }
         }
-        assert!(Instant::now() < limite_env_log, "srv_env no escribió salida esperada");
+        assert!(
+            Instant::now() < limite_env_log,
+            "srv_env no escribió salida esperada"
+        );
         thread::sleep(Duration::from_millis(25));
     }
 
@@ -1477,13 +1498,21 @@ fn e2e_servicio_luxb_llave_remota_y_validacion_previa_a_red() {
         assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .find_map(|l| l.strip_prefix("ID completo :").map(|s| s.trim().to_string()))
+            .find_map(|l| {
+                l.strip_prefix("ID completo :")
+                    .map(|s| s.trim().to_string())
+            })
             .expect("ID completo en stdout")
     };
 
     let ruta_llave = tmp.join("srv_remoto.key");
     let out_k = Command::new(lux_bin())
-        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .args([
+            "boveda",
+            "generar-llave",
+            "-o",
+            &ruta_llave.to_string_lossy(),
+        ])
         .env("HOME", &home_aislado)
         .output()
         .unwrap();
@@ -1620,7 +1649,10 @@ reiniciar = "en_fallo"
                 break;
             }
         }
-        assert!(Instant::now() < limite_log, "el servicio remoto no escribió salida esperada");
+        assert!(
+            Instant::now() < limite_log,
+            "el servicio remoto no escribió salida esperada"
+        );
         thread::sleep(Duration::from_millis(25));
     }
 

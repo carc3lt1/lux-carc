@@ -158,7 +158,12 @@ fn emit_parse_hex4(
     f.instruction(&Instruction::LocalSet(tmp));
     f.instruction(&Instruction::Else);
 
-    emit_set_err(f, fn_alloc, tmp, "JSON invalido: digito hex invalido en \\u");
+    emit_set_err(
+        f,
+        fn_alloc,
+        tmp,
+        "JSON invalido: digito hex invalido en \\u",
+    );
     f.instruction(&Instruction::I64Const(-1));
     f.instruction(&Instruction::Return);
 

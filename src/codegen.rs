@@ -1,4 +1,6 @@
-use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo};
+use crate::ast::{
+    Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo,
+};
 use crate::runtime::{
     self, escribir_texto_estatico, mem, mem_off, ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG,
     ADDR_FALSO, ADDR_HEAP_BASE, ADDR_HEAP_PTR, ADDR_INF, ADDR_NAN, ADDR_NEG_INF, ADDR_NEWLINE,
@@ -316,9 +318,11 @@ impl RtId {
             RtId::StrToLower => runtime_texto::runtime_str_to_lower(g(RtId::Alloc)),
             RtId::StrSlice => runtime_texto::runtime_str_slice(g(RtId::Alloc)),
             RtId::StrReplace => runtime_texto::runtime_str_replace(g(RtId::Alloc)),
-            RtId::StrSplit => {
-                runtime_texto::runtime_str_split(g(RtId::Alloc), g(RtId::ListNew), g(RtId::ListPush))
-            }
+            RtId::StrSplit => runtime_texto::runtime_str_split(
+                g(RtId::Alloc),
+                g(RtId::ListNew),
+                g(RtId::ListPush),
+            ),
             RtId::StrJoin => runtime_texto::runtime_str_join(g(RtId::Alloc), g(RtId::ListGet)),
             RtId::JsonSkipWs => runtime_json::runtime_json_skip_ws(),
             RtId::JsonParseStr => runtime_json::runtime_json_parse_str(g(RtId::Alloc)),
@@ -792,7 +796,11 @@ fn compilar_con_target_interno(
         add_host("luxnet_recibir", 49, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("luxnet_responder", 50, Tipo::Booleano);
         add_host("luxnet_emitir", 51, Tipo::Booleano);
-        add_host("luxnet_recibir_respuesta", 49, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host(
+            "luxnet_recibir_respuesta",
+            49,
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        );
         add_host("luxnet_cuerpo_bytes", 5, Tipo::Bytes);
         add_host("luxnet_cerrar", 5, Tipo::Booleano);
         add_host("luxnet_sala_unir", 52, Tipo::Booleano);
@@ -869,7 +877,11 @@ fn compilar_con_target_interno(
         add_host("http_enviar", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_enviar_timeout", 59, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("http_peticion", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
-        add_host("http_peticion_timeout", 59, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host(
+            "http_peticion_timeout",
+            59,
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        );
         add_host("http_escuchar", 8, Tipo::Entero);
         add_host("http_puerto", 21, Tipo::Entero);
         add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
@@ -1207,7 +1219,13 @@ fn compilar_con_target_interno(
     // 5. Tree-shaking del runtime: cerradura transitiva y remapeo compacto de índices WASM
     let mut vivas = [false; NUM_RT_IDS];
     let mut cola = VecDeque::new();
-    registrar_llamadas_vivas(&ctx_start.instrs, num_imports, &prov_a_rt, &mut vivas, &mut cola);
+    registrar_llamadas_vivas(
+        &ctx_start.instrs,
+        num_imports,
+        &prov_a_rt,
+        &mut vivas,
+        &mut cola,
+    );
     for (_, _, _, _, ctx) in &funciones_usuario {
         registrar_llamadas_vivas(&ctx.instrs, num_imports, &prov_a_rt, &mut vivas, &mut cola);
     }
@@ -1266,11 +1284,19 @@ fn compilar_con_target_interno(
         let mut imports = ImportSection::new();
         if caps.consola {
             let ty = comp_tipos.registrar_base(0);
-            imports.import("wasi_snapshot_preview1", "fd_write", EntityType::Function(ty));
+            imports.import(
+                "wasi_snapshot_preview1",
+                "fd_write",
+                EntityType::Function(ty),
+            );
         }
         if caps.teclado {
             let ty = comp_tipos.registrar_base(0);
-            imports.import("wasi_snapshot_preview1", "fd_read", EntityType::Function(ty));
+            imports.import(
+                "wasi_snapshot_preview1",
+                "fd_read",
+                EntityType::Function(ty),
+            );
         }
         for &(modulo, nombre, base_ty, _, _) in &host_imports {
             let ty = comp_tipos.registrar_base(base_ty);
@@ -1515,8 +1541,9 @@ impl Generador {
                     Tipo::Booleano
                 }
                 "claves" | "dividir" => Tipo::Lista(Box::new(Tipo::Texto)),
-                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" | "http_servir_con" | "red_enrutar_con" | "cola_consumir_con" => Tipo::Vacio,
-                    "tarea_cada" => Tipo::Entero,
+                "agregar" | "afirmar" | "afirmar_igual" | "red_filtrar_con" | "http_servir_con"
+                | "red_enrutar_con" | "cola_consumir_con" => Tipo::Vacio,
+                "tarea_cada" => Tipo::Entero,
                 "sacar" => match self.inferir_tipo(&argumentos[0], ctx) {
                     Tipo::Lista(t) => *t,
                     _ => Tipo::Entero,
@@ -1700,13 +1727,7 @@ impl Generador {
                 let tmp_local = ctx.alloc_local(vt);
                 self.emitir_expr(valor, ctx);
                 ctx.instrs.push(Instruction::LocalSet(tmp_local));
-                self.emitir_coincidir_ramas(
-                    tmp_local,
-                    &tv,
-                    ramas,
-                    defecto.as_deref(),
-                    ctx,
-                );
+                self.emitir_coincidir_ramas(tmp_local, &tv, ramas, defecto.as_deref(), ctx);
             }
             Sentencia::Mientras {
                 condicion, cuerpo, ..
@@ -2048,7 +2069,8 @@ impl Generador {
         for (i, pat) in patrones.iter().enumerate() {
             self.emitir_igualdad_patron(tmp_local, tv, pat, ctx);
             if i + 1 < patrones.len() {
-                ctx.instrs.push(Instruction::If(BlockType::Result(ValType::I32)));
+                ctx.instrs
+                    .push(Instruction::If(BlockType::Result(ValType::I32)));
                 ctx.profundidad_bloques += 1;
                 ctx.instrs.push(Instruction::I32Const(1));
                 ctx.instrs.push(Instruction::Else);
@@ -2687,7 +2709,8 @@ impl Generador {
                 "afirmar" => {
                     self.emitir_expr(&argumentos[0], ctx);
                     ctx.instrs.push(Instruction::I32Eqz);
-                    ctx.instrs.push(Instruction::If(wasm_encoder::BlockType::Empty));
+                    ctx.instrs
+                        .push(Instruction::If(wasm_encoder::BlockType::Empty));
                     ctx.profundidad_bloques += 1;
 
                     ctx.instrs.push(Instruction::I32Const(ADDR_ERR_MSG));
@@ -2720,7 +2743,8 @@ impl Generador {
                         }
                         _ => ctx.instrs.push(Instruction::I32Ne),
                     }
-                    ctx.instrs.push(Instruction::If(wasm_encoder::BlockType::Empty));
+                    ctx.instrs
+                        .push(Instruction::If(wasm_encoder::BlockType::Empty));
                     ctx.profundidad_bloques += 1;
 
                     ctx.instrs.push(Instruction::I32Const(ADDR_ERR_MSG));
@@ -2733,10 +2757,7 @@ impl Generador {
                         );
                         self.emitir_como_texto(&argumentos[0], ctx);
                         ctx.instrs.push(Instruction::Call(self.rt.str_concat));
-                        self.emitir_expr(
-                            &Expr::Texto("' != esperado='".to_string(), 0),
-                            ctx,
-                        );
+                        self.emitir_expr(&Expr::Texto("' != esperado='".to_string(), 0), ctx);
                         ctx.instrs.push(Instruction::Call(self.rt.str_concat));
                         self.emitir_como_texto(&argumentos[1], ctx);
                         ctx.instrs.push(Instruction::Call(self.rt.str_concat));
@@ -2952,7 +2973,9 @@ mod tests {
         let start = instance
             .get_typed_func::<(), ()>(&store, "_start")
             .expect("export _start");
-        start.call(&mut store, ()).expect("ejecución limpia de _start");
+        start
+            .call(&mut store, ())
+            .expect("ejecución limpia de _start");
 
         let mem = instance
             .get_memory(&store, "memory")
@@ -3155,7 +3178,8 @@ mod tests {
                         let mut total = 0u32;
                         for i in 0..iovs_len.max(0) as u32 {
                             let mut b = [0u8; 4];
-                            let _ = mem.read(&caller, (iovs_ptr as u32 + i * 8 + 4) as usize, &mut b);
+                            let _ =
+                                mem.read(&caller, (iovs_ptr as u32 + i * 8 + 4) as usize, &mut b);
                             total += u32::from_le_bytes(b);
                         }
                         let _ = mem.write(&mut caller, nwritten_ptr as usize, &total.to_le_bytes());
@@ -3182,7 +3206,9 @@ mod tests {
         let snap_opt = mem_estatica_module(&mod_opt);
         let snap_sin_opt = mem_estatica_module(&mod_sin_opt);
         assert!(
-            snap_sin_opt.windows(b"muerto".len()).any(|w| w == b"muerto"),
+            snap_sin_opt
+                .windows(b"muerto".len())
+                .any(|w| w == b"muerto"),
             "control: la memoria lineal sin optimizar sí materializa 'muerto'"
         );
         assert!(
@@ -3190,7 +3216,9 @@ mod tests {
             "la memoria lineal optimizada no debe materializar 'muerto'"
         );
         assert!(
-            snap_opt.windows(b"hola lux v5".len()).any(|w| w == b"hola lux v5"),
+            snap_opt
+                .windows(b"hola lux v5".len())
+                .any(|w| w == b"hola lux v5"),
             "la memoria lineal optimizada debe materializar directamente 'hola lux v5'"
         );
         assert!(

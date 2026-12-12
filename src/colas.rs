@@ -253,7 +253,11 @@ impl Drop for ManejadorSegundoPlano {
     }
 }
 
-fn reiniciar_arena(store: &mut Store<crate::ejecutor::EstadoHost>, memory: &Memory, heap_base: u32) {
+fn reiniciar_arena(
+    store: &mut Store<crate::ejecutor::EstadoHost>,
+    memory: &Memory,
+    heap_base: u32,
+) {
     let data = memory.data_mut(store);
     let escribir_i32 = |buf: &mut [u8], addr: i32, val: i32| {
         let off = addr as usize;
@@ -400,19 +404,8 @@ pub fn arrancar_consumidores_cola(
 
         let h = thread::spawn(move || {
             let estado = crear_estado_worker(
-                &caps_w,
-                args_w,
-                wasm_w,
-                est_w,
-                kv_w,
-                cache_w,
-                colas_w,
-                crons_w,
-                pools_w,
-                enr_w,
-                None,
-                limites,
-                entorno_w,
+                &caps_w, args_w, wasm_w, est_w, kv_w, cache_w, colas_w, crons_w, pools_w, enr_w,
+                None, limites, entorno_w,
             );
             let mut store = Store::new(&engine_w, estado);
             store.limiter(|s| &mut s.limites);
@@ -689,7 +682,8 @@ pub fn arrancar_tarea_cron(
                     return;
                 }
             }
-            memory.data_mut(&mut store)[..memoria_estatica.len()].copy_from_slice(&memoria_estatica);
+            memory.data_mut(&mut store)[..memoria_estatica.len()]
+                .copy_from_slice(&memoria_estatica);
         }
 
         let func_cron = match instance.get_typed_func::<(), ()>(&store, &nombre_fn) {

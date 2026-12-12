@@ -72,7 +72,8 @@ impl VentanaTasa {
         };
 
         let restante = ventana_ms.saturating_sub(transcurrido_actual);
-        let aporte_anterior = ((self.anterior as u128) * (restante as u128) / (ventana_ms as u128)) as u64;
+        let aporte_anterior =
+            ((self.anterior as u128) * (restante as u128) / (ventana_ms as u128)) as u64;
         self.actual.saturating_add(aporte_anterior)
     }
 }
@@ -254,13 +255,15 @@ impl FiltroFirewall {
                                             data[base + 1],
                                             data[base + 2],
                                             data[base + 3],
-                                        ]) as usize;
+                                        ])
+                                            as usize;
                                         let len = u32::from_le_bytes([
                                             data[base + 4],
                                             data[base + 5],
                                             data[base + 6],
                                             data[base + 7],
-                                        ]) as usize;
+                                        ])
+                                            as usize;
                                         if ptr + len <= data.len() {
                                             buf.extend_from_slice(&data[ptr..ptr + len]);
                                         }
@@ -365,9 +368,9 @@ impl FiltroFirewall {
             if memoria_estatica.len() > actual {
                 let faltan = memoria_estatica.len() - actual;
                 let paginas = faltan.div_ceil(65536);
-                memory
-                    .grow(&mut store, paginas as u64)
-                    .map_err(|e| format!("Error reservando memoria estática del firewall: {}", e))?;
+                memory.grow(&mut store, paginas as u64).map_err(|e| {
+                    format!("Error reservando memoria estática del firewall: {}", e)
+                })?;
             }
             let dest = memory.data_mut(&mut store);
             dest[..memoria_estatica.len()].copy_from_slice(memoria_estatica);
@@ -481,7 +484,9 @@ impl FiltroFirewall {
             }
         };
 
-        let resultado = self.func_filtro.call(&mut self.store, (ip_ptr, payload_ptr));
+        let resultado = self
+            .func_filtro
+            .call(&mut self.store, (ip_ptr, payload_ptr));
         let dur_us = t0.elapsed().as_micros() as u64;
         self.ultimo_us = dur_us;
         self.total_us = self.total_us.saturating_add(dur_us);
@@ -525,7 +530,10 @@ impl FiltroFirewall {
             ("funcion".to_string(), self.nombre_fn.clone()),
             ("permitidas".to_string(), self.permitidas.to_string()),
             ("bloqueadas".to_string(), self.bloqueadas.to_string()),
-            ("bloqueadas_ban".to_string(), self.bloqueadas_ban.to_string()),
+            (
+                "bloqueadas_ban".to_string(),
+                self.bloqueadas_ban.to_string(),
+            ),
             ("ips_baneadas".to_string(), ips_baneadas.to_string()),
             ("claves_tasa".to_string(), claves_tasa.to_string()),
             ("errores".to_string(), self.errores.to_string()),
@@ -627,8 +635,16 @@ http_cerrar(srv)
 
         let r3 = enviar_http_crudo(puerto, "GET /salud HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r3.contains("200 OK"), "tráfico limpio debía pasar: {}", r3);
-        assert!(r3.contains("\"bloqueadas\":\"2\""), "stats bloqueadas: {}", r3);
-        assert!(r3.contains("\"permitidas\":\"1\""), "stats permitidas: {}", r3);
+        assert!(
+            r3.contains("\"bloqueadas\":\"2\""),
+            "stats bloqueadas: {}",
+            r3
+        );
+        assert!(
+            r3.contains("\"permitidas\":\"1\""),
+            "stats permitidas: {}",
+            r3
+        );
         assert!(r3.contains("\"errores\":\"0\""), "stats errores: {}", r3);
 
         hilo.join().expect("hilo servidor").expect("servidor ok");
@@ -675,17 +691,36 @@ http_cerrar(srv)
 
         let t0 = Instant::now();
         let r_malo = enviar_http_crudo(puerto, "GET /colgar HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r_malo.is_empty(), "bucle infinito debía cortar conexión fail-closed");
+        assert!(
+            r_malo.is_empty(),
+            "bucle infinito debía cortar conexión fail-closed"
+        );
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "el tope de combustible eBPF debía cortar en milisegundos"
         );
 
         let r_ok = enviar_http_crudo(puerto, "GET /vivo HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r_ok.contains("200 OK"), "servidor debía seguir vivo: {}", r_ok);
-        assert!(r_ok.contains("\"errores\":\"1\""), "debía contar 1 error: {}", r_ok);
-        assert!(r_ok.contains("\"bloqueadas\":\"1\""), "debía contar 1 bloqueo: {}", r_ok);
-        assert!(r_ok.contains("\"permitidas\":\"1\""), "debía contar 1 permitida: {}", r_ok);
+        assert!(
+            r_ok.contains("200 OK"),
+            "servidor debía seguir vivo: {}",
+            r_ok
+        );
+        assert!(
+            r_ok.contains("\"errores\":\"1\""),
+            "debía contar 1 error: {}",
+            r_ok
+        );
+        assert!(
+            r_ok.contains("\"bloqueadas\":\"1\""),
+            "debía contar 1 bloqueo: {}",
+            r_ok
+        );
+        assert!(
+            r_ok.contains("\"permitidas\":\"1\""),
+            "debía contar 1 permitida: {}",
+            r_ok
+        );
 
         hilo.join().expect("hilo servidor").expect("servidor ok");
     }
@@ -730,15 +765,26 @@ http_cerrar(srv)
 
         let t0 = Instant::now();
         let r_esc = enviar_http_crudo(puerto, "GET /escape HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r_esc.is_empty(), "intento de escape debía abortar fail-closed");
+        assert!(
+            r_esc.is_empty(),
+            "intento de escape debía abortar fail-closed"
+        );
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "dormir(5000) no debía ejecutarse dentro del sandbox del firewall"
         );
 
         let r_ok = enviar_http_crudo(puerto, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r_ok.contains("200 OK"), "tráfico limpio debía pasar: {}", r_ok);
-        assert!(r_ok.contains("\"errores\":\"1\""), "debía contar 1 error sandbox: {}", r_ok);
+        assert!(
+            r_ok.contains("200 OK"),
+            "tráfico limpio debía pasar: {}",
+            r_ok
+        );
+        assert!(
+            r_ok.contains("\"errores\":\"1\""),
+            "debía contar 1 error sandbox: {}",
+            r_ok
+        );
 
         hilo.join().expect("hilo servidor").expect("servidor ok");
     }
@@ -791,12 +837,24 @@ http_cerrar(srv)
         assert!(r2.contains("200 OK"), "2da /login debía pasar: {}", r2);
 
         let r3 = enviar_http_crudo(puerto, "GET /login HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r3.is_empty(), "3ra /login debía ser bloqueada por rate-limit: {:?}", r3);
+        assert!(
+            r3.is_empty(),
+            "3ra /login debía ser bloqueada por rate-limit: {:?}",
+            r3
+        );
 
         let r4 = enviar_http_crudo(puerto, "GET /salud HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r4.contains("200 OK"), "/salud debía pasar: {}", r4);
-        assert!(r4.contains("\"bloqueadas\":\"1\""), "stats bloqueadas: {}", r4);
-        assert!(r4.contains("\"claves_tasa\":\"1\""), "stats claves_tasa: {}", r4);
+        assert!(
+            r4.contains("\"bloqueadas\":\"1\""),
+            "stats bloqueadas: {}",
+            r4
+        );
+        assert!(
+            r4.contains("\"claves_tasa\":\"1\""),
+            "stats claves_tasa: {}",
+            r4
+        );
 
         hilo.join().expect("hilo servidor").expect("servidor ok");
     }
@@ -847,17 +905,36 @@ http_cerrar(srv)
         let r2 = enviar_http_crudo(puerto, "GET /salud HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r2.is_empty(), "IP baneada debía caer en fast-path");
         let r3 = enviar_http_crudo(puerto, "GET /salud HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r3.is_empty(), "IP baneada debía caer en fast-path (2do intento)");
+        assert!(
+            r3.is_empty(),
+            "IP baneada debía caer en fast-path (2do intento)"
+        );
 
         // Esperar expiración del TTL (250 ms)
         thread::sleep(Duration::from_millis(320));
 
         // 4. Tras expirar el ban, /salud pasa y reporta las 2 conexiones cortadas en fast-path
         let r4 = enviar_http_crudo(puerto, "GET /salud HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r4.contains("200 OK"), "tras expirar el ban debía pasar: {}", r4);
-        assert!(r4.contains("\"bloqueadas\":\"3\""), "total bloqueadas: {}", r4);
-        assert!(r4.contains("\"bloqueadas_ban\":\"2\""), "bloqueadas en fast-path: {}", r4);
-        assert!(r4.contains("\"ips_baneadas\":\"0\""), "ban expirado: {}", r4);
+        assert!(
+            r4.contains("200 OK"),
+            "tras expirar el ban debía pasar: {}",
+            r4
+        );
+        assert!(
+            r4.contains("\"bloqueadas\":\"3\""),
+            "total bloqueadas: {}",
+            r4
+        );
+        assert!(
+            r4.contains("\"bloqueadas_ban\":\"2\""),
+            "bloqueadas en fast-path: {}",
+            r4
+        );
+        assert!(
+            r4.contains("\"ips_baneadas\":\"0\""),
+            "ban expirado: {}",
+            r4
+        );
 
         hilo.join().expect("hilo servidor").expect("servidor ok");
     }

@@ -1,6 +1,8 @@
 use crate::boveda::{limpiar_memoria_volatil, BufferSecreto, TAM_LLAVE_256};
 use crate::luxnet::{self, IdentidadLux, TAM_CLAVE_PUB};
-use crate::lxp::{CanalLxp, ConfigLxp, EstadoLxp, LxpVersion, ManejadorLxp, PeticionLxp, RespuestaLxp, VerboLxp};
+use crate::lxp::{
+    CanalLxp, ConfigLxp, EstadoLxp, LxpVersion, ManejadorLxp, PeticionLxp, RespuestaLxp, VerboLxp,
+};
 use crate::relay::AgenteRelay;
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener};
@@ -59,7 +61,11 @@ impl RegistroBovedaRemota {
         Ok(clave)
     }
 
-    fn evaluar_acceso(&self, cliente_pub: &[u8; TAM_CLAVE_PUB], huella_norm: &str) -> Result<&[u8], EstadoLxp> {
+    fn evaluar_acceso(
+        &self,
+        cliente_pub: &[u8; TAM_CLAVE_PUB],
+        huella_norm: &str,
+    ) -> Result<&[u8], EstadoLxp> {
         let entrada = self
             .entradas
             .get(huella_norm)
@@ -225,10 +231,7 @@ impl ServidorBovedaLxp {
 
         let direccion_local = if let Some(addr) = bind_addr {
             let listener = TcpListener::bind(addr).map_err(|e| {
-                format!(
-                    "No se pudo iniciar ServidorBovedaLxp en '{}': {}",
-                    addr, e
-                )
+                format!("No se pudo iniciar ServidorBovedaLxp en '{}': {}", addr, e)
             })?;
             let local = listener.local_addr().map_err(|e| {
                 format!(
@@ -448,8 +451,7 @@ fn atender_conexion_boveda(
         let timeout_ms = (restante.as_millis() as u64).max(1);
         match receptor.recibir_peticion_timeout(timeout_ms) {
             Ok(Some(pet)) => {
-                let mut resp =
-                    procesar_peticion_boveda(registro, contadores, &cliente_pub, &pet);
+                let mut resp = procesar_peticion_boveda(registro, contadores, &cliente_pub, &pet);
                 let res_envio = emisor.enviar_respuesta(&resp);
                 limpiar_memoria_volatil(&mut resp.cuerpo);
                 if res_envio.is_err() {
@@ -523,8 +525,7 @@ pub fn solicitar_llave_remota_lxp(
         ep.to_string()
     };
 
-    let mut canal =
-        CanalLxp::conectar(&destino, identidad_cliente, Some(servidor_pub), timeout)?;
+    let mut canal = CanalLxp::conectar(&destino, identidad_cliente, Some(servidor_pub), timeout)?;
     if canal.version() != LxpVersion::V2 {
         return Err(
             "El servidor remoto de bóveda no negoció LXP/2 (degradación a LXP/1 rechazada)"
@@ -579,7 +580,9 @@ mod tests {
         fijo
     }
 
-    fn compilar_y_sellar_prueba(msg: &str) -> (Vec<u8>, BufferSecreto<[u8; TAM_LLAVE_256]>, String) {
+    fn compilar_y_sellar_prueba(
+        msg: &str,
+    ) -> (Vec<u8>, BufferSecreto<[u8; TAM_LLAVE_256]>, String) {
         let (wasm, _) = crate::compilar_fuente(&format!("pide consola\nmuestra \"{}\"\n", msg))
             .expect("compilar wasm prueba");
         let id = IdentidadLux::generar().expect("identidad sello");
@@ -680,9 +683,13 @@ mod tests {
         assert!(err.contains("403") || err.contains("Prohibido"), "{}", err);
 
         // También con verbo GET /boveda/v1/llave/<huella> directo
-        let mut canal_get =
-            CanalLxp::conectar(&addr, &id_intruso, Some(id_srv.clave_publica()), Duration::from_secs(3))
-                .unwrap();
+        let mut canal_get = CanalLxp::conectar(
+            &addr,
+            &id_intruso,
+            Some(id_srv.clave_publica()),
+            Duration::from_secs(3),
+        )
+        .unwrap();
         let resp_get = canal_get
             .solicitar(&PeticionLxp::obtener(
                 1,
@@ -694,7 +701,11 @@ mod tests {
         // 2. Política deny-by-default: lista blanca vacía con comodín "*" -> siempre 403
         let mut reg_vacio = RegistroBovedaRemota::nuevo();
         reg_vacio
-            .registrar(None, copiar_llave_a_fijo(llave.como_slice()), HashSet::new())
+            .registrar(
+                None,
+                copiar_llave_a_fijo(llave.como_slice()),
+                HashSet::new(),
+            )
             .unwrap();
         let srv_vacio =
             ServidorBovedaLxp::iniciar("127.0.0.1:0", Arc::clone(&id_srv), reg_vacio).unwrap();
@@ -743,7 +754,11 @@ mod tests {
             Duration::from_secs(3),
         )
         .expect_err("clave de servidor distinta debe abortar handshake");
-        assert!(err_mitm.contains("Identidad remota no coincide"), "debió abortar antes de HTTP/LXP: {}", err_mitm);
+        assert!(
+            err_mitm.contains("Identidad remota no coincide"),
+            "debió abortar antes de HTTP/LXP: {}",
+            err_mitm
+        );
         let stats_tras_mitm = srv.estadisticas();
         assert_eq!(stats_tras_mitm.peticiones_ok, 0);
         assert_eq!(stats_tras_mitm.peticiones_rechazadas, 0);

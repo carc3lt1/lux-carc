@@ -170,8 +170,8 @@ impl<'a> JsonParser<'a> {
                         {
                             self.pos += 2;
                             let u2 = self.parsear_hex4()?;
-                            let cp = 0x10000
-                                + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
                             if let Some(c) = char::from_u32(cp) {
                                 out.push(c);
                             }
@@ -900,7 +900,8 @@ fn linea_insercion_pide(codigo: &str) -> u32 {
     let mut destino: u32 = 0;
     for (idx, linea) in codigo.lines().enumerate() {
         let t = linea.trim();
-        if t.starts_with("//") || t.starts_with("pide ") || (t.is_empty() && destino == idx as u32) {
+        if t.starts_with("//") || t.starts_with("pide ") || (t.is_empty() && destino == idx as u32)
+        {
             destino = (idx + 1) as u32;
         } else {
             break;
@@ -1179,7 +1180,11 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                         .and_then(|v| v.as_u32())
                         .unwrap_or(0);
                     let resultado = uri
-                        .and_then(|u| documentos.get(u).map(|src| construir_definicion(u, src, linea, caracter)))
+                        .and_then(|u| {
+                            documentos
+                                .get(u)
+                                .map(|src| construir_definicion(u, src, linea, caracter))
+                        })
                         .unwrap_or_else(|| "null".to_string());
                     let resp = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
@@ -1275,8 +1280,14 @@ mod tests {
 
     #[test]
     fn test_extractor_posicion_y_hover() {
-        assert_eq!(extraer_posicion_error("Error --> 4:9 inesperado", 10), (3, 8));
-        assert_eq!(extraer_posicion_error("Error en línea 6: tipo inválido", 10), (5, 0));
+        assert_eq!(
+            extraer_posicion_error("Error --> 4:9 inesperado", 10),
+            (3, 8)
+        );
+        assert_eq!(
+            extraer_posicion_error("Error en línea 6: tipo inválido", 10),
+            (5, 0)
+        );
         let src = "pide base_datos \":memory:\"\nsea db = db_abrir(\":memory:\")\n";
         assert_eq!(palabra_en_posicion(src, 1, 12).as_deref(), Some("db_abrir"));
     }
@@ -1330,7 +1341,12 @@ mod tests {
         // Esperamos: initialize(id:1), diag error, diag limpio, hover(id:2), completion(id:3), formatting(id:4), shutdown(id:5)
         assert_eq!(mensajes.len(), 7);
         assert!(mensajes[0].contains("\"name\":\"lux-lsp\""));
-        assert!(mensajes[1].contains("\"textDocument/publishDiagnostics\"") && mensajes[1].contains("\"severity\":1"), "diagnostico inesperado: {}", mensajes[1]);
+        assert!(
+            mensajes[1].contains("\"textDocument/publishDiagnostics\"")
+                && mensajes[1].contains("\"severity\":1"),
+            "diagnostico inesperado: {}",
+            mensajes[1]
+        );
         assert!(mensajes[2].contains("\"diagnostics\":[]"));
         assert!(mensajes[3].contains("Salida estándar"));
         assert!(mensajes[4].contains("\"db_abrir\""));
@@ -1393,7 +1409,8 @@ muestra res
 
         let mut lector = io::Cursor::new(entrada.into_bytes());
         let mut salida = Vec::new();
-        ejecutar_servidor_con_io(&mut lector, &mut salida).expect("LSP v3.3 debe responder sin error");
+        ejecutar_servidor_con_io(&mut lector, &mut salida)
+            .expect("LSP v3.3 debe responder sin error");
 
         let mut cur = io::Cursor::new(salida);
         let mut mensajes = Vec::new();
@@ -1402,32 +1419,75 @@ muestra res
         }
 
         // 0: initialize
-        assert!(mensajes[0].contains("\"codeActionProvider\":true"), "init: {}", mensajes[0]);
-        assert!(mensajes[0].contains("\"definitionProvider\":true"), "init: {}", mensajes[0]);
-        assert!(mensajes[0].contains("\"documentSymbolProvider\":true"), "init: {}", mensajes[0]);
+        assert!(
+            mensajes[0].contains("\"codeActionProvider\":true"),
+            "init: {}",
+            mensajes[0]
+        );
+        assert!(
+            mensajes[0].contains("\"definitionProvider\":true"),
+            "init: {}",
+            mensajes[0]
+        );
+        assert!(
+            mensajes[0].contains("\"documentSymbolProvider\":true"),
+            "init: {}",
+            mensajes[0]
+        );
 
         // 2: codeAction para insertar 'pide teclado' en línea 2 (justo tras '// Worker Edge' y 'pide consola')
-        let ca = mensajes.iter().find(|m| m.contains("\"id\":2")).expect("respuesta id:2");
+        let ca = mensajes
+            .iter()
+            .find(|m| m.contains("\"id\":2"))
+            .expect("respuesta id:2");
         assert!(ca.contains("Agregar 'pide teclado'"), "codeAction: {}", ca);
-        assert!(ca.contains("\"newText\":\"pide teclado\\n\""), "codeAction: {}", ca);
-        assert!(ca.contains("\"line\":2"), "debe insertar debajo de pide consola: {}", ca);
+        assert!(
+            ca.contains("\"newText\":\"pide teclado\\n\""),
+            "codeAction: {}",
+            ca
+        );
+        assert!(
+            ca.contains("\"line\":2"),
+            "debe insertar debajo de pide consola: {}",
+            ca
+        );
 
         // 3: definition de 'procesar' apunta a línea 3, col 8..16
-        let def = mensajes.iter().find(|m| m.contains("\"id\":3")).expect("respuesta id:3");
+        let def = mensajes
+            .iter()
+            .find(|m| m.contains("\"id\":3"))
+            .expect("respuesta id:3");
         assert!(def.contains("\"uri\":\"file:///edge.lux\""), "def: {}", def);
         assert!(def.contains("\"line\":3"), "def: {}", def);
         assert!(def.contains("\"character\":8"), "def: {}", def);
 
         // 4: hover local de 'procesar'
-        let hov_local = mensajes.iter().find(|m| m.contains("\"id\":4")).expect("respuesta id:4");
-        assert!(hov_local.contains("funcion procesar(x: texto) -> texto"), "hover local: {}", hov_local);
+        let hov_local = mensajes
+            .iter()
+            .find(|m| m.contains("\"id\":4"))
+            .expect("respuesta id:4");
+        assert!(
+            hov_local.contains("funcion procesar(x: texto) -> texto"),
+            "hover local: {}",
+            hov_local
+        );
 
         // 5: hover nativo de 'leer_todo'
-        let hov_nat = mensajes.iter().find(|m| m.contains("\"id\":5")).expect("respuesta id:5");
-        assert!(hov_nat.contains("leer_todo() -> texto"), "hover leer_todo: {}", hov_nat);
+        let hov_nat = mensajes
+            .iter()
+            .find(|m| m.contains("\"id\":5"))
+            .expect("respuesta id:5");
+        assert!(
+            hov_nat.contains("leer_todo() -> texto"),
+            "hover leer_todo: {}",
+            hov_nat
+        );
 
         // 6: documentSymbol contiene pide, estructura, funcion y variable raíz
-        let syms = mensajes.iter().find(|m| m.contains("\"id\":6")).expect("respuesta id:6");
+        let syms = mensajes
+            .iter()
+            .find(|m| m.contains("\"id\":6"))
+            .expect("respuesta id:6");
         assert!(syms.contains("\"name\":\"pide consola\""), "syms: {}", syms);
         assert!(syms.contains("\"name\":\"Evento\""), "syms: {}", syms);
         assert!(syms.contains("\"name\":\"procesar\""), "syms: {}", syms);
@@ -1444,7 +1504,11 @@ muestra res
         let hov = construir_hover(ok_src, 3, 15);
         assert!(hov.contains("sensor_id"), "hover inesperado: {}", hov);
         let def = construir_definicion("file:///sensor.lux", ok_src, 3, 15);
-        assert!(def.contains("\"line\":1"), "definición debe apuntar a línea 1: {}", def);
+        assert!(
+            def.contains("\"line\":1"),
+            "definición debe apuntar a línea 1: {}",
+            def
+        );
 
         // Variable mal escrita dentro de `${sensro_id}` reporta diagnóstico en la línea exacta con sugerencia
         let err_src = "pide consola\nsea sensor_id = \"s1\"\nmuestra \"id=${sensro_id}\"\n";
@@ -1452,7 +1516,8 @@ muestra res
         assert_eq!(diags_err.len(), 1);
         assert_eq!(diags_err[0].linea, 2);
         assert!(
-            diags_err[0].mensaje.contains("sensro_id") && diags_err[0].mensaje.contains("sensor_id"),
+            diags_err[0].mensaje.contains("sensro_id")
+                && diags_err[0].mensaje.contains("sensor_id"),
             "diagnostico: {:?}",
             diags_err[0]
         );

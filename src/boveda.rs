@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::ops::Deref;
@@ -44,14 +44,10 @@ pub const DOMINIO_FIRMA_BOVEDA: &[u8] = b"LUX-BOVEDA-FIRMA-V1\0";
 
 /// Primeros 64 bytes exactos de la expansión hexadecimal fraccionaria de π (Nothing-Up-My-Sleeve).
 pub const PI_DOMINIO_64: [u8; 64] = [
-    0x24, 0x3F, 0x6A, 0x88, 0x85, 0xA3, 0x08, 0xD3,
-    0x13, 0x19, 0x8A, 0x2E, 0x03, 0x70, 0x73, 0x44,
-    0xA4, 0x09, 0x38, 0x22, 0x29, 0x9F, 0x31, 0xD0,
-    0x08, 0x2E, 0xFA, 0x98, 0xEC, 0x4E, 0x6C, 0x89,
-    0x45, 0x28, 0x21, 0xE6, 0x38, 0xD0, 0x13, 0x77,
-    0xBE, 0x54, 0x66, 0xCF, 0x34, 0xE9, 0x0C, 0x6C,
-    0xC0, 0xAC, 0x29, 0xB7, 0xC9, 0x7C, 0x50, 0xDD,
-    0x3F, 0x84, 0xD5, 0xB5, 0xB5, 0x47, 0x09, 0x17,
+    0x24, 0x3F, 0x6A, 0x88, 0x85, 0xA3, 0x08, 0xD3, 0x13, 0x19, 0x8A, 0x2E, 0x03, 0x70, 0x73, 0x44,
+    0xA4, 0x09, 0x38, 0x22, 0x29, 0x9F, 0x31, 0xD0, 0x08, 0x2E, 0xFA, 0x98, 0xEC, 0x4E, 0x6C, 0x89,
+    0x45, 0x28, 0x21, 0xE6, 0x38, 0xD0, 0x13, 0x77, 0xBE, 0x54, 0x66, 0xCF, 0x34, 0xE9, 0x0C, 0x6C,
+    0xC0, 0xAC, 0x29, 0xB7, 0xC9, 0x7C, 0x50, 0xDD, 0x3F, 0x84, 0xD5, 0xB5, 0xB5, 0x47, 0x09, 0x17,
 ];
 
 const CABECERA_FIJA_BYTES: usize = 6 + 1 + 4 + 2 + 8 + TAM_SALT_BOVEDA + TAM_CLAVE_PUB;
@@ -241,7 +237,9 @@ pub fn generar_llave_256() -> Result<BufferSecreto, String> {
     let mut llave = BufferSecreto::con_ceros(TAM_LLAVE_256);
     SystemRandom::new()
         .fill(llave.como_mut_slice())
-        .map_err(|_| "No se pudo obtener entropía del sistema para generar llave de 256 bits".to_string())?;
+        .map_err(|_| {
+            "No se pudo obtener entropía del sistema para generar llave de 256 bits".to_string()
+        })?;
     Ok(llave)
 }
 
@@ -368,11 +366,8 @@ pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), St
     #[cfg(unix)]
     {
         let c_ruta = ruta_a_cstring_llave(ruta)?;
-        let flags = libc::O_WRONLY
-            | libc::O_CREAT
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | libc::O_NONBLOCK;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
         let raw = unsafe { libc::open(c_ruta.as_ptr(), flags, 0o600 as libc::c_uint) };
         if raw < 0 {
             let err = std::io::Error::last_os_error();
@@ -458,13 +453,7 @@ pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), St
             .write(true)
             .truncate(true)
             .open(ruta)
-            .map_err(|e| {
-                format!(
-                    "No se pudo crear archivo llave '{}': {}",
-                    ruta.display(),
-                    e
-                )
-            })?;
+            .map_err(|e| format!("No se pudo crear archivo llave '{}': {}", ruta.display(), e))?;
         archivo.write_all(payload.como_slice()).map_err(|e| {
             format!(
                 "Error escribiendo archivo llave '{}': {}",
@@ -573,13 +562,8 @@ pub fn leer_archivo_llave_seguro(
                 MAX_ARCHIVO_LLAVE_BYTES
             ));
         }
-        File::open(ruta).map_err(|e| {
-            format!(
-                "No se pudo abrir archivo llave '{}': {}",
-                ruta.display(),
-                e
-            )
-        })?
+        File::open(ruta)
+            .map_err(|e| format!("No se pudo abrir archivo llave '{}': {}", ruta.display(), e))?
     };
 
     let mut raw_buf = BufferSecreto::con_ceros(MAX_ARCHIVO_LLAVE_BYTES + 1);
@@ -632,9 +616,9 @@ pub fn cargar_credencial_para_boveda(
     entorno_extra: Option<&BTreeMap<String, String>>,
 ) -> Result<CredencialCargada, String> {
     match fuente {
-        FuenteCredencial::LlaveArchivo(ruta) => {
-            Ok(CredencialCargada::Llave256(leer_archivo_llave_seguro(ruta)?))
-        }
+        FuenteCredencial::LlaveArchivo(ruta) => Ok(CredencialCargada::Llave256(
+            leer_archivo_llave_seguro(ruta)?,
+        )),
         FuenteCredencial::LlaveEnv(var) => {
             let raw_sec = leer_env_en_buffer_secreto(var, entorno_extra)?;
             let llave = decodificar_llave_hex_secreta(raw_sec.como_slice())
@@ -722,8 +706,9 @@ fn validar_iteraciones_para_modo(modo: ModoBoveda, iteraciones: u32) -> Result<(
 }
 
 fn construir_mensaje_firma(datos_antes_de_firma: &[u8]) -> Vec<u8> {
-    let mut msg =
-        Vec::with_capacity(DOMINIO_FIRMA_BOVEDA.len() + PI_DOMINIO_64.len() + datos_antes_de_firma.len());
+    let mut msg = Vec::with_capacity(
+        DOMINIO_FIRMA_BOVEDA.len() + PI_DOMINIO_64.len() + datos_antes_de_firma.len(),
+    );
     msg.extend_from_slice(DOMINIO_FIRMA_BOVEDA);
     msg.extend_from_slice(&PI_DOMINIO_64);
     msg.extend_from_slice(datos_antes_de_firma);
@@ -924,8 +909,8 @@ pub fn sellar_boveda(
         .seal_in_place_append_tag(nonce, Aad::from(aad.as_slice()), &mut buf_trabajo.datos)
         .map_err(|_| "Error cifrando payload WASM con ChaCha20-Poly1305".to_string())?;
 
-    let ct_len_u32 = u32::try_from(buf_trabajo.len())
-        .map_err(|_| "Ciphertext excede límite u32".to_string())?;
+    let ct_len_u32 =
+        u32::try_from(buf_trabajo.len()).map_err(|_| "Ciphertext excede límite u32".to_string())?;
     salida.extend_from_slice(&ct_len_u32.to_le_bytes());
     salida.extend_from_slice(buf_trabajo.como_slice());
     drop(buf_trabajo);
@@ -1156,7 +1141,11 @@ pub fn abrir_boveda(
     let aad = construir_aad_boveda(parseada.cabecera_bytes);
     let mut buf_descifrado = BufferSecreto::desde_vec(parseada.ciphertext.to_vec());
     let plano = clave_aead
-        .open_in_place(nonce, Aad::from(aad.as_slice()), buf_descifrado.como_mut_slice())
+        .open_in_place(
+            nonce,
+            Aad::from(aad.as_slice()),
+            buf_descifrado.como_mut_slice(),
+        )
         .map_err(|_| {
             "Error descifrando bóveda .luxb: credencial incorrecta o AAD/ciphertext corrupto"
                 .to_string()
@@ -1328,13 +1317,9 @@ mod tests {
         assert_eq!(desc_k.reporte, rep_k);
 
         let caps_aad = crate::ast::Capacidades::desde_permisos(Some(&desc_k.reporte.permisos_aad));
-        let salida = ejecutor::ejecutar_wasm_capturado(
-            desc_k.wasm.como_slice(),
-            &caps_aad,
-            vec![],
-            "",
-        )
-        .expect("ejecutar wasm descifrado con permisos de AAD");
+        let salida =
+            ejecutor::ejecutar_wasm_capturado(desc_k.wasm.como_slice(), &caps_aad, vec![], "")
+                .expect("ejecutar wasm descifrado con permisos de AAD");
         assert_eq!(salida, "hola boveda v47\n");
 
         // 2. Modo FrasePbkdf2 con iteraciones por defecto (600_000)
@@ -1385,8 +1370,12 @@ mod tests {
             mutada[pos_ct] ^= 0x01;
             assert!(inspeccionar_boveda(&mutada, None).is_err());
             assert!(
-                abrir_boveda(&mutada, CredencialBoveda::Llave256(llave.como_slice()), None)
-                    .is_err(),
+                abrir_boveda(
+                    &mutada,
+                    CredencialBoveda::Llave256(llave.como_slice()),
+                    None
+                )
+                .is_err(),
                 "(a) debió rechazar 1 bit alterado en ciphertext"
             );
         }
@@ -1418,8 +1407,12 @@ mod tests {
             let mut mut_perm = boveda.clone();
             mut_perm[pos_perm] ^= 0x01;
             assert!(
-                abrir_boveda(&mut_perm, CredencialBoveda::Llave256(llave.como_slice()), None)
-                    .is_err(),
+                abrir_boveda(
+                    &mut_perm,
+                    CredencialBoveda::Llave256(llave.como_slice()),
+                    None
+                )
+                .is_err(),
                 "(b1) debió rechazar 1 bit alterado en permisos_aad"
             );
 
@@ -1430,16 +1423,24 @@ mod tests {
             let mut mut_autor = boveda.clone();
             mut_autor[pos_autor] ^= 0x01;
             assert!(
-                abrir_boveda(&mut_autor, CredencialBoveda::Llave256(llave.como_slice()), None)
-                    .is_err(),
+                abrir_boveda(
+                    &mut_autor,
+                    CredencialBoveda::Llave256(llave.como_slice()),
+                    None
+                )
+                .is_err(),
                 "(b2) debió rechazar alteración en autor"
             );
 
             let mut mut_magic = boveda.clone();
             mut_magic[0] ^= 0x01;
             assert!(
-                abrir_boveda(&mut_magic, CredencialBoveda::Llave256(llave.como_slice()), None)
-                    .is_err(),
+                abrir_boveda(
+                    &mut_magic,
+                    CredencialBoveda::Llave256(llave.como_slice()),
+                    None
+                )
+                .is_err(),
                 "(b3) debió rechazar alteración en magic"
             );
         }
@@ -1498,14 +1499,22 @@ mod tests {
                 Some(id.clave_publica()),
             )
             .expect_err("debe detectar discrepancia entre permisos_aad y WASM descifrado");
-            assert!(err_perm.contains("Inconsistencia de permisos"), "{}", err_perm);
+            assert!(
+                err_perm.contains("Inconsistencia de permisos"),
+                "{}",
+                err_perm
+            );
         }
 
         // (c) Firma de otra identidad cuando se exige clave esperada
         {
             let err_insp = inspeccionar_boveda(&boveda, Some(otra_id.clave_publica()))
                 .expect_err("inspeccionar debe rechazar firmante no confiable");
-            assert!(err_insp.contains("Firmante de bóveda no confiable"), "{}", err_insp);
+            assert!(
+                err_insp.contains("Firmante de bóveda no confiable"),
+                "{}",
+                err_insp
+            );
             assert!(
                 abrir_boveda(
                     &boveda,
@@ -1553,8 +1562,12 @@ mod tests {
                 "(d4) frase incorrecta debe fallar"
             );
             assert!(
-                abrir_boveda(&boveda_f, CredencialBoveda::Llave256(llave.como_slice()), None)
-                    .is_err(),
+                abrir_boveda(
+                    &boveda_f,
+                    CredencialBoveda::Llave256(llave.como_slice()),
+                    None
+                )
+                .is_err(),
                 "(d5) llave en bóveda FrasePbkdf2 debe fallar"
             );
         }
@@ -1582,17 +1595,20 @@ mod tests {
             let mut giant_perm = boveda.clone();
             let pos_plen = CABECERA_FIJA_BYTES + 2 + AUTOR_POR_DEFECTO.len();
             giant_perm[pos_plen..pos_plen + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-            assert!(parsear_boveda(&giant_perm).is_err(), "(e4) permisos gigantes");
+            assert!(
+                parsear_boveda(&giant_perm).is_err(),
+                "(e4) permisos gigantes"
+            );
 
             // Longitud gigante en len_ciphertext
             let mut giant_ct = boveda.clone();
-            let pos_ctlen = CABECERA_FIJA_BYTES
-                + 2
-                + AUTOR_POR_DEFECTO.len()
-                + 4
-                + b"consola".len();
+            let pos_ctlen =
+                CABECERA_FIJA_BYTES + 2 + AUTOR_POR_DEFECTO.len() + 4 + b"consola".len();
             giant_ct[pos_ctlen..pos_ctlen + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-            assert!(parsear_boveda(&giant_ct).is_err(), "(e5) ciphertext gigante");
+            assert!(
+                parsear_boveda(&giant_ct).is_err(),
+                "(e5) ciphertext gigante"
+            );
 
             // Entrada que no es WASM válido debe rechazarse al sellar
             assert!(sellar_boveda(
@@ -1695,16 +1711,23 @@ mod tests {
         let lux_1 = compilar_wasm_consola("x");
         let lux_2 = compilar_wasm_consola("mensaje un poco distinto");
         assert_ne!(lux_1.len(), lux_2.len());
-        let bov_l1 = sellar_boveda(&lux_1, &id, CredencialBoveda::Llave256(llave.como_slice()), &opts)
-            .expect("sellar lux 1");
-        let bov_l2 = sellar_boveda(&lux_2, &id, CredencialBoveda::Llave256(llave.como_slice()), &opts)
-            .expect("sellar lux 2");
+        let bov_l1 = sellar_boveda(
+            &lux_1,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts,
+        )
+        .expect("sellar lux 1");
+        let bov_l2 = sellar_boveda(
+            &lux_2,
+            &id,
+            CredencialBoveda::Llave256(llave.como_slice()),
+            &opts,
+        )
+        .expect("sellar lux 2");
         let rep_l1 = inspeccionar_boveda(&bov_l1, None).expect("rep l1");
         let rep_l2 = inspeccionar_boveda(&bov_l2, None).expect("rep l2");
-        assert_eq!(
-            (rep_l1.tamano_ciphertext - TAG_AEAD_BYTES) % 4096,
-            0
-        );
+        assert_eq!((rep_l1.tamano_ciphertext - TAG_AEAD_BYTES) % 4096, 0);
         if (4 + lux_1.len()).div_ceil(4096) == (4 + lux_2.len()).div_ceil(4096) {
             assert_eq!(rep_l1.tamano_ciphertext, rep_l2.tamano_ciphertext);
         }
@@ -1786,7 +1809,10 @@ mod tests {
         // Rechazar FIFO (named pipe) sin colgarse
         let fifo = dir.join("trampa.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
         assert!(leer_archivo_llave_seguro(&fifo).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1796,12 +1822,17 @@ mod tests {
     fn test_v47_credencial_env_hex_y_frase_se_limpian() {
         let llave = generar_llave_256().expect("llave");
         let hex_sec = codificar_llave_hex_secreta(llave.como_slice()).expect("hex");
-        let hex_str = std::str::from_utf8(hex_sec.como_slice()).unwrap().to_string();
+        let hex_str = std::str::from_utf8(hex_sec.como_slice())
+            .unwrap()
+            .to_string();
 
         let mut env_extra = BTreeMap::new();
         env_extra.insert("LUX_TEST_LLAVE_OK".to_string(), hex_str);
         env_extra.insert("LUX_TEST_LLAVE_BAD".to_string(), "1234".to_string());
-        env_extra.insert("LUX_TEST_FRASE_OK".to_string(), "mi-frase-secreta".to_string());
+        env_extra.insert(
+            "LUX_TEST_FRASE_OK".to_string(),
+            "mi-frase-secreta".to_string(),
+        );
         env_extra.insert("LUX_TEST_FRASE_VACIA".to_string(), "".to_string());
 
         let cred_k = cargar_credencial_desde_fuente(

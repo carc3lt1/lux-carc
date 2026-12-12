@@ -133,9 +133,16 @@ fn leer_respuesta_http<S: Read>(mut stream: S) -> Result<RespuestaHttp, String> 
                 if !crudo.is_empty() {
                     break;
                 }
-                return Err("Tiempo de espera agotado leyendo respuesta del Docker Engine".to_string());
+                return Err(
+                    "Tiempo de espera agotado leyendo respuesta del Docker Engine".to_string(),
+                );
             }
-            Err(e) => return Err(format!("Error leyendo respuesta HTTP del Docker Engine: {}", e)),
+            Err(e) => {
+                return Err(format!(
+                    "Error leyendo respuesta HTTP del Docker Engine: {}",
+                    e
+                ))
+            }
         }
     }
 
@@ -221,7 +228,9 @@ fn enviar_http_docker(
         #[cfg(not(unix))]
         {
             let _ = ruta_sock;
-            return Err("Los sockets unix:// solo están soportados en plataformas Unix".to_string());
+            return Err(
+                "Los sockets unix:// solo están soportados en plataformas Unix".to_string(),
+            );
         }
     }
 
@@ -237,8 +246,12 @@ fn enviar_http_docker(
         .next()
         .ok_or_else(|| format!("No se pudo resolver dirección Docker '{}'", host_port))?;
 
-    let mut stream = TcpStream::connect_timeout(&addr, espera)
-        .map_err(|e| format!("No se pudo conectar al Docker Engine '{}': {}", host_port, e))?;
+    let mut stream = TcpStream::connect_timeout(&addr, espera).map_err(|e| {
+        format!(
+            "No se pudo conectar al Docker Engine '{}': {}",
+            host_port, e
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(espera));
     let _ = stream.set_write_timeout(Some(espera));
     stream
@@ -354,7 +367,10 @@ fn validar_id_contenedor(id: &str) -> Result<String, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     {
-        return Err(format!("ID o nombre de contenedor Docker inválido: '{}'", id));
+        return Err(format!(
+            "ID o nombre de contenedor Docker inválido: '{}'",
+            id
+        ));
     }
     Ok(limpio.to_string())
 }
@@ -487,8 +503,9 @@ pub fn ejecutar_contenedor(
         });
     }
     let crear_txt = String::from_utf8_lossy(&r_crear.cuerpo);
-    let cid = extraer_campo_texto_json(&crear_txt, "Id")
-        .ok_or_else(|| "El Docker Engine no devolvió el campo 'Id' al crear el contenedor".to_string())?;
+    let cid = extraer_campo_texto_json(&crear_txt, "Id").ok_or_else(|| {
+        "El Docker Engine no devolvió el campo 'Id' al crear el contenedor".to_string()
+    })?;
     let cid_limpio = validar_id_contenedor(&cid)?;
 
     let r_start = enviar_http_docker(
@@ -529,7 +546,10 @@ pub fn ejecutar_contenedor(
     let (codigo, err_wait) = match r_wait {
         Ok(rw) if rw.estado < 400 => {
             let wt = String::from_utf8_lossy(&rw.cuerpo);
-            (extraer_campo_entero_json(&wt, "StatusCode").unwrap_or(0), String::new())
+            (
+                extraer_campo_entero_json(&wt, "StatusCode").unwrap_or(0),
+                String::new(),
+            )
         }
         Ok(rw) => (
             -1,
@@ -825,10 +845,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixListener;
-            let sock_path = std::env::temp_dir().join(format!(
-                "lux_docker_mock_{}.sock",
-                std::process::id()
-            ));
+            let sock_path =
+                std::env::temp_dir().join(format!("lux_docker_mock_{}.sock", std::process::id()));
             let _ = fs::remove_file(&sock_path);
             let listener = UnixListener::bind(&sock_path).unwrap();
             let h_unix = std::thread::spawn(move || {

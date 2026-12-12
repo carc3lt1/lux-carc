@@ -17,12 +17,7 @@ impl GestorBd {
         self.siguiente_id
     }
 
-    pub fn abrir(
-        &mut self,
-        ruta: &str,
-        permitidas: &[String],
-        libre: bool,
-    ) -> Result<i64, String> {
+    pub fn abrir(&mut self, ruta: &str, permitidas: &[String], libre: bool) -> Result<i64, String> {
         if self.conexiones.len() >= MAX_CONEXIONES_BD {
             return Err(format!(
                 "límite de conexiones de base de datos abiertas alcanzado ({})",

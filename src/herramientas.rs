@@ -83,9 +83,7 @@ fn recolectar_archivos(
     for p in entradas {
         let nombre = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if p.is_dir() {
-            if !incluir_ocultos
-                && (nombre.starts_with('.') || DIRS_IGNORADOS.contains(&nombre))
-            {
+            if !incluir_ocultos && (nombre.starts_with('.') || DIRS_IGNORADOS.contains(&nombre)) {
                 continue;
             }
             recolectar_archivos(&p, exts, incluir_ocultos, salida)?;
@@ -179,7 +177,9 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--ext" => {
-                let val = args.get(i + 1).ok_or("Falta la lista de extensiones tras --ext")?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or("Falta la lista de extensiones tras --ext")?;
                 for ext in val.split(',') {
                     let limpia = ext.trim().trim_start_matches('.');
                     if !limpia.is_empty() {
@@ -194,7 +194,9 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--lineas" | "-l" => {
-                let val = args.get(i + 1).ok_or("Falta el rango inicio:fin tras --lineas")?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or("Falta el rango inicio:fin tras --lineas")?;
                 rango_lineas = Some(parsear_rango_lineas(val)?);
                 i += 2;
             }
@@ -218,8 +220,8 @@ pub fn ejecutar_cli_buscar(args: &[String]) -> Result<(), String> {
         }
         let mut out = io::stdout().lock();
         for r in &rutas {
-            let contenido = fs::read_to_string(r)
-                .map_err(|e| format!("No se pudo leer '{}': {}", r, e))?;
+            let contenido =
+                fs::read_to_string(r).map_err(|e| format!("No se pudo leer '{}': {}", r, e))?;
             if rutas.len() > 1 {
                 imprimir_o_salir!(out, "=== {} ({}:{}) ===", r, inicio, fin);
             }
@@ -414,7 +416,12 @@ fn formatear_vista_previa_diff(original: &str, nuevo: &str, contexto: usize) -> 
     let mut out = Vec::new();
 
     let ctx_inicio = prefijo.saturating_sub(contexto);
-    for (idx, linea) in orig_lineas.iter().enumerate().take(prefijo).skip(ctx_inicio) {
+    for (idx, linea) in orig_lineas
+        .iter()
+        .enumerate()
+        .take(prefijo)
+        .skip(ctx_inicio)
+    {
         out.push(format!(" {:>4} | {}", idx + 1, linea));
     }
 
@@ -430,7 +437,12 @@ fn formatear_vista_previa_diff(original: &str, nuevo: &str, contexto: usize) -> 
         }
     }
 
-    for (idx, linea) in nuevo_lineas.iter().enumerate().take(nuevo_fin).skip(prefijo) {
+    for (idx, linea) in nuevo_lineas
+        .iter()
+        .enumerate()
+        .take(nuevo_fin)
+        .skip(prefijo)
+    {
         if emitidas < MAX_LINEAS_BLOQUE {
             out.push(format!("+{:>4} | {}", idx + 1, linea));
             emitidas += 1;
@@ -480,7 +492,9 @@ pub fn ejecutar_cli_parchar(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--buscar-archivo" => {
-                let ruta = args.get(i + 1).ok_or("Falta la ruta tras --buscar-archivo")?;
+                let ruta = args
+                    .get(i + 1)
+                    .ok_or("Falta la ruta tras --buscar-archivo")?;
                 let txt = fs::read_to_string(ruta)
                     .map_err(|e| format!("No se pudo leer --buscar-archivo '{}': {}", ruta, e))?;
                 buscar = Some(txt);
@@ -520,7 +534,10 @@ pub fn ejecutar_cli_parchar(args: &[String]) -> Result<(), String> {
             }
             arg => {
                 if archivo.is_some() {
-                    return Err(format!("Argumento posicional inesperado en 'lux parchar': '{}'", arg));
+                    return Err(format!(
+                        "Argumento posicional inesperado en 'lux parchar': '{}'",
+                        arg
+                    ));
                 }
                 archivo = Some(arg.to_string());
                 i += 1;
@@ -528,7 +545,8 @@ pub fn ejecutar_cli_parchar(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let ruta_str = archivo.ok_or("Falta la ruta del archivo a parchar. Usa 'lux parchar --ayuda'.")?;
+    let ruta_str =
+        archivo.ok_or("Falta la ruta del archivo a parchar. Usa 'lux parchar --ayuda'.")?;
     let buscar_txt = buscar.ok_or("Falta --buscar o --buscar-archivo")?;
     let reemplazar_txt = reemplazar.ok_or("Falta --reemplazar o --reemplazar-archivo")?;
 
@@ -604,7 +622,10 @@ mod tests {
             "--simular".to_string(),
         ])
         .unwrap();
-        assert_eq!(fs::read_to_string(&archivo).unwrap(), "sea x = 1\nsea y = 2\n");
+        assert_eq!(
+            fs::read_to_string(&archivo).unwrap(),
+            "sea x = 1\nsea y = 2\n"
+        );
 
         // Aplicar real modifica atómicamente
         ejecutar_cli_parchar(&[
@@ -615,7 +636,10 @@ mod tests {
             "sea x = 42".to_string(),
         ])
         .unwrap();
-        assert_eq!(fs::read_to_string(&archivo).unwrap(), "sea x = 42\nsea y = 2\n");
+        assert_eq!(
+            fs::read_to_string(&archivo).unwrap(),
+            "sea x = 42\nsea y = 2\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -669,12 +693,7 @@ mod tests {
         let diff_ins = formatear_vista_previa_diff("a\nb\nc\n", "a\nx\ny\nb\nc\n", 1);
         assert_eq!(
             diff_ins,
-            vec![
-                "    1 | a",
-                "+   2 | x",
-                "+   3 | y",
-                "    4 | b",
-            ]
+            vec!["    1 | a", "+   2 | x", "+   3 | y", "    4 | b",]
         );
     }
 }

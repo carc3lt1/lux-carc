@@ -1,4 +1,6 @@
-use crate::ast::{Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo};
+use crate::ast::{
+    Acceso, Capacidades, Expr, OpBinario, OpUnario, Programa, SegmentoTexto, Sentencia, Tipo,
+};
 use crate::diagnostico;
 use std::collections::{HashMap, HashSet};
 
@@ -39,9 +41,7 @@ const FUNCIONES_ESPECIALES: &[&str] = &[
     "tarea_cada",
 ];
 
-const TIPOS_PRIMITIVOS: &[&str] = &[
-    "entero", "decimal", "booleano", "texto", "bytes", "vacio",
-];
+const TIPOS_PRIMITIVOS: &[&str] = &["entero", "decimal", "booleano", "texto", "bytes", "vacio"];
 
 #[derive(Clone)]
 struct FirmaFuncion {
@@ -190,11 +190,19 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         ("tcp_aceptar", vec![Tipo::Entero], Tipo::Entero),
         ("tcp_conectar", vec![Tipo::Texto], Tipo::Entero),
         ("tcp_leer", vec![Tipo::Entero, Tipo::Entero], Tipo::Bytes),
-        ("tcp_escribir", vec![Tipo::Entero, Tipo::Bytes], Tipo::Entero),
+        (
+            "tcp_escribir",
+            vec![Tipo::Entero, Tipo::Bytes],
+            Tipo::Entero,
+        ),
         ("tcp_timeout", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
         ("tcp_cerrar", vec![Tipo::Entero], Tipo::Vacio),
         ("tcp_puente", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
-        ("ws_puente_tcp", vec![Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        (
+            "ws_puente_tcp",
+            vec![Tipo::Entero, Tipo::Entero],
+            Tipo::Vacio,
+        ),
         ("tls_conectar", vec![Tipo::Texto], Tipo::Entero),
         (
             "tls_escuchar",
@@ -260,17 +268,29 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         ("db_abrir", vec![Tipo::Texto], Tipo::Entero),
         (
             "db_ejecutar",
-            vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            vec![
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Lista(Box::new(Tipo::Texto)),
+            ],
             Tipo::Entero,
         ),
         (
             "db_consultar",
-            vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            vec![
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Lista(Box::new(Tipo::Texto)),
+            ],
             Tipo::Texto,
         ),
         (
             "db_consultar_uno",
-            vec![Tipo::Entero, Tipo::Texto, Tipo::Lista(Box::new(Tipo::Texto))],
+            vec![
+                Tipo::Entero,
+                Tipo::Texto,
+                Tipo::Lista(Box::new(Tipo::Texto)),
+            ],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
         ("db_ultimo_id", vec![Tipo::Entero], Tipo::Entero),
@@ -278,51 +298,151 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         ("db_confirmar", vec![Tipo::Entero], Tipo::Vacio),
         ("db_revertir", vec![Tipo::Entero], Tipo::Vacio),
         ("db_cerrar", vec![Tipo::Entero], Tipo::Vacio),
-        ("estado_guardar", vec![Tipo::Texto, Tipo::Texto], Tipo::Vacio),
+        (
+            "estado_guardar",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Vacio,
+        ),
         ("estado_leer", vec![Tipo::Texto], Tipo::Texto),
         ("estado_existe", vec![Tipo::Texto], Tipo::Booleano),
         ("estado_borrar", vec![Tipo::Texto], Tipo::Booleano),
-        ("kv_poner", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Vacio),
+        (
+            "kv_poner",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Entero],
+            Tipo::Vacio,
+        ),
         ("kv_obtener", vec![Tipo::Texto], Tipo::Texto),
-        ("kv_incrementar", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Entero),
-        ("kv_cas", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Booleano),
+        (
+            "kv_incrementar",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Entero],
+            Tipo::Entero,
+        ),
+        (
+            "kv_cas",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero],
+            Tipo::Booleano,
+        ),
         ("kv_borrar", vec![Tipo::Texto], Tipo::Booleano),
         ("kv_estadisticas", vec![], Tipo::Mapa(Box::new(Tipo::Texto))),
-        ("cola_crear", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Vacio),
-        ("cola_enviar", vec![Tipo::Texto, Tipo::Texto], Tipo::Booleano),
-        ("cola_dlq_leer", vec![Tipo::Texto, Tipo::Entero], Tipo::Texto),
-        ("cola_estadisticas", vec![Tipo::Texto], Tipo::Mapa(Box::new(Tipo::Texto))),
+        (
+            "cola_crear",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Entero],
+            Tipo::Vacio,
+        ),
+        (
+            "cola_enviar",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "cola_dlq_leer",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Texto,
+        ),
+        (
+            "cola_estadisticas",
+            vec![Tipo::Texto],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         ("tarea_detener", vec![Tipo::Entero], Tipo::Vacio),
         ("metricas_prometheus", vec![Tipo::Entero], Tipo::Texto),
         ("recarga_pendiente", vec![], Tipo::Booleano),
-        ("enjambre_migrar", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        (
+            "enjambre_migrar",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Texto,
+        ),
         ("kernel_mi_pid", vec![], Tipo::Entero),
-        ("kernel_lanzar", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero, Tipo::Texto], Tipo::Entero),
+        (
+            "kernel_lanzar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Entero, Tipo::Texto],
+            Tipo::Entero,
+        ),
         ("kernel_detener", vec![Tipo::Texto], Tipo::Booleano),
-        ("kernel_recargar", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Entero),
+        (
+            "kernel_recargar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Entero],
+            Tipo::Entero,
+        ),
         ("kernel_montar", vec![Tipo::Texto, Tipo::Texto], Tipo::Vacio),
         ("kernel_desmontar", vec![Tipo::Texto], Tipo::Booleano),
-        ("kernel_enviar", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto], Tipo::Booleano),
-        ("kernel_recibir", vec![Tipo::Entero], Tipo::Mapa(Box::new(Tipo::Texto))),
-        ("kernel_llamar", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Texto),
-        ("kernel_responder", vec![Tipo::Entero, Tipo::Texto], Tipo::Booleano),
+        (
+            "kernel_enviar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "kernel_recibir",
+            vec![Tipo::Entero],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
+        (
+            "kernel_llamar",
+            vec![Tipo::Texto, Tipo::Texto, Tipo::Texto, Tipo::Entero],
+            Tipo::Texto,
+        ),
+        (
+            "kernel_responder",
+            vec![Tipo::Entero, Tipo::Texto],
+            Tipo::Booleano,
+        ),
         ("kernel_abrir", vec![Tipo::Texto], Tipo::Entero),
         ("kernel_cerrar", vec![Tipo::Entero], Tipo::Booleano),
-        ("kernel_enviar_id", vec![Tipo::Entero, Tipo::Entero, Tipo::Texto], Tipo::Booleano),
-        ("kernel_llamar_id", vec![Tipo::Entero, Tipo::Entero, Tipo::Texto, Tipo::Entero], Tipo::Texto),
-        ("kernel_mem_crear", vec![Tipo::Texto, Tipo::Entero], Tipo::Vacio),
-        ("kernel_mem_otorgar", vec![Tipo::Texto, Tipo::Entero, Tipo::Booleano], Tipo::Vacio),
-        ("kernel_mem_escribir", vec![Tipo::Texto, Tipo::Entero, Tipo::Bytes], Tipo::Entero),
-        ("kernel_mem_leer", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Bytes),
+        (
+            "kernel_enviar_id",
+            vec![Tipo::Entero, Tipo::Entero, Tipo::Texto],
+            Tipo::Booleano,
+        ),
+        (
+            "kernel_llamar_id",
+            vec![Tipo::Entero, Tipo::Entero, Tipo::Texto, Tipo::Entero],
+            Tipo::Texto,
+        ),
+        (
+            "kernel_mem_crear",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Vacio,
+        ),
+        (
+            "kernel_mem_otorgar",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Booleano],
+            Tipo::Vacio,
+        ),
+        (
+            "kernel_mem_escribir",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Bytes],
+            Tipo::Entero,
+        ),
+        (
+            "kernel_mem_leer",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Entero],
+            Tipo::Bytes,
+        ),
         ("kernel_mem_liberar", vec![Tipo::Texto], Tipo::Booleano),
-        ("kernel_mem_otorgar_modo", vec![Tipo::Texto, Tipo::Entero, Tipo::Texto], Tipo::Vacio),
+        (
+            "kernel_mem_otorgar_modo",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Texto],
+            Tipo::Vacio,
+        ),
         ("kernel_mem_presentar", vec![Tipo::Texto], Tipo::Entero),
-        ("kernel_mem_esperar", vec![Tipo::Texto, Tipo::Entero, Tipo::Entero], Tipo::Entero),
-        ("kernel_mem_delta", vec![Tipo::Texto, Tipo::Entero], Tipo::Bytes),
+        (
+            "kernel_mem_esperar",
+            vec![Tipo::Texto, Tipo::Entero, Tipo::Entero],
+            Tipo::Entero,
+        ),
+        (
+            "kernel_mem_delta",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Bytes,
+        ),
         ("luxnet_mi_id", vec![], Tipo::Texto),
         ("luxnet_escuchar", vec![Tipo::Texto], Tipo::Entero),
         ("luxnet_puerto", vec![Tipo::Entero], Tipo::Entero),
-        ("luxnet_aceptar", vec![Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        (
+            "luxnet_aceptar",
+            vec![Tipo::Entero, Tipo::Entero],
+            Tipo::Entero,
+        ),
         ("luxnet_conectar", vec![Tipo::Texto], Tipo::Entero),
         (
             "luxnet_enviar",
@@ -468,15 +588,27 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             vec![Tipo::Entero],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
-        ("firewall_contar", vec![Tipo::Texto, Tipo::Entero], Tipo::Entero),
-        ("firewall_banear", vec![Tipo::Texto, Tipo::Entero], Tipo::Vacio),
+        (
+            "firewall_contar",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Entero,
+        ),
+        (
+            "firewall_banear",
+            vec![Tipo::Texto, Tipo::Entero],
+            Tipo::Vacio,
+        ),
         ("http_servir_detener", vec![Tipo::Entero], Tipo::Vacio),
         (
             "http_workers_estadisticas",
             vec![Tipo::Entero],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
-        ("enrutador_balancear", vec![Tipo::Texto, Tipo::Texto], Tipo::Texto),
+        (
+            "enrutador_balancear",
+            vec![Tipo::Texto, Tipo::Texto],
+            Tipo::Texto,
+        ),
         ("enrutador_sni", vec![], Tipo::Texto),
         ("enrutador_sano", vec![Tipo::Texto], Tipo::Booleano),
         ("enrutador_detener", vec![], Tipo::Vacio),
@@ -485,7 +617,11 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             vec![Tipo::Entero],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
-        ("http_cache_activar", vec![Tipo::Entero, Tipo::Entero, Tipo::Entero], Tipo::Vacio),
+        (
+            "http_cache_activar",
+            vec![Tipo::Entero, Tipo::Entero, Tipo::Entero],
+            Tipo::Vacio,
+        ),
         (
             "http_responder_cache",
             vec![
@@ -498,8 +634,16 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             ],
             Tipo::Vacio,
         ),
-        ("cache_invalidar", vec![Tipo::Entero, Tipo::Texto], Tipo::Entero),
-        ("cache_invalidar_prefijo", vec![Tipo::Entero, Tipo::Texto], Tipo::Entero),
+        (
+            "cache_invalidar",
+            vec![Tipo::Entero, Tipo::Texto],
+            Tipo::Entero,
+        ),
+        (
+            "cache_invalidar_prefijo",
+            vec![Tipo::Entero, Tipo::Texto],
+            Tipo::Entero,
+        ),
         (
             "http_cache_estadisticas",
             vec![Tipo::Entero],
@@ -943,10 +1087,7 @@ struct Verificador {
     profundidad_bucle: usize,
 }
 
-fn sufijo_sugerencia<'a>(
-    buscado: &str,
-    candidatos: impl IntoIterator<Item = &'a str>,
-) -> String {
+fn sufijo_sugerencia<'a>(buscado: &str, candidatos: impl IntoIterator<Item = &'a str>) -> String {
     match diagnostico::sugerir_cercano(buscado, candidatos) {
         Some(c) => format!(" (¿quisiste decir '{}'?)", c),
         None => String::new(),
@@ -2363,7 +2504,9 @@ impl Verificador {
                             }
                         }
                     }
-                    "db_abrir" | "db_ejecutar" | "db_consultar" | "db_consultar_uno" | "db_ultimo_id" | "db_iniciar" | "db_confirmar" | "db_revertir" | "db_cerrar"
+                    "db_abrir" | "db_ejecutar" | "db_consultar" | "db_consultar_uno"
+                    | "db_ultimo_id" | "db_iniciar" | "db_confirmar" | "db_revertir"
+                    | "db_cerrar"
                         if !self.capacidades.base_datos =>
                     {
                         return Err(format!(
@@ -2371,10 +2514,21 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "estado_guardar" | "estado_leer" | "estado_existe" | "estado_borrar"
-                    | "kv_poner" | "kv_obtener" | "kv_incrementar" | "kv_cas"
-                    | "kv_borrar" | "kv_estadisticas"
-                    | "cola_crear" | "cola_enviar" | "cola_dlq_leer" | "cola_estadisticas" | "metricas_prometheus"
+                    "estado_guardar"
+                    | "estado_leer"
+                    | "estado_existe"
+                    | "estado_borrar"
+                    | "kv_poner"
+                    | "kv_obtener"
+                    | "kv_incrementar"
+                    | "kv_cas"
+                    | "kv_borrar"
+                    | "kv_estadisticas"
+                    | "cola_crear"
+                    | "cola_enviar"
+                    | "cola_dlq_leer"
+                    | "cola_estadisticas"
+                    | "metricas_prometheus"
                     | "recarga_pendiente"
                         if !self.capacidades.estado =>
                     {
@@ -2438,12 +2592,8 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "puente_disponible"
-                    | "puente_ejecutar"
-                    | "puente_lanzar"
-                    | "puente_llamar"
-                    | "puente_detener"
-                    | "puente_estado"
+                    "puente_disponible" | "puente_ejecutar" | "puente_lanzar" | "puente_llamar"
+                    | "puente_detener" | "puente_estado"
                         if !self.capacidades.puente =>
                     {
                         return Err(format!(
@@ -2451,10 +2601,7 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "docker_ping"
-                    | "docker_listar"
-                    | "docker_ejecutar"
-                    | "docker_logs"
+                    "docker_ping" | "docker_listar" | "docker_ejecutar" | "docker_logs"
                     | "docker_detener"
                         if !self.capacidades.docker =>
                     {
@@ -2544,18 +2691,59 @@ impl Verificador {
                             linea, nombre
                         ));
                     }
-                    "tls_escuchar" | "https_escuchar" if !self.capacidades.red || !self.capacidades.archivos => {
+                    "tls_escuchar" | "https_escuchar"
+                        if !self.capacidades.red || !self.capacidades.archivos =>
+                    {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permisos de red y archivos (agrega 'pide red' y 'pide archivos' al inicio)",
                             linea, nombre
                         ));
                     }
-                    "ws_conectar" | "ws_escuchar" | "ws_puerto" | "ws_aceptar" | "ws_enviar"
-                    | "ws_recibir" | "ws_enviar_bytes" | "ws_recibir_bytes" | "ws_cerrar"
-                    | "tcp_escuchar" | "tcp_puerto" | "tcp_aceptar" | "tcp_conectar"
-                    | "tcp_leer" | "tcp_escribir" | "tcp_timeout" | "tcp_cerrar"
-                    | "tcp_puente" | "ws_puente_tcp" | "tls_conectar" | "tls_aceptar"
-                    | "http_obtener" | "http_enviar" | "http_peticion" | "http_escuchar" | "http_puerto" | "http_aceptar" | "http_responder" | "http_cerrar" | "red_filtro_estadisticas" | "firewall_contar" | "firewall_banear" | "http_servir_detener" | "http_workers_estadisticas" | "enrutador_balancear" | "enrutador_sni" | "enrutador_sano" | "enrutador_detener" | "red_enrutador_estadisticas" | "http_cache_activar" | "http_responder_cache" | "cache_invalidar" | "cache_invalidar_prefijo" | "http_cache_estadisticas" | "traza_otlp_enviar"
+                    "ws_conectar"
+                    | "ws_escuchar"
+                    | "ws_puerto"
+                    | "ws_aceptar"
+                    | "ws_enviar"
+                    | "ws_recibir"
+                    | "ws_enviar_bytes"
+                    | "ws_recibir_bytes"
+                    | "ws_cerrar"
+                    | "tcp_escuchar"
+                    | "tcp_puerto"
+                    | "tcp_aceptar"
+                    | "tcp_conectar"
+                    | "tcp_leer"
+                    | "tcp_escribir"
+                    | "tcp_timeout"
+                    | "tcp_cerrar"
+                    | "tcp_puente"
+                    | "ws_puente_tcp"
+                    | "tls_conectar"
+                    | "tls_aceptar"
+                    | "http_obtener"
+                    | "http_enviar"
+                    | "http_peticion"
+                    | "http_escuchar"
+                    | "http_puerto"
+                    | "http_aceptar"
+                    | "http_responder"
+                    | "http_cerrar"
+                    | "red_filtro_estadisticas"
+                    | "firewall_contar"
+                    | "firewall_banear"
+                    | "http_servir_detener"
+                    | "http_workers_estadisticas"
+                    | "enrutador_balancear"
+                    | "enrutador_sni"
+                    | "enrutador_sano"
+                    | "enrutador_detener"
+                    | "red_enrutador_estadisticas"
+                    | "http_cache_activar"
+                    | "http_responder_cache"
+                    | "cache_invalidar"
+                    | "cache_invalidar_prefijo"
+                    | "http_cache_estadisticas"
+                    | "traza_otlp_enviar"
                     | "mqtt_conectar"
                     | "mqtt_conectar_opciones"
                     | "mqtt_publicar"

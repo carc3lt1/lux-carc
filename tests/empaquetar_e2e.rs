@@ -52,7 +52,11 @@ fn test_v500_empaquetar_e2e_autonomo_argumentos_y_integridad() {
         pack_stdout
     );
 
-    let bin_defecto = dir.join(if cfg!(windows) { "mi_cli.exe" } else { "mi_cli" });
+    let bin_defecto = dir.join(if cfg!(windows) {
+        "mi_cli.exe"
+    } else {
+        "mi_cli"
+    });
     assert!(
         bin_defecto.is_file(),
         "debe crear binario autónomo '{}'",

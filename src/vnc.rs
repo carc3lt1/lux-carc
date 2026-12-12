@@ -90,9 +90,7 @@ impl CabeceraLvnc {
                 let ancho: u16 = w_s
                     .parse()
                     .map_err(|_| "Ancho LVNC1 inválido".to_string())?;
-                let alto: u16 = h_s
-                    .parse()
-                    .map_err(|_| "Alto LVNC1 inválido".to_string())?;
+                let alto: u16 = h_s.parse().map_err(|_| "Alto LVNC1 inválido".to_string())?;
                 if ancho == 0 || alto == 0 {
                     return Err("Geometría LVNC inválida (ancho o alto igual a 0)".to_string());
                 }
@@ -136,12 +134,7 @@ impl CabeceraLvnc {
 
 /// Renderiza un framebuffer de celdas (4 bytes/celda: [char, fg, bg, attr]) a secuencias ANSI.
 /// Si `anterior` tiene el mismo tamaño, emite solo las celdas modificadas.
-pub fn renderizar_celdas_ansi(
-    ancho: u16,
-    alto: u16,
-    anterior: &[u8],
-    actual: &[u8],
-) -> Vec<u8> {
+pub fn renderizar_celdas_ansi(ancho: u16, alto: u16, anterior: &[u8], actual: &[u8]) -> Vec<u8> {
     let total_celdas = (ancho as usize).saturating_mul(alto as usize);
     let tam_esperado = total_celdas.saturating_mul(4);
     if actual.len() < tam_esperado {
@@ -203,7 +196,11 @@ pub fn renderizar_celdas_ansi(
                 ultimo_bg = Some(bg);
             }
 
-            let byte_imprimible = if (0x20..=0x7e).contains(&ch) { ch } else { b' ' };
+            let byte_imprimible = if (0x20..=0x7e).contains(&ch) {
+                ch
+            } else {
+                b' '
+            };
             out.push(byte_imprimible);
 
             cursor_x = x + 1;
@@ -438,7 +435,10 @@ fn ruta_lux_home_vnc() -> std::path::PathBuf {
 fn resolver_destino_vnc(destino: &str) -> Result<(String, Option<[u8; TAM_CLAVE_PUB]>), String> {
     let d = destino.trim();
     if d.is_empty() {
-        return Err("Debes indicar un destino VNC (ej: 127.0.0.1:9443, lux://nodo.lux/ o relay://ep/@id)".to_string());
+        return Err(
+            "Debes indicar un destino VNC (ej: 127.0.0.1:9443, lux://nodo.lux/ o relay://ep/@id)"
+                .to_string(),
+        );
     }
     if let Some(idx) = d.find("/@") {
         if d.starts_with("relay://") {
@@ -469,7 +469,10 @@ fn resolver_destino_vnc(destino: &str) -> Result<(String, Option<[u8; TAM_CLAVE_
         };
         let res = dir.resolver(&libreta)?;
         let ep = res.endpoint.ok_or_else(|| {
-            format!("No se encontró endpoint para '{}'. Regístralo con 'lux libreta registrar'", d)
+            format!(
+                "No se encontró endpoint para '{}'. Regístralo con 'lux libreta registrar'",
+                d
+            )
         })?;
         return Ok((ep, Some(res.clave_publica)));
     }
@@ -587,8 +590,8 @@ pub fn ejecutar_visor_vnc(destino: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::{NucleoLux, PoliticaReinicio};
     use crate::ast::Capacidades;
+    use crate::kernel::{NucleoLux, PoliticaReinicio};
     use crate::lxp::RespuestaLxp;
     use std::net::TcpListener;
 
@@ -618,8 +621,14 @@ mod tests {
         f2[24..28].copy_from_slice(&[b'@', 10, 0, 0]);
         let ansi2 = renderizar_celdas_ansi(4, 2, &f1, &f2);
         let s2 = String::from_utf8(ansi2).unwrap();
-        assert!(!s2.contains("\x1b[2J"), "El render diferencial no debe limpiar toda la pantalla");
-        assert!(s2.contains("\x1b[2;3H"), "Debe mover cursor a fila 2, col 3");
+        assert!(
+            !s2.contains("\x1b[2J"),
+            "El render diferencial no debe limpiar toda la pantalla"
+        );
+        assert!(
+            s2.contains("\x1b[2;3H"),
+            "Debe mover cursor a fila 2, col 3"
+        );
         assert!(s2.contains("@"));
     }
 
@@ -649,19 +658,28 @@ mod tests {
         let h_srv = thread::spawn(move || {
             let k = NucleoLux::por_defecto();
             let pid = k
-                .registrar_proceso(None, "lux://proc/vnc", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+                .registrar_proceso(
+                    None,
+                    "lux://proc/vnc",
+                    Capacidades::default(),
+                    0,
+                    PoliticaReinicio::Nunca,
+                )
                 .unwrap();
             k.mem_crear(pid, "lux://mem/fb", 4 * 2 * 4).unwrap();
-            k.mem_escribir(pid, "lux://mem/fb", 0, &[b'H', 15, 0, 0]).unwrap();
+            k.mem_escribir(pid, "lux://mem/fb", 0, &[b'H', 15, 0, 0])
+                .unwrap();
             k.mem_presentar(pid, "lux://mem/fb").unwrap();
             let d1 = k.mem_delta(pid, "lux://mem/fb", 0).unwrap();
 
-            k.mem_escribir(pid, "lux://mem/fb", 16, &[b'X', 10, 0, ATTR_INVERSO]).unwrap();
+            k.mem_escribir(pid, "lux://mem/fb", 16, &[b'X', 10, 0, ATTR_INVERSO])
+                .unwrap();
             k.mem_presentar(pid, "lux://mem/fb").unwrap();
             let d2 = k.mem_delta(pid, "lux://mem/fb", 1).unwrap();
 
             let (stream, _) = listener.accept().unwrap();
-            let canal = CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
+            let canal =
+                CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
             let (mut tx, mut rx) = canal.dividir().unwrap();
 
             let sub = rx.recibir_peticion_timeout(2000).unwrap().unwrap();
@@ -726,7 +744,10 @@ mod tests {
         let cab = CabeceraLvnc::rgba(64, 48);
         let bin = cab.serializar();
         assert_eq!(CabeceraLvnc::deserializar(&bin).unwrap(), cab);
-        assert_eq!(CabeceraLvnc::deserializar(b"LVNC1:RGBA:64x48").unwrap(), cab);
+        assert_eq!(
+            CabeceraLvnc::deserializar(b"LVNC1:RGBA:64x48").unwrap(),
+            cab
+        );
         assert_eq!(
             CabeceraLvnc::deserializar(b"LVNC1:CELDAS:80x24").unwrap(),
             CabeceraLvnc::celdas(80, 24)

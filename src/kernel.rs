@@ -265,7 +265,10 @@ pub enum EstadoProceso {
 
 impl EstadoProceso {
     pub fn esta_activo(&self) -> bool {
-        matches!(self, Self::Iniciando | Self::Ejecutando | Self::EsperandoIpc)
+        matches!(
+            self,
+            Self::Iniciando | Self::Ejecutando | Self::EsperandoIpc
+        )
     }
 
     pub fn etiqueta(&self) -> &'static str {
@@ -402,7 +405,10 @@ impl BuzonIpc {
         drained
     }
 
-    pub fn reinyectar_al_frente(&self, previos: VecDeque<MensajeIpc>) -> Result<usize, VecDeque<MensajeIpc>> {
+    pub fn reinyectar_al_frente(
+        &self,
+        previos: VecDeque<MensajeIpc>,
+    ) -> Result<usize, VecDeque<MensajeIpc>> {
         if previos.is_empty() {
             return Ok(0);
         }
@@ -421,7 +427,10 @@ impl BuzonIpc {
         Ok(n)
     }
 
-    pub fn reinyectar_al_final(&self, nuevos: VecDeque<MensajeIpc>) -> Result<usize, VecDeque<MensajeIpc>> {
+    pub fn reinyectar_al_final(
+        &self,
+        nuevos: VecDeque<MensajeIpc>,
+    ) -> Result<usize, VecDeque<MensajeIpc>> {
         if nuevos.is_empty() {
             return Ok(0);
         }
@@ -496,9 +505,7 @@ impl PermisoMem {
         match s.trim().to_ascii_lowercase().as_str() {
             "r" | "lectura" => Some(Self::Lectura),
             "w" | "escritura" => Some(Self::Escritura),
-            "rw" | "wr" | "lectura_escritura" | "lectura-escritura" => {
-                Some(Self::LecturaEscritura)
-            }
+            "rw" | "wr" | "lectura_escritura" | "lectura-escritura" => Some(Self::LecturaEscritura),
             _ => None,
         }
     }
@@ -582,7 +589,11 @@ fn codificar_frame_completo(version: u64, datos: &[u8]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-fn codificar_delta_bloques(version: u64, anterior: &[u8], actual: &[u8]) -> Result<Vec<u8>, String> {
+fn codificar_delta_bloques(
+    version: u64,
+    anterior: &[u8],
+    actual: &[u8],
+) -> Result<Vec<u8>, String> {
     if anterior.len() != actual.len() {
         return codificar_frame_completo(version, actual);
     }
@@ -616,8 +627,8 @@ fn codificar_delta_bloques(version: u64, anterior: &[u8], actual: &[u8]) -> Resu
         return codificar_frame_completo(version, actual);
     }
 
-    let num_bloques = u32::try_from(rangos.len())
-        .map_err(|_| "Demasiados bloques en delta LMDF".to_string())?;
+    let num_bloques =
+        u32::try_from(rangos.len()).map_err(|_| "Demasiados bloques en delta LMDF".to_string())?;
     let mut out = Vec::with_capacity(tam_delta);
     out.extend_from_slice(MAGIA_DELTA_MEM);
     out.push(TIPO_DELTA_BLOQUES);
@@ -745,8 +756,7 @@ impl SegmentoMemoria {
     }
 
     fn verificar_consistencia_frente(&self, canon: &str) -> Result<(), String> {
-        if let (Some(frente), Some(esperado)) =
-            (self.frente.as_deref(), self.frente_digest_sha256)
+        if let (Some(frente), Some(esperado)) = (self.frente.as_deref(), self.frente_digest_sha256)
         {
             let actual = calcular_sha256_segmento(frente);
             if actual != esperado {
@@ -849,7 +859,7 @@ impl Default for ConfigKernel {
         Self {
             max_procesos: 256,
             capacidad_buzon: 128,
-            max_segmento_bytes: 16 * 1024 * 1024,        // 16 MiB por segmento
+            max_segmento_bytes: 16 * 1024 * 1024, // 16 MiB por segmento
             cuota_memoria_total_bytes: 64 * 1024 * 1024, // 64 MiB globales
             max_reinicios_ventana: 5,
             ventana_reinicios_ms: 60_000,
@@ -916,7 +926,9 @@ impl NucleoLux {
         let (_, destino_c) = parsear_prefijo_montaje(destino_str, true)?;
 
         if espacio_alias == Some(EspacioKernel::Sistema) {
-            return Err("No se puede sobrescribir el espacio protegido 'lux://sistema/*'".to_string());
+            return Err(
+                "No se puede sobrescribir el espacio protegido 'lux://sistema/*'".to_string(),
+            );
         }
         if alias_c == destino_c {
             return Err(format!("Montaje circular directo prohibido: '{}'", alias_c));
@@ -1140,7 +1152,12 @@ impl NucleoLux {
             "proceso_creado",
             pid,
             &canon,
-            &format!("padre={:?}, max_fuel={}, politica={}", padre_pid, max_fuel, politica.como_str()),
+            &format!(
+                "padre={:?}, max_fuel={}, politica={}",
+                padre_pid,
+                max_fuel,
+                politica.como_str()
+            ),
         );
         Ok(pid)
     }
@@ -1590,10 +1607,7 @@ impl NucleoLux {
             .obtener_proceso(origen_pid)
             .ok_or_else(|| format!("Proceso @{} no encontrado", origen_pid))?;
         if !origen_proc.estado().esta_activo() {
-            return Err(format!(
-                "El proceso origen @{} no está activo",
-                origen_pid
-            ));
+            return Err(format!("El proceso origen @{} no está activo", origen_pid));
         }
 
         let dir = self.resolver_direccion(direccion_str)?;
@@ -1639,10 +1653,7 @@ impl NucleoLux {
 
         let mut meta = lock_seguro(&origen_proc.meta);
         if !meta.estado.esta_activo() {
-            return Err(format!(
-                "El proceso origen @{} no está activo",
-                origen_pid
-            ));
+            return Err(format!("El proceso origen @{} no está activo", origen_pid));
         }
         let entrada = HandleIpc {
             direccion_canonica,
@@ -1786,7 +1797,8 @@ impl NucleoLux {
                 if meta.estado == EstadoProceso::EsperandoIpc {
                     meta.estado = EstadoProceso::Ejecutando;
                 }
-                meta.contextos_rpc.retain(|(old_cid, _)| activos.contains(old_cid));
+                meta.contextos_rpc
+                    .retain(|(old_cid, _)| activos.contains(old_cid));
                 meta.contextos_rpc.push((cid, dl));
                 return Ok(msg);
             }
@@ -1806,11 +1818,7 @@ impl NucleoLux {
         Duration::from_millis(self.config.circuit_breaker_enfriamiento_ms.max(1))
     }
 
-    fn adquirir_permiso_cb(
-        &self,
-        destino_pid: u64,
-        destino_uri: &str,
-    ) -> Result<bool, ErrorRpc> {
+    fn adquirir_permiso_cb(&self, destino_pid: u64, destino_uri: &str) -> Result<bool, ErrorRpc> {
         let ahora = Instant::now();
         let mut cbs = lock_seguro(&self.circuit_breakers);
         match cbs.get_mut(&destino_pid) {
@@ -1912,7 +1920,8 @@ impl NucleoLux {
 
     fn liberar_sonda_cb(&self, destino_pid: u64) {
         let mut cbs = lock_seguro(&self.circuit_breakers);
-        if let Some(EstadoCircuitBreaker::SemiAbierto { sonda_en_vuelo }) = cbs.get_mut(&destino_pid)
+        if let Some(EstadoCircuitBreaker::SemiAbierto { sonda_en_vuelo }) =
+            cbs.get_mut(&destino_pid)
         {
             *sonda_en_vuelo = false;
         }
@@ -2010,9 +2019,9 @@ impl NucleoLux {
                 ),
             });
         }
-        let proc_dest = self.obtener_proceso(destino_pid).ok_or_else(|| {
-            err_otro(format!("Proceso destino @{} no encontrado", destino_pid))
-        })?;
+        let proc_dest = self
+            .obtener_proceso(destino_pid)
+            .ok_or_else(|| err_otro(format!("Proceso destino @{} no encontrado", destino_pid)))?;
         if !proc_dest.estado().esta_activo() {
             return Err(err_otro(format!(
                 "El proceso destino @{} no está activo ({})",
@@ -2141,7 +2150,9 @@ impl NucleoLux {
                 drop(res);
                 lock_seguro(&self.rpcs).remove(&corr_id);
                 guardia_cb.registrar_fallo_si_activo(&proc_dest);
-                let espera_real_ms = deadline_efectivo.saturating_duration_since(ahora).as_millis();
+                let espera_real_ms = deadline_efectivo
+                    .saturating_duration_since(ahora)
+                    .as_millis();
                 return Err(ErrorRpc {
                     motivo: if deadline_padre.is_some_and(|dl| dl <= deadline_propio) {
                         MotivoFalloRpc::DeadlineExpirado
@@ -2563,7 +2574,9 @@ impl NucleoLux {
 
     /// Transfiere atómicamente la propiedad y permisos de los segmentos `lux://mem/*` de `pid_viejo` a `pid_nuevo`.
     pub fn transferir_segmentos(&self, pid_viejo: u64, pid_nuevo: u64) -> usize {
-        self.transferir_segmentos_con_snapshot(pid_viejo, pid_nuevo).0.len()
+        self.transferir_segmentos_con_snapshot(pid_viejo, pid_nuevo)
+            .0
+            .len()
     }
 
     fn transferir_segmentos_con_snapshot(
@@ -2959,12 +2972,11 @@ mod tests {
 
     #[test]
     fn test_v35_direcciones_canonicas_y_validacion_estricta() {
+        assert_eq!(DireccionKernel::parsear("@42").unwrap().canonica(), "@42");
         assert_eq!(
-            DireccionKernel::parsear("@42").unwrap().canonica(),
-            "@42"
-        );
-        assert_eq!(
-            DireccionKernel::parsear("lux://proc/auth/worker_1/").unwrap().canonica(),
+            DireccionKernel::parsear("lux://proc/auth/worker_1/")
+                .unwrap()
+                .canonica(),
             "lux://proc/auth/worker_1"
         );
         assert!(DireccionKernel::parsear("@0").is_err());
@@ -2984,17 +2996,31 @@ mod tests {
     fn test_v35_tabla_montajes_prefijos_hotswap_y_anticiclos() {
         let k = NucleoLux::por_defecto();
         let pid1 = k
-            .registrar_proceso(None, "lux://proc/auth_v1", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/auth_v1",
+                Capacidades::default(),
+                1000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid2 = k
-            .registrar_proceso(None, "lux://proc/auth_v2", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/auth_v2",
+                Capacidades::default(),
+                1000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
 
         // Montaje directo y Hot-Swap sin tocar al cliente
-        k.montar("lux://servicio/auth", "lux://proc/auth_v1").unwrap();
+        k.montar("lux://servicio/auth", "lux://proc/auth_v1")
+            .unwrap();
         assert_eq!(k.resolver_pid("lux://servicio/auth").unwrap(), pid1);
 
-        k.montar("lux://servicio/auth", "lux://proc/auth_v2").unwrap();
+        k.montar("lux://servicio/auth", "lux://proc/auth_v2")
+            .unwrap();
         assert_eq!(k.resolver_pid("lux://servicio/auth").unwrap(), pid2);
 
         // Montaje por prefijo estilo Plan 9
@@ -3004,7 +3030,9 @@ mod tests {
         // Protección contra ciclos y espacio lux://sistema/*
         k.montar("lux://servicio/a", "lux://servicio/b").unwrap();
         assert!(k.montar("lux://servicio/b", "lux://servicio/a").is_err());
-        assert!(k.montar("lux://sistema/procesos", "lux://proc/auth_v1").is_err());
+        assert!(k
+            .montar("lux://sistema/procesos", "lux://proc/auth_v1")
+            .is_err());
     }
 
     #[test]
@@ -3018,9 +3046,16 @@ mod tests {
         };
 
         let pid_padre = k
-            .registrar_proceso(None, "lux://proc/padre", caps_padre, 50_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/padre",
+                caps_padre,
+                50_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
-        k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando)
+            .unwrap();
 
         // Hijo con subconjunto válido (solo consola) -> permitido
         let caps_hijo_ok = Capacidades {
@@ -3028,7 +3063,13 @@ mod tests {
             ..Default::default()
         };
         let pid_hijo = k
-            .registrar_proceso(Some(pid_padre), "lux://proc/hijo_ok", caps_hijo_ok, 10_000, PoliticaReinicio::SiFalla)
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/hijo_ok",
+                caps_hijo_ok,
+                10_000,
+                PoliticaReinicio::SiFalla,
+            )
             .unwrap();
         assert!(pid_hijo > pid_padre);
 
@@ -3039,14 +3080,31 @@ mod tests {
             ..Default::default()
         };
         let err = k
-            .registrar_proceso(Some(pid_padre), "lux://proc/malicioso", caps_escalado, 10_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/malicioso",
+                caps_escalado,
+                10_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap_err();
-        assert!(err.contains("Atenuación de capacidades violada"), "err: {}", err);
+        assert!(
+            err.contains("Atenuación de capacidades violada"),
+            "err: {}",
+            err
+        );
 
         // PID monotónico: tras finalizar hijo_ok, el nuevo proceso en la misma ruta recibe un PID nuevo
-        k.finalizar_proceso(pid_hijo, EstadoProceso::Terminado).unwrap();
+        k.finalizar_proceso(pid_hijo, EstadoProceso::Terminado)
+            .unwrap();
         let pid_reemplazo = k
-            .registrar_proceso(Some(pid_padre), "lux://proc/hijo_ok", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/hijo_ok",
+                Capacidades::default(),
+                10_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         assert!(pid_reemplazo > pid_hijo);
     }
@@ -3060,26 +3118,49 @@ mod tests {
         let k = NucleoLux::nuevo(cfg);
 
         let pid_cli = k
-            .registrar_proceso(None, "lux://proc/cliente", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/cliente",
+                Capacidades::default(),
+                10_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_srv = k
-            .registrar_proceso(None, "lux://proc/eco", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/eco",
+                Capacidades::default(),
+                10_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
-        k.actualizar_estado(pid_cli, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_srv, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_cli, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_srv, EstadoProceso::Ejecutando)
+            .unwrap();
         k.montar("lux://servicio/eco", "lux://proc/eco").unwrap();
 
         // 1. Backpressure en buzón acotado (capacidad 2)
-        assert!(k.enviar(pid_cli, "lux://servicio/eco", "ping", "1").unwrap());
-        assert!(k.enviar(pid_cli, "lux://servicio/eco", "ping", "2").unwrap());
-        assert!(!k.enviar(pid_cli, "lux://servicio/eco", "ping", "3").unwrap());
+        assert!(k
+            .enviar(pid_cli, "lux://servicio/eco", "ping", "1")
+            .unwrap());
+        assert!(k
+            .enviar(pid_cli, "lux://servicio/eco", "ping", "2")
+            .unwrap());
+        assert!(!k
+            .enviar(pid_cli, "lux://servicio/eco", "ping", "3")
+            .unwrap());
         assert_eq!(k.recibir(pid_srv, 0).unwrap().unwrap().carga, "1");
         assert_eq!(k.recibir(pid_srv, 0).unwrap().unwrap().carga, "2");
 
         // 2. RPC síncrono correlacionado entre hilos
         let k_srv = Arc::clone(&k);
         let hilo = thread::spawn(move || {
-            let req = k_srv.recibir(pid_srv, 2000).unwrap().expect("debe recibir RPC");
+            let req = k_srv
+                .recibir(pid_srv, 2000)
+                .unwrap()
+                .expect("debe recibir RPC");
             assert_eq!(req.asunto, "doblar");
             let cid = req.corr_id.expect("RPC requiere corr_id");
             k_srv.responder(cid, &format!("ok:{}", req.carga)).unwrap();
@@ -3096,13 +3177,27 @@ mod tests {
     fn test_v35_rpc_antideadlock_al_morir_destino() {
         let k = NucleoLux::por_defecto();
         let pid_cli = k
-            .registrar_proceso(None, "lux://proc/cli", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/cli",
+                Capacidades::default(),
+                10_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_srv = k
-            .registrar_proceso(None, "lux://proc/fragil", Capacidades::default(), 10_000, PoliticaReinicio::SiFalla)
+            .registrar_proceso(
+                None,
+                "lux://proc/fragil",
+                Capacidades::default(),
+                10_000,
+                PoliticaReinicio::SiFalla,
+            )
             .unwrap();
-        k.actualizar_estado(pid_cli, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_srv, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_cli, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_srv, EstadoProceso::Ejecutando)
+            .unwrap();
 
         let k_kill = Arc::clone(&k);
         let killer = thread::spawn(move || {
@@ -3118,7 +3213,10 @@ mod tests {
             .llamar(pid_cli, "lux://proc/fragil", "trabajo", "x", 5000)
             .unwrap_err();
         assert!(err.contains("terminó antes de responder"), "err: {}", err);
-        assert!(inicio.elapsed() < Duration::from_millis(1500), "no debe esperar al timeout completo");
+        assert!(
+            inicio.elapsed() < Duration::from_millis(1500),
+            "no debe esperar al timeout completo"
+        );
         killer.join().unwrap();
     }
 
@@ -3131,10 +3229,22 @@ mod tests {
         let k = NucleoLux::nuevo(cfg);
 
         let pid_a = k
-            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/a",
+                Capacidades::default(),
+                1000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_b = k
-            .registrar_proceso(None, "lux://proc/b", Capacidades::default(), 1000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/b",
+                Capacidades::default(),
+                1000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
 
         k.mem_crear(pid_a, "lux://mem/audio", 64).unwrap();
@@ -3145,20 +3255,29 @@ mod tests {
         assert!(k.mem_leer(pid_b, "lux://mem/audio", 0, 4).is_err());
 
         // A escribe y otorga solo lectura a B
-        let ver = k.mem_escribir(pid_a, "lux://mem/audio", 0, b"LUX!").unwrap();
+        let ver = k
+            .mem_escribir(pid_a, "lux://mem/audio", 0, b"LUX!")
+            .unwrap();
         assert_eq!(ver, 2);
-        k.mem_otorgar(pid_a, "lux://mem/audio", pid_b, PermisoMem::Lectura).unwrap();
+        k.mem_otorgar(pid_a, "lux://mem/audio", pid_b, PermisoMem::Lectura)
+            .unwrap();
 
         let (datos, ver_leida) = k.mem_leer(pid_b, "lux://mem/audio", 0, 4).unwrap();
         assert_eq!(datos, b"LUX!");
         assert_eq!(ver_leida, 2);
         // B intenta escribir con permiso solo lectura -> bloqueado
-        assert!(k.mem_escribir(pid_b, "lux://mem/audio", 0, b"XXXX").is_err());
+        assert!(k
+            .mem_escribir(pid_b, "lux://mem/audio", 0, b"XXXX")
+            .is_err());
 
         // Al finalizar A, el kernel reclama automáticamente su segmento
-        k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
+        k.finalizar_proceso(pid_a, EstadoProceso::Terminado)
+            .unwrap();
         assert!(k.mem_leer(pid_b, "lux://mem/audio", 0, 4).is_err());
-        assert!(k.inspeccionar("lux://sistema/memoria").unwrap().contains("\"usada_bytes\":0"));
+        assert!(k
+            .inspeccionar("lux://sistema/memoria")
+            .unwrap()
+            .contains("\"usada_bytes\":0"));
     }
 
     #[test]
@@ -3170,24 +3289,45 @@ mod tests {
         let k = NucleoLux::nuevo(cfg);
 
         let pid_padre = k
-            .registrar_proceso(None, "lux://proc/init", Capacidades::default(), 10_000, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/init",
+                Capacidades::default(),
+                10_000,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
-        k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_padre, EstadoProceso::Ejecutando)
+            .unwrap();
 
         let pid_w = k
-            .registrar_proceso(Some(pid_padre), "lux://proc/worker", Capacidades::default(), 5_000, PoliticaReinicio::SiFalla)
+            .registrar_proceso(
+                Some(pid_padre),
+                "lux://proc/worker",
+                Capacidades::default(),
+                5_000,
+                PoliticaReinicio::SiFalla,
+            )
             .unwrap();
-        k.actualizar_estado(pid_w, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_w, EstadoProceso::Ejecutando)
+            .unwrap();
 
         // Política SiFalla: reinicia solo en fallos hasta el tope (2)
         assert!(!k.evaluar_reinicio(pid_w, false));
         assert!(k.evaluar_reinicio(pid_w, true));
         assert!(k.evaluar_reinicio(pid_w, true));
-        assert!(!k.evaluar_reinicio(pid_w, true), "debe frenar crash-loop al superar el tope");
+        assert!(
+            !k.evaluar_reinicio(pid_w, true),
+            "debe frenar crash-loop al superar el tope"
+        );
 
         // Al morir worker, el padre recibe notificación automática en su buzón
-        k.finalizar_proceso(pid_w, EstadoProceso::Fallido("panic".to_string())).unwrap();
-        let aviso = k.recibir(pid_padre, 0).unwrap().expect("padre debe recibir evento");
+        k.finalizar_proceso(pid_w, EstadoProceso::Fallido("panic".to_string()))
+            .unwrap();
+        let aviso = k
+            .recibir(pid_padre, 0)
+            .unwrap()
+            .expect("padre debe recibir evento");
         assert_eq!(aviso.asunto, "proceso_finalizado");
         assert!(aviso.carga.contains("lux://proc/worker"));
 
@@ -3195,7 +3335,10 @@ mod tests {
         let procs = k.inspeccionar("lux://sistema/procesos").unwrap();
         assert!(procs.contains("lux://proc/init") && procs.contains("\"reinicios\":2"));
         let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
-        assert!(resumen.contains("\"procesos_totales\":2") && resumen.contains("\"procesos_activos\":1"));
+        assert!(
+            resumen.contains("\"procesos_totales\":2")
+                && resumen.contains("\"procesos_activos\":1")
+        );
         let eventos = k.inspeccionar("lux://sistema/eventos").unwrap();
         assert!(eventos.contains("proceso_finalizado"));
     }
@@ -3204,14 +3347,27 @@ mod tests {
     fn test_v37_mem_permisos_solo_escritura_y_revocacion() {
         let k = NucleoLux::por_defecto();
         let padre = k
-            .registrar_proceso(None, "lux://proc/vnc_srv", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/vnc_srv",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let app = k
-            .registrar_proceso(Some(padre), "lux://proc/app_gfx", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(padre),
+                "lux://proc/app_gfx",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
 
         k.mem_crear(padre, "lux://mem/fb_acl", 64).unwrap();
-        k.mem_otorgar_modo(padre, "lux://mem/fb_acl", app, "w").unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/fb_acl", app, "w")
+            .unwrap();
 
         // La app solo-escritura puede escribir y presentar, pero NO leer ni esperar ni pedir delta
         k.mem_escribir(app, "lux://mem/fb_acl", 0, b"PIX!").unwrap();
@@ -3227,7 +3383,8 @@ mod tests {
         assert_eq!(&copia[0..4], b"PIX!");
 
         // Revocar permiso bloquea escrituras futuras
-        k.mem_otorgar_modo(padre, "lux://mem/fb_acl", app, "ninguno").unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/fb_acl", app, "ninguno")
+            .unwrap();
         assert!(k.mem_escribir(app, "lux://mem/fb_acl", 0, b"NOPE").is_err());
     }
 
@@ -3235,19 +3392,35 @@ mod tests {
     fn test_v37_mem_doble_buffer_sin_tearing_y_deltas_compactos() {
         let k = NucleoLux::por_defecto();
         let padre = k
-            .registrar_proceso(None, "lux://proc/srv", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/srv",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let app = k
-            .registrar_proceso(Some(padre), "lux://proc/app", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(padre),
+                "lux://proc/app",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
 
         // Framebuffer 80x24x4 = 7,680 bytes
         let tam = 80 * 24 * 4;
         k.mem_crear(padre, "lux://mem/vnc_fb", tam).unwrap();
-        k.mem_otorgar_modo(padre, "lux://mem/vnc_fb", app, "w").unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/vnc_fb", app, "w")
+            .unwrap();
 
         // Antes de presentar, no hay fotograma listo
-        assert!(k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap().is_empty());
+        assert!(k
+            .mem_delta(padre, "lux://mem/vnc_fb", 0)
+            .unwrap()
+            .is_empty());
 
         // Fotograma 1: escribir cabecera y presentar
         k.mem_escribir(app, "lux://mem/vnc_fb", 0, b"A ").unwrap();
@@ -3256,27 +3429,44 @@ mod tests {
         let pkg1 = k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap();
         assert_eq!(pkg1[4], TIPO_DELTA_COMPLETO);
         let mut pantalla_cliente = Vec::new();
-        assert_eq!(aplicar_delta_memoria(&mut pantalla_cliente, &pkg1).unwrap(), 1);
+        assert_eq!(
+            aplicar_delta_memoria(&mut pantalla_cliente, &pkg1).unwrap(),
+            1
+        );
         assert_eq!(pantalla_cliente.len(), tam);
         assert_eq!(&pantalla_cliente[0..4], b"A ");
 
         // Modificación parcial en back buffer SIN presentar no debe filtrarse al front buffer
-        k.mem_escribir(app, "lux://mem/vnc_fb", 400, b"Z ").unwrap();
-        assert!(k.mem_delta(padre, "lux://mem/vnc_fb", 1).unwrap().is_empty());
+        k.mem_escribir(app, "lux://mem/vnc_fb", 400, b"Z ")
+            .unwrap();
+        assert!(k
+            .mem_delta(padre, "lux://mem/vnc_fb", 1)
+            .unwrap()
+            .is_empty());
 
         // Presentar fotograma 2 -> debe emitir delta compacto (~33 bytes en vez de 7,680)
         assert_eq!(k.mem_presentar(app, "lux://mem/vnc_fb").unwrap(), 2);
         let pkg2 = k.mem_delta(padre, "lux://mem/vnc_fb", 1).unwrap();
         assert_eq!(pkg2[4], TIPO_DELTA_BLOQUES);
-        assert!(pkg2.len() < 64, "Delta esperado < 64 bytes, obtuvo {}", pkg2.len());
-        assert_eq!(aplicar_delta_memoria(&mut pantalla_cliente, &pkg2).unwrap(), 2);
+        assert!(
+            pkg2.len() < 64,
+            "Delta esperado < 64 bytes, obtuvo {}",
+            pkg2.len()
+        );
+        assert_eq!(
+            aplicar_delta_memoria(&mut pantalla_cliente, &pkg2).unwrap(),
+            2
+        );
         assert_eq!(&pantalla_cliente[400..404], b"Z ");
 
         // Cliente atrasado (pidiendo desde v0 cuando estamos en v2) recibe fotograma completo
         let pkg_sync = k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap();
         assert_eq!(pkg_sync[4], TIPO_DELTA_COMPLETO);
         let mut nuevo_cliente = Vec::new();
-        assert_eq!(aplicar_delta_memoria(&mut nuevo_cliente, &pkg_sync).unwrap(), 2);
+        assert_eq!(
+            aplicar_delta_memoria(&mut nuevo_cliente, &pkg_sync).unwrap(),
+            2
+        );
         assert_eq!(nuevo_cliente, pantalla_cliente);
     }
 
@@ -3284,14 +3474,21 @@ mod tests {
     fn test_v37_mem_esperar_condvar_despierta_sin_espera_activa() {
         let k = NucleoLux::por_defecto();
         let pid = k
-            .registrar_proceso(None, "lux://proc/lector", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/lector",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         k.mem_crear(pid, "lux://mem/sync", 16).unwrap();
 
         let k_bg = Arc::clone(&k);
         let h = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(25));
-            k_bg.mem_escribir(pid, "lux://mem/sync", 0, b"LISTO").unwrap();
+            k_bg.mem_escribir(pid, "lux://mem/sync", 0, b"LISTO")
+                .unwrap();
             k_bg.mem_presentar(pid, "lux://mem/sync").unwrap()
         });
 
@@ -3304,33 +3501,65 @@ mod tests {
     fn test_v46_mem_integridad_sha256_ultimo_escritor_y_corrupcion() {
         let k = NucleoLux::por_defecto();
         let padre = k
-            .registrar_proceso(None, "lux://proc/padre", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/padre",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let escritor = k
-            .registrar_proceso(Some(padre), "lux://proc/escritor", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(padre),
+                "lux://proc/escritor",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let lector = k
-            .registrar_proceso(Some(padre), "lux://proc/lector", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(padre),
+                "lux://proc/lector",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
 
         k.mem_crear(padre, "lux://mem/seg_int", 16).unwrap();
-        k.mem_otorgar_modo(padre, "lux://mem/seg_int", escritor, "rw").unwrap();
-        k.mem_otorgar_modo(padre, "lux://mem/seg_int", lector, "r").unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/seg_int", escritor, "rw")
+            .unwrap();
+        k.mem_otorgar_modo(padre, "lux://mem/seg_int", lector, "r")
+            .unwrap();
 
         let digest_cero = crate::cripto::sha256_hex(&[0u8; 16]);
         let proc_ini = k.inspeccionar("lux://sistema/memoria").unwrap();
-        assert!(proc_ini.contains(&format!("\"ultimo_escritor_pid\":{}", padre)), "{}", proc_ini);
+        assert!(
+            proc_ini.contains(&format!("\"ultimo_escritor_pid\":{}", padre)),
+            "{}",
+            proc_ini
+        );
         assert!(proc_ini.contains("\"version\":1"), "{}", proc_ini);
-        assert!(proc_ini.contains(&format!("\"digest_sha256\":\"{}\"", digest_cero)), "{}", proc_ini);
+        assert!(
+            proc_ini.contains(&format!("\"digest_sha256\":\"{}\"", digest_cero)),
+            "{}",
+            proc_ini
+        );
         assert!(proc_ini.contains("\"integridad_ok\":true"), "{}", proc_ini);
 
         // Lector sin permiso de escritura debe ser rechazado y no alterar digest ni metadatos
-        assert!(k.mem_escribir(lector, "lux://mem/seg_int", 0, b"MAL").is_err());
+        assert!(k
+            .mem_escribir(lector, "lux://mem/seg_int", 0, b"MAL")
+            .is_err());
         let proc_tras_rechazo = k.inspeccionar("lux://sistema/memoria").unwrap();
         assert_eq!(proc_ini, proc_tras_rechazo);
 
         // Escritura autorizada actualiza digest SHA-256, version y ultimo_escritor_pid atómicamente
-        let ver = k.mem_escribir(escritor, "lux://mem/seg_int", 0, b"LUX46!").unwrap();
+        let ver = k
+            .mem_escribir(escritor, "lux://mem/seg_int", 0, b"LUX46!")
+            .unwrap();
         assert_eq!(ver, 2);
         let mut esperado = [0u8; 16];
         esperado[..6].copy_from_slice(b"LUX46!");
@@ -3338,10 +3567,22 @@ mod tests {
         assert_ne!(digest_esperado, digest_cero);
 
         let proc_despues = k.inspeccionar("lux://sistema/memoria").unwrap();
-        assert!(proc_despues.contains(&format!("\"ultimo_escritor_pid\":{}", escritor)), "{}", proc_despues);
+        assert!(
+            proc_despues.contains(&format!("\"ultimo_escritor_pid\":{}", escritor)),
+            "{}",
+            proc_despues
+        );
         assert!(proc_despues.contains("\"version\":2"), "{}", proc_despues);
-        assert!(proc_despues.contains(&format!("\"digest_sha256\":\"{}\"", digest_esperado)), "{}", proc_despues);
-        assert!(proc_despues.contains("\"integridad_ok\":true"), "{}", proc_despues);
+        assert!(
+            proc_despues.contains(&format!("\"digest_sha256\":\"{}\"", digest_esperado)),
+            "{}",
+            proc_despues
+        );
+        assert!(
+            proc_despues.contains("\"integridad_ok\":true"),
+            "{}",
+            proc_despues
+        );
 
         // Presentar también registra el digest del front buffer
         assert_eq!(k.mem_presentar(escritor, "lux://mem/seg_int").unwrap(), 1);
@@ -3361,24 +3602,49 @@ mod tests {
         assert!(k.mem_leer(lector, "lux://mem/seg_int", 0, 6).is_err());
         assert!(k.mem_presentar(escritor, "lux://mem/seg_int").is_err());
         let proc_corrupto = k.inspeccionar("lux://sistema/memoria").unwrap();
-        assert!(proc_corrupto.contains("\"integridad_ok\":false"), "{}", proc_corrupto);
+        assert!(
+            proc_corrupto.contains("\"integridad_ok\":false"),
+            "{}",
+            proc_corrupto
+        );
     }
 
     #[test]
     fn test_v46_rpc_ciclo_directo_y_transitivo_rapido() {
         let k = NucleoLux::por_defecto();
         let pid_a = k
-            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/a",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_b = k
-            .registrar_proceso(Some(pid_a), "lux://proc/b", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(pid_a),
+                "lux://proc/b",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_c = k
-            .registrar_proceso(Some(pid_a), "lux://proc/c", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(pid_a),
+                "lux://proc/c",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
-        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_c, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_c, EstadoProceso::Ejecutando)
+            .unwrap();
 
         // 1. Auto-llamada síncrona A -> A debe rechazarse al instante (<200 ms) aunque timeout sea 5000 ms
         let t0 = Instant::now();
@@ -3386,12 +3652,19 @@ mod tests {
             .llamar_detallado(pid_a, "lux://proc/a", "auto", "", 5000)
             .expect_err("auto-llamada debe rechazarse");
         assert_eq!(err_auto.motivo, MotivoFalloRpc::CicloDetectado);
-        assert!(t0.elapsed() < Duration::from_millis(200), "tardó {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "tardó {:?}",
+            t0.elapsed()
+        );
 
         // 2. Ciclo transitivo A -> B -> C -> A debe rechazarse al instante (<200 ms)
         let kc = Arc::clone(&k);
         let hc = std::thread::spawn(move || {
-            let msg = kc.recibir(pid_c, 2000).unwrap().expect("C debe recibir de B");
+            let msg = kc
+                .recibir(pid_c, 2000)
+                .unwrap()
+                .expect("C debe recibir de B");
             let t_ciclo = Instant::now();
             let err_c = kc
                 .llamar_detallado(pid_c, "lux://proc/a", "volver_a", "", 5000)
@@ -3402,14 +3675,21 @@ mod tests {
                 "detección de ciclo C->A tardó {:?}",
                 t_ciclo.elapsed()
             );
-            assert!(err_c.mensaje.contains("Ciclo RPC detectado"), "{}", err_c.mensaje);
+            assert!(
+                err_c.mensaje.contains("Ciclo RPC detectado"),
+                "{}",
+                err_c.mensaje
+            );
             kc.responder_como(pid_c, msg.corr_id.unwrap(), "ciclo_bloqueado_en_c")
                 .unwrap();
         });
 
         let kb = Arc::clone(&k);
         let hb = std::thread::spawn(move || {
-            let msg = kb.recibir(pid_b, 2000).unwrap().expect("B debe recibir de A");
+            let msg = kb
+                .recibir(pid_b, 2000)
+                .unwrap()
+                .expect("B debe recibir de A");
             let resp_c = kb.llamar(pid_b, "lux://proc/c", "ir_c", "", 5000).unwrap();
             kb.responder_como(pid_b, msg.corr_id.unwrap(), &format!("b:{}", resp_c))
                 .unwrap();
@@ -3426,31 +3706,62 @@ mod tests {
         hb.join().unwrap();
         hc.join().unwrap();
 
-        assert!(k.grafo_rpc.lock().unwrap().is_empty(), "aristas deben quedar limpias");
+        assert!(
+            k.grafo_rpc.lock().unwrap().is_empty(),
+            "aristas deben quedar limpias"
+        );
         let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
-        assert!(resumen.contains("\"ciclos_rpc_bloqueados\":2"), "{}", resumen);
+        assert!(
+            resumen.contains("\"ciclos_rpc_bloqueados\":2"),
+            "{}",
+            resumen
+        );
     }
 
     #[test]
     fn test_v46_rpc_deadline_jerarquico_propagado() {
         let k = NucleoLux::por_defecto();
         let pid_a = k
-            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/a",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_b = k
-            .registrar_proceso(Some(pid_a), "lux://proc/b", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(pid_a),
+                "lux://proc/b",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_c = k
-            .registrar_proceso(Some(pid_a), "lux://proc/c", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                Some(pid_a),
+                "lux://proc/c",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
-        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_c, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_c, EstadoProceso::Ejecutando)
+            .unwrap();
 
         // A llama con 220ms; B llama a C lento con 5000ms -> B->C expira acotado a ~220ms
         let kb = Arc::clone(&k);
         let hb = std::thread::spawn(move || {
-            let msg = kb.recibir(pid_b, 2000).unwrap().expect("B debe recibir de A");
+            let msg = kb
+                .recibir(pid_b, 2000)
+                .unwrap()
+                .expect("B debe recibir de A");
             let t_bc = Instant::now();
             let err_bc = kb
                 .llamar_detallado(pid_b, "lux://proc/c", "lento", "", 5000)
@@ -3469,7 +3780,11 @@ mod tests {
             Ok(resp) => assert_eq!(resp, "b_to_c"),
             Err(err_a) => assert!(err_a.contains("Timeout RPC"), "{}", err_a),
         }
-        assert!(t_a.elapsed() < Duration::from_millis(700), "A tardó {:?}", t_a.elapsed());
+        assert!(
+            t_a.elapsed() < Duration::from_millis(700),
+            "A tardó {:?}",
+            t_a.elapsed()
+        );
         hb.join().unwrap();
 
         // Drenar mensaje antiguo en buzón de C antes de probar deadline ya vencido
@@ -3478,7 +3793,10 @@ mod tests {
         // Si deadline_padre ya expiró antes de llamar a C, falla inmediato sin encolar en C
         let kb2 = Arc::clone(&k);
         let hb2 = std::thread::spawn(move || {
-            let msg = kb2.recibir(pid_b, 2000).unwrap().expect("B debe recibir 2da petición");
+            let msg = kb2
+                .recibir(pid_b, 2000)
+                .unwrap()
+                .expect("B debe recibir 2da petición");
             std::thread::sleep(Duration::from_millis(120));
             let t_imm = Instant::now();
             let err_imm = kb2
@@ -3496,7 +3814,11 @@ mod tests {
             "C no debió recibir mensaje cuando deadline_padre ya expiró"
         );
         let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
-        assert!(resumen.contains("\"deadlines_propagados\":2"), "{}", resumen);
+        assert!(
+            resumen.contains("\"deadlines_propagados\":2"),
+            "{}",
+            resumen
+        );
     }
 
     #[test]
@@ -3509,33 +3831,49 @@ mod tests {
         };
         let k = NucleoLux::nuevo(cfg);
         let pid_a = k
-            .registrar_proceso(None, "lux://proc/a", Capacidades::default(), 0, PoliticaReinicio::Nunca)
+            .registrar_proceso(
+                None,
+                "lux://proc/a",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
             .unwrap();
         let pid_b = k
-            .registrar_proceso(Some(pid_a), "lux://proc/b", Capacidades::default(), 0, PoliticaReinicio::SiFalla)
+            .registrar_proceso(
+                Some(pid_a),
+                "lux://proc/b",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::SiFalla,
+            )
             .unwrap();
-        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando).unwrap();
-        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando).unwrap();
+        k.actualizar_estado(pid_a, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_b, EstadoProceso::Ejecutando)
+            .unwrap();
 
         // 2 timeouts aún NO abren el circuito (piso efectivo >= 3)
         for _ in 0..2 {
-            let e = k.llamar_detallado(pid_a, "lux://proc/b", "t", "", 20).unwrap_err();
+            let e = k
+                .llamar_detallado(pid_a, "lux://proc/b", "t", "", 20)
+                .unwrap_err();
             assert_eq!(e.motivo, MotivoFalloRpc::Otro);
         }
-        assert!(
-            k.inspeccionar("lux://sistema/resumen")
-                .unwrap()
-                .contains("\"circuit_breakers_abiertos\":0")
-        );
+        assert!(k
+            .inspeccionar("lux://sistema/resumen")
+            .unwrap()
+            .contains("\"circuit_breakers_abiertos\":0"));
 
         // 3er timeout abre el circuito
-        let e3 = k.llamar_detallado(pid_a, "lux://proc/b", "t", "", 20).unwrap_err();
+        let e3 = k
+            .llamar_detallado(pid_a, "lux://proc/b", "t", "", 20)
+            .unwrap_err();
         assert_eq!(e3.motivo, MotivoFalloRpc::Otro);
-        assert!(
-            k.inspeccionar("lux://sistema/resumen")
-                .unwrap()
-                .contains("\"circuit_breakers_abiertos\":1")
-        );
+        assert!(k
+            .inspeccionar("lux://sistema/resumen")
+            .unwrap()
+            .contains("\"circuit_breakers_abiertos\":1"));
 
         // Con circuito abierto, la 4ta llamada falla inmediato (< 50ms) aunque timeout sea 5000ms
         let t_rej = Instant::now();
@@ -3548,13 +3886,12 @@ mod tests {
         // Esperar enfriamiento y responder correctamente en la sonda SemiAbierto -> Cerrado
         std::thread::sleep(Duration::from_millis(165));
         let kb = Arc::clone(&k);
-        let h = std::thread::spawn(move || {
-            loop {
-                let m = kb.recibir(pid_b, 500).unwrap().expect("B recibe mensajes");
-                if m.asunto == "sonda_ok" {
-                    kb.responder_como(pid_b, m.corr_id.unwrap(), "recuperado").unwrap();
-                    break;
-                }
+        let h = std::thread::spawn(move || loop {
+            let m = kb.recibir(pid_b, 500).unwrap().expect("B recibe mensajes");
+            if m.asunto == "sonda_ok" {
+                kb.responder_como(pid_b, m.corr_id.unwrap(), "recuperado")
+                    .unwrap();
+                break;
             }
         });
         let resp = k
@@ -3562,27 +3899,24 @@ mod tests {
             .expect("sonda tras enfriamiento debe cerrar el circuito");
         assert_eq!(resp, "recuperado");
         h.join().unwrap();
-        assert!(
-            k.inspeccionar("lux://sistema/resumen")
-                .unwrap()
-                .contains("\"circuit_breakers_abiertos\":0")
-        );
+        assert!(k
+            .inspeccionar("lux://sistema/resumen")
+            .unwrap()
+            .contains("\"circuit_breakers_abiertos\":0"));
 
         // Reinicio limpio del supervisor limpia circuito abierto en ese destino
         for _ in 0..3 {
             let _ = k.llamar_detallado(pid_a, "lux://proc/b", "fallar", "", 15);
         }
-        assert!(
-            k.inspeccionar("lux://sistema/resumen")
-                .unwrap()
-                .contains("\"circuit_breakers_abiertos\":1")
-        );
+        assert!(k
+            .inspeccionar("lux://sistema/resumen")
+            .unwrap()
+            .contains("\"circuit_breakers_abiertos\":1"));
         k.registrar_reinicio(pid_b, "reinicio_limpio");
-        assert!(
-            k.inspeccionar("lux://sistema/resumen")
-                .unwrap()
-                .contains("\"circuit_breakers_abiertos\":0")
-        );
+        assert!(k
+            .inspeccionar("lux://sistema/resumen")
+            .unwrap()
+            .contains("\"circuit_breakers_abiertos\":0"));
     }
 
     #[test]
@@ -3631,7 +3965,10 @@ mod tests {
             }
         }
 
-        assert_eq!(exitosos, 4, "no debe superar max_procesos bajo concurrencia");
+        assert_eq!(
+            exitosos, 4,
+            "no debe superar max_procesos bajo concurrencia"
+        );
         assert_eq!(rechazados, hilos - 4);
     }
 
@@ -3675,8 +4012,7 @@ mod tests {
                     PoliticaReinicio::Nunca,
                 )
                 .unwrap();
-            k.actualizar_estado(pid, EstadoProceso::Ejecutando)
-                .unwrap();
+            k.actualizar_estado(pid, EstadoProceso::Ejecutando).unwrap();
             k.finalizar_proceso(pid, EstadoProceso::Terminado).unwrap();
             pids_terminados.push(pid);
         }
@@ -3855,7 +4191,10 @@ mod tests {
 
         // Envío asíncrono O(1) por handle
         assert!(k.enviar_por_handle(pid_a, h1, 7, "msg_async").unwrap());
-        let msg = k.recibir(pid_b, 200).unwrap().expect("srv recibe msg_async");
+        let msg = k
+            .recibir(pid_b, 200)
+            .unwrap()
+            .expect("srv recibe msg_async");
         assert_eq!(msg.asunto, "op:7");
         assert_eq!(msg.carga, "msg_async");
 
@@ -3870,9 +4209,7 @@ mod tests {
             )
             .unwrap();
         });
-        let resp = k
-            .llamar_por_handle(pid_a, h2, 42, "rpc_fast", 500)
-            .unwrap();
+        let resp = k.llamar_por_handle(pid_a, h2, 42, "rpc_fast", 500).unwrap();
         assert_eq!(resp, "op:42:rpc_fast");
         hilo.join().unwrap();
 
@@ -3943,7 +4280,8 @@ mod tests {
 
         // Finalizar limpia todos los handles en MetaProceso
         let proc_a = k.obtener_proceso(pid_a).unwrap();
-        k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
+        k.finalizar_proceso(pid_a, EstadoProceso::Terminado)
+            .unwrap();
         assert!(lock_seguro(&proc_a.meta).handles.is_empty());
     }
 
@@ -3985,7 +4323,8 @@ mod tests {
 
         // v1 crea segmento propio + otorga lectura al cliente; padre comparte otro segmento con v1
         k.mem_crear(pid_v1, "lux://mem/estado", 32).unwrap();
-        k.mem_escribir(pid_v1, "lux://mem/estado", 0, b"SALDO=9001").unwrap();
+        k.mem_escribir(pid_v1, "lux://mem/estado", 0, b"SALDO=9001")
+            .unwrap();
         k.mem_otorgar(pid_v1, "lux://mem/estado", pid_cli, PermisoMem::Lectura)
             .unwrap();
 
@@ -4016,7 +4355,9 @@ mod tests {
         assert!(k.recibir(pid_v1, 0).unwrap().is_none());
 
         // Mensajes enviados por handle pre-abierto y por ruta durante el relevo quedan en cola
-        assert!(k.enviar_por_handle(pid_cli, h_cli, 10, "durante_h").unwrap());
+        assert!(k
+            .enviar_por_handle(pid_cli, h_cli, 10, "durante_h")
+            .unwrap());
         assert!(k
             .enviar(pid_cli, "lux://proc/worker", "cmd", "durante_ruta")
             .unwrap());
@@ -4070,7 +4411,9 @@ mod tests {
         assert!(recibidos.contains(&("op:77".to_string(), "rpc_en_vuelo".to_string())));
 
         // El handle numérico pre-abierto apunta ahora en O(1) a pid_v2
-        assert!(k.enviar_por_handle(pid_cli, h_cli, 99, "post_swap").unwrap());
+        assert!(k
+            .enviar_por_handle(pid_cli, h_cli, 99, "post_swap")
+            .unwrap());
         let post = k.recibir(pid_v2, 100).unwrap().unwrap();
         assert_eq!(post.asunto, "op:99");
         assert_eq!(post.carga, "post_swap");
@@ -4113,14 +4456,18 @@ mod tests {
             .unwrap();
 
         k.mem_crear(pid_a, "lux://mem/directo", 16).unwrap();
-        k.mem_escribir(pid_a, "lux://mem/directo", 0, b"CRITICO").unwrap();
+        k.mem_escribir(pid_a, "lux://mem/directo", 0, b"CRITICO")
+            .unwrap();
         assert_eq!(k.transferir_segmentos(pid_a, pid_b), 1);
-        k.finalizar_proceso(pid_a, EstadoProceso::Terminado).unwrap();
+        k.finalizar_proceso(pid_a, EstadoProceso::Terminado)
+            .unwrap();
         let (buf, _) = k.mem_leer(pid_b, "lux://mem/directo", 0, 7).unwrap();
         assert_eq!(&buf, b"CRITICO");
 
         // Probar rollback ante fallo de arranque del candidato
-        assert!(k.enviar(pid_padre, "lux://proc/seg_b", "msg", "previo").unwrap());
+        assert!(k
+            .enviar(pid_padre, "lux://proc/seg_b", "msg", "previo")
+            .unwrap());
         let prep = k
             .preparar_hotswap(
                 Some(pid_padre),
@@ -4131,9 +4478,12 @@ mod tests {
             )
             .unwrap();
         let pid_fallido = prep.pid_nuevo;
-        assert!(k.enviar(pid_padre, "lux://proc/seg_b", "msg", "durante").unwrap());
+        assert!(k
+            .enviar(pid_padre, "lux://proc/seg_b", "msg", "durante")
+            .unwrap());
 
-        k.revertir_hotswap(&prep, "fallo_arranque_simulado").unwrap();
+        k.revertir_hotswap(&prep, "fallo_arranque_simulado")
+            .unwrap();
 
         assert_eq!(k.resolver_pid("lux://proc/seg_b").unwrap(), pid_b);
         let (buf_rev, _) = k.mem_leer(pid_b, "lux://mem/directo", 0, 7).unwrap();
@@ -4146,7 +4496,9 @@ mod tests {
         assert_eq!(m2.carga, "durante");
 
         let proc_fail = k.obtener_proceso(pid_fallido).unwrap();
-        assert!(matches!(proc_fail.estado(), EstadoProceso::Fallido(ref e) if e.contains("fallo_arranque_simulado")));
+        assert!(
+            matches!(proc_fail.estado(), EstadoProceso::Fallido(ref e) if e.contains("fallo_arranque_simulado"))
+        );
 
         let evs = k.inspeccionar("lux://sistema/eventos").unwrap();
         assert!(evs.contains("hotswap_revertido"), "eventos: {}", evs);

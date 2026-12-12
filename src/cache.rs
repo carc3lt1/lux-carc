@@ -94,7 +94,13 @@ impl MotorKv {
         }
     }
 
-    fn insertar_interno(&mut self, clave: &str, valor: String, expira: Option<Instant>, ahora: Instant) {
+    fn insertar_interno(
+        &mut self,
+        clave: &str,
+        valor: String,
+        expira: Option<Instant>,
+        ahora: Instant,
+    ) {
         let bytes = clave.len().saturating_add(valor.len());
         if let Some(prev) = self.entradas.remove(clave) {
             self.bytes_usados = self.bytes_usados.saturating_sub(prev.bytes);
@@ -306,7 +312,10 @@ pub fn serializar_respuesta_http_cache(
         out.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\n");
     }
     out.extend_from_slice(b"X-Lux-Cache: HIT\r\n");
-    let cl = format!("Content-Length: {}\r\nConnection: close\r\n\r\n", cuerpo_bytes.len());
+    let cl = format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        cuerpo_bytes.len()
+    );
     out.extend_from_slice(cl.as_bytes());
     if !es_head {
         out.extend_from_slice(cuerpo_bytes);
@@ -497,7 +506,10 @@ impl CacheHttp {
             ("hits".to_string(), self.hits.to_string()),
             ("misses".to_string(), self.misses.to_string()),
             ("evicciones".to_string(), self.evicciones.to_string()),
-            ("invalidaciones".to_string(), self.invalidaciones.to_string()),
+            (
+                "invalidaciones".to_string(),
+                self.invalidaciones.to_string(),
+            ),
         ]
     }
 }
@@ -551,7 +563,11 @@ mod tests {
         kv.poner("efimera", "ok", 60);
         assert_eq!(kv.obtener("efimera").as_deref(), Some("ok"));
         thread::sleep(Duration::from_millis(85));
-        assert_eq!(kv.obtener("efimera"), None, "clave expirada debía desaparecer");
+        assert_eq!(
+            kv.obtener("efimera"),
+            None,
+            "clave expirada debía desaparecer"
+        );
     }
 
     #[test]
@@ -639,7 +655,11 @@ http_cerrar(srv)
         assert_eq!(ocupados, 9, "los otros 9 debían recibir 409");
 
         let r_fin = enviar_http_crudo(puerto, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r_fin.contains("total=20"), "debía sumar exactamente 20: {}", r_fin);
+        assert!(
+            r_fin.contains("total=20"),
+            "debía sumar exactamente 20: {}",
+            r_fin
+        );
         hilo.join().expect("hilo srv").expect("srv ok");
     }
 
@@ -703,34 +723,80 @@ http_cerrar(srv)
 
         // 1ra vez -> MISS (ejecuta WASM #1)
         let r1 = enviar_http_crudo(puerto, "GET /catalogo HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r1.contains("X-Lux-Cache: MISS"), "1ra debía ser MISS: {}", r1);
+        assert!(
+            r1.contains("X-Lux-Cache: MISS"),
+            "1ra debía ser MISS: {}",
+            r1
+        );
         assert!(r1.contains("\"calculo\":1"), "1ra cálculo=1: {}", r1);
 
         // 2da y 3ra vez -> HIT Zero-WASM (no incrementa wasm_ejecuciones)
         for _ in 0..2 {
             let rh = enviar_http_crudo(puerto, "GET /catalogo HTTP/1.1\r\nHost: localhost\r\n\r\n");
             assert!(rh.contains("X-Lux-Cache: HIT"), "debía ser HIT: {}", rh);
-            assert!(rh.contains("\"calculo\":1"), "debía servir respuesta cacheada: {}", rh);
+            assert!(
+                rh.contains("\"calculo\":1"),
+                "debía servir respuesta cacheada: {}",
+                rh
+            );
         }
 
         // Otra consulta -> clave distinta -> MISS (ejecuta WASM #2)
-        let rq = enviar_http_crudo(puerto, "GET /catalogo?p=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(rq.contains("X-Lux-Cache: MISS"), "consulta distinta MISS: {}", rq);
-        assert!(rq.contains("\"calculo\":2"), "consulta distinta cálculo=2: {}", rq);
+        let rq = enviar_http_crudo(
+            puerto,
+            "GET /catalogo?p=2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            rq.contains("X-Lux-Cache: MISS"),
+            "consulta distinta MISS: {}",
+            rq
+        );
+        assert!(
+            rq.contains("\"calculo\":2"),
+            "consulta distinta cálculo=2: {}",
+            rq
+        );
 
         // Invalidación por prefijo purga ambas entradas (/catalogo y /catalogo?p=2)
-        let rinv = enviar_http_crudo(puerto, "POST /invalidar HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(rinv.contains("purgadas=2"), "debía purgar 2 entradas: {}", rinv);
+        let rinv = enviar_http_crudo(
+            puerto,
+            "POST /invalidar HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            rinv.contains("purgadas=2"),
+            "debía purgar 2 entradas: {}",
+            rinv
+        );
 
         // Tras invalidar -> vuelve a ser MISS (ejecuta WASM #3)
         let r3 = enviar_http_crudo(puerto, "GET /catalogo HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r3.contains("X-Lux-Cache: MISS"), "post-invalidación MISS: {}", r3);
-        assert!(r3.contains("\"calculo\":3"), "post-invalidación cálculo=3: {}", r3);
+        assert!(
+            r3.contains("X-Lux-Cache: MISS"),
+            "post-invalidación MISS: {}",
+            r3
+        );
+        assert!(
+            r3.contains("\"calculo\":3"),
+            "post-invalidación cálculo=3: {}",
+            r3
+        );
 
         let rfin = enviar_http_crudo(puerto, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(rfin.contains("|wasm=3"), "solo debió ejecutar WASM 3 veces: {}", rfin);
-        assert!(rfin.contains("\"hits\":\"2\""), "2 hits Zero-WASM: {}", rfin);
-        assert!(rfin.contains("\"invalidaciones\":\"2\""), "2 invalidaciones: {}", rfin);
+        assert!(
+            rfin.contains("|wasm=3"),
+            "solo debió ejecutar WASM 3 veces: {}",
+            rfin
+        );
+        assert!(
+            rfin.contains("\"hits\":\"2\""),
+            "2 hits Zero-WASM: {}",
+            rfin
+        );
+        assert!(
+            rfin.contains("\"invalidaciones\":\"2\""),
+            "2 invalidaciones: {}",
+            rfin
+        );
 
         hilo.join().expect("hilo srv").expect("srv ok");
     }
@@ -781,14 +847,26 @@ http_cerrar(srv)
         });
 
         let r1 = enviar_http_crudo(puerto, "GET /breve HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r1.contains("X-Lux-Cache: MISS") && r1.contains("v=1"), "r1: {}", r1);
+        assert!(
+            r1.contains("X-Lux-Cache: MISS") && r1.contains("v=1"),
+            "r1: {}",
+            r1
+        );
 
         let r2 = enviar_http_crudo(puerto, "GET /breve HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r2.contains("X-Lux-Cache: HIT") && r2.contains("v=1"), "r2: {}", r2);
+        assert!(
+            r2.contains("X-Lux-Cache: HIT") && r2.contains("v=1"),
+            "r2: {}",
+            r2
+        );
 
         thread::sleep(Duration::from_millis(160));
         let r3 = enviar_http_crudo(puerto, "GET /breve HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(r3.contains("X-Lux-Cache: MISS") && r3.contains("v=2"), "r3 expirada: {}", r3);
+        assert!(
+            r3.contains("X-Lux-Cache: MISS") && r3.contains("v=2"),
+            "r3 expirada: {}",
+            r3
+        );
 
         let _ = enviar_http_crudo(puerto, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
         hilo.join().expect("hilo srv").expect("srv ok");
@@ -853,7 +931,11 @@ http_cerrar(srv)
             puerto,
             "GET /dato HTTP/1.1\r\nHost: localhost\r\nX-Malo: 1\r\n\r\n",
         );
-        assert!(r_atk.is_empty(), "firewall debía cortar antes de la caché: {:?}", r_atk);
+        assert!(
+            r_atk.is_empty(),
+            "firewall debía cortar antes de la caché: {:?}",
+            r_atk
+        );
 
         // Petición legítima -> HIT Zero-WASM
         let r2 = enviar_http_crudo(puerto, "GET /dato HTTP/1.1\r\nHost: localhost\r\n\r\n");

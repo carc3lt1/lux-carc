@@ -12,7 +12,12 @@ fn dir_temp(nombre: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let p = std::env::temp_dir().join(format!("lux_diag_e2e_{}_{}_{}", nombre, std::process::id(), ts));
+    let p = std::env::temp_dir().join(format!(
+        "lux_diag_e2e_{}_{}_{}",
+        nombre,
+        std::process::id(),
+        ts
+    ));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -65,7 +70,11 @@ fn e2e_cli_ejecutar_variable_con_tildes_y_trap() {
 
     assert!(!out_var.status.success());
     let stderr_var = String::from_utf8_lossy(&out_var.stderr);
-    assert!(!stderr_var.contains('\x1b'), "TERM=dumb sin ANSI:\n{}", stderr_var);
+    assert!(
+        !stderr_var.contains('\x1b'),
+        "TERM=dumb sin ANSI:\n{}",
+        stderr_var
+    );
     assert!(
         stderr_var.contains("numero_anio"),
         "debe sugerir 'numero_anio':\n{}",

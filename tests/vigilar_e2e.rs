@@ -91,11 +91,17 @@ impl ProcesoVigilado {
     }
 
     fn stdout(&self) -> String {
-        self.stdout_buf.lock().map(|g| g.clone()).unwrap_or_default()
+        self.stdout_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn stderr(&self) -> String {
-        self.stderr_buf.lock().map(|g| g.clone()).unwrap_or_default()
+        self.stderr_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn sigue_vivo(&mut self) -> bool {
@@ -267,7 +273,11 @@ mientras no recarga_pendiente() {
 
     let st = proc.terminar_limpio(Duration::from_secs(4));
     #[cfg(unix)]
-    assert!(st.success(), "cierre limpio esperado con código 0: {:?}", st);
+    assert!(
+        st.success(),
+        "cierre limpio esperado con código 0: {:?}",
+        st
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -315,7 +325,11 @@ fn e2e_vigilar_reiniciar_subproceso_error_y_apagado_limpio() {
     // Al enviar SIGTERM, --reiniciar debe matar al grupo de procesos hijo, cerrar los pipes y salir con 0
     let st = proc.terminar_limpio(Duration::from_secs(4));
     #[cfg(unix)]
-    assert!(st.success(), "cierre limpio esperado con código 0: {:?}", st);
+    assert!(
+        st.success(),
+        "cierre limpio esperado con código 0: {:?}",
+        st
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -343,7 +357,10 @@ fn e2e_vigilar_probar_fallo_a_exito() {
 
     proc.esperar_stdout("[FALLO]", Duration::from_secs(6));
     proc.esperar_stderr("Pruebas con fallos", Duration::from_secs(6));
-    assert!(proc.sigue_vivo(), "debe seguir vigilando tras fallo en pruebas");
+    assert!(
+        proc.sigue_vivo(),
+        "debe seguir vigilando tras fallo en pruebas"
+    );
 
     fs::write(
         &prueba,
@@ -355,7 +372,11 @@ fn e2e_vigilar_probar_fallo_a_exito() {
 
     let st = proc.terminar_limpio(Duration::from_secs(4));
     #[cfg(unix)]
-    assert!(st.success(), "cierre limpio esperado con código 0: {:?}", st);
+    assert!(
+        st.success(),
+        "cierre limpio esperado con código 0: {:?}",
+        st
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

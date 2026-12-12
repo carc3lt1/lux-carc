@@ -54,7 +54,12 @@ fn e2e_boveda_flujo_completo_cli() {
     assert_eq!(hex_stdout.trim().len(), 64);
 
     let out_key = Command::new(lux_bin())
-        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .args([
+            "boveda",
+            "generar-llave",
+            "-o",
+            &ruta_llave.to_string_lossy(),
+        ])
         .env("HOME", &home_aislado)
         .output()
         .expect("lux boveda generar-llave -o");
@@ -147,7 +152,11 @@ fn e2e_boveda_flujo_completo_cli() {
     assert!(txt_aud.contains("\"formato\": \"luxb\""), "{}", txt_aud);
     assert!(txt_aud.contains("\"firma_valida\": true"), "{}", txt_aud);
     assert!(txt_aud.contains("\"modo\": \"Llave256\""), "{}", txt_aud);
-    assert!(txt_aud.contains("\"permisos_aad\": \"consola\""), "{}", txt_aud);
+    assert!(
+        txt_aud.contains("\"permisos_aad\": \"consola\""),
+        "{}",
+        txt_aud
+    );
     assert!(txt_aud.contains("\"consola\": true"), "{}", txt_aud);
 
     // 6. lux correr app.luxb --llave-archivo ... (éxito)
@@ -166,7 +175,10 @@ fn e2e_boveda_flujo_completo_cli() {
         "stderr: {}",
         String::from_utf8_lossy(&out_run.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out_run.stdout), "boveda_e2e_ok:42\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out_run.stdout),
+        "boveda_e2e_ok:42\n"
+    );
 
     // 7. lux correr app.luxb con llave incorrecta -> fallo controlado
     let out_k2 = Command::new(lux_bin())
@@ -193,7 +205,11 @@ fn e2e_boveda_flujo_completo_cli() {
         .expect("lux correr con llave incorrecta");
     assert!(!out_bad_key.status.success());
     let err_bad_key = String::from_utf8_lossy(&out_bad_key.stderr);
-    assert!(err_bad_key.contains("descifrando bóveda"), "{}", err_bad_key);
+    assert!(
+        err_bad_key.contains("descifrando bóveda"),
+        "{}",
+        err_bad_key
+    );
 
     // 8. Alterar 1 byte en app.luxb -> rechazo inmediato antes de descifrar
     let ruta_tampered = dir.join("app_alterada.luxb");
@@ -447,7 +463,12 @@ fn e2e_boveda_desbloqueo_remoto_lxp2_cli() {
 
     let ruta_llave = dir.join("vault.key");
     let out_key = Command::new(lux_bin())
-        .args(["boveda", "generar-llave", "-o", &ruta_llave.to_string_lossy()])
+        .args([
+            "boveda",
+            "generar-llave",
+            "-o",
+            &ruta_llave.to_string_lossy(),
+        ])
         .env("HOME", &home_aislado)
         .output()
         .unwrap();
@@ -570,7 +591,10 @@ fn e2e_boveda_desbloqueo_remoto_lxp2_cli() {
         "stderr: {}",
         String::from_utf8_lossy(&out_ok.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out_ok.stdout), "remoto_ram_ok:42\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out_ok.stdout),
+        "remoto_ram_ok:42\n"
+    );
 
     // 2. Nodo no autorizado recibe rechazo 403
     let out_no_auth = Command::new(lux_bin())

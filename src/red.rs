@@ -307,10 +307,7 @@ pub struct GestorRed {
 }
 
 impl GestorRed {
-    pub fn configurar_senal_recarga(
-        &mut self,
-        senal: Option<Arc<std::sync::atomic::AtomicBool>>,
-    ) {
+    pub fn configurar_senal_recarga(&mut self, senal: Option<Arc<std::sync::atomic::AtomicBool>>) {
         self.senal_recarga = senal;
     }
 
@@ -374,7 +371,10 @@ impl GestorRed {
         if let Some(f) = filtro {
             self.filtros_red.insert(srv_id, f);
         }
-        Err(format!("servidor {} no existe para red_enrutar_con()", srv_id))
+        Err(format!(
+            "servidor {} no existe para red_enrutar_con()",
+            srv_id
+        ))
     }
 
     pub fn restaurar_servidor_enrutador(
@@ -844,7 +844,13 @@ impl GestorRed {
             .map_err(|e| format!("error leyendo certificado '{}': {}", cert_path.display(), e))?;
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("error parseando certificado PEM '{}': {}", cert_path.display(), e))?;
+            .map_err(|e| {
+                format!(
+                    "error parseando certificado PEM '{}': {}",
+                    cert_path.display(),
+                    e
+                )
+            })?;
         if certs.is_empty() {
             return Err(format!(
                 "no se encontraron certificados PEM en '{}'",
@@ -852,8 +858,13 @@ impl GestorRed {
             ));
         }
 
-        let clave_bytes = std::fs::read(clave_path)
-            .map_err(|e| format!("error leyendo clave privada '{}': {}", clave_path.display(), e))?;
+        let clave_bytes = std::fs::read(clave_path).map_err(|e| {
+            format!(
+                "error leyendo clave privada '{}': {}",
+                clave_path.display(),
+                e
+            )
+        })?;
         let clave = PrivateKeyDer::from_pem_slice(&clave_bytes).map_err(|e| {
             format!(
                 "error parseando clave privada PEM '{}': {}",
@@ -1138,11 +1149,10 @@ impl GestorRed {
                 let _ = tcp_raw.set_write_timeout(Some(Duration::from_secs(30)));
 
                 let mut ws_in = ws_raw;
-                let ws_out = Arc::new(Mutex::new(
-                    ws_in
-                        .try_clone()
-                        .map_err(|e| format!("error clonando socket WebSocket {}: {}", id_ws, e))?,
-                ));
+                let ws_out =
+                    Arc::new(Mutex::new(ws_in.try_clone().map_err(|e| {
+                        format!("error clonando socket WebSocket {}: {}", id_ws, e)
+                    })?));
                 let mut tcp_in = tcp_raw;
                 let mut tcp_out = tcp_in
                     .try_clone()
@@ -1270,7 +1280,8 @@ impl GestorRed {
         let listener = TcpListener::bind(direccion)
             .map_err(|e| format!("error al escuchar HTTP en '{}': {}", direccion, e))?;
         let id = self.nuevo_id();
-        self.servidores_http.insert(id, ServidorHttp::Plano(listener));
+        self.servidores_http
+            .insert(id, ServidorHttp::Plano(listener));
         if port != 0 {
             self.servidores_http_dir.insert(direccion.to_string(), id);
         }
@@ -1291,7 +1302,13 @@ impl GestorRed {
             .map_err(|e| format!("error leyendo certificado '{}': {}", cert_path.display(), e))?;
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("error parseando certificado PEM '{}': {}", cert_path.display(), e))?;
+            .map_err(|e| {
+                format!(
+                    "error parseando certificado PEM '{}': {}",
+                    cert_path.display(),
+                    e
+                )
+            })?;
         if certs.is_empty() {
             return Err(format!(
                 "no se encontraron certificados PEM en '{}'",
@@ -1299,8 +1316,13 @@ impl GestorRed {
             ));
         }
 
-        let clave_bytes = std::fs::read(clave_path)
-            .map_err(|e| format!("error leyendo clave privada '{}': {}", clave_path.display(), e))?;
+        let clave_bytes = std::fs::read(clave_path).map_err(|e| {
+            format!(
+                "error leyendo clave privada '{}': {}",
+                clave_path.display(),
+                e
+            )
+        })?;
         let clave = PrivateKeyDer::from_pem_slice(&clave_bytes).map_err(|e| {
             format!(
                 "error parseando clave privada PEM '{}': {}",
@@ -1624,12 +1646,19 @@ impl GestorRed {
                 let kl = k.trim().to_ascii_lowercase();
                 if matches!(
                     kl.as_str(),
-                    "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
+                    "host"
+                        | "connection"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "accept-encoding"
                 ) {
                     continue;
                 }
                 if cambio_origen
-                    && matches!(kl.as_str(), "authorization" | "cookie" | "proxy-authorization")
+                    && matches!(
+                        kl.as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    )
                 {
                     continue;
                 }
@@ -1646,7 +1675,11 @@ impl GestorRed {
                 metodo_actual, path, host_header
             );
             if !tiene_ua {
-                req.push_str(concat!("User-Agent: Lux/", env!("CARGO_PKG_VERSION"), "\r\n"));
+                req.push_str(concat!(
+                    "User-Agent: Lux/",
+                    env!("CARGO_PKG_VERSION"),
+                    "\r\n"
+                ));
             }
             if !tiene_accept {
                 req.push_str("Accept: */*\r\n");
@@ -1688,7 +1721,8 @@ impl GestorRed {
                         ));
                     }
                     url_actual = resolver_location_http(es_tls, &host, port, &path, loc)?;
-                    if estado == 303 || ((estado == 301 || estado == 302) && metodo_actual == "POST")
+                    if estado == 303
+                        || ((estado == 301 || estado == 302) && metodo_actual == "POST")
                     {
                         metodo_actual = "GET".to_string();
                         cuerpo_actual.clear();
@@ -1735,9 +1769,12 @@ fn leer_exacto_acotado_reader<R: Read>(lector: &mut R, total: usize) -> Result<V
     let mut restante = total;
     while restante > 0 {
         let tomar = restante.min(chunk.len());
-        lector
-            .read_exact(&mut chunk[..tomar])
-            .map_err(|e| format!("error leyendo payload HTTP/WS ({} bytes restantes): {}", restante, e))?;
+        lector.read_exact(&mut chunk[..tomar]).map_err(|e| {
+            format!(
+                "error leyendo payload HTTP/WS ({} bytes restantes): {}",
+                restante, e
+            )
+        })?;
         out.extend_from_slice(&chunk[..tomar]);
         restante -= tomar;
     }
@@ -2154,7 +2191,9 @@ fn leer_hasta_eof_http<R: Read>(lector: &mut R) -> Result<Vec<u8>, String> {
             Ok(0) => break,
             Ok(n) => {
                 if body.len().saturating_add(n) > MAX_HTTP_BODY {
-                    return Err("respuesta HTTP excede el límite máximo permitido (16 MB)".to_string());
+                    return Err(
+                        "respuesta HTTP excede el límite máximo permitido (16 MB)".to_string()
+                    );
                 }
                 body.extend_from_slice(&buf[..n]);
             }
@@ -2275,7 +2314,10 @@ pub(crate) fn resolver_y_validar_direcciones(
         .map_err(|e| format!("error resolviendo '{}': {}", etiqueta, e))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("no se resolvió ninguna dirección para '{}'", etiqueta));
+        return Err(format!(
+            "no se resolvió ninguna dirección para '{}'",
+            etiqueta
+        ));
     }
     for addr in &addrs {
         validar_ip_resuelta_anti_rebinding(host_limpio, addr.ip())?;
@@ -2283,7 +2325,11 @@ pub(crate) fn resolver_y_validar_direcciones(
     Ok(addrs)
 }
 
-pub(crate) fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
+pub(crate) fn conectar_tcp_con_timeout(
+    host: &str,
+    port: u16,
+    etiqueta: &str,
+) -> Result<TcpStream, String> {
     conectar_tcp_con_limite(host, port, etiqueta, Duration::from_secs(5))
 }
 
@@ -2371,7 +2417,10 @@ fn escribir_todo_nb(flujo: &mut Flujo, mut datos: &[u8]) -> std::io::Result<()> 
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if inicio.elapsed() >= Duration::from_secs(30) {
-                    return Err(std::io::Error::new(ErrorKind::TimedOut, "timeout de escritura"));
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "timeout de escritura",
+                    ));
                 }
                 thread::sleep(Duration::from_millis(1));
             }
@@ -2397,12 +2446,20 @@ fn leer_exacto_nb(flujo: &mut Flujo, mut buf: &mut [u8]) -> std::io::Result<()> 
     let inicio = Instant::now();
     while !buf.is_empty() {
         match flujo.read(buf) {
-            Ok(0) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "EOF inesperado")),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "EOF inesperado",
+                ))
+            }
             Ok(n) => buf = &mut buf[n..],
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if inicio.elapsed() >= Duration::from_secs(15) {
-                    return Err(std::io::Error::new(ErrorKind::TimedOut, "timeout de lectura"));
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "timeout de lectura",
+                    ));
                 }
                 thread::sleep(Duration::from_millis(1));
             }
@@ -2481,8 +2538,9 @@ fn leer_frame_nb(flujo: &mut Flujo) -> Result<Option<(bool, u8, Vec<u8>)>, Strin
             let mut b = [0u8; 8];
             leer_exacto_nb(flujo, &mut b)
                 .map_err(|e| format!("error leyendo longitud WebSocket TLS: {}", e))?;
-            usize::try_from(u64::from_be_bytes(b))
-                .map_err(|_| "frame WebSocket excede el límite máximo permitido (16 MB)".to_string())?
+            usize::try_from(u64::from_be_bytes(b)).map_err(|_| {
+                "frame WebSocket excede el límite máximo permitido (16 MB)".to_string()
+            })?
         }
         _ => unreachable!(),
     };
@@ -2610,7 +2668,11 @@ fn es_host_interno_literal(host_norm: &str) -> bool {
     false
 }
 
-pub(crate) fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) -> Result<(), String> {
+pub(crate) fn validar_destino_red(
+    host: &str,
+    port: u16,
+    permitidos: &[String],
+) -> Result<(), String> {
     if permitidos.is_empty() {
         return Ok(());
     }
@@ -2791,8 +2853,9 @@ pub(crate) fn leer_frame<S: Read>(stream: &mut S) -> Result<(bool, u8, Vec<u8>),
             stream
                 .read_exact(&mut b)
                 .map_err(|e| format!("error leyendo longitud WebSocket: {}", e))?;
-            usize::try_from(u64::from_be_bytes(b))
-                .map_err(|_| "frame WebSocket excede el límite máximo permitido (16 MB)".to_string())?
+            usize::try_from(u64::from_be_bytes(b)).map_err(|_| {
+                "frame WebSocket excede el límite máximo permitido (16 MB)".to_string()
+            })?
         }
         _ => unreachable!(),
     };
@@ -3165,7 +3228,10 @@ mod tests {
             });
             let allow_comodin = vec!["*".to_string(), format!("127.0.0.1:{}", puerto2)];
             let err2 = gestor
-                .http_obtener(&format!("http://127.0.0.1:{}/inicio", puerto2), &allow_comodin)
+                .http_obtener(
+                    &format!("http://127.0.0.1:{}/inicio", puerto2),
+                    &allow_comodin,
+                )
                 .err()
                 .expect("redirección hacia IP interna/metadata bajo comodín debe fallar");
             assert!(

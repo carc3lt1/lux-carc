@@ -1,4 +1,4 @@
-name: Lux CI (v4.7)
+name: Lux CI
 
 on:
   push:
@@ -22,7 +22,7 @@ env:
 
 jobs:
   ci:
-    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v4.7
+    name: Clippy, Tests, Wasmtime, Edge, Microkernel, LuxNet, Políglota y v5.0
     runs-on: ubuntu-latest
 
     steps:

@@ -436,7 +436,9 @@ impl GestorMqtt {
         {
             *existing_qos = qos_u8;
         } else {
-            cliente.suscripciones.push((filtro_tema.to_string(), qos_u8));
+            cliente
+                .suscripciones
+                .push((filtro_tema.to_string(), qos_u8));
         }
         Ok(true)
     }
@@ -792,7 +794,10 @@ pub fn parsear_opciones_mqtt_json(raw: &str) -> Result<OpcionesConexionMqtt, Str
                 return Err(format!("opción MQTT duplicada en JSON: '{}'", clave));
             }
             parser.saltar_espacios();
-            parser.consumir_char(':', "se esperaba ':' después de clave JSON en opciones MQTT")?;
+            parser.consumir_char(
+                ':',
+                "se esperaba ':' después de clave JSON en opciones MQTT",
+            )?;
             parser.saltar_espacios();
 
             match clave.as_str() {
@@ -976,9 +981,7 @@ impl<'a> ParserOpcionesJson<'a> {
         if self.pos == digitos_inicio {
             return Err(format!("se esperaba un entero JSON para '{}'", campo));
         }
-        if self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b'.' | b'e' | b'E')
-        {
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'.' | b'e' | b'E') {
             return Err(format!(
                 "se esperaba un entero sin decimales para '{}'",
                 campo
@@ -1037,8 +1040,7 @@ impl<'a> ParserOpcionesJson<'a> {
                                     return Err("par subrogado \\u inválido en JSON".to_string());
                                 }
                                 let code = 0x10000
-                                    + (((u32::from(u1) - 0xD800) << 10)
-                                        | (u32::from(u2) - 0xDC00));
+                                    + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
                                 let dec = char::from_u32(code).ok_or_else(|| {
                                     "punto de código Unicode inválido en JSON".to_string()
                                 })?;
@@ -1065,10 +1067,7 @@ impl<'a> ParserOpcionesJson<'a> {
     }
 
     fn leer_mapa_cadenas(&mut self, campo: &str) -> Result<Vec<(String, String)>, String> {
-        self.consumir_char(
-            '{',
-            &format!("se esperaba objeto JSON para '{}'", campo),
-        )?;
+        self.consumir_char('{', &format!("se esperaba objeto JSON para '{}'", campo))?;
         self.saltar_espacios();
         let mut pares = Vec::new();
         if !self.siguiente_es('}') {
@@ -1076,10 +1075,7 @@ impl<'a> ParserOpcionesJson<'a> {
                 self.saltar_espacios();
                 let k = self.leer_cadena()?;
                 self.saltar_espacios();
-                self.consumir_char(
-                    ':',
-                    &format!("se esperaba ':' en objeto '{}'", campo),
-                )?;
+                self.consumir_char(':', &format!("se esperaba ':' en objeto '{}'", campo))?;
                 self.saltar_espacios();
                 let v = self.leer_cadena()?;
                 pares.push((k, v));
@@ -1406,8 +1402,12 @@ fn validar_codigo_connack_v5(codigo: u8) -> Result<(), String> {
     match codigo {
         0x00 => Ok(()),
         0x84 => Err("CONNACK MQTT 5.0 rechazado (0x84): versión no soportada".to_string()),
-        0x85 => Err("CONNACK MQTT 5.0 rechazado (0x85): identificador de cliente inválido".to_string()),
-        0x86 => Err("CONNACK MQTT 5.0 rechazado (0x86): usuario o contraseña inválidos".to_string()),
+        0x85 => {
+            Err("CONNACK MQTT 5.0 rechazado (0x85): identificador de cliente inválido".to_string())
+        }
+        0x86 => {
+            Err("CONNACK MQTT 5.0 rechazado (0x86): usuario o contraseña inválidos".to_string())
+        }
         0x87 => Err("CONNACK MQTT 5.0 rechazado (0x87): conexión no autorizada".to_string()),
         0x88 => Err("CONNACK MQTT 5.0 rechazado (0x88): servidor no disponible".to_string()),
         otro => Err(format!(
@@ -1447,10 +1447,7 @@ fn codificar_propiedades_usuario(props: &[(String, String)]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-fn leer_propiedades_mqtt5(
-    datos: &[u8],
-    pos: &mut usize,
-) -> Result<Vec<(String, String)>, String> {
+fn leer_propiedades_mqtt5(datos: &[u8], pos: &mut usize) -> Result<Vec<(String, String)>, String> {
     let prop_len = leer_vbi_slice(datos, pos)?;
     let fin = pos
         .checked_add(prop_len)
@@ -1654,7 +1651,11 @@ fn decodificar_publish_datos(
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decodificar_publish_y_props(cab: u8, cuerpo: &[u8], v5: bool) -> Result<(), String> {
+pub(crate) fn fuzz_decodificar_publish_y_props(
+    cab: u8,
+    cuerpo: &[u8],
+    v5: bool,
+) -> Result<(), String> {
     let ver = if v5 {
         VersionMqtt::V5_0
     } else {
@@ -1898,7 +1899,13 @@ mod tests {
         let mut gestor = GestorMqtt::default();
 
         let id1 = gestor
-            .conectar(&format!("mqtt://127.0.0.1:{}", port), "", "", "", &permitidos)
+            .conectar(
+                &format!("mqtt://127.0.0.1:{}", port),
+                "",
+                "",
+                "",
+                &permitidos,
+            )
             .expect("connect anónimo");
         assert!(gestor.cerrar(id1));
 
@@ -1968,7 +1975,13 @@ mod tests {
         let permitidos = vec!["127.0.0.1".to_string()];
         let mut gestor = GestorMqtt::default();
         let id = gestor
-            .conectar(&format!("mqtt://127.0.0.1:{}", port), "c-sub", "", "", &permitidos)
+            .conectar(
+                &format!("mqtt://127.0.0.1:{}", port),
+                "c-sub",
+                "",
+                "",
+                &permitidos,
+            )
             .unwrap();
 
         assert!(gestor.suscribir(id, "sensores/temp", 1).unwrap());
@@ -2034,7 +2047,13 @@ mod tests {
         let permitidos = vec!["127.0.0.1".to_string()];
         let mut gestor = GestorMqtt::default();
         let id = gestor
-            .conectar(&format!("mqtt://127.0.0.1:{}", port), "c-pub", "", "", &permitidos)
+            .conectar(
+                &format!("mqtt://127.0.0.1:{}", port),
+                "c-pub",
+                "",
+                "",
+                &permitidos,
+            )
             .unwrap();
 
         assert!(gestor.publicar(id, "t/q0", "hola0").unwrap());
@@ -2084,7 +2103,13 @@ mod tests {
         let permitidos = vec!["127.0.0.1".to_string()];
         let mut gestor = GestorMqtt::default();
         let id = gestor
-            .conectar(&format!("mqtt://127.0.0.1:{}", port), "c-misc", "", "", &permitidos)
+            .conectar(
+                &format!("mqtt://127.0.0.1:{}", port),
+                "c-misc",
+                "",
+                "",
+                &permitidos,
+            )
             .unwrap();
 
         assert!(gestor.desuscribir(id, "logs/#").unwrap());
@@ -2334,7 +2359,10 @@ mod tests {
             let (mut s3, _) = listener.accept().unwrap();
             let (cab3, body3) = mock_leer_paquete(&mut s3);
             assert_eq!(cab3, 0x10);
-            assert_eq!(body3, body1, "CONNECT al reconectar debe preservar LWT/opciones");
+            assert_eq!(
+                body3, body1,
+                "CONNECT al reconectar debe preservar LWT/opciones"
+            );
             mock_enviar_paquete(&mut s3, 0x20, &[0x00, 0x00]);
 
             for expected in [("t/uno", 0u8), ("t/dos", 1u8)] {
@@ -2494,7 +2522,11 @@ mod tests {
         let err_cola = gestor
             .ping(id)
             .expect_err("ráfaga mayor a MAX_COLA_MENSAJES debe rechazarse con contrapresión");
-        assert!(err_cola.contains("cola de mensajes MQTT llena"), "{}", err_cola);
+        assert!(
+            err_cola.contains("cola de mensajes MQTT llena"),
+            "{}",
+            err_cola
+        );
         assert!(gestor.cerrar(id));
         h.join().unwrap();
     }
@@ -2559,7 +2591,10 @@ mod tests {
             let (cab_p, body_p) = mock_leer_paquete(&mut s);
             assert_eq!(cab_p, 0x32);
             let mut pos_p = 0;
-            assert_eq!(leer_texto_mqtt(&body_p, &mut pos_p).unwrap(), "telemetria/v5");
+            assert_eq!(
+                leer_texto_mqtt(&body_p, &mut pos_p).unwrap(),
+                "telemetria/v5"
+            );
             let pid = u16::from_be_bytes([body_p[pos_p], body_p[pos_p + 1]]);
             pos_p += 2;
             let pub_props = leer_propiedades_mqtt5(&body_p, &mut pos_p).unwrap();
@@ -2648,7 +2683,10 @@ mod tests {
             let (mut s, _) = listener_v3.accept().unwrap();
             let (cab, body) = mock_leer_paquete(&mut s);
             assert_eq!(cab, 0x10);
-            assert_eq!(body[6], 0x04, "defecto debe seguir siendo MQTT 3.1.1 (0x04)");
+            assert_eq!(
+                body[6], 0x04,
+                "defecto debe seguir siendo MQTT 3.1.1 (0x04)"
+            );
             mock_enviar_paquete(&mut s, 0x20, &[0x00, 0x00]);
             let (cab_d, _) = mock_leer_paquete(&mut s);
             assert_eq!(cab_d, 0xE0);

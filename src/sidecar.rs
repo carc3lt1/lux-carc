@@ -116,21 +116,13 @@ impl EstadoSidecar {
                     Ok(conn_id) => {
                         let res = self
                             .luxnet
-                            .enviar_peticion(
-                                conn_id,
-                                verbo,
-                                1,
-                                ruta,
-                                tipo,
-                                pet.cuerpo.into_bytes(),
-                            )
+                            .enviar_peticion(conn_id, verbo, 1, ruta, tipo, pet.cuerpo.into_bytes())
                             .and_then(|()| self.luxnet.recibir_respuesta(conn_id, timeout));
                         self.luxnet.cerrar(conn_id);
 
                         match res {
                             Ok(Some((par, resp))) => {
-                                let cuerpo_txt =
-                                    String::from_utf8_lossy(&resp.cuerpo).to_string();
+                                let cuerpo_txt = String::from_utf8_lossy(&resp.cuerpo).to_string();
                                 let estado_txt = format!("{:?}", resp.estado);
                                 format!(
                                     "{{\"id\":{},\"ok\":true,\"par\":{},\"estado\":{},\"tipo\":{},\"cuerpo\":{}}}",
@@ -345,10 +337,7 @@ fn leer_cadena(s: &str, i: &mut usize) -> Option<String> {
                     }
                     let hex = &s[*i..*i + 4];
                     *i += 4;
-                    if let Some(c) = u32::from_str_radix(hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
+                    if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
                         out.push(c);
                     }
                 }

@@ -321,9 +321,7 @@ pub fn distancia_levenshtein(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=n {
             let costo = usize::from(ca[i - 1] != cb[j - 1]);
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + costo);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + costo);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -541,7 +539,9 @@ fn extraer_ubicacion_y_mensaje(err: &str) -> (Option<usize>, Option<usize>, Opti
             if let (Ok(l), Ok(c)) = (nums[0].parse::<usize>(), nums[1].parse::<usize>()) {
                 let len_span = nums.get(2).and_then(|s| s.parse::<usize>().ok());
                 let cola = despues[token_ubic.len()..]
-                    .trim_start_matches(|c: char| c == ':' || c == '|' || c == '-' || c.is_whitespace())
+                    .trim_start_matches(|c: char| {
+                        c == ':' || c == '|' || c == '-' || c.is_whitespace()
+                    })
                     .trim();
                 let mensaje = if !cola.is_empty() && !cola.contains("\n  |") {
                     if antes.is_empty() {
@@ -787,17 +787,18 @@ mod tests {
     #[test]
     fn test_renderizar_alineacion_unicode_y_tabs_sin_y_con_ansi() {
         let fuente = "pide consola\n\tsea año = número + 1\n";
-        let col_numero = "\tsea año = "
-            .chars()
-            .count()
-            + 1;
+        let col_numero = "\tsea año = ".chars().count() + 1;
         let diag = Diagnostico::error("variable 'número' no declarada")
             .con_archivo("prueba.lux")
             .con_ubicacion(2, Some(col_numero), "número".chars().count())
             .con_sugerencia("numero");
 
         let sin_ansi = diag.renderizar(Some(fuente), false);
-        assert!(!sin_ansi.contains('\x1b'), "no debe tener ANSI: {}", sin_ansi);
+        assert!(
+            !sin_ansi.contains('\x1b'),
+            "no debe tener ANSI: {}",
+            sin_ansi
+        );
         assert!(sin_ansi.contains("Error [prueba.lux:2:12]: variable 'número' no declarada"));
         assert!(sin_ansi.contains("2 |     sea año = número + 1"));
         assert!(sin_ansi.contains("  |               ^^^^^^"));
@@ -807,8 +808,14 @@ mod tests {
         let lineas: Vec<&str> = sin_ansi.lines().collect();
         let linea_src = lineas.iter().find(|l| l.starts_with("2 |")).unwrap();
         let linea_caret = lineas.iter().find(|l| l.starts_with("  |   ")).unwrap();
-        let pos_src_chars = linea_src.find("número").map(|b| linea_src[..b].chars().count()).unwrap();
-        let pos_caret_chars = linea_caret.find("^^^^^^").map(|b| linea_caret[..b].chars().count()).unwrap();
+        let pos_src_chars = linea_src
+            .find("número")
+            .map(|b| linea_src[..b].chars().count())
+            .unwrap();
+        let pos_caret_chars = linea_caret
+            .find("^^^^^^")
+            .map(|b| linea_caret[..b].chars().count())
+            .unwrap();
         assert_eq!(pos_src_chars, pos_caret_chars);
 
         let con_ansi = diag.renderizar(Some(fuente), true);

@@ -1,4 +1,6 @@
-use crate::ast::{Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, SegmentoTexto, Sentencia, Tipo};
+use crate::ast::{
+    Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, SegmentoTexto, Sentencia, Tipo,
+};
 use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
@@ -225,10 +227,7 @@ pub fn parsear_expresion(codigo: &str) -> Result<Expr, String> {
     let mut pairs = LuxParser::parse(Rule::expr_completa, codigo)
         .map_err(|e| formatear_error_pest(&e, "Error de sintaxis en expresión"))?;
     let expr_completa = pairs.next().ok_or("Expresión vacía")?;
-    let expr_pair = expr_completa
-        .into_inner()
-        .next()
-        .ok_or("Expresión vacía")?;
+    let expr_pair = expr_completa.into_inner().next().ok_or("Expresión vacía")?;
     parsear_expr(expr_pair)
 }
 
@@ -507,7 +506,8 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                 }
             }
             Ok(Sentencia::Coincidir {
-                valor: valor.ok_or_else(|| format!("Línea {}: falta expresión en 'coincidir'", linea))?,
+                valor: valor
+                    .ok_or_else(|| format!("Línea {}: falta expresión en 'coincidir'", linea))?,
                 ramas,
                 defecto,
                 linea,
@@ -1073,12 +1073,7 @@ fn parsear_texto_interpolado(raw: &str, linea: usize, col: usize) -> Result<Expr
                     err_l, err_c, expr_src
                 )
             })?;
-            let inner_expr = pares
-                .next()
-                .unwrap()
-                .into_inner()
-                .next()
-                .unwrap();
+            let inner_expr = pares.next().unwrap().into_inner().next().unwrap();
             let mut expr = parsear_expr(inner_expr)?;
             desplazar_lineas_expr(&mut expr, expr_linea.saturating_sub(1));
             segmentos.push(SegmentoTexto::Expresion(expr));
@@ -1153,9 +1148,14 @@ mod tests {
         };
         assert_eq!(segs.len(), 4);
         assert!(matches!(&segs[0], SegmentoTexto::Literal(s) if s == "hola "));
-        assert!(matches!(&segs[1], SegmentoTexto::Expresion(Expr::Variable(n, _)) if n == "nombre"));
+        assert!(
+            matches!(&segs[1], SegmentoTexto::Expresion(Expr::Variable(n, _)) if n == "nombre")
+        );
         assert!(matches!(&segs[2], SegmentoTexto::Literal(s) if s == "! "));
-        assert!(matches!(&segs[3], SegmentoTexto::Expresion(Expr::Binaria { .. })));
+        assert!(matches!(
+            &segs[3],
+            SegmentoTexto::Expresion(Expr::Binaria { .. })
+        ));
 
         // Anidación con llaves literales dentro de cadenas internas
         let p_anidado = parsear("muestra \"a ${\"b ${\"}\"}\"}\"").unwrap();
@@ -1171,10 +1171,14 @@ mod tests {
     #[test]
     fn parser_rechaza_interpolacion_vacia_o_sin_cerrar_incluso_en_bloque() {
         let err_vacia = parsear("muestra \"hola ${}\"").expect_err("debe fallar ${}");
-        assert!(err_vacia.contains("vacía") && err_vacia.contains("${}"), "err: {}", err_vacia);
+        assert!(
+            err_vacia.contains("vacía") && err_vacia.contains("${}"),
+            "err: {}",
+            err_vacia
+        );
 
-        let err_sin_cerrar =
-            parsear("funcion f() {\n    muestra \"hola ${x\"\n}\n").expect_err("debe fallar ${ sin cerrar");
+        let err_sin_cerrar = parsear("funcion f() {\n    muestra \"hola ${x\"\n}\n")
+            .expect_err("debe fallar ${ sin cerrar");
         assert!(
             err_sin_cerrar.contains("2:") && err_sin_cerrar.contains("sin cerrar"),
             "err: {}",

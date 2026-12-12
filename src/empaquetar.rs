@@ -66,9 +66,9 @@ pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacida
     let caps_len = u32::from_le_bytes(caps_len_arr);
 
     let max_payload_area = file_len - TRAILER_LEN as u64;
-    let total_payload = wasm_len
-        .checked_add(caps_len as u64)
-        .ok_or_else(|| "Integridad comprometida: desbordamiento de longitud LUXPACK1".to_string())?;
+    let total_payload = wasm_len.checked_add(caps_len as u64).ok_or_else(|| {
+        "Integridad comprometida: desbordamiento de longitud LUXPACK1".to_string()
+    })?;
     if wasm_len == 0
         || wasm_len > MAX_WASM_EMBEBIDO
         || caps_len > MAX_CAPS_EMBEBIDO
@@ -81,8 +81,13 @@ pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacida
     }
 
     let offset_payload = max_payload_area - total_payload;
-    file.seek(SeekFrom::Start(offset_payload))
-        .map_err(|e| format!("Error buscando payload embebido en '{}': {}", exe.display(), e))?;
+    file.seek(SeekFrom::Start(offset_payload)).map_err(|e| {
+        format!(
+            "Error buscando payload embebido en '{}': {}",
+            exe.display(),
+            e
+        )
+    })?;
 
     let mut wasm_bytes = vec![0u8; wasm_len as usize];
     file.read_exact(&mut wasm_bytes)
@@ -134,7 +139,8 @@ pub fn empaquetar_ejecutable(
         return Err("Metadatos de capacidades exceden el máximo permitido".to_string());
     }
 
-    if let (Ok(canon_stub), Ok(canon_out)) = (fs::canonicalize(stub_exe), fs::canonicalize(salida)) {
+    if let (Ok(canon_stub), Ok(canon_out)) = (fs::canonicalize(stub_exe), fs::canonicalize(salida))
+    {
         if canon_stub == canon_out {
             return Err(format!(
                 "La salida '{}' no puede sobrescribir al ejecutable base '{}'",
@@ -153,7 +159,13 @@ pub fn empaquetar_ejecutable(
     })?;
     let stub_len = stub_file
         .metadata()
-        .map_err(|e| format!("No se pudo leer metadatos de '{}': {}", stub_exe.display(), e))?
+        .map_err(|e| {
+            format!(
+                "No se pudo leer metadatos de '{}': {}",
+                stub_exe.display(),
+                e
+            )
+        })?
         .len();
 
     if let Some(tail) = leer_trailer(&mut stub_file, stub_len)? {
@@ -263,23 +275,30 @@ mod tests {
         fs::write(&stub, stub_bytes).unwrap();
         assert!(detectar_payload_embebido(&stub).unwrap().is_none());
 
-        let (wasm, caps) = compilar_fuente(
-            "pide consola\npide sistema\nsea a = argumentos()\nmuestra a[0]\n",
-        )
-        .expect("debe compilar");
+        let (wasm, caps) =
+            compilar_fuente("pide consola\npide sistema\nsea a = argumentos()\nmuestra a[0]\n")
+                .expect("debe compilar");
         assert!(caps.consola && caps.sistema);
 
         let empaquetado = tmp.join("sub").join("mi_app");
         let total = empaquetar_ejecutable(&stub, &wasm, &caps, &empaquetado)
             .expect("debe empaquetar ejecutable autónomo");
         let caps_len = caps.serializar_permisos().len();
-        assert_eq!(total, stub_bytes.len() + wasm.len() + caps_len + TRAILER_LEN);
+        assert_eq!(
+            total,
+            stub_bytes.len() + wasm.len() + caps_len + TRAILER_LEN
+        );
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&empaquetado).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode & 0o111, 0o111, "debe tener bit de ejecución (mode={:o})", mode);
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "debe tener bit de ejecución (mode={:o})",
+                mode
+            );
         }
 
         // Debe detectar y reconstruir exactamente el WASM y capacidades
@@ -290,8 +309,8 @@ mod tests {
         assert_eq!(caps_rec, caps);
 
         // No permitir re-empaquetar un binario que ya tiene LUXPACK1
-        let err_repack = empaquetar_ejecutable(&empaquetado, &wasm, &caps, &tmp.join("otro"))
-            .unwrap_err();
+        let err_repack =
+            empaquetar_ejecutable(&empaquetado, &wasm, &caps, &tmp.join("otro")).unwrap_err();
         assert!(err_repack.contains("LUXPACK1"), "{}", err_repack);
 
         // Alterar 1 byte del payload debe disparar fallo de integridad SHA-256

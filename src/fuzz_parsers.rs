@@ -28,7 +28,11 @@ struct Xorshift64 {
 impl Xorshift64 {
     fn nuevo(semilla: u64) -> Self {
         Self {
-            estado: if semilla == 0 { 0x9e37_79b9_7f4a_7c15 } else { semilla },
+            estado: if semilla == 0 {
+                0x9e37_79b9_7f4a_7c15
+            } else {
+                semilla
+            },
         }
     }
 
@@ -187,9 +191,14 @@ fn fuzz_determinista_boveda_luxb() {
 #[test]
 fn fuzz_determinista_lxp() {
     let mut rng = Xorshift64::nuevo(SEMILLA_FUZZ_FIJA ^ 3);
-    let pet_ok = PeticionLxp::invocar(7, "/boveda/v1/llave", "application/octet-stream", vec![1, 2, 3])
-        .serializar()
-        .unwrap();
+    let pet_ok = PeticionLxp::invocar(
+        7,
+        "/boveda/v1/llave",
+        "application/octet-stream",
+        vec![1, 2, 3],
+    )
+    .serializar()
+    .unwrap();
     let resp_ok = RespuestaLxp::ok(7, "text/plain", b"ok".to_vec())
         .serializar()
         .unwrap();
@@ -203,7 +212,12 @@ fn fuzz_determinista_lxp() {
     trama_u32_max.extend_from_slice(b"abc");
 
     let semillas_msg: [&[u8]; 4] = [&pet_ok, &resp_ok, b"\x01\0\0\0", b"\x02\x01\0\0\0"];
-    let semillas_wire: [&[u8]; 4] = [&trama_wire_ok, &trama_max_trunc, &trama_u32_max, b"\0\0\0\0"];
+    let semillas_wire: [&[u8]; 4] = [
+        &trama_wire_ok,
+        &trama_max_trunc,
+        &trama_u32_max,
+        b"\0\0\0\0",
+    ];
     assert!(leer_trama_desde_reader(&mut Cursor::new(trama_max_trunc.as_slice())).is_err());
     assert!(leer_trama_desde_reader(&mut Cursor::new(trama_u32_max.as_slice())).is_err());
 
@@ -231,7 +245,12 @@ fn fuzz_determinista_mqtt() {
     // Remaining Length > MAX_PAQUETE_MQTT (268 MB) o truncado en ~4 MB sin reserva OOM
     let rl_gigante: &[u8] = &[0x30, 0xFF, 0xFF, 0xFF, 0x7F, 0x01, 0x02];
     let rl_casi_max_trunc: &[u8] = &[0x30, 0xFE, 0xFF, 0x7F, 0x00, 0x01, b't'];
-    let semillas: [&[u8]; 4] = [pub_v5_ok, rl_gigante, rl_casi_max_trunc, &[0x20, 0x02, 0, 0]];
+    let semillas: [&[u8]; 4] = [
+        pub_v5_ok,
+        rl_gigante,
+        rl_casi_max_trunc,
+        &[0x20, 0x02, 0, 0],
+    ];
     let json_seeds = [
         r#"{"version":"5.0","propiedades":{"a":"1","b":"2"}}"#,
         "{\"version\":5",
@@ -262,8 +281,7 @@ fn fuzz_determinista_mqtt() {
 fn fuzz_determinista_http_websocket_y_toml() {
     let mut rng = Xorshift64::nuevo(SEMILLA_FUZZ_FIJA ^ 5);
     let req_ok = b"POST /api?x=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nhola";
-    let resp_chunk_oom =
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff0000\r\ntruncado";
+    let resp_chunk_oom = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff0000\r\ntruncado";
     let resp_cl_oom = b"HTTP/1.1 200 OK\r\nContent-Length: 16000000\r\n\r\ntruncado";
     let http_seeds: [&[u8]; 4] = [
         req_ok,

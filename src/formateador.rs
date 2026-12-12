@@ -178,7 +178,8 @@ fn procesar_linea_con_estado(
             continue;
         }
 
-        if let Some(ContextoCadenaFmt::Interpolacion { llaves_extra }) = estado.pila_cadenas.last_mut()
+        if let Some(ContextoCadenaFmt::Interpolacion { llaves_extra }) =
+            estado.pila_cadenas.last_mut()
         {
             match c {
                 '{' => {
@@ -203,7 +204,12 @@ fn procesar_linea_con_estado(
         if c == '{' {
             if normalizar_llaves {
                 if let Some(p) = out.chars().last() {
-                    if !p.is_whitespace() && p != '(' && p != '[' && p != '{' && p != '=' && p != ':'
+                    if !p.is_whitespace()
+                        && p != '('
+                        && p != '['
+                        && p != '{'
+                        && p != '='
+                        && p != ':'
                     {
                         out.push(' ');
                     }
@@ -351,7 +357,10 @@ pub fn formatear_expr(expr: &Expr) -> String {
         Expr::Indice {
             objetivo, indice, ..
         } => {
-            let base = if matches!(objetivo.as_ref(), Expr::Binaria { .. } | Expr::Unaria { .. }) {
+            let base = if matches!(
+                objetivo.as_ref(),
+                Expr::Binaria { .. } | Expr::Unaria { .. }
+            ) {
                 format!("({})", formatear_expr(objetivo))
             } else {
                 formatear_expr(objetivo)
@@ -361,7 +370,10 @@ pub fn formatear_expr(expr: &Expr) -> String {
         Expr::Campo {
             objetivo, campo, ..
         } => {
-            let base = if matches!(objetivo.as_ref(), Expr::Binaria { .. } | Expr::Unaria { .. }) {
+            let base = if matches!(
+                objetivo.as_ref(),
+                Expr::Binaria { .. } | Expr::Unaria { .. }
+            ) {
                 format!("({})", formatear_expr(objetivo))
             } else {
                 formatear_expr(objetivo)
@@ -467,8 +479,16 @@ mod tests {
         let expr_raw = "\"precio \\${x} $100 y ${a + (b * 2)} / ${(a + b) * 2} \\\"fin\\\"\"";
         let ast1 = crate::parser::parsear_expresion(expr_raw).unwrap();
         let render1 = formatear_expr(&ast1);
-        assert!(render1.contains("\\${x}"), "debe re-escapar \\${{}}: {}", render1);
-        assert!(render1.contains("$100"), "no debe escapar $100: {}", render1);
+        assert!(
+            render1.contains("\\${x}"),
+            "debe re-escapar \\${{}}: {}",
+            render1
+        );
+        assert!(
+            render1.contains("$100"),
+            "no debe escapar $100: {}",
+            render1
+        );
         let ast2 = crate::parser::parsear_expresion(&render1).unwrap();
         let render2 = formatear_expr(&ast2);
         assert_eq!(render1, render2, "round-trip AST debe ser idempotente");

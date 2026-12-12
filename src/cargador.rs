@@ -555,7 +555,8 @@ permisos = []
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&externo, &link_cache).unwrap();
-            let err_res = manifiesto::resolver_dependencias_manifiesto(&man, &proyecto).unwrap_err();
+            let err_res =
+                manifiesto::resolver_dependencias_manifiesto(&man, &proyecto).unwrap_err();
             assert!(
                 err_res.contains("escapa fuera de la raíz"),
                 "debe bloquear symlink previo en .lux_cache: {}",
@@ -573,14 +574,16 @@ permisos = []
         }
 
         let main_trans = proyecto.join("main_trans.lux");
-        fs::write(&main_trans, "pide entorno\nimportar \"@trans\"\nsea x = ok()\n").unwrap();
-        let err_trans = match cargar_desde_archivo_con_dependencias(
-            main_trans.to_str().unwrap(),
-            &deps,
-        ) {
-            Ok(_) => panic!("debe bloquear permiso en importación transitiva"),
-            Err(e) => e.mensaje,
-        };
+        fs::write(
+            &main_trans,
+            "pide entorno\nimportar \"@trans\"\nsea x = ok()\n",
+        )
+        .unwrap();
+        let err_trans =
+            match cargar_desde_archivo_con_dependencias(main_trans.to_str().unwrap(), &deps) {
+                Ok(_) => panic!("debe bloquear permiso en importación transitiva"),
+                Err(e) => e.mensaje,
+            };
         assert!(
             err_trans.contains("Permiso denegado en dependencia 'trans'")
                 && err_trans.contains("entorno"),
@@ -590,10 +593,8 @@ permisos = []
 
         let main_esc = proyecto.join("main_esc.lux");
         fs::write(&main_esc, "importar \"@escape\"\nsea x = ok()\n").unwrap();
-        let err_esc = match cargar_desde_archivo_con_dependencias(
-            main_esc.to_str().unwrap(),
-            &deps,
-        ) {
+        let err_esc = match cargar_desde_archivo_con_dependencias(main_esc.to_str().unwrap(), &deps)
+        {
             Ok(_) => panic!("debe bloquear escape ../ fuera de raíz"),
             Err(e) => e.mensaje,
         };
@@ -607,13 +608,11 @@ permisos = []
         {
             let main_sym = proyecto.join("main_sym.lux");
             fs::write(&main_sym, "importar \"@remota_symlink\"\nsea x = f()\n").unwrap();
-            let err_sym = match cargar_desde_archivo_con_dependencias(
-                main_sym.to_str().unwrap(),
-                &deps,
-            ) {
-                Ok(_) => panic!("debe bloquear symlink en .lux_cache fuera de raíz"),
-                Err(e) => e.mensaje,
-            };
+            let err_sym =
+                match cargar_desde_archivo_con_dependencias(main_sym.to_str().unwrap(), &deps) {
+                    Ok(_) => panic!("debe bloquear symlink en .lux_cache fuera de raíz"),
+                    Err(e) => e.mensaje,
+                };
             assert!(
                 err_sym.contains("Escape de sandbox bloqueado"),
                 "error inesperado: {}",

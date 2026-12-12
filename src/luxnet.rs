@@ -433,10 +433,11 @@ impl HandshakeCliente {
             &respuesta.nonce,
         );
         let par_pub = agreement::UnparsedPublicKey::new(&agreement::X25519, &respuesta.efimera_pub);
-        let (clave_c2s, clave_s2c) = agreement::agree_ephemeral(self.efimera, &par_pub, |secreto| {
-            derivar_claves_sesion(secreto, &salt)
-        })
-        .map_err(|_| "Error realizando acuerdo X25519 del lado cliente".to_string())??;
+        let (clave_c2s, clave_s2c) =
+            agreement::agree_ephemeral(self.efimera, &par_pub, |secreto| {
+                derivar_claves_sesion(secreto, &salt)
+            })
+            .map_err(|_| "Error realizando acuerdo X25519 del lado cliente".to_string())??;
 
         SesionLuxNet::desde_claves(respuesta.identidad_pub, &clave_c2s, &clave_s2c)
     }
@@ -606,9 +607,9 @@ impl SesionLuxNet {
             ));
         }
         let seq = self.seq_envio;
-        let siguiente = seq
-            .checked_add(1)
-            .ok_or_else(|| "Contador de secuencia de envío agotado; renegocia sesión".to_string())?;
+        let siguiente = seq.checked_add(1).ok_or_else(|| {
+            "Contador de secuencia de envío agotado; renegocia sesión".to_string()
+        })?;
 
         let nonce = construir_nonce_secuencia(seq);
         let aad = construir_aad_trama(seq, aad_extra);
@@ -692,9 +693,9 @@ impl EmisorSesionLuxNet {
             ));
         }
         let seq = self.seq_envio;
-        let siguiente = seq
-            .checked_add(1)
-            .ok_or_else(|| "Contador de secuencia de envío agotado; renegocia sesión".to_string())?;
+        let siguiente = seq.checked_add(1).ok_or_else(|| {
+            "Contador de secuencia de envío agotado; renegocia sesión".to_string()
+        })?;
         let nonce = construir_nonce_secuencia(seq);
         let aad = construir_aad_trama(seq, aad_extra);
         let mut cuerpo = plano.to_vec();
@@ -758,7 +759,10 @@ pub fn validar_nombre_lux(nombre: &str) -> Result<String, String> {
         .strip_suffix(".lux")
         .ok_or_else(|| format!("Nombre soberano '{}' debe terminar en '.lux'", nombre))?;
     if prefijo.is_empty() || norm.len() > 128 {
-        return Err(format!("Longitud inválida para nombre soberano '{}'", nombre));
+        return Err(format!(
+            "Longitud inválida para nombre soberano '{}'",
+            nombre
+        ));
     }
     for etiqueta in prefijo.split('.') {
         if etiqueta.is_empty()
@@ -1131,7 +1135,9 @@ mod tests {
         assert!(sesion_srv.descifrar(b"LXP/1:OBTENER", &trama1).is_err());
 
         // Respuesta servidor -> cliente y detección de AAD alterado
-        let trama2 = sesion_srv.cifrar(b"LXP/1:OK", b"Bienvenido a LuxNet").unwrap();
+        let trama2 = sesion_srv
+            .cifrar(b"LXP/1:OK", b"Bienvenido a LuxNet")
+            .unwrap();
         assert!(sesion_cli.descifrar(b"LXP/1:OTRO", &trama2).is_err());
         let plano2 = sesion_cli.descifrar(b"LXP/1:OK", &trama2).unwrap();
         assert_eq!(plano2, b"Bienvenido a LuxNet");

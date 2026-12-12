@@ -421,7 +421,8 @@ pub fn parsear_args_vigilar(args: &[String]) -> Result<AccionCliVigilar, String>
         }
     }
 
-    let modos_activos = usize::from(modo_reiniciar) + usize::from(modo_probar) + usize::from(modo_servicio);
+    let modos_activos =
+        usize::from(modo_reiniciar) + usize::from(modo_probar) + usize::from(modo_servicio);
     if modos_activos > 1 {
         return Err(
             "No se pueden combinar '--reiniciar', '--probar' y '--servicio' al mismo tiempo"
@@ -437,7 +438,9 @@ pub fn parsear_args_vigilar(args: &[String]) -> Result<AccionCliVigilar, String>
             );
         }
         if manifiesto.is_some() || perfil.is_some() {
-            return Err("'--manifiesto' y '--perfil' solo son válidos junto con '--servicio'".to_string());
+            return Err(
+                "'--manifiesto' y '--perfil' solo son válidos junto con '--servicio'".to_string(),
+            );
         }
         if vio_doble_guion {
             return Err("'-- <args>' no es válido junto con '--probar'".to_string());
@@ -486,7 +489,9 @@ pub fn parsear_args_vigilar(args: &[String]) -> Result<AccionCliVigilar, String>
             return Err("'--filtro' solo es válido junto con '--probar'".to_string());
         }
         if manifiesto.is_some() || perfil.is_some() {
-            return Err("'--manifiesto' y '--perfil' solo son válidos junto con '--servicio'".to_string());
+            return Err(
+                "'--manifiesto' y '--perfil' solo son válidos junto con '--servicio'".to_string(),
+            );
         }
         if posicionales.is_empty() {
             return Err(
@@ -509,7 +514,9 @@ pub fn parsear_args_vigilar(args: &[String]) -> Result<AccionCliVigilar, String>
             return Err("'--filtro' solo es válido junto con '--probar'".to_string());
         }
         if manifiesto.is_some() || perfil.is_some() {
-            return Err("'--manifiesto' y '--perfil' solo son válidos junto con '--servicio'".to_string());
+            return Err(
+                "'--manifiesto' y '--perfil' solo son válidos junto con '--servicio'".to_string(),
+            );
         }
         if posicionales.is_empty() {
             return Err(
@@ -870,8 +877,7 @@ impl Debouncer {
 }
 
 fn limpiar_pantalla_si_tty() {
-    if std::io::stdout().is_terminal()
-        && !matches!(env::var("TERM").ok().as_deref(), Some("dumb"))
+    if std::io::stdout().is_terminal() && !matches!(env::var("TERM").ok().as_deref(), Some("dumb"))
     {
         print!("\x1b[2J\x1b[H");
         let _ = std::io::stdout().flush();
@@ -884,8 +890,7 @@ fn esperar_con_parada(
     bandera_hilo: Option<&AtomicBool>,
 ) {
     let fin = Instant::now() + duracion;
-    while !debe_terminar(bandera_externa)
-        && !bandera_hilo.is_some_and(|b| b.load(Ordering::SeqCst))
+    while !debe_terminar(bandera_externa) && !bandera_hilo.is_some_and(|b| b.load(Ordering::SeqCst))
     {
         let ahora = Instant::now();
         if ahora >= fin {
@@ -962,8 +967,7 @@ fn ejecutar_modo_hotswap(hs: ConfigHotSwap<'_>, cfg: &ConfigVigilar) -> Result<(
     let rutas_init = rutas_modo_archivo(&archivo_abs, &dir_base, &mut deps_init);
     let snap_compartida = Arc::new(Mutex::new(tomar_instantanea(&rutas_init)));
 
-    let mut sesion =
-        ejecutor::SesionHotSwap::nueva(&caps_actual, hs.prog_args, hs.limites, false);
+    let mut sesion = ejecutor::SesionHotSwap::nueva(&caps_actual, hs.prog_args, hs.limites, false);
     let senal = sesion.senal_recarga();
     let terminar_hilo = Arc::new(AtomicBool::new(false));
     type BytecodePendiente = Arc<Mutex<Option<(Vec<u8>, ast::Capacidades)>>>;
@@ -1121,7 +1125,10 @@ fn ejecutar_modo_hotswap(hs: ConfigHotSwap<'_>, cfg: &ConfigVigilar) -> Result<(
                 let n_crash = sanaciones_realizadas + 1;
                 let ruta_crash = format!("{}.crash_{}.luxrec", hs.entrada, n_crash);
                 if let Err(e) = grab.guardar_archivo(Path::new(&ruta_crash)) {
-                    eprintln!("[Inmunidad] Aviso: no se pudo guardar '{}': {}", ruta_crash, e);
+                    eprintln!(
+                        "[Inmunidad] Aviso: no se pudo guardar '{}': {}",
+                        ruta_crash, e
+                    );
                 } else {
                     eprintln!(
                         "\n[Inmunidad] Crash #{} capturado en '{}': {}",
@@ -1153,8 +1160,7 @@ fn ejecutar_modo_hotswap(hs: ConfigHotSwap<'_>, cfg: &ConfigVigilar) -> Result<(
                         caps_actual = nuevas_caps;
                         if let Ok(mut guard_snap) = snap_compartida.lock() {
                             let mut d_tmp = Vec::new();
-                            let rutas_act =
-                                rutas_modo_archivo(&archivo_abs, &dir_base, &mut d_tmp);
+                            let rutas_act = rutas_modo_archivo(&archivo_abs, &dir_base, &mut d_tmp);
                             *guard_snap = tomar_instantanea(&rutas_act);
                         }
                         if let Ok(mut guard) = pendiente.lock() {
@@ -1812,7 +1818,13 @@ mod tests {
             );
         }
 
-        for permitida in ["main.lux", "src/lib/util.lux", "lux.toml", ".env", "config/.env.prod"] {
+        for permitida in [
+            "main.lux",
+            "src/lib/util.lux",
+            "lux.toml",
+            ".env",
+            "config/.env.prod",
+        ] {
             assert!(
                 !debe_ignorar_ruta(Path::new(permitida)),
                 "no debía ignorarse: {}",
@@ -1839,7 +1851,10 @@ mod tests {
         fs::write(tmp.join("src/app.lux"), "pide consola\n").unwrap();
 
         let recolectados = recolectar_rutas_en_directorio(&tmp, Some("lux"));
-        assert_eq!(recolectados, vec![normalizar_lexica(&tmp.join("src/app.lux"))]);
+        assert_eq!(
+            recolectados,
+            vec![normalizar_lexica(&tmp.join("src/app.lux"))]
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2014,8 +2029,14 @@ mod tests {
         }
 
         // 3. --probar
-        match parsear_args_vigilar(&s(&["--probar", "tests_lux", "--filtro", "auth", "--limpiar"]))
-            .unwrap()
+        match parsear_args_vigilar(&s(&[
+            "--probar",
+            "tests_lux",
+            "--filtro",
+            "auth",
+            "--limpiar",
+        ]))
+        .unwrap()
         {
             AccionCliVigilar::Ejecutar(cfg) => {
                 assert!(cfg.limpiar);

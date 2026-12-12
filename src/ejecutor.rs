@@ -1,9 +1,9 @@
 use crate::ast::Capacidades;
-use crate::red::GestorRed;
 use crate::caja_negra::{
     GrabacionCajaNegra, ModoCajaNegra, ReproductorCajaNegra, ResultadoEvento,
     SENAL_DETENER_REBOBINADO,
 };
+use crate::red::GestorRed;
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG, ADDR_HEAP_BASE, ADDR_HEAP_PTR};
 use std::env;
 use std::fs;
@@ -12,7 +12,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use wasmi::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmi::{
+    Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct LimitesEjecucion {
@@ -30,7 +32,7 @@ impl Default for LimitesEjecucion {
     fn default() -> Self {
         Self {
             max_memoria_bytes: 64 * 1024 * 1024, // 64 MiB
-            max_combustible: 500_000_000,         // 500M instrucciones WASM
+            max_combustible: 500_000_000,        // 500M instrucciones WASM
         }
     }
 }
@@ -110,11 +112,15 @@ fn construir_limites_store(max_memoria_bytes: usize) -> StoreLimits {
 }
 
 pub(crate) type PoolsWorkers = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<crate::workers::ControlPoolWorkers>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<i64, std::sync::Arc<crate::workers::ControlPoolWorkers>>,
+    >,
 >;
 
 pub(crate) type EnrutadoresRed = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<crate::enrutador::ControlEnrutador>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<i64, std::sync::Arc<crate::enrutador::ControlEnrutador>>,
+    >,
 >;
 
 pub(crate) type KvCompartido = std::sync::Arc<std::sync::Mutex<crate::cache::MotorKv>>;
@@ -235,16 +241,9 @@ pub(crate) fn capacidades_requeridas_import(
         ("wasi_snapshot_preview1", "fd_read") => Ok(&["teclado"]),
         (
             "lux",
-            "leer_archivo"
-            | "escribir_archivo"
-            | "agregar_archivo"
-            | "existe_archivo"
-            | "borrar_archivo"
-            | "crear_carpeta"
-            | "listar_carpeta"
-            | "leer_bytes"
-            | "escribir_bytes"
-            | "info_archivo",
+            "leer_archivo" | "escribir_archivo" | "agregar_archivo" | "existe_archivo"
+            | "borrar_archivo" | "crear_carpeta" | "listar_carpeta" | "leer_bytes"
+            | "escribir_bytes" | "info_archivo",
         ) => Ok(&["archivos"]),
         ("lux", "ejecutar_comando" | "ejecutar_shell" | "argumentos") => Ok(&["sistema"]),
         ("lux", "var_entorno") => Ok(&["entorno"]),
@@ -333,15 +332,8 @@ pub(crate) fn capacidades_requeridas_import(
         ) => Ok(&["docker"]),
         (
             "lux",
-            "db_abrir"
-            | "db_ejecutar"
-            | "db_consultar"
-            | "db_consultar_uno"
-            | "db_ultimo_id"
-            | "db_iniciar"
-            | "db_confirmar"
-            | "db_revertir"
-            | "db_cerrar",
+            "db_abrir" | "db_ejecutar" | "db_consultar" | "db_consultar_uno" | "db_ultimo_id"
+            | "db_iniciar" | "db_confirmar" | "db_revertir" | "db_cerrar",
         ) => Ok(&["base_datos"]),
         (
             "lux",
@@ -546,8 +538,8 @@ pub(crate) fn crear_estado_worker(
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
-            nucleo: crate::kernel::NucleoLux::por_defecto(),
-            kernel_pid: 0,
+        nucleo: crate::kernel::NucleoLux::por_defecto(),
+        kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
@@ -601,7 +593,9 @@ fn construir_estado_host_ejecucion(
         rutas_base_datos: caps.rutas_base_datos.clone(),
         base_datos_libre: caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
-        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        )),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
@@ -646,8 +640,7 @@ pub fn ejecutar_wasm_boveda_con_config(
     config: ConfigEjecucion,
 ) -> Result<(), String> {
     let (estado, limites) = construir_estado_host_ejecucion(caps, args, None, config);
-    let (_, res) =
-        ejecutar_interno_origen(OrigenWasm::Boveda(descifrado), caps, estado, limites)?;
+    let (_, res) = ejecutar_interno_origen(OrigenWasm::Boveda(descifrado), caps, estado, limites)?;
     res?;
     Ok(())
 }
@@ -658,7 +651,13 @@ pub fn ejecutar_wasm_capturado(
     args: Vec<String>,
     entrada: &str,
 ) -> Result<String, String> {
-    ejecutar_wasm_capturado_con_limites(wasm_bytes, caps, args, entrada, LimitesEjecucion::default())
+    ejecutar_wasm_capturado_con_limites(
+        wasm_bytes,
+        caps,
+        args,
+        entrada,
+        LimitesEjecucion::default(),
+    )
 }
 
 pub fn ejecutar_wasm_capturado_con_limites(
@@ -755,29 +754,43 @@ impl SesionHotSwap {
             rutas_base_datos: caps.rutas_base_datos.clone(),
             base_datos_libre: caps.base_datos_libre,
             bd: crate::bd::GestorBd::default(),
-            estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
-        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        siguiente_tarea_id: 1,
-        fondo_activos: Vec::new(),
+            estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            pools_workers: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            enrutadores: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+            caches_http: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            siguiente_tarea_id: 1,
+            fondo_activos: Vec::new(),
             senal_recarga: Some(std::sync::Arc::clone(&senal)),
             detenido_por_recarga: false,
-        wasm_actual: Vec::new(),
-        permisos_actuales: String::new(),
+            wasm_actual: Vec::new(),
+            permisos_actuales: String::new(),
             caja_negra: ModoCajaNegra::Inactivo,
-            salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+            salida_capturada: if capturar_salida {
+                Some(Vec::new())
+            } else {
+                None
+            },
             entrada_simulada: None,
             limites: construir_limites_store(limites.max_memoria_bytes),
             max_combustible: limites.max_combustible,
             nucleo: crate::kernel::NucleoLux::por_defecto(),
             kernel_pid: 0,
-        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
-        puente: crate::puente::GestorPuente::nuevo(),
-        hotswap_arranque: None,
+            luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+            puente: crate::puente::GestorPuente::nuevo(),
+            hotswap_arranque: None,
         };
         Self {
             estado: Some(estado),
@@ -859,16 +872,16 @@ impl SesionHotSwap {
         let fue_recarga = estado_final.detenido_por_recarga
             || self.senal.load(std::sync::atomic::Ordering::SeqCst);
 
-        let grabacion = match std::mem::replace(&mut estado_final.caja_negra, ModoCajaNegra::Inactivo)
-        {
-            ModoCajaNegra::Grabar(mut g) => {
-                if let Err(ref e) = res {
-                    g.error_final = Some(e.clone());
+        let grabacion =
+            match std::mem::replace(&mut estado_final.caja_negra, ModoCajaNegra::Inactivo) {
+                ModoCajaNegra::Grabar(mut g) => {
+                    if let Err(ref e) = res {
+                        g.error_final = Some(e.clone());
+                    }
+                    Some(g)
                 }
-                Some(g)
-            }
-            _ => None,
-        };
+                _ => None,
+            };
 
         self.estado = Some(estado_final);
 
@@ -927,12 +940,16 @@ pub fn ejecutar_wasm_desde_paquete(
         wasm_actual: Vec::new(),
         permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Inactivo,
-        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        salida_capturada: if capturar_salida {
+            Some(Vec::new())
+        } else {
+            None
+        },
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
-            nucleo: crate::kernel::NucleoLux::por_defecto(),
-            kernel_pid: 0,
+        nucleo: crate::kernel::NucleoLux::por_defecto(),
+        kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
@@ -949,12 +966,8 @@ pub fn ejecutar_wasm_grabando(
     limites: LimitesEjecucion,
     capturar_salida: bool,
 ) -> Result<GrabacionCajaNegra, String> {
-    let grabacion = GrabacionCajaNegra::nueva(
-        programa,
-        wasm_bytes.to_vec(),
-        caps.clone(),
-        args.clone(),
-    );
+    let grabacion =
+        GrabacionCajaNegra::nueva(programa, wasm_bytes.to_vec(), caps.clone(), args.clone());
     let estado = EstadoHost {
         args,
         rutas_archivos: caps.rutas_archivos.clone(),
@@ -969,7 +982,9 @@ pub fn ejecutar_wasm_grabando(
         rutas_base_datos: caps.rutas_base_datos.clone(),
         base_datos_libre: caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
-        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        )),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
@@ -983,12 +998,16 @@ pub fn ejecutar_wasm_grabando(
         wasm_actual: Vec::new(),
         permisos_actuales: String::new(),
         caja_negra: ModoCajaNegra::Grabar(grabacion),
-        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        salida_capturada: if capturar_salida {
+            Some(Vec::new())
+        } else {
+            None
+        },
         entrada_simulada: None,
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
-            nucleo: crate::kernel::NucleoLux::por_defecto(),
-            kernel_pid: 0,
+        nucleo: crate::kernel::NucleoLux::por_defecto(),
+        kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
@@ -1020,7 +1039,9 @@ pub fn rebobinar_wasm(
         rutas_base_datos: grabacion.caps.rutas_base_datos.clone(),
         base_datos_libre: grabacion.caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
-        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        )),
         pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
@@ -1037,28 +1058,34 @@ pub fn rebobinar_wasm(
             grabacion.eventos.clone(),
             hasta_paso,
         )),
-        salida_capturada: if capturar_salida { Some(Vec::new()) } else { None },
+        salida_capturada: if capturar_salida {
+            Some(Vec::new())
+        } else {
+            None
+        },
         entrada_simulada: Some((Vec::new(), 0)),
         limites: construir_limites_store(limites.max_memoria_bytes),
         max_combustible: limites.max_combustible,
-            nucleo: crate::kernel::NucleoLux::por_defecto(),
-            kernel_pid: 0,
+        nucleo: crate::kernel::NucleoLux::por_defecto(),
+        kernel_pid: 0,
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
     };
     let (estado_final, res) =
         ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
-    let salida = String::from_utf8_lossy(
-        &estado_final.salida_capturada.unwrap_or_default(),
-    )
-    .to_string();
+    let salida =
+        String::from_utf8_lossy(&estado_final.salida_capturada.unwrap_or_default()).to_string();
     match estado_final.caja_negra {
         ModoCajaNegra::Reproducir(rep) => Ok(ResultadoRebobinado {
             salida,
             pasos_ejecutados: rep.cursor,
             detenido_en_corte: rep.detenido_en_corte,
-            error_final: if rep.detenido_en_corte { None } else { res.err() },
+            error_final: if rep.detenido_en_corte {
+                None
+            } else {
+                res.err()
+            },
         }),
         _ => Err("Estado interno inesperado al finalizar rebobinado".to_string()),
     }
@@ -1755,7 +1782,6 @@ pub(crate) fn construir_linker(
 
     // ---- LUX HOST: tiempo ----
     if caps.tiempo {
-
         linker
             .func_wrap(
                 "lux",
@@ -2092,8 +2118,10 @@ pub(crate) fn construir_linker(
                         .lock()
                         .map(|kv| kv.estadisticas())
                         .unwrap_or_default();
-                    let refs: Vec<(&str, &str)> =
-                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let refs: Vec<(&str, &str)> = pares
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     escribir_mapa_textos_wasm(&mut caller, &refs)
                 },
             )
@@ -2103,7 +2131,10 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "cola_crear",
-                |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32, max_msg: i64, max_ret: i64| {
+                |mut caller: Caller<'_, EstadoHost>,
+                 nombre_ptr: i32,
+                 max_msg: i64,
+                 max_ret: i64| {
                     let nombre = leer_texto_wasm(&caller, nombre_ptr);
                     if nombre.is_empty() {
                         return;
@@ -2126,7 +2157,10 @@ pub(crate) fn construir_linker(
                     if excedido {
                         lanzar_error_host(
                             &mut caller,
-                            &format!("límite de seguridad alcanzado: máximo {} colas simultáneas", MAX_COLAS),
+                            &format!(
+                                "límite de seguridad alcanzado: máximo {} colas simultáneas",
+                                MAX_COLAS
+                            ),
                         );
                     }
                 },
@@ -2279,8 +2313,10 @@ pub(crate) fn construir_linker(
                                 ("workers".to_string(), "0".to_string()),
                             ]
                         });
-                    let refs: Vec<(&str, &str)> =
-                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let refs: Vec<(&str, &str)> = pares
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     escribir_mapa_textos_wasm(&mut caller, &refs)
                 },
             )
@@ -2327,7 +2363,11 @@ pub(crate) fn construir_linker(
                         .as_ref()
                         .map(|s| s.load(std::sync::atomic::Ordering::SeqCst))
                         .unwrap_or(false);
-                    if pendiente { 1 } else { 0 }
+                    if pendiente {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando recarga_pendiente: {}", e))?;
@@ -2336,10 +2376,7 @@ pub(crate) fn construir_linker(
                 .func_wrap(
                     "lux",
                     "enjambre_migrar",
-                    |mut caller: Caller<'_, EstadoHost>,
-                     dest_ptr: i32,
-                     clave_ptr: i32|
-                     -> i32 {
+                    |mut caller: Caller<'_, EstadoHost>, dest_ptr: i32, clave_ptr: i32| -> i32 {
                         let destino = leer_texto_wasm(&caller, dest_ptr);
                         let clave = leer_texto_wasm(&caller, clave_ptr);
                         if !caller.data().caps.estado {
@@ -2356,9 +2393,7 @@ pub(crate) fn construir_linker(
                                 return ADDR_EMPTY_STR;
                             }
                         };
-                        if let Err(e) =
-                            crate::red::validar_destino_cadena(&destino, &permitidos)
-                        {
+                        if let Err(e) = crate::red::validar_destino_cadena(&destino, &permitidos) {
                             lanzar_error_host(&mut caller, &e);
                             return ADDR_EMPTY_STR;
                         }
@@ -2494,7 +2529,14 @@ pub(crate) fn construir_linker(
                         }
                     };
 
-                    lanzar_hilo_proceso_kernel(nucleo, pid_hijo, wasm_hijo, caps_hijo, fuel_hijo, entorno_hijo);
+                    lanzar_hilo_proceso_kernel(
+                        nucleo,
+                        pid_hijo,
+                        wasm_hijo,
+                        caps_hijo,
+                        fuel_hijo,
+                        entorno_hijo,
+                    );
                     pid_hijo as i64
                 },
             )
@@ -2722,7 +2764,13 @@ pub(crate) fn construir_linker(
                                 false,
                                 5000,
                             ) {
-                                Ok(resp) => if resp == "1" { 1 } else { 0 },
+                                Ok(resp) => {
+                                    if resp == "1" {
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                }
                                 Err(e) => {
                                     lanzar_error_host(&mut caller, &e);
                                     0
@@ -2760,10 +2808,7 @@ pub(crate) fn construir_linker(
                     match nucleo.recibir(pid, t_ms) {
                         Ok(Some(msg)) => {
                             let id_s = msg.id.to_string();
-                            let corr_s = msg
-                                .corr_id
-                                .map(|c| c.to_string())
-                                .unwrap_or_default();
+                            let corr_s = msg.corr_id.map(|c| c.to_string()).unwrap_or_default();
                             let origen_pid_s = msg.origen_pid.to_string();
                             let marca_s = msg.marca_ms.to_string();
                             let pares: Vec<(&str, &str)> = vec![
@@ -2839,13 +2884,15 @@ pub(crate) fn construir_linker(
                                 }
                             }
                         }
-                        Ok(None) => match nucleo.llamar_detallado(pid, &dest, &asunto, &carga, t_ms) {
-                            Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
-                            Err(err) => {
-                                manejar_error_rpc_kernel(&mut caller, &nucleo, &err);
-                                ADDR_EMPTY_STR
+                        Ok(None) => {
+                            match nucleo.llamar_detallado(pid, &dest, &asunto, &carga, t_ms) {
+                                Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                                Err(err) => {
+                                    manejar_error_rpc_kernel(&mut caller, &nucleo, &err);
+                                    ADDR_EMPTY_STR
+                                }
                             }
-                        },
+                        }
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
                             ADDR_EMPTY_STR
@@ -2923,7 +2970,10 @@ pub(crate) fn construir_linker(
                         return 0;
                     };
                     let Ok(op) = u32::try_from(op_id) else {
-                        lanzar_error_host(&mut caller, &format!("op_id IPC fuera de rango: {}", op_id));
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!("op_id IPC fuera de rango: {}", op_id),
+                        );
                         return 0;
                     };
                     let carga = leer_texto_wasm(&caller, carga_ptr);
@@ -2940,7 +2990,13 @@ pub(crate) fn construir_linker(
                                 }
                             }
                         }
-                        Ok((_, crate::kernel::DestinoHandle::Remoto { nodo, destino_remoto })) => {
+                        Ok((
+                            _,
+                            crate::kernel::DestinoHandle::Remoto {
+                                nodo,
+                                destino_remoto,
+                            },
+                        )) => {
                             let asunto = format!("op:{}", op);
                             match despachar_ipc_remoto_kernel(
                                 &mut caller,
@@ -2953,7 +3009,13 @@ pub(crate) fn construir_linker(
                                 false,
                                 5000,
                             ) {
-                                Ok(resp) => if resp == "1" { 1 } else { 0 },
+                                Ok(resp) => {
+                                    if resp == "1" {
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                }
                                 Err(e) => {
                                     lanzar_error_host(&mut caller, &e);
                                     0
@@ -2984,7 +3046,10 @@ pub(crate) fn construir_linker(
                         return ADDR_EMPTY_STR;
                     };
                     let Ok(op) = u32::try_from(op_id) else {
-                        lanzar_error_host(&mut caller, &format!("op_id IPC fuera de rango: {}", op_id));
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!("op_id IPC fuera de rango: {}", op_id),
+                        );
                         return ADDR_EMPTY_STR;
                     };
                     let carga = leer_texto_wasm(&caller, carga_ptr);
@@ -3001,7 +3066,13 @@ pub(crate) fn construir_linker(
                                 }
                             }
                         }
-                        Ok((_, crate::kernel::DestinoHandle::Remoto { nodo, destino_remoto })) => {
+                        Ok((
+                            _,
+                            crate::kernel::DestinoHandle::Remoto {
+                                nodo,
+                                destino_remoto,
+                            },
+                        )) => {
                             let asunto = format!("op:{}", op);
                             match despachar_ipc_remoto_kernel(
                                 &mut caller,
@@ -3064,7 +3135,12 @@ pub(crate) fn construir_linker(
                         return;
                     }
                     let pid = caller.data().kernel_pid;
-                    if let Err(e) = caller.data().nucleo.mem_crear(pid, &dir, tamano.max(0) as usize) {
+                    if let Err(e) =
+                        caller
+                            .data()
+                            .nucleo
+                            .mem_crear(pid, &dir, tamano.max(0) as usize)
+                    {
                         lanzar_error_host(&mut caller, &e);
                     }
                 },
@@ -3090,10 +3166,11 @@ pub(crate) fn construir_linker(
                     } else {
                         crate::kernel::PermisoMem::Lectura
                     };
-                    if let Err(e) = caller
-                        .data()
-                        .nucleo
-                        .mem_otorgar(pid, &dir, destino_pid.max(0) as u64, perm)
+                    if let Err(e) =
+                        caller
+                            .data()
+                            .nucleo
+                            .mem_otorgar(pid, &dir, destino_pid.max(0) as u64, perm)
                     {
                         lanzar_error_host(&mut caller, &e);
                     }
@@ -3117,11 +3194,12 @@ pub(crate) fn construir_linker(
                     }
                     let datos = leer_bytes_wasm(&caller, datos_ptr);
                     let pid = caller.data().kernel_pid;
-                    match caller
-                        .data()
-                        .nucleo
-                        .mem_escribir(pid, &dir, offset.max(0) as usize, &datos)
-                    {
+                    match caller.data().nucleo.mem_escribir(
+                        pid,
+                        &dir,
+                        offset.max(0) as usize,
+                        &datos,
+                    ) {
                         Ok(ver) => ver as i64,
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
@@ -3147,11 +3225,12 @@ pub(crate) fn construir_linker(
                         return ADDR_EMPTY_STR;
                     }
                     let pid = caller.data().kernel_pid;
-                    match caller
-                        .data()
-                        .nucleo
-                        .mem_leer(pid, &dir, offset.max(0) as usize, longitud.max(0) as usize)
-                    {
+                    match caller.data().nucleo.mem_leer(
+                        pid,
+                        &dir,
+                        offset.max(0) as usize,
+                        longitud.max(0) as usize,
+                    ) {
                         Ok((bytes, _ver)) => escribir_bytes_wasm(&mut caller, &bytes),
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
@@ -3254,7 +3333,11 @@ pub(crate) fn construir_linker(
                     let pid = caller.data().kernel_pid;
                     let ver_conocida = version_conocida.max(0) as u64;
                     let t_ms = timeout_ms.max(0) as u64;
-                    match caller.data().nucleo.mem_esperar(pid, &dir, ver_conocida, t_ms) {
+                    match caller
+                        .data()
+                        .nucleo
+                        .mem_esperar(pid, &dir, ver_conocida, t_ms)
+                    {
                         Ok(ver) => {
                             if ver > ver_conocida || t_ms > 0 {
                                 recargar_combustible_espera(&mut caller);
@@ -3274,10 +3357,7 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "kernel_mem_delta",
-                |mut caller: Caller<'_, EstadoHost>,
-                 dir_ptr: i32,
-                 desde_version: i64|
-                 -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32, desde_version: i64| -> i32 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
                     if let Err(e) = verificar_acceso_kernel(&caller, &dir) {
                         lanzar_error_host(&mut caller, &e);
@@ -3325,10 +3405,14 @@ pub(crate) fn construir_linker(
     // ---- LUX HOST: luxnet (LXP/1 full-duplex cifrado + relay NAT) ----
     if caps.luxnet {
         linker
-            .func_wrap("lux", "luxnet_mi_id", |mut caller: Caller<'_, EstadoHost>| -> i32 {
-                let id = caller.data().luxnet.mi_id();
-                escribir_texto_wasm(&mut caller, &id)
-            })
+            .func_wrap(
+                "lux",
+                "luxnet_mi_id",
+                |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                    let id = caller.data().luxnet.mi_id();
+                    escribir_texto_wasm(&mut caller, &id)
+                },
+            )
             .map_err(|e| format!("Error enlazando luxnet_mi_id: {}", e))?;
 
         linker
@@ -3831,13 +3915,7 @@ pub(crate) fn construir_linker(
                     let padre_pid = caller.data().kernel_pid;
                     let gestor = std::sync::Arc::clone(&caller.data().puente);
                     match gestor.lanzar_con_politica(
-                        &caps_act,
-                        &nucleo,
-                        padre_pid,
-                        &uri,
-                        &rt,
-                        &args,
-                        politica,
+                        &caps_act, &nucleo, padre_pid, &uri, &rt, &args, politica,
                     ) {
                         Ok(pid) => pid as i64,
                         Err(e) => {
@@ -3888,7 +3966,11 @@ pub(crate) fn construir_linker(
                 "puente_detener",
                 |caller: Caller<'_, EstadoHost>, uri_ptr: i32| -> i32 {
                     let uri = leer_texto_wasm(&caller, uri_ptr);
-                    if caller.data().puente.detener(&uri) { 1 } else { 0 }
+                    if caller.data().puente.detener(&uri) {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando puente_detener: {}", e))?;
@@ -4736,14 +4818,16 @@ pub(crate) fn construir_linker(
                         Ok(id) => {
                             let fuel = caller.data().max_combustible;
                             if fuel > 0 {
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
                             }
                             id
                         }
                         Err(e) => {
                             if e == crate::red::SENAL_RECARGA_CALIENTE {
                                 caller.data_mut().detenido_por_recarga = true;
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
                                 return -1;
                             }
                             lanzar_error_host(&mut caller, &e);
@@ -4781,7 +4865,8 @@ pub(crate) fn construir_linker(
                         Err(e) => {
                             if e == crate::red::SENAL_RECARGA_CALIENTE {
                                 caller.data_mut().detenido_por_recarga = true;
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
                                 return ADDR_EMPTY_STR;
                             }
                             lanzar_error_host(&mut caller, &e);
@@ -4819,7 +4904,8 @@ pub(crate) fn construir_linker(
                         Err(e) => {
                             if e == crate::red::SENAL_RECARGA_CALIENTE {
                                 caller.data_mut().detenido_por_recarga = true;
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
                                 return ADDR_EMPTY_STR;
                             }
                             lanzar_error_host(&mut caller, &e);
@@ -4889,7 +4975,8 @@ pub(crate) fn construir_linker(
                         Ok(id) => {
                             let fuel = caller.data().max_combustible;
                             if fuel > 0 {
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
                             }
                             id
                         }
@@ -5038,7 +5125,8 @@ pub(crate) fn construir_linker(
                         Ok(id) => {
                             let fuel = caller.data().max_combustible;
                             if fuel > 0 {
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
                             }
                             id
                         }
@@ -5107,11 +5195,13 @@ pub(crate) fn construir_linker(
                             return 0;
                         }
                     };
-                    match caller
-                        .data_mut()
-                        .red
-                        .http_enviar(&metodo, &url, &cabeceras, &cuerpo, &permitidos)
-                    {
+                    match caller.data_mut().red.http_enviar(
+                        &metodo,
+                        &url,
+                        &cabeceras,
+                        &cuerpo,
+                        &permitidos,
+                    ) {
                         Ok(resp) => {
                             let estado = resp.estado.to_string();
                             escribir_mapa_textos_wasm(
@@ -5228,8 +5318,7 @@ pub(crate) fn construir_linker(
                             )
                         }
                         Err(e) => {
-                            if e.starts_with("permiso denegado:")
-                                || e.starts_with("bloqueo anti-")
+                            if e.starts_with("permiso denegado:") || e.starts_with("bloqueo anti-")
                             {
                                 lanzar_error_host(&mut caller, &e);
                                 0
@@ -5297,8 +5386,7 @@ pub(crate) fn construir_linker(
                             )
                         }
                         Err(e) => {
-                            if e.starts_with("permiso denegado:")
-                                || e.starts_with("bloqueo anti-")
+                            if e.starts_with("permiso denegado:") || e.starts_with("bloqueo anti-")
                             {
                                 lanzar_error_host(&mut caller, &e);
                                 0
@@ -5420,10 +5508,13 @@ pub(crate) fn construir_linker(
                         PasoReplay::Valor(ResultadoEvento::Mapa(pares)) => {
                             let fuel = caller.data().max_combustible;
                             if fuel > 0 {
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
                             }
-                            let refs: Vec<(&str, &str)> =
-                                pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            let refs: Vec<(&str, &str)> = pares
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
                             return escribir_mapa_textos_wasm(&mut caller, &refs);
                         }
                         PasoReplay::Valor(ResultadoEvento::Error(e)) => {
@@ -5437,7 +5528,8 @@ pub(crate) fn construir_linker(
                         Ok(req) => {
                             let fuel = caller.data().max_combustible;
                             if fuel > 0 {
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(fuel);
                             }
                             let pares = vec![
                                 ("id".to_string(), req.id.clone()),
@@ -5471,7 +5563,8 @@ pub(crate) fn construir_linker(
                         Err(e) => {
                             if e == crate::red::SENAL_RECARGA_CALIENTE {
                                 caller.data_mut().detenido_por_recarga = true;
-                                let _ = wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
+                                let _ =
+                                    wasmi::AsContextMut::as_context_mut(&mut caller).set_fuel(0);
                                 return 0;
                             }
                             registrar_evento_wasm(
@@ -5600,8 +5693,10 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, srv_id: i64| -> i32 {
                     match intentar_reproducir(&mut caller, "red_filtro_estadisticas") {
                         PasoReplay::Valor(ResultadoEvento::Mapa(pares)) => {
-                            let refs: Vec<(&str, &str)> =
-                                pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            let refs: Vec<(&str, &str)> = pares
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
                             return escribir_mapa_textos_wasm(&mut caller, &refs);
                         }
                         PasoReplay::Valor(ResultadoEvento::Error(e)) => {
@@ -5632,8 +5727,10 @@ pub(crate) fn construir_linker(
                         ResultadoEvento::Mapa(pares.clone()),
                         false,
                     );
-                    let refs: Vec<(&str, &str)> =
-                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let refs: Vec<(&str, &str)> = pares
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     escribir_mapa_textos_wasm(&mut caller, &refs)
                 },
             )
@@ -5787,8 +5884,10 @@ pub(crate) fn construir_linker(
                                 ("cola_rechazadas".to_string(), "0".to_string()),
                             ]
                         });
-                    let refs: Vec<(&str, &str)> =
-                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let refs: Vec<(&str, &str)> = pares
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     escribir_mapa_textos_wasm(&mut caller, &refs)
                 },
             )
@@ -5798,7 +5897,10 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "red_enrutar_con",
-                |mut caller: Caller<'_, EstadoHost>, srv_id: i64, fn_ptr: i32, max_conexiones: i64| {
+                |mut caller: Caller<'_, EstadoHost>,
+                 srv_id: i64,
+                 fn_ptr: i32,
+                 max_conexiones: i64| {
                     let nombre_fn = leer_texto_wasm(&caller, fn_ptr);
                     if matches!(caller.data().caja_negra, ModoCajaNegra::Reproducir(_)) {
                         return;
@@ -5893,8 +5995,10 @@ pub(crate) fn construir_linker(
                                 ("promedio_us".to_string(), "0".to_string()),
                             ]
                         });
-                    let refs: Vec<(&str, &str)> =
-                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let refs: Vec<(&str, &str)> = pares
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     escribir_mapa_textos_wasm(&mut caller, &refs)
                 },
             )
@@ -6018,10 +6122,7 @@ pub(crate) fn construir_linker(
                             if let Some(cache_arc) = cache_opt {
                                 let es_head = clave.starts_with("HEAD ");
                                 let bytes_hit = crate::cache::serializar_respuesta_http_cache(
-                                    estado,
-                                    &cabeceras,
-                                    &cuerpo,
-                                    es_head,
+                                    estado, &cabeceras, &cuerpo, es_head,
                                 );
                                 if let Ok(mut cache) = cache_arc.lock() {
                                     cache.guardar(clave, bytes_hit, ttl_ms);
@@ -6100,8 +6201,10 @@ pub(crate) fn construir_linker(
                                 ("invalidaciones".to_string(), "0".to_string()),
                             ]
                         });
-                    let refs: Vec<(&str, &str)> =
-                        pares.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let refs: Vec<(&str, &str)> = pares
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     escribir_mapa_textos_wasm(&mut caller, &refs)
                 },
             )
@@ -6130,18 +6233,20 @@ pub(crate) fn construir_linker(
                         }
                     };
                     let payload = crate::observabilidad::construir_payload_otlp_json(
-                        &servicio,
-                        &operacion,
-                        dur_ms,
-                        &attrs,
+                        &servicio, &operacion, dur_ms, &attrs,
                     );
-                    let cabeceras = vec![("Content-Type".to_string(), "application/json".to_string())];
+                    let cabeceras =
+                        vec![("Content-Type".to_string(), "application/json".to_string())];
                     let ok = caller
                         .data_mut()
                         .red
                         .http_enviar("POST", &url, &cabeceras, &payload, &permitidos)
                         .is_ok();
-                    if ok { 1 } else { 0 }
+                    if ok {
+                        1
+                    } else {
+                        0
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando traza_otlp_enviar: {}", e))?;
@@ -6302,11 +6407,7 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "mqtt_publicar",
-                |mut caller: Caller<'_, EstadoHost>,
-                 id: i64,
-                 tema_ptr: i32,
-                 msg_ptr: i32|
-                 -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, id: i64, tema_ptr: i32, msg_ptr: i32| -> i32 {
                     let tema = leer_texto_wasm(&caller, tema_ptr);
                     let msg = leer_texto_wasm(&caller, msg_ptr);
                     match caller.data_mut().mqtt.publicar(id, &tema, &msg) {
@@ -6334,11 +6435,13 @@ pub(crate) fn construir_linker(
                  -> i32 {
                     let tema = leer_texto_wasm(&caller, tema_ptr);
                     let msg = leer_texto_wasm(&caller, msg_ptr);
-                    match caller
-                        .data_mut()
-                        .mqtt
-                        .publicar_opciones(id, &tema, &msg, qos, retenido != 0)
-                    {
+                    match caller.data_mut().mqtt.publicar_opciones(
+                        id,
+                        &tema,
+                        &msg,
+                        qos,
+                        retenido != 0,
+                    ) {
                         Ok(true) => 1,
                         Ok(false) => 0,
                         Err(e) => {
@@ -6354,11 +6457,7 @@ pub(crate) fn construir_linker(
             .func_wrap(
                 "lux",
                 "mqtt_suscribir",
-                |mut caller: Caller<'_, EstadoHost>,
-                 id: i64,
-                 tema_ptr: i32,
-                 qos: i64|
-                 -> i32 {
+                |mut caller: Caller<'_, EstadoHost>, id: i64, tema_ptr: i32, qos: i64| -> i32 {
                     let tema = leer_texto_wasm(&caller, tema_ptr);
                     match caller.data_mut().mqtt.suscribir(id, &tema, qos) {
                         Ok(true) => 1,
@@ -6467,11 +6566,14 @@ pub(crate) fn construir_linker(
                             return -1;
                         }
                     };
-                    match caller
-                        .data_mut()
-                        .mqtt
-                        .conectar_opciones(&url, &cid, &user, &pass, &opts, &permitidos)
-                    {
+                    match caller.data_mut().mqtt.conectar_opciones(
+                        &url,
+                        &cid,
+                        &user,
+                        &pass,
+                        &opts,
+                        &permitidos,
+                    ) {
                         Ok(id) => id,
                         Err(e) => {
                             lanzar_error_host(&mut caller, &e);
@@ -6583,7 +6685,12 @@ fn ejecutar_interno_origen(
 
     let instance = linker
         .instantiate_and_start(&mut store, &module)
-        .map_err(|e| format!("Error al instanciar/iniciar WASM (¿permiso faltante?): {}", e))?;
+        .map_err(|e| {
+            format!(
+                "Error al instanciar/iniciar WASM (¿permiso faltante?): {}",
+                e
+            )
+        })?;
 
     let start = instance
         .get_typed_func::<(), ()>(&store, "_start")
@@ -6610,18 +6717,16 @@ fn ejecutar_interno_origen(
             }
         };
         if matches!(store.data().caja_negra, ModoCajaNegra::Grabar(_)) {
-            let mem_snap = instance
-                .get_memory(&store, "memory")
-                .map(|m| {
-                    let data = m.data(&store);
-                    let idx = ADDR_HEAP_PTR as usize;
-                    let hp = if idx + 4 <= data.len() {
-                        u32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
-                    } else {
-                        0
-                    };
-                    (hp, data.to_vec())
-                });
+            let mem_snap = instance.get_memory(&store, "memory").map(|m| {
+                let data = m.data(&store);
+                let idx = ADDR_HEAP_PTR as usize;
+                let hp = if idx + 4 <= data.len() {
+                    u32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]])
+                } else {
+                    0
+                };
+                (hp, data.to_vec())
+            });
             if let ModoCajaNegra::Grabar(ref mut g) = store.data_mut().caja_negra {
                 g.error_final = Some(err_msg.clone());
                 if let Some((hp, bytes)) = mem_snap {
@@ -6993,7 +7098,8 @@ fn lanzar_hilo_proceso_kernel_con_senal(
                 estado_hijo.hotswap_arranque = senal_pendiente.clone();
 
                 let resultado =
-                    match ejecutar_interno_con_estado(&wasm_hijo, &caps_hijo, estado_hijo, limites) {
+                    match ejecutar_interno_con_estado(&wasm_hijo, &caps_hijo, estado_hijo, limites)
+                    {
                         Ok((_, res_exec)) => res_exec,
                         Err(e) => Err(e),
                     };
@@ -7020,7 +7126,8 @@ fn lanzar_hilo_proceso_kernel_con_senal(
                             std::thread::sleep(std::time::Duration::from_millis(10));
                             continue;
                         }
-                        let _ = nucleo.finalizar_proceso(pid, crate::kernel::EstadoProceso::Terminado);
+                        let _ =
+                            nucleo.finalizar_proceso(pid, crate::kernel::EstadoProceso::Terminado);
                         break;
                     }
                     Err(err_msg) => {
@@ -7034,10 +7141,8 @@ fn lanzar_hilo_proceso_kernel_con_senal(
                             std::thread::sleep(std::time::Duration::from_millis(10));
                             continue;
                         }
-                        let _ = nucleo.finalizar_proceso(
-                            pid,
-                            crate::kernel::EstadoProceso::Fallido(err_msg),
-                        );
+                        let _ = nucleo
+                            .finalizar_proceso(pid, crate::kernel::EstadoProceso::Fallido(err_msg));
                         break;
                     }
                 }
@@ -7325,10 +7430,7 @@ fn leer_mapa_textos_wasm(caller: &Caller<'_, EstadoHost>, hdr_ptr: i32) -> Vec<(
     pares
 }
 
-fn escribir_mapa_textos_wasm(
-    caller: &mut Caller<'_, EstadoHost>,
-    pares: &[(&str, &str)],
-) -> i32 {
+fn escribir_mapa_textos_wasm(caller: &mut Caller<'_, EstadoHost>, pares: &[(&str, &str)]) -> i32 {
     let init_cap = std::cmp::max(8, (pares.len() * 2) as i32);
     let Ok(map_new) = caller
         .get_export("__lux_map_new")
@@ -7460,7 +7562,10 @@ mod tests_v31_seguridad {
         for h in hilos {
             h.join().unwrap();
         }
-        assert_eq!(exitos.load(std::sync::atomic::Ordering::SeqCst), MAX_TAREAS_CRON);
+        assert_eq!(
+            exitos.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_TAREAS_CRON
+        );
         // Al soltar todas las guardias, el cupo vuelve a estar completamente disponible
         assert!(reservar_cupo_cron(&tareas).is_ok());
     }
@@ -7484,7 +7589,9 @@ mod tests_v471_blindaje {
         let mut modulo = WasmEnc::new();
         let mut tipos = TypeSection::new();
         for (_, _, params, results) in imports {
-            tipos.ty().function(params.iter().copied(), results.iter().copied());
+            tipos
+                .ty()
+                .function(params.iter().copied(), results.iter().copied());
         }
         let tipo_inicio = imports.len() as u32;
         tipos.ty().function([], []);
@@ -7556,15 +7663,13 @@ mod tests_v471_blindaje {
         // 4. construir_limites_store(0) aplica el límite por defecto (fail-closed)
         // y bloquea un módulo WASM que intenta reservar >64 MiB (1100 páginas = ~68.75 MiB).
         let mut store_lim = construir_limites_store(0);
-        assert!(
-            !wasmi::ResourceLimiter::memory_growing(
-                &mut store_lim,
-                65_536,
-                70 * 1024 * 1024,
-                None
-            )
-            .unwrap()
-        );
+        assert!(!wasmi::ResourceLimiter::memory_growing(
+            &mut store_lim,
+            65_536,
+            70 * 1024 * 1024,
+            None
+        )
+        .unwrap());
         let wasm_grande = construir_wasm_sintetico(1100, &[], None);
         let err = ejecutar_wasm_con_limites(
             &wasm_grande,

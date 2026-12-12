@@ -288,7 +288,10 @@ impl GrabacionCajaNegra {
         out.push_str("=== Caja Negra WASM (Lux Time-Travel) ===\n");
         out.push_str(&format!("Programa  : {}\n", self.programa));
         out.push_str(&format!("WASM      : {} bytes\n", self.wasm_bytes.len()));
-        out.push_str(&format!("Permisos  : {}\n", self.caps.serializar_permisos()));
+        out.push_str(&format!(
+            "Permisos  : {}\n",
+            self.caps.serializar_permisos()
+        ));
         out.push_str(&format!(
             "Eventos   : {} | Snapshots: {}\n",
             self.eventos.len(),
@@ -307,10 +310,7 @@ impl GrabacionCajaNegra {
                 ResultadoEvento::Texto(s) => truncar(s, 48),
                 ResultadoEvento::Bytes(b) => format!("bytes[{}]", b.len()),
                 ResultadoEvento::Mapa(p) => {
-                    let ruta = p
-                        .iter()
-                        .find(|(k, _)| k == "ruta")
-                        .map(|(_, v)| v.as_str());
+                    let ruta = p.iter().find(|(k, _)| k == "ruta").map(|(_, v)| v.as_str());
                     let metodo = p
                         .iter()
                         .find(|(k, _)| k == "metodo")
@@ -571,7 +571,11 @@ mod tests {
 
     #[test]
     fn roundtrip_luxrec_y_verificacion_sha256() {
-        let mut caps = Capacidades { consola: true, cripto: true, ..Default::default() };
+        let mut caps = Capacidades {
+            consola: true,
+            cripto: true,
+            ..Default::default()
+        };
         caps.agregar_base_datos(Some(":memory:"));
 
         let mut rec = GrabacionCajaNegra::nueva(

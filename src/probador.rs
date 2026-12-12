@@ -3,14 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ConfigProbar {
     pub filtro: Option<String>,
     pub grabar_fallos: bool,
     pub limites: ejecutor::LimitesEjecucion,
 }
-
 
 #[derive(Debug, Clone)]
 pub struct ResultadoPrueba {
@@ -41,10 +39,7 @@ pub fn recolectar_archivos_prueba(ruta: &Path) -> Result<Vec<PathBuf>, String> {
     let todos = formateador::recolectar_archivos_lux(ruta)?;
     let mut seleccionados = Vec::new();
     for archivo in todos {
-        let nombre = archivo
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let nombre = archivo.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let es_nombre_prueba = nombre.ends_with("_prueba.lux")
             || nombre.ends_with("_test.lux")
             || nombre.starts_with("prueba_");
@@ -163,10 +158,7 @@ fn ejecutar_pruebas_programa(
                     if cfg.grabar_fallos {
                         let ruta_rec = if let Some(p) = ruta_disco {
                             let dir = p.parent().unwrap_or_else(|| Path::new("."));
-                            let stem = p
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("prueba");
+                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("prueba");
                             dir.join(format!("{}.{}.fallo.luxrec", stem, nombre))
                         } else {
                             PathBuf::from(format!("{}.fallo.luxrec", nombre))
@@ -327,7 +319,11 @@ funcion prueba_que_falla() {
         let fallo = resumen.resultados.iter().find(|r| !r.ok).unwrap();
         assert_eq!(fallo.nombre, "prueba_que_falla");
         let msg = fallo.error.as_deref().unwrap_or("");
-        assert!(msg.contains("actual='azul'") && msg.contains("esperado='rojo'"), "msg: {}", msg);
+        assert!(
+            msg.contains("actual='azul'") && msg.contains("esperado='rojo'"),
+            "msg: {}",
+            msg
+        );
 
         // Validar filtro
         let cfg_filtro = ConfigProbar {
@@ -343,10 +339,7 @@ funcion prueba_que_falla() {
 
     #[test]
     fn test_v25_probar_archivo_y_grabar_fallo_luxrec() {
-        let dir = std::env::temp_dir().join(format!(
-            "lux_test_v25_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lux_test_v25_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let archivo = dir.join("calc_prueba.lux");
         fs::write(

@@ -835,7 +835,8 @@ impl TrabajadorPuente {
             let restante = limite.saturating_duration_since(Instant::now());
             if restante.is_zero() {
                 return Err(
-                    "El trabajador externo del puente está reiniciando (tiempo agotado)".to_string(),
+                    "El trabajador externo del puente está reiniciando (tiempo agotado)"
+                        .to_string(),
                 );
             }
             let (nuevo, _) = self.cv_control.wait_timeout(st, restante).unwrap();
@@ -1063,8 +1064,7 @@ fn supervisar_trabajador(
                     break;
                 }
                 st.fallos_consecutivos += 1;
-                st.escalon_backoff =
-                    (st.escalon_backoff + 1).min(BACKOFF_ESCALONES_MS.len() - 1);
+                st.escalon_backoff = (st.escalon_backoff + 1).min(BACKOFF_ESCALONES_MS.len() - 1);
                 espera_ms
             };
 
@@ -1312,9 +1312,10 @@ impl GestorPuente {
                         );
                         let _ = match trab_ipc.stdin.lock() {
                             Ok(mut g) => match g.as_mut() {
-                                Some(w) => {
-                                    w.write_all(trama.as_bytes()).and_then(|_| w.flush()).is_err()
-                                }
+                                Some(w) => w
+                                    .write_all(trama.as_bytes())
+                                    .and_then(|_| w.flush())
+                                    .is_err(),
                                 None => true,
                             },
                             Err(_) => true,
@@ -1594,8 +1595,7 @@ mod tests {
         let mut est2 = gestor.estado(uri);
         let limite = Instant::now() + Duration::from_millis(1800);
         while Instant::now() < limite {
-            if est2.activo && est2.reinicios >= 1 && est2.os_pid > 0 && est2.os_pid != est1.os_pid
-            {
+            if est2.activo && est2.reinicios >= 1 && est2.os_pid > 0 && est2.os_pid != est1.os_pid {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
@@ -1734,7 +1734,10 @@ mod tests {
         assert!(nofile <= 256, "RLIMIT_NOFILE={} excede 256", nofile);
         assert_eq!(Path::new(partes[2]), dir_canon.as_path());
         assert_eq!(partes[3], "1");
-        assert_eq!(partes[4], "", "CARGO_PKG_NAME no debe filtrarse tras env_clear()");
+        assert_eq!(
+            partes[4], "",
+            "CARGO_PKG_NAME no debe filtrarse tras env_clear()"
+        );
 
         // 2. Timeout mata al árbol completo (incluyendo subproceso nieto desacoplado de stdout)
         let pid_file = dir.join("nieto.pid");

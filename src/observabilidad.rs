@@ -34,10 +34,21 @@ pub fn generar_prometheus(
             ("bytes_usados", "gauge", "Bytes usados en el Edge KV"),
             ("hits", "counter", "Aciertos en el Edge KV"),
             ("misses", "counter", "Fallos de lectura en el Edge KV"),
-            ("expiradas", "counter", "Claves expiradas por TTL en el Edge KV"),
-            ("evicciones", "counter", "Claves expulsadas por LRU en el Edge KV"),
+            (
+                "expiradas",
+                "counter",
+                "Claves expiradas por TTL en el Edge KV",
+            ),
+            (
+                "evicciones",
+                "counter",
+                "Claves expulsadas por LRU en el Edge KV",
+            ),
         ] {
-            let val = pares.get(campo).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let val = pares
+                .get(campo)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
             out.push_str(&format!(
                 "# HELP lux_kv_{} {}\n# TYPE lux_kv_{} {}\nlux_kv_{} {}\n",
                 campo, desc, campo, tipo_prom, campo, val
@@ -52,13 +63,32 @@ pub fn generar_prometheus(
                 let pares: HashMap<String, String> = c.estadisticas().into_iter().collect();
                 for (campo, tipo_prom, desc) in [
                     ("entradas", "gauge", "Entradas en la caché HTTP Zero-WASM"),
-                    ("bytes_usados", "gauge", "Bytes usados en la caché HTTP Zero-WASM"),
-                    ("hits", "counter", "Respuestas HTTP servidas en Zero-WASM HIT"),
+                    (
+                        "bytes_usados",
+                        "gauge",
+                        "Bytes usados en la caché HTTP Zero-WASM",
+                    ),
+                    (
+                        "hits",
+                        "counter",
+                        "Respuestas HTTP servidas en Zero-WASM HIT",
+                    ),
                     ("misses", "counter", "Respuestas HTTP en MISS"),
-                    ("evicciones", "counter", "Respuestas expulsadas por LRU en caché HTTP"),
-                    ("invalidaciones", "counter", "Entradas invalidadas en caché HTTP"),
+                    (
+                        "evicciones",
+                        "counter",
+                        "Respuestas expulsadas por LRU en caché HTTP",
+                    ),
+                    (
+                        "invalidaciones",
+                        "counter",
+                        "Entradas invalidadas en caché HTTP",
+                    ),
                 ] {
-                    let val = pares.get(campo).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let val = pares
+                        .get(campo)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
                     out.push_str(&format!(
                         "# HELP lux_cache_{} {}\n# TYPE lux_cache_{} {}\nlux_cache_{}{{srv=\"{}\"}} {}\n",
                         campo, desc, campo, tipo_prom, campo, srv_id, val
@@ -72,10 +102,30 @@ pub fn generar_prometheus(
     if let Some(wp) = workers_pares {
         let wmap: HashMap<String, String> = wp.into_iter().collect();
         for (clave_src, metrica, tipo_prom, desc) in [
-            ("workers", "lux_workers_activos", "gauge", "Workers configurados en el pool"),
-            ("procesadas", "lux_workers_procesadas", "counter", "Peticiones HTTP completadas por el pool"),
-            ("en_vuelo", "lux_workers_en_vuelo", "gauge", "Peticiones HTTP en curso"),
-            ("errores", "lux_workers_errores", "counter", "Errores aislados en workers WASM"),
+            (
+                "workers",
+                "lux_workers_activos",
+                "gauge",
+                "Workers configurados en el pool",
+            ),
+            (
+                "procesadas",
+                "lux_workers_procesadas",
+                "counter",
+                "Peticiones HTTP completadas por el pool",
+            ),
+            (
+                "en_vuelo",
+                "lux_workers_en_vuelo",
+                "gauge",
+                "Peticiones HTTP en curso",
+            ),
+            (
+                "errores",
+                "lux_workers_errores",
+                "counter",
+                "Errores aislados en workers WASM",
+            ),
         ] {
             let val = wmap
                 .get(clave_src)
@@ -91,13 +141,20 @@ pub fn generar_prometheus(
     // 4. Firewall v2.6
     if let Some(fp) = firewall_pares {
         let fmap: HashMap<String, String> = fp.into_iter().collect();
-        if fmap.get("activo").map(|v| v == "verdadero").unwrap_or(false) {
+        if fmap
+            .get("activo")
+            .map(|v| v == "verdadero")
+            .unwrap_or(false)
+        {
             for (campo, desc) in [
                 ("permitidas", "Conexiones permitidas por el firewall WASM"),
                 ("bloqueadas", "Conexiones bloqueadas por el firewall WASM"),
                 ("bloqueadas_ban", "Conexiones cortadas por baneo temporal"),
             ] {
-                let val = fmap.get(campo).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let val = fmap
+                    .get(campo)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
                 out.push_str(&format!(
                     "# HELP lux_firewall_{} {}\n# TYPE lux_firewall_{} counter\nlux_firewall_{}{{srv=\"{}\"}} {}\n",
                     campo, desc, campo, campo, srv_id, val
@@ -134,8 +191,14 @@ pub fn generar_prometheus(
                 if let Some(c) = mapa.get(&nombre) {
                     if let Some((pend, proc, _ret, dlq, _rech, _wk)) = c.metricas_crudas() {
                         let esc = escapar_etiqueta_prom(&nombre);
-                        out.push_str(&format!("lux_cola_pendientes{{cola=\"{}\"}} {}\n", esc, pend));
-                        out.push_str(&format!("lux_cola_procesados{{cola=\"{}\"}} {}\n", esc, proc));
+                        out.push_str(&format!(
+                            "lux_cola_pendientes{{cola=\"{}\"}} {}\n",
+                            esc, pend
+                        ));
+                        out.push_str(&format!(
+                            "lux_cola_procesados{{cola=\"{}\"}} {}\n",
+                            esc, proc
+                        ));
                         out.push_str(&format!("lux_cola_dlq{{cola=\"{}\"}} {}\n", esc, dlq));
                     }
                 }
@@ -405,7 +468,10 @@ http_cerrar(srv)
             }
             thread::sleep(Duration::from_millis(25));
         }
-        assert!(llego_dlq, "mensaje fallido debía agotar reintentos e ingresar a DLQ");
+        assert!(
+            llego_dlq,
+            "mensaje fallido debía agotar reintentos e ingresar a DLQ"
+        );
 
         let _ = enviar_http_crudo(puerto, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
         hilo.join().expect("hilo srv").expect("srv ok");
@@ -560,13 +626,21 @@ http_cerrar(srv)
 
         let r_prom = enviar_http_crudo(p_srv, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r_prom.contains("200 OK"), "metrics 200: {}", r_prom);
-        assert!(r_prom.contains("lux_kv_entradas"), "falta métrica KV: {}", r_prom);
+        assert!(
+            r_prom.contains("lux_kv_entradas"),
+            "falta métrica KV: {}",
+            r_prom
+        );
         assert!(
             r_prom.contains("lux_cola_pendientes{cola=\"auditoria\"}"),
             "falta métrica cola: {}",
             r_prom
         );
-        assert!(r_prom.contains("lux_workers_activos"), "falta métrica workers: {}", r_prom);
+        assert!(
+            r_prom.contains("lux_workers_activos"),
+            "falta métrica workers: {}",
+            r_prom
+        );
 
         let _ = enviar_http_crudo(p_srv, "GET /parar HTTP/1.1\r\nHost: localhost\r\n\r\n");
         hilo.join().expect("hilo srv").expect("srv ok");

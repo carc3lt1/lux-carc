@@ -1,54 +1,54 @@
 mod ast;
+mod bd;
 mod boveda;
 mod boveda_remota;
-mod kernel;
-mod luxnet;
-mod lxp;
-mod relay;
-mod vnc;
-mod puente;
-mod docker;
-mod sidecar;
-mod capsula;
-mod bd;
+mod cache;
 mod caja_negra;
+mod capsula;
 mod cargador;
 mod codegen;
+mod colas;
 mod cripto;
 mod diagnostico;
+mod docker;
 mod edge;
 mod ejecutor;
 mod empaquetar;
-mod sandbox_fs;
+mod enjambre;
+mod enrutador;
 mod firewall;
-mod cache;
-mod colas;
+mod formateador;
+#[cfg(test)]
+mod fuzz_parsers;
+mod herramientas;
+mod kernel;
+mod lsp;
+mod luxnet;
+mod lxp;
+mod manifiesto;
+mod mqtt;
 mod observabilidad;
 mod optimizador;
-mod enrutador;
-mod workers;
-mod enjambre;
-mod formateador;
-mod lsp;
-mod manifiesto;
+mod parser;
 mod plantillas;
 mod probador;
-mod repl;
-mod sanar;
-mod parser;
+mod puente;
 mod red;
-mod mqtt;
+mod relay;
+mod repl;
 mod runtime;
 mod runtime_json;
 mod runtime_mapa;
 mod runtime_texto;
+mod sanar;
+mod sandbox_fs;
 mod sello;
 mod servicio;
-mod herramientas;
+mod sidecar;
 mod verificador;
 mod vigilar;
-#[cfg(test)]
-mod fuzz_parsers;
+mod vnc;
+mod workers;
 
 use std::env;
 use std::fs;
@@ -168,14 +168,15 @@ pub(crate) fn compilar_desde_archivo_con_dependencias(
     target: codegen::TargetCompilacion,
     dependencias: &std::collections::BTreeMap<String, manifiesto::DependenciaResuelta>,
 ) -> Result<(Vec<u8>, ast::Capacidades, ast::Programa), String> {
-    let cargado = cargador::cargar_desde_archivo_con_dependencias(ruta, dependencias).map_err(|e| {
-        diagnostico::formatear_error_cli(
-            &e.mensaje,
-            e.archivo.as_deref().or(Some(ruta)),
-            e.fuente.as_deref(),
-            false,
-        )
-    })?;
+    let cargado =
+        cargador::cargar_desde_archivo_con_dependencias(ruta, dependencias).map_err(|e| {
+            diagnostico::formatear_error_cli(
+                &e.mensaje,
+                e.archivo.as_deref().or(Some(ruta)),
+                e.fuente.as_deref(),
+                false,
+            )
+        })?;
     let caps = verificador::verificar(&cargado.programa).map_err(|e| {
         diagnostico::formatear_error_cli(&e, Some(ruta), Some(&cargado.fuente_raiz), false)
     })?;
@@ -207,7 +208,11 @@ fn emitir_puente_edge_si_aplica(
         if let Some(padre) = ruta_mjs.parent() {
             if !padre.as_os_str().is_empty() {
                 fs::create_dir_all(padre).map_err(|e| {
-                    format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+                    format!(
+                        "No se pudo crear el directorio '{}': {}",
+                        padre.display(),
+                        e
+                    )
                 })?;
             }
         }
@@ -317,7 +322,10 @@ fn ejecutar_cli() -> Result<(), String> {
                     } else {
                         for r in &resumen.resultados {
                             if r.ok {
-                                println!("  [OK] {}::{} ({} ms)", r.archivo, r.nombre, r.duracion_ms);
+                                println!(
+                                    "  [OK] {}::{} ({} ms)",
+                                    r.archivo, r.nombre, r.duracion_ms
+                                );
                             } else {
                                 println!(
                                     "  [FALLO] {}::{} ({} ms): {}",
@@ -377,7 +385,10 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 2;
                     }
                     arg if arg.starts_with("--") => {
-                        return Err(format!("Opción desconocida para 'lux formatear': '{}'", arg));
+                        return Err(format!(
+                            "Opción desconocida para 'lux formatear': '{}'",
+                            arg
+                        ));
                     }
                     arg => {
                         if ruta.is_none() {
@@ -400,9 +411,9 @@ fn ejecutar_cli() -> Result<(), String> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--plantilla" | "-p" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el tipo tras --plantilla (basico, api, enjambre, edge)")?;
+                        let val = args.get(i + 1).ok_or(
+                            "Falta el tipo tras --plantilla (basico, api, enjambre, edge)",
+                        )?;
                         plantilla = plantillas::TipoPlantilla::desde_str(val)?;
                         i += 2;
                     }
@@ -421,8 +432,9 @@ fn ejecutar_cli() -> Result<(), String> {
                     }
                 }
             }
-            let dir = nombre
-                .ok_or("Uso: lux nuevo <nombre> [--plantilla basico|api|enjambre|edge] [--forzar]")?;
+            let dir = nombre.ok_or(
+                "Uso: lux nuevo <nombre> [--plantilla basico|api|enjambre|edge] [--forzar]",
+            )?;
             let creados = plantillas::crear_proyecto(&dir, plantilla, forzar)?;
             println!("Proyecto Lux '{}' creado:", dir);
             for p in creados {
@@ -479,9 +491,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 2;
                     }
                     "--intentos" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el número tras --intentos")?;
+                        let val = args.get(i + 1).ok_or("Falta el número tras --intentos")?;
                         cfg.max_intentos = val
                             .parse()
                             .map_err(|_| format!("Valor inválido para --intentos: '{}'", val))?;
@@ -516,10 +526,12 @@ fn ejecutar_cli() -> Result<(), String> {
                     }
                 }
             }
-            let rec = archivo_rec
-                .ok_or("Uso: lux sanar <fallo.luxrec> <archivo.lux> [--verificar parche.lux] [--aplicar]")?;
-            let src = archivo_lux
-                .ok_or("Indica el archivo fuente .lux a sanar (ej: lux sanar fallo.luxrec app.lux)")?;
+            let rec = archivo_rec.ok_or(
+                "Uso: lux sanar <fallo.luxrec> <archivo.lux> [--verificar parche.lux] [--aplicar]",
+            )?;
+            let src = archivo_lux.ok_or(
+                "Indica el archivo fuente .lux a sanar (ej: lux sanar fallo.luxrec app.lux)",
+            )?;
             sanar_archivo(&rec, &src, verificar_manual.as_deref(), aplicar, cfg)
         }
         Some("nodo") => {
@@ -566,7 +578,9 @@ fn ejecutar_cli() -> Result<(), String> {
             let dir = direccion.unwrap_or_else(|| "127.0.0.1:9443".to_string());
             let secreto = clave
                 .or_else(|| env::var("LUX_ENJAMBRE_CLAVE").ok())
-                .ok_or("Indica --clave <secreto> o define LUX_ENJAMBRE_CLAVE para autenticar el nodo")?;
+                .ok_or(
+                    "Indica --clave <secreto> o define LUX_ENJAMBRE_CLAVE para autenticar el nodo",
+                )?;
             iniciar_nodo_enjambre(&dir, &secreto, limites)
         }
         Some("migrar") => {
@@ -612,14 +626,13 @@ fn ejecutar_cli() -> Result<(), String> {
             }
             let ruta = entrada
                 .ok_or("Uso: lux migrar <archivo.lux|.wasm> <ip:puerto> --clave <secreto>")?;
-            let dest = destino
-                .ok_or("Indica el nodo destino (ej: 127.0.0.1:9443)")?;
+            let dest = destino.ok_or("Indica el nodo destino (ej: 127.0.0.1:9443)")?;
             let secreto = clave
                 .or_else(|| env::var("LUX_ENJAMBRE_CLAVE").ok())
                 .ok_or("Indica --clave <secreto> o define LUX_ENJAMBRE_CLAVE")?;
             let (wasm_bytes, caps) = if ruta.ends_with(".wasm") {
-                let bytes = fs::read(&ruta)
-                    .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+                let bytes =
+                    fs::read(&ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
                 validar_sello_antes_de_cargar_wasm(&bytes, &politica, &ruta)?;
                 let rep = inspeccionar_wasm(&bytes)?;
                 let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
@@ -689,10 +702,9 @@ fn ejecutar_cli() -> Result<(), String> {
                     _ => break,
                 }
             }
-            let entrada = args
-                .get(i)
-                .cloned()
-                .ok_or("Indica un archivo .lux o .wasm (ej: lux grabar app.lux --salida fallo.luxrec)")?;
+            let entrada = args.get(i).cloned().ok_or(
+                "Indica un archivo .lux o .wasm (ej: lux grabar app.lux --salida fallo.luxrec)",
+            )?;
             let prog_args = if args.len() > i + 1 {
                 args[i + 1..].to_vec()
             } else {
@@ -782,7 +794,10 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 2;
                     }
                     arg if arg.starts_with("--") => {
-                        return Err(format!("Opción desconocida para 'lux rebobinar': '{}'", arg));
+                        return Err(format!(
+                            "Opción desconocida para 'lux rebobinar': '{}'",
+                            arg
+                        ));
                     }
                     arg => {
                         if archivo.is_none() {
@@ -792,8 +807,9 @@ fn ejecutar_cli() -> Result<(), String> {
                     }
                 }
             }
-            let ruta = archivo
-                .ok_or("Indica un archivo .luxrec (ej: lux rebobinar caja_negra.luxrec --reproducir)")?;
+            let ruta = archivo.ok_or(
+                "Indica un archivo .luxrec (ej: lux rebobinar caja_negra.luxrec --reproducir)",
+            )?;
             let grab = caja_negra::GrabacionCajaNegra::cargar_archivo(std::path::Path::new(&ruta))?;
             print!("{}", grab.formatear_linea_tiempo());
             if reproducir {
@@ -860,9 +876,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 1;
                     }
                     "--salida" | "-o" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el directorio para --salida")?;
+                        let val = args.get(i + 1).ok_or("Falta el directorio para --salida")?;
                         dir_salida = Some(val.clone());
                         i += 2;
                     }
@@ -889,44 +903,48 @@ fn ejecutar_cli() -> Result<(), String> {
                         i += 1;
                     }
                     otro => {
-                        return Err(format!("Argumento desconocido en 'lux empaquetar': '{}'", otro));
+                        return Err(format!(
+                            "Argumento desconocido en 'lux empaquetar': '{}'",
+                            otro
+                        ));
                     }
                 }
             }
             if !usar_docker {
                 if puerto.is_some() {
-                    return Err("La opción --puerto en 'lux empaquetar' solo aplica con '--docker'".to_string());
+                    return Err(
+                        "La opción --puerto en 'lux empaquetar' solo aplica con '--docker'"
+                            .to_string(),
+                    );
                 }
                 return ejecutar_cli_empaquetar_autonomo(archivo, dir_salida);
             }
-            let ruta_str = archivo
-                .ok_or("Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>")?;
+            let ruta_str = archivo.ok_or(
+                "Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>",
+            )?;
             let ruta_fuente = std::path::Path::new(&ruta_str);
             let codigo = std::fs::read_to_string(ruta_fuente)
                 .map_err(|e| format!("No se pudo leer '{}': {}", ruta_str, e))?;
             let (wasm, caps) = compilar_fuente(&codigo)?;
-            let salida_dir = dir_salida
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    let stem = ruta_fuente
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("app_lux");
-                    std::path::PathBuf::from(format!("dist-docker-{}", stem))
-                });
-            let pkg = docker::generar_paquete_docker(
-                ruta_fuente,
-                &wasm,
-                &caps,
-                &salida_dir,
-                puerto,
-            )?;
+            let salida_dir = dir_salida.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                let stem = ruta_fuente
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("app_lux");
+                std::path::PathBuf::from(format!("dist-docker-{}", stem))
+            });
+            let pkg =
+                docker::generar_paquete_docker(ruta_fuente, &wasm, &caps, &salida_dir, puerto)?;
             println!("Paquete OCI generado en: {}", pkg.directorio.display());
             println!("  WASM        : {}", pkg.ruta_wasm.display());
             println!("  Dockerfile  : {}", pkg.ruta_dockerfile.display());
             println!("  .dockerignore: {}", pkg.ruta_dockerignore.display());
             println!("  lux.permisos: {}", pkg.permisos);
-            println!("Construir     : docker build -t {} {}", pkg.nombre_imagen, pkg.directorio.display());
+            println!(
+                "Construir     : docker build -t {} {}",
+                pkg.nombre_imagen,
+                pkg.directorio.display()
+            );
             Ok(())
         }
         Some("puente") => {
@@ -937,16 +955,14 @@ fn ejecutar_cli() -> Result<(), String> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--sdk" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el lenguaje para --sdk (python, php, bash, java o todos)")?;
+                        let val = args.get(i + 1).ok_or(
+                            "Falta el lenguaje para --sdk (python, php, bash, java o todos)",
+                        )?;
                         modo_sdk = Some(val.clone());
                         i += 2;
                     }
                     "--salida" | "-o" => {
-                        let val = args
-                            .get(i + 1)
-                            .ok_or("Falta el directorio para --salida")?;
+                        let val = args.get(i + 1).ok_or("Falta el directorio para --salida")?;
                         dir_salida = Some(val.clone());
                         i += 2;
                     }
@@ -974,7 +990,10 @@ fn ejecutar_cli() -> Result<(), String> {
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| std::path::PathBuf::from("lux_sdk"));
                 let generados = sidecar::generar_sdks(&sdk, &dir)?;
-                println!("SDKs de cero dependencias generados en '{}':", dir.display());
+                println!(
+                    "SDKs de cero dependencias generados en '{}':",
+                    dir.display()
+                );
                 for ruta in generados {
                     println!("  - {}", ruta.display());
                 }
@@ -1038,7 +1057,10 @@ fn ejecutar_cli() -> Result<(), String> {
                 imprimir_capacidades_y_advertencias_texto(&caps);
                 Ok(())
             } else if ruta.ends_with(".luxb") {
-                Err(format!("El archivo '{}' no tiene cabecera válida .luxb", ruta))
+                Err(format!(
+                    "El archivo '{}' no tiene cabecera válida .luxb",
+                    ruta
+                ))
             } else {
                 let reporte = inspeccionar_wasm(&bytes)?;
                 imprimir_reporte(&ruta, &reporte);
@@ -1129,7 +1151,9 @@ fn mostrar_ayuda() {
     println!();
     println!("LuxNet v3.6.0 (protocolo soberano LXP/1 + relay ciego):");
     println!("  lux identidad <crear|mostrar|firmar>                    Gestiona identidad Ed25519 soberana");
-    println!("  lux libreta <registrar|importar|listar|resolver|borrar> DNS soberano local (.luxdns)");
+    println!(
+        "  lux libreta <registrar|importar|listar|resolver|borrar> DNS soberano local (.luxdns)"
+    );
     println!("  lux relay [--escuchar host:puerto]                      Inicia un relay ciego E2E (LUXRLY01)");
     println!("  lux publicar <ruta> [--escuchar|--relay] [--nombre ...] Publica sitio y cápsulas WASM por LXP/1");
     println!("  lux navegar <lux://...> [--solo-auditar|--confiar]      Audita y abre sitios/cápsulas LuxNet");
@@ -1257,7 +1281,10 @@ fn formatear_ruta(
                 sin_formato.join("\n- ")
             ));
         }
-        println!("[Formatear] OK ({} archivo(s) verificados).", archivos.len());
+        println!(
+            "[Formatear] OK ({} archivo(s) verificados).",
+            archivos.len()
+        );
     } else {
         println!(
             "[Formatear] {} archivo(s) formateados ({} revisados).",
@@ -1319,7 +1346,10 @@ fn sanar_archivo(
         println!("=== Parche VERIFICADO (3/3 candados) ===");
         println!("Permisos : {}", verif.permisos);
         println!("WASM     : {} bytes", verif.wasm_bytes.len());
-        println!("Replay   : {} pasos reproducidos sin fallos", verif.pasos_ejecutados);
+        println!(
+            "Replay   : {} pasos reproducidos sin fallos",
+            verif.pasos_ejecutados
+        );
         if !verif.salida_replay.trim().is_empty() {
             println!("Salida   : {}", verif.salida_replay.trim());
         }
@@ -1373,7 +1403,9 @@ fn sanar_archivo(
             bak.display()
         );
     } else {
-        println!("[Sanar] Modo solo-lectura: vuelve a ejecutar con --aplicar para guardar el parche.");
+        println!(
+            "[Sanar] Modo solo-lectura: vuelve a ejecutar con --aplicar para guardar el parche."
+        );
     }
 
     Ok(())
@@ -1525,10 +1557,8 @@ impl SelectorCredencialCli {
         let locales = usize::from(self.llave_archivo.is_some())
             + usize::from(self.llave_env.is_some())
             + usize::from(self.frase_env.is_some());
-        let hay_transporte_remoto =
-            self.llave_remota.is_some() || self.relay_boveda.is_some();
-        let hay_meta_remota =
-            self.servidor_pub.is_some() || self.identidad_nodo.is_some();
+        let hay_transporte_remoto = self.llave_remota.is_some() || self.relay_boveda.is_some();
+        let hay_meta_remota = self.servidor_pub.is_some() || self.identidad_nodo.is_some();
         if locales > 1 || (locales > 0 && (hay_transporte_remoto || hay_meta_remota)) {
             return Err(
                 "Especifica solo una credencial (--llave-archivo, --llave-env, --frase-env o modo remoto --llave-remota/--relay-boveda)"
@@ -1584,9 +1614,10 @@ fn fuente_credencial_manifiesto(
         return Ok(Some(boveda::FuenteCredencial::FraseEnv(var.clone())));
     }
     if cfg.llave_remota.is_some() || cfg.relay_boveda.is_some() {
-        let spec_pub = cfg.servidor_boveda_pub.as_deref().ok_or(
-            "El desbloqueo remoto en lux.toml requiere 'servidor_boveda_pub'",
-        )?;
+        let spec_pub = cfg
+            .servidor_boveda_pub
+            .as_deref()
+            .ok_or("El desbloqueo remoto en lux.toml requiere 'servidor_boveda_pub'")?;
         let servidor_pub = parsear_spec_pub_cli(spec_pub, &cfg.raiz_proyecto)?;
         return Ok(Some(boveda::FuenteCredencial::RemotaLxp {
             endpoint: cfg.llave_remota.clone().unwrap_or_default(),
@@ -1657,8 +1688,7 @@ fn sellar_wasm_a_boveda_cli(
         autor: autor_final.to_string(),
         ..boveda::OpcionesBoveda::default()
     };
-    let bov_bytes =
-        boveda::sellar_boveda(wasm_bytes, &identidad, cred.como_credencial()?, &opts)?;
+    let bov_bytes = boveda::sellar_boveda(wasm_bytes, &identidad, cred.como_credencial()?, &opts)?;
     let rep = boveda::inspeccionar_boveda(&bov_bytes, None)?;
     Ok((bov_bytes, rep))
 }
@@ -2272,22 +2302,27 @@ fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             arg if arg.starts_with("--") => {
-                return Err(format!("Opción desconocida para 'lux verificar': '{}'", arg));
+                return Err(format!(
+                    "Opción desconocida para 'lux verificar': '{}'",
+                    arg
+                ));
             }
             arg => {
                 if archivo.is_none() {
                     archivo = Some(arg.to_string());
                 } else {
-                    return Err(format!("Argumento inesperado en 'lux verificar': '{}'", arg));
+                    return Err(format!(
+                        "Argumento inesperado en 'lux verificar': '{}'",
+                        arg
+                    ));
                 }
                 i += 1;
             }
         }
     }
 
-    let ruta = archivo.ok_or(
-        "Uso: lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]",
-    )?;
+    let ruta = archivo
+        .ok_or("Uso: lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]")?;
     let clave_esperada = clave_pub_spec
         .as_deref()
         .map(sello::parsear_clave_publica)
@@ -2367,13 +2402,13 @@ fn ejecutar_binario_desde_bytes(
             )
         })?;
         let huella_boveda = boveda::huella_boveda_sha256(&bytes);
-        let cred = boveda::cargar_credencial_para_boveda(
-            fuente,
-            Some(&huella_boveda),
-            entorno.as_ref(),
+        let cred =
+            boveda::cargar_credencial_para_boveda(fuente, Some(&huella_boveda), entorno.as_ref())?;
+        let descifrado = boveda::abrir_boveda(
+            &bytes,
+            cred.como_credencial()?,
+            politica.clave_publica.as_ref(),
         )?;
-        let descifrado =
-            boveda::abrir_boveda(&bytes, cred.como_credencial()?, politica.clave_publica.as_ref())?;
         drop(cred);
         if descifrado.reporte != rep {
             return Err("Inconsistencia interna en cabecera de bóveda .luxb".to_string());
@@ -2435,16 +2470,7 @@ fn ejecutar_archivo_con_politica(
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
         let _ = ejecutar_binario_desde_bytes(
-            bytes,
-            entrada,
-            prog_args,
-            limites,
-            politica,
-            None,
-            None,
-            None,
-            None,
-            false,
+            bytes, entrada, prog_args, limites, politica, None, None, None, None, false,
         )?;
         Ok(())
     } else {
@@ -2572,7 +2598,10 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
                 return Ok(());
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("Opción desconocida para 'lux construir': '{}'", arg));
+                return Err(format!(
+                    "Opción desconocida para 'lux construir': '{}'",
+                    arg
+                ));
             }
             arg => {
                 return Err(format!(
@@ -2593,7 +2622,8 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     let ruta_man = match manifiesto_ruta {
         Some(r) => resolver_ruta_cli_en(&r, dir_actual),
         None => manifiesto::buscar_manifiesto(dir_actual).ok_or_else(|| {
-            "No se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)".to_string()
+            "No se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)"
+                .to_string()
         })?,
     };
 
@@ -2612,9 +2642,7 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
         cfg.permisos_bloqueados.as_deref(),
     )?;
 
-    let debe_firmar = firmar_cli
-        .or_else(env_firmar_activo)
-        .unwrap_or(cfg.firmar);
+    let debe_firmar = firmar_cli.or_else(env_firmar_activo).unwrap_or(cfg.firmar);
     let debe_blindar = blindar_cli.unwrap_or(cfg.blindar);
     if !debe_blindar && cli_cred.is_some() {
         return Err(
@@ -2694,7 +2722,11 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
     if let Some(padre) = destino.parent() {
         if !padre.as_os_str().is_empty() {
             fs::create_dir_all(padre).map_err(|e| {
-                format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+                format!(
+                    "No se pudo crear el directorio '{}': {}",
+                    padre.display(),
+                    e
+                )
             })?;
         }
     }
@@ -2733,7 +2765,8 @@ fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> R
 
     fs::write(&destino, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
-    let info_edge = emitir_puente_edge_si_aplica(target_efectivo, &destino, &programa, &caps, true)?;
+    let info_edge =
+        emitir_puente_edge_si_aplica(target_efectivo, &destino, &programa, &caps, true)?;
 
     println!(
         "[Construir] {} v{} (perfil: {}) -> {} ({} bytes) | Permisos: {}",
@@ -2906,7 +2939,9 @@ fn ejecutar_cli_ejecutar_capturado_en(
         let (man, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(&ruta_man)?;
         let cfg = manifiesto::resolver_proyecto(&man, &ruta_man_abs, perfil.as_deref())?;
 
-        let mut limites = cfg.limites.aplicar_a(ejecutor::LimitesEjecucion::desde_entorno());
+        let mut limites = cfg
+            .limites
+            .aplicar_a(ejecutor::LimitesEjecucion::desde_entorno());
         if let Some(mb) = max_memoria_cli {
             limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
         }
@@ -2990,7 +3025,11 @@ fn ejecutar_cli_ejecutar_capturado_en(
             if let Some(padre) = salida_objetivo.parent() {
                 if !padre.as_os_str().is_empty() {
                     fs::create_dir_all(padre).map_err(|e| {
-                        format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+                        format!(
+                            "No se pudo crear el directorio '{}': {}",
+                            padre.display(),
+                            e
+                        )
                     })?;
                 }
             }
@@ -3029,11 +3068,7 @@ fn ejecutar_cli_ejecutar_capturado_en(
                     )?;
                 }
                 fs::write(&salida_objetivo, &bytes).map_err(|e| {
-                    format!(
-                        "No se pudo escribir '{}': {}",
-                        salida_objetivo.display(),
-                        e
-                    )
+                    format!("No se pudo escribir '{}': {}", salida_objetivo.display(), e)
                 })?;
                 let cfg_exec = ejecutor::ConfigEjecucion {
                     limites,
@@ -3049,9 +3084,8 @@ fn ejecutar_cli_ejecutar_capturado_en(
                 }
             }
         } else {
-            let bytes = fs::read(&salida_objetivo).map_err(|e| {
-                format!("No se pudo leer '{}': {}", salida_objetivo.display(), e)
-            })?;
+            let bytes = fs::read(&salida_objetivo)
+                .map_err(|e| format!("No se pudo leer '{}': {}", salida_objetivo.display(), e))?;
             return ejecutar_binario_desde_bytes(
                 bytes,
                 &salida_objetivo.to_string_lossy(),
@@ -3100,13 +3134,7 @@ fn ejecutar_cli_ejecutar_capturado_en(
         if politica.requiere_firma() {
             validar_sello_antes_de_cargar_wasm(&wasm_bytes, &politica, &entrada)?;
         }
-        ejecutor::ejecutar_wasm_capturado_con_limites(
-            &wasm_bytes,
-            &caps,
-            prog_args,
-            "",
-            limites,
-        )
+        ejecutor::ejecutar_wasm_capturado_con_limites(&wasm_bytes, &caps, prog_args, "", limites)
     } else {
         ejecutar_archivo_con_politica(&entrada, prog_args, limites, &politica)?;
         Ok(String::new())
@@ -3116,16 +3144,24 @@ fn ejecutar_cli_ejecutar_capturado_en(
 fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
     let mut advertencias = Vec::new();
     if caps.sistema_libre {
-        advertencias.push("'pide sistema' sin lista blanca permite ejecutar comandos y shell arbitrarios".to_string());
+        advertencias.push(
+            "'pide sistema' sin lista blanca permite ejecutar comandos y shell arbitrarios"
+                .to_string(),
+        );
     }
     if caps.entorno_libre {
         advertencias.push("'pide entorno' sin lista blanca permite leer cualquier variable de entorno (incluye secretos)".to_string());
     }
     if caps.archivos_libre {
-        advertencias.push("'pide archivos' sin ruta restringida permite acceder a cualquier archivo del usuario".to_string());
+        advertencias.push(
+            "'pide archivos' sin ruta restringida permite acceder a cualquier archivo del usuario"
+                .to_string(),
+        );
     }
     if caps.red_libre {
-        advertencias.push("'pide red' sin destino restringido permite conexiones a cualquier host".to_string());
+        advertencias.push(
+            "'pide red' sin destino restringido permite conexiones a cualquier host".to_string(),
+        );
     }
     if caps.base_datos_libre {
         advertencias.push("'pide base_datos' sin ruta restringida permite acceder a cualquier base de datos SQLite del usuario".to_string());
@@ -3140,11 +3176,23 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
         advertencias.push("'pide puente' sin lista blanca restringida permite invocar cualquier binario del sistema".to_string());
     }
     if caps.docker_libre {
-        advertencias.push("'pide docker' sin lista blanca de imágenes permite ejecutar cualquier contenedor OCI".to_string());
+        advertencias.push(
+            "'pide docker' sin lista blanca de imágenes permite ejecutar cualquier contenedor OCI"
+                .to_string(),
+        );
     }
     let riesgo = if !advertencias.is_empty() {
         "ALTO"
-    } else if caps.sistema || caps.entorno || caps.archivos || caps.red || caps.base_datos || caps.kernel || caps.luxnet || caps.puente || caps.docker {
+    } else if caps.sistema
+        || caps.entorno
+        || caps.archivos
+        || caps.red
+        || caps.base_datos
+        || caps.kernel
+        || caps.luxnet
+        || caps.puente
+        || caps.docker
+    {
         "MEDIO"
     } else {
         "BAJO"
@@ -3457,9 +3505,15 @@ fn probar_ruta(
         println!("=== Lux Probar ({} archivo(s)) ===", total);
         for r in &resultados {
             if r.ok {
-                println!("  [OK]    {} ({} ms | riesgo: {})", r.archivo, r.duracion_ms, r.riesgo);
+                println!(
+                    "  [OK]    {} ({} ms | riesgo: {})",
+                    r.archivo, r.duracion_ms, r.riesgo
+                );
             } else {
-                println!("  [FALLO] {} ({} ms | riesgo: {})", r.archivo, r.duracion_ms, r.riesgo);
+                println!(
+                    "  [FALLO] {} ({} ms | riesgo: {})",
+                    r.archivo, r.duracion_ms, r.riesgo
+                );
                 if let Some(e) = &r.error {
                     println!("          -> {}", e);
                 }
@@ -3497,7 +3551,10 @@ fn imprimir_estado_sello_texto(rep: &WasmReporte) {
             );
         }
         Err(err) => {
-            println!("Sello criptográfico Ed25519 (lux.sello): INVÁLIDO ({})", err);
+            println!(
+                "Sello criptográfico Ed25519 (lux.sello): INVÁLIDO ({})",
+                err
+            );
         }
     }
 }
@@ -3556,12 +3613,7 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
     if en_json {
         println!(
             "{}",
-            formatear_auditoria_json_con_reporte(
-                entrada,
-                &caps,
-                wasm_bytes.len(),
-                Some(&reporte)
-            )
+            formatear_auditoria_json_con_reporte(entrada, &caps, wasm_bytes.len(), Some(&reporte))
         );
         return Ok(());
     }
@@ -3726,11 +3778,8 @@ fn compilar_archivo_con_opciones(
     let (mut wasm_bytes, caps, programa) = compilar_desde_archivo_con_target(entrada, target)?;
 
     let info_firma = if firmar {
-        let (firmado, id_firmante, autor_txt) = firmar_wasm_automatico(
-            &wasm_bytes,
-            clave.map(std::path::Path::new),
-            autor,
-        )?;
+        let (firmado, id_firmante, autor_txt) =
+            firmar_wasm_automatico(&wasm_bytes, clave.map(std::path::Path::new), autor)?;
         wasm_bytes = firmado;
         Some((id_firmante, autor_txt))
     } else {
@@ -3741,7 +3790,11 @@ fn compilar_archivo_con_opciones(
     if let Some(padre) = destino.parent() {
         if !padre.as_os_str().is_empty() {
             fs::create_dir_all(padre).map_err(|e| {
-                format!("No se pudo crear el directorio '{}': {}", padre.display(), e)
+                format!(
+                    "No se pudo crear el directorio '{}': {}",
+                    padre.display(),
+                    e
+                )
             })?;
         }
     }
@@ -3885,9 +3938,7 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
     let sello_lux = sello::verificar_wasm(bytes, None);
     let caps_declaradas = permisos_a_capacidades(permisos_lux.as_deref());
     let inconsistencias_permisos = ejecutor::detectar_inconsistencias_imports_capacidades(
-        imports_pares
-            .iter()
-            .map(|(m, n)| (m.as_str(), n.as_str())),
+        imports_pares.iter().map(|(m, n)| (m.as_str(), n.as_str())),
         &caps_declaradas,
     );
 
@@ -4063,7 +4114,6 @@ WebAssembly.instantiate(wasmBytes, imports).then(({{ instance }}) => {{
 
 // ======================== PRUEBAS AUTOMÁTICAS ========================
 
-
 // ==================== CLI LUXNET v3.6 (identidad y libreta) ====================
 
 fn ruta_base_luxnet() -> std::path::PathBuf {
@@ -4194,8 +4244,7 @@ fn ejecutar_cli_libreta(args: &[String]) -> Result<(), String> {
 
     match sub {
         "registrar" => {
-            let pos =
-                posicionales_sin_flags(resto, &["--libreta", "--identidad", "--ttl-horas"]);
+            let pos = posicionales_sin_flags(resto, &["--libreta", "--identidad", "--ttl-horas"]);
             if pos.len() < 2 {
                 return Err(
                     "Uso: lux libreta registrar <nombre.lux> <host:puerto> [--ttl-horas N] [--forzar]"
@@ -4239,7 +4288,12 @@ fn ejecutar_cli_libreta(args: &[String]) -> Result<(), String> {
                 libreta.registrar(reg.clone())?;
             }
             libreta.guardar_en_archivo(&ruta_libreta)?;
-            println!("Importado {} -> {} ({})", reg.nombre, reg.endpoint, reg.id());
+            println!(
+                "Importado {} -> {} ({})",
+                reg.nombre,
+                reg.endpoint,
+                reg.id()
+            );
             Ok(())
         }
         "listar" => {
@@ -4263,7 +4317,10 @@ fn ejecutar_cli_libreta(args: &[String]) -> Result<(), String> {
             let dir = luxnet::DireccionLuxNet::parsear(&pos[0])?;
             let res = dir.resolver(&libreta)?;
             println!("ID       : @{}", luxnet::a_hex(&res.clave_publica));
-            println!("Nombre   : {}", res.nombre.as_deref().unwrap_or("(directo)"));
+            println!(
+                "Nombre   : {}",
+                res.nombre.as_deref().unwrap_or("(directo)")
+            );
             println!(
                 "Endpoint : {}",
                 res.endpoint.as_deref().unwrap_or("(sin endpoint)")
@@ -4292,19 +4349,20 @@ fn ejecutar_cli_libreta(args: &[String]) -> Result<(), String> {
     }
 }
 
-
 fn ejecutar_cli_relay(args: &[String]) -> Result<(), String> {
-    let bind = extraer_flag_valor(args, "--escuchar")?
-        .unwrap_or_else(|| "0.0.0.0:9555".to_string());
+    let bind =
+        extraer_flag_valor(args, "--escuchar")?.unwrap_or_else(|| "0.0.0.0:9555".to_string());
     let srv = relay::ServidorRelay::iniciar(&bind)?;
-    println!("Relay ciego LuxNet escuchando en: {}", srv.direccion_local());
+    println!(
+        "Relay ciego LuxNet escuchando en: {}",
+        srv.direccion_local()
+    );
     println!("Protocolo: LUXRLY01 (retransmisión cifrada E2E sin acceso a claves)");
     println!("Presiona Ctrl+C para detener.");
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
     }
 }
-
 
 pub(crate) fn env_firmar_activo() -> Option<bool> {
     let val = std::env::var("LUX_FIRMAR").ok()?;
@@ -4340,7 +4398,9 @@ pub(crate) fn firmar_wasm_automatico(
     Ok((firmado, identidad.id(), autor_final.to_string()))
 }
 
-pub(crate) fn cargar_o_crear_identidad_cli(ruta_explicita: Option<String>) -> Result<luxnet::IdentidadLux, String> {
+pub(crate) fn cargar_o_crear_identidad_cli(
+    ruta_explicita: Option<String>,
+) -> Result<luxnet::IdentidadLux, String> {
     if let Some(ruta) = ruta_explicita {
         return luxnet::IdentidadLux::cargar_de_archivo(std::path::Path::new(&ruta));
     }
@@ -4402,17 +4462,14 @@ fn ejecutar_cli_publicar(args: &[String]) -> Result<(), String> {
         )?;
         (srv, format!("relay://{}", relay_addr))
     } else {
-        let bind = extraer_flag_valor(args, "--escuchar")?
-            .unwrap_or_else(|| "127.0.0.1:9443".to_string());
+        let bind =
+            extraer_flag_valor(args, "--escuchar")?.unwrap_or_else(|| "127.0.0.1:9443".to_string());
         let srv = capsula::ServidorCapsulas::iniciar_directo(
             &bind,
             std::sync::Arc::clone(&identidad),
             std::path::Path::new(ruta_str),
         )?;
-        let ep = srv
-            .direccion_local()
-            .map(|a| a.to_string())
-            .unwrap_or(bind);
+        let ep = srv.direccion_local().map(|a| a.to_string()).unwrap_or(bind);
         (srv, ep)
     };
 
@@ -4447,7 +4504,13 @@ fn ejecutar_cli_publicar(args: &[String]) -> Result<(), String> {
 fn ejecutar_cli_navegar(args: &[String]) -> Result<(), String> {
     let pos = posicionales_sin_flags(
         args,
-        &["--endpoint", "--identidad", "--libreta", "--guardar", "--timeout"],
+        &[
+            "--endpoint",
+            "--identidad",
+            "--libreta",
+            "--guardar",
+            "--timeout",
+        ],
     );
     let uri = pos.first().ok_or_else(|| {
         "Uso: lux navegar <lux://...> [--endpoint host:puerto|relay://...] [--confiar] [--solo-auditar] [--guardar ruta]"
@@ -5185,7 +5248,10 @@ mod tests {
         // Trampa 2: named pipe (FIFO) para provocar cuelgue DoS
         let fifo = caja.join("trampa.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
 
         let caja_s = caja.to_string_lossy();
         let secreta_s = caja_secreta.to_string_lossy();
@@ -5228,9 +5294,21 @@ mod tests {
             .expect("debería ejecutar prueba v3.3 E2E sin colgarse");
 
         assert!(salida.contains("ok=zero-toctou\n"), "salida: {}", salida);
-        assert!(salida.contains("bloqueo_prefijo=permiso denegado:"), "salida: {}", salida);
-        assert!(salida.contains("bloqueo_symlink=permiso denegado:"), "salida: {}", salida);
-        assert!(salida.contains("bloqueo_fifo=permiso denegado:"), "salida: {}", salida);
+        assert!(
+            salida.contains("bloqueo_prefijo=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("bloqueo_symlink=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("bloqueo_fifo=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
         assert!(!salida.contains("ESCAPE_"), "salida: {}", salida);
 
         let _ = std::fs::remove_dir_all(&raiz);
@@ -5264,7 +5342,11 @@ mod tests {
 
         let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], &payload)
             .expect("debería leer payload completo");
-        assert!(salida.contains(&format!("len={}\n", payload.len())), "salida: {}", salida);
+        assert!(
+            salida.contains(&format!("len={}\n", payload.len())),
+            "salida: {}",
+            salida
+        );
         assert!(salida.contains("nombre=lux-edge\n"), "salida: {}", salida);
         assert!(salida.contains("final=ok-v33\n"), "salida: {}", salida);
     }
@@ -5277,20 +5359,17 @@ mod tests {
 
         let nombre = "demo-edge";
         let dir_proy = tmp.join(nombre);
-        let creados = plantillas::crear_proyecto_en(
-            &dir_proy,
-            nombre,
-            plantillas::TipoPlantilla::Edge,
-            true,
-        )
-        .expect("debería crear plantilla edge");
+        let creados =
+            plantillas::crear_proyecto_en(&dir_proy, nombre, plantillas::TipoPlantilla::Edge, true)
+                .expect("debería crear plantilla edge");
         assert!(creados.len() >= 6);
         assert!(dir_proy.join("src/worker.js").exists());
         assert!(dir_proy.join("wrangler.toml").exists());
         assert!(dir_proy.join(".github/workflows/deploy.yml").exists());
 
         let fuente = std::fs::read_to_string(dir_proy.join("src/motor.lux")).unwrap();
-        let (bytes, caps) = compilar_fuente(&fuente).expect("motor.lux de plantilla edge debe compilar");
+        let (bytes, caps) =
+            compilar_fuente(&fuente).expect("motor.lux de plantilla edge debe compilar");
 
         let rep = inspeccionar_wasm(&bytes).unwrap();
         assert_eq!(
@@ -5304,13 +5383,25 @@ mod tests {
         let req_salud = r#"{"metodo":"GET","ruta":"/salud","cuerpo":""}"#;
         let out_salud = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], req_salud)
             .expect("debería responder /salud");
-        assert!(out_salud.contains("\"estado\":\"200\""), "out: {}", out_salud);
-        assert!(out_salud.contains("\"servicio\":\"demo-edge\""), "out: {}", out_salud);
+        assert!(
+            out_salud.contains("\"estado\":\"200\""),
+            "out: {}",
+            out_salud
+        );
+        assert!(
+            out_salud.contains("\"servicio\":\"demo-edge\""),
+            "out: {}",
+            out_salud
+        );
 
         let req_eco = r#"{"metodo":"POST","ruta":"/eco","cuerpo":"hola desde cloudflare"}"#;
         let out_eco = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], req_eco)
             .expect("debería responder /eco");
-        assert!(out_eco.contains("hola desde cloudflare"), "out: {}", out_eco);
+        assert!(
+            out_eco.contains("hola desde cloudflare"),
+            "out: {}",
+            out_eco
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -5351,21 +5442,40 @@ mod tests {
     fn test_v34_fijo_bloquea_reasignacion_mutacion_y_redeclaracion() {
         // 1. Reasignación directa
         let err1 = compilar_fuente("fijo X = 10\nX = 20\n").unwrap_err();
-        assert!(err1.contains("fijo") && err1.contains("X"), "err1: {}", err1);
+        assert!(
+            err1.contains("fijo") && err1.contains("X"),
+            "err1: {}",
+            err1
+        );
 
         // 2. Mutación de elemento en lista fija
         let err2 = compilar_fuente("fijo nums = [1, 2, 3]\nnums[0] = 99\n").unwrap_err();
-        assert!(err2.contains("fijo") && err2.contains("nums"), "err2: {}", err2);
+        assert!(
+            err2.contains("fijo") && err2.contains("nums"),
+            "err2: {}",
+            err2
+        );
 
         // 3. Mutación de clave en mapa fijo
-        let err3 = compilar_fuente(r#"fijo cfg: mapa<texto> = {"host": "a"}
+        let err3 = compilar_fuente(
+            r#"fijo cfg: mapa<texto> = {"host": "a"}
 cfg["host"] = "b"
-"#).unwrap_err();
-        assert!(err3.contains("fijo") && err3.contains("cfg"), "err3: {}", err3);
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            err3.contains("fijo") && err3.contains("cfg"),
+            "err3: {}",
+            err3
+        );
 
         // 4. Redeclaración en el mismo ámbito
         let err4 = compilar_fuente("fijo LIMITE = 5\nsea LIMITE = 10\n").unwrap_err();
-        assert!(err4.contains("redeclarar") && err4.contains("LIMITE"), "err4: {}", err4);
+        assert!(
+            err4.contains("redeclarar") && err4.contains("LIMITE"),
+            "err4: {}",
+            err4
+        );
 
         // 5. 'fijo' reservado como palabra clave
         assert!(compilar_fuente("sea fijo = 1\n").is_err());
@@ -5404,11 +5514,14 @@ cfg["host"] = "b"
         assert!(caps.kernel && !caps.kernel_libre);
         assert_eq!(caps.rutas_kernel, vec!["lux://proc/*", "lux://mem/audio"]);
         assert!(caps.serializar_permisos().contains("kernel(lux://proc/*)"));
-        assert!(caps.serializar_permisos().contains("kernel(lux://mem/audio)"));
+        assert!(caps
+            .serializar_permisos()
+            .contains("kernel(lux://mem/audio)"));
 
         // Validar módulo WASM resultante con Wasmtime (firmas e imports exactos)
         let engine = wasmi::Engine::default();
-        wasmi::Module::new(&engine, &wasm[..]).expect("el módulo WASM con nativas kernel_* debe validar");
+        wasmi::Module::new(&engine, &wasm[..])
+            .expect("el módulo WASM con nativas kernel_* debe validar");
 
         // 4. Atenuación con comodines en Capacidades::es_subconjunto_de
         let mut hijo_ok = ast::Capacidades::default();
@@ -5426,7 +5539,11 @@ cfg["host"] = "b"
         assert!(rec.kernel && !rec.kernel_libre);
 
         let json = formatear_auditoria_json("kernel_test.lux", &caps, wasm.len());
-        assert!(json.contains("\"kernel\": {\"activo\": true, \"libre\": false"), "json: {}", json);
+        assert!(
+            json.contains("\"kernel\": {\"activo\": true, \"libre\": false"),
+            "json: {}",
+            json
+        );
     }
 
     #[test]
@@ -5524,10 +5641,26 @@ cfg["host"] = "b"
         let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
             .expect("programa E2E de handles IPC debe ejecutarse");
         assert!(salida.contains("h=1\n"), "salida: {}", salida);
-        assert!(salida.contains("ok_async=verdadero\n"), "salida: {}", salida);
-        assert!(salida.contains("ack=op:99|ack:hola_async\n"), "salida: {}", salida);
-        assert!(salida.contains("resp=op:42:rpc_fast:@2|hijo=2\n"), "salida: {}", salida);
-        assert!(salida.contains("c1=verdadero,c2=falso\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("ok_async=verdadero\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("ack=op:99|ack:hola_async\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("resp=op:42:rpc_fast:@2|hijo=2\n"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("c1=verdadero,c2=falso\n"),
+            "salida: {}",
+            salida
+        );
         assert!(salida.contains("err_cerrado=si\n"), "salida: {}", salida);
         assert!(salida.contains("err_cero=si\n"), "salida: {}", salida);
     }
@@ -5624,7 +5757,8 @@ target = "edge"
 "#,
         )
         .unwrap();
-        ejecutar_cli_construir_en(&[], &tmp).expect("lux construir con target = edge debe funcionar");
+        ejecutar_cli_construir_en(&[], &tmp)
+            .expect("lux construir con target = edge debe funcionar");
         let wasm_build = tmp.join("dist").join("app.wasm");
         let mjs_build = tmp.join("dist").join("app.mjs");
         assert!(wasm_build.is_file(), "debe generar dist/app.wasm");
@@ -5889,7 +6023,11 @@ ruta = "libs/espia.lux"
         .unwrap();
         let err_sil = ejecutar_cli_construir_en(&[], &tmp)
             .expect_err("dependencia no debe heredar 'pide entorno' de main.lux");
-        assert!(err_sil.contains("espia") || err_sil.contains("entorno"), "err: {}", err_sil);
+        assert!(
+            err_sil.contains("espia") || err_sil.contains("entorno"),
+            "err: {}",
+            err_sil
+        );
 
         // Caso c) Dependencia con SHA-256 alterado bloqueada antes de compilar AST
         fs::write(tmp.join("libs").join("mates.lux"), "// manipulado\n").unwrap();
@@ -5924,7 +6062,8 @@ sha256 = "{}"
         );
 
         // Caso d) Dependencia autorizada explícitamente con permisos = ["consola"] (y caché offline url)
-        let log_src = "pide consola\nfuncion loggear(msg: texto) {\n    muestra \"LOG:\" + msg\n}\n";
+        let log_src =
+            "pide consola\nfuncion loggear(msg: texto) {\n    muestra \"LOG:\" + msg\n}\n";
         let log_sha = cripto::sha256_hex(log_src.as_bytes());
         fs::write(tmp.join(".lux_cache").join("logger.lux"), log_src).unwrap();
         fs::write(
@@ -5962,15 +6101,17 @@ permisos = ["consola"]
 
     #[test]
     fn test_v500_audit_manifiesto_padre_malformado_archivo_suelto() {
-        let dir = std::env::temp_dir().join(format!(
-            "lux_v500_audit_man_mal_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lux_v500_audit_man_mal_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let sub = dir.join("sueltos");
         fs::create_dir_all(&sub).unwrap();
 
-        fs::write(dir.join("lux.toml"), "[proyecto\nesto_no_es_toml_valido ===\n").unwrap();
+        fs::write(
+            dir.join("lux.toml"),
+            "[proyecto\nesto_no_es_toml_valido ===\n",
+        )
+        .unwrap();
         let suelto = sub.join("hola.lux");
         fs::write(&suelto, "pide consola\nmuestra 42\n").unwrap();
 
@@ -6021,7 +6162,8 @@ permisos = ["consola"]
             muestra "M2=" + kernel_inspeccionar("lux://sistema/memoria")
         "#;
 
-        let (wasm, caps) = compilar_fuente(codigo).expect("programa de integridad mem debe compilar");
+        let (wasm, caps) =
+            compilar_fuente(codigo).expect("programa de integridad mem debe compilar");
         let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
             .expect("programa de integridad mem debe ejecutarse");
 
@@ -6030,27 +6172,52 @@ permisos = ["consola"]
         assert_ne!(sha_cero, sha_lux46);
 
         let lineas: Vec<&str> = salida.lines().collect();
-        let m0 = lineas.iter().find(|l| l.starts_with("M0=")).expect("falta M0");
-        let m1 = lineas.iter().find(|l| l.starts_with("M1=")).expect("falta M1");
-        let m2 = lineas.iter().find(|l| l.starts_with("M2=")).expect("falta M2");
+        let m0 = lineas
+            .iter()
+            .find(|l| l.starts_with("M0="))
+            .expect("falta M0");
+        let m1 = lineas
+            .iter()
+            .find(|l| l.starts_with("M1="))
+            .expect("falta M1");
+        let m2 = lineas
+            .iter()
+            .find(|l| l.starts_with("M2="))
+            .expect("falta M2");
 
         assert!(m0.contains("\"ultimo_escritor_pid\":1"), "M0={}", m0);
         assert!(m0.contains("\"version\":1"), "M0={}", m0);
-        assert!(m0.contains(&format!("\"digest_sha256\":\"{}\"", sha_cero)), "M0={}", m0);
+        assert!(
+            m0.contains(&format!("\"digest_sha256\":\"{}\"", sha_cero)),
+            "M0={}",
+            m0
+        );
         assert!(m0.contains("\"integridad_ok\":true"), "M0={}", m0);
 
         assert!(salida.contains("ESC=esc_ok\n"), "salida: {}", salida);
         assert!(m1.contains("\"ultimo_escritor_pid\":2"), "M1={}", m1);
         assert!(m1.contains("\"version\":2"), "M1={}", m1);
         assert!(m1.contains("\"frame_version\":1"), "M1={}", m1);
-        assert!(m1.contains(&format!("\"digest_sha256\":\"{}\"", sha_lux46)), "M1={}", m1);
-        assert!(m1.contains(&format!("\"frente_digest_sha256\":\"{}\"", sha_lux46)), "M1={}", m1);
+        assert!(
+            m1.contains(&format!("\"digest_sha256\":\"{}\"", sha_lux46)),
+            "M1={}",
+            m1
+        );
+        assert!(
+            m1.contains(&format!("\"frente_digest_sha256\":\"{}\"", sha_lux46)),
+            "M1={}",
+            m1
+        );
         assert!(m1.contains("\"integridad_ok\":true"), "M1={}", m1);
 
         assert!(salida.contains("LEC=bloq\n"), "salida: {}", salida);
         assert!(m2.contains("\"ultimo_escritor_pid\":2"), "M2={}", m2);
         assert!(m2.contains("\"version\":2"), "M2={}", m2);
-        assert!(m2.contains(&format!("\"digest_sha256\":\"{}\"", sha_lux46)), "M2={}", m2);
+        assert!(
+            m2.contains(&format!("\"digest_sha256\":\"{}\"", sha_lux46)),
+            "M2={}",
+            m2
+        );
         assert!(m2.contains("\"integridad_ok\":true"), "M2={}", m2);
     }
 
@@ -6128,7 +6295,11 @@ permisos = ["consola"]
 
         assert!(auto_l.contains("Ciclo RPC directo prohibido"), "{}", auto_l);
         assert!(t_auto < 200, "auto-ciclo tardó {} ms", t_auto);
-        assert!(trans_l.contains("b_capturo:Ciclo RPC detectado"), "{}", trans_l);
+        assert!(
+            trans_l.contains("b_capturo:Ciclo RPC detectado"),
+            "{}",
+            trans_l
+        );
         assert!(t_trans < 500, "ciclo transitivo tardó {} ms", t_trans);
 
         let fuel0 = extraer_fuel_pid1(ps0);
@@ -6233,7 +6404,11 @@ permisos = ["consola"]
 
         assert!(t_dl < 800, "deadline jerárquico tardó {} ms", t_dl);
         assert!(res_dl.contains("\"deadlines_propagados\":1"), "{}", res_dl);
-        assert!(res_ab.contains("\"circuit_breakers_abiertos\":1"), "{}", res_ab);
+        assert!(
+            res_ab.contains("\"circuit_breakers_abiertos\":1"),
+            "{}",
+            res_ab
+        );
         assert!(cb_err.contains("Circuit breaker abierto"), "{}", cb_err);
         assert!(t_cb < 100, "rechazo de circuito abierto tardó {} ms", t_cb);
 
@@ -6246,7 +6421,11 @@ permisos = ["consola"]
             fuel_cb1
         );
         assert_eq!(*cb_ok, "CB_OK=pong");
-        assert!(res_fin.contains("\"circuit_breakers_abiertos\":0"), "{}", res_fin);
+        assert!(
+            res_fin.contains("\"circuit_breakers_abiertos\":0"),
+            "{}",
+            res_fin
+        );
     }
 
     #[test]
@@ -6336,11 +6515,17 @@ permisos = ["consola"]
         let n_srv = std::sync::Arc::clone(&nucleo_remoto);
         let hilo_remoto = std::thread::spawn(move || {
             // 1er mensaje: asíncrono (kernel_enviar)
-            let m1 = n_srv.recibir(pid_remoto, 4000).unwrap().expect("debe llegar aviso remoto");
+            let m1 = n_srv
+                .recibir(pid_remoto, 4000)
+                .unwrap()
+                .expect("debe llegar aviso remoto");
             assert_eq!(m1.asunto, "aviso");
             assert_eq!(m1.carga, "hola_async");
             // 2do mensaje: RPC síncrono (kernel_llamar)
-            let m2 = n_srv.recibir(pid_remoto, 4000).unwrap().expect("debe llegar RPC remoto");
+            let m2 = n_srv
+                .recibir(pid_remoto, 4000)
+                .unwrap()
+                .expect("debe llegar RPC remoto");
             assert_eq!(m2.asunto, "eco");
             let cid = m2.corr_id.expect("RPC remoto requiere corr_id");
             n_srv
@@ -6368,7 +6553,11 @@ permisos = ["consola"]
         let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
             .expect("llamada remota cifrada debe ejecutarse");
         assert!(salida.contains("env=verdadero\n"), "salida: {}", salida);
-        assert!(salida.contains("resp=remoto_ok:paquete_cifrado\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("resp=remoto_ok:paquete_cifrado\n"),
+            "salida: {}",
+            salida
+        );
 
         // 3. Una clave incorrecta debe ser rechazada por autenticación AEAD ChaCha20-Poly1305
         let err_aead = enjambre::enviar_ipc_remoto(
@@ -6928,17 +7117,26 @@ permisos = ["consola"]
             max_combustible: 50_000_000,
         };
         let res = ejecutor::ejecutar_wasm_capturado_con_limites(&bytes, &caps, vec![], "", limites);
-        assert!(res.is_err(), "la bomba de memoria debería ser detenida por el sandbox");
+        assert!(
+            res.is_err(),
+            "la bomba de memoria debería ser detenida por el sandbox"
+        );
     }
 
     #[test]
     fn auditar_clasifica_niveles_de_riesgo() {
-        let (_, caps_bajo) = compilar_fuente(r#"pide consola
-muestra "hola""#).expect("bajo");
+        let (_, caps_bajo) = compilar_fuente(
+            r#"pide consola
+muestra "hola""#,
+        )
+        .expect("bajo");
         assert_eq!(clasificar_riesgo(&caps_bajo).0, "BAJO");
 
-        let (_, caps_medio) = compilar_fuente(r#"pide archivos "./entrada"
-pide sistema "ffmpeg""#).expect("medio");
+        let (_, caps_medio) = compilar_fuente(
+            r#"pide archivos "./entrada"
+pide sistema "ffmpeg""#,
+        )
+        .expect("medio");
         assert_eq!(clasificar_riesgo(&caps_medio).0, "MEDIO");
 
         let (_, caps_alto) = compilar_fuente(r#"pide sistema"#).expect("alto");
@@ -7013,23 +7211,14 @@ pide sistema "ffmpeg""#).expect("medio");
         )
         .expect("escribir test_ok");
 
-        fs::write(
-            dir.join("test_fallo.lux"),
-            "lanzar \"fallo esperado\"\n",
-        )
-        .expect("escribir test_fallo");
+        fs::write(dir.join("test_fallo.lux"), "lanzar \"fallo esperado\"\n")
+            .expect("escribir test_fallo");
 
-        fs::write(
-            dir.join("auxiliar.lux"),
-            "sea ignorado = 1\n",
-        )
-        .expect("escribir auxiliar");
+        fs::write(dir.join("auxiliar.lux"), "sea ignorado = 1\n").expect("escribir auxiliar");
 
-        let res = ejecutar_suite_pruebas(
-            dir.to_str().unwrap(),
-            ejecutor::LimitesEjecucion::default(),
-        )
-        .expect("debería ejecutar la suite");
+        let res =
+            ejecutar_suite_pruebas(dir.to_str().unwrap(), ejecutor::LimitesEjecucion::default())
+                .expect("debería ejecutar la suite");
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(res.len(), 2, "solo debe descubrir test_*.lux");
@@ -7163,7 +7352,8 @@ pide sistema "ffmpeg""#).expect("medio");
         // Abrir DOS clientes simultáneamente para probar concurrencia real de tcp_puente
         let mut c1 = conectar();
         let mut c2 = conectar();
-        let req = b"GET / HTTP/1.1\r\nHost: lux\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let req =
+            b"GET / HTTP/1.1\r\nHost: lux\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
         c1.write_all(req).unwrap();
         c2.write_all(req).unwrap();
 
@@ -7185,8 +7375,16 @@ pide sistema "ffmpeg""#).expect("medio");
         drop(c2);
         h_backend.join().unwrap();
         let out_proxy = h_proxy.join().unwrap();
-        assert!(out_proxy.contains("bloqueo=permiso denegado"), "out: {}", out_proxy);
-        assert!(out_proxy.contains("puerto_ok=verdadero"), "out: {}", out_proxy);
+        assert!(
+            out_proxy.contains("bloqueo=permiso denegado"),
+            "out: {}",
+            out_proxy
+        );
+        assert!(
+            out_proxy.contains("puerto_ok=verdadero"),
+            "out: {}",
+            out_proxy
+        );
         assert!(out_proxy.contains("proxy_ok"), "out: {}", out_proxy);
     }
 
@@ -7251,7 +7449,8 @@ pide sistema "ffmpeg""#).expect("medio");
             "#
         );
 
-        let (bytes_srv, caps_srv) = compilar_fuente(&codigo_srv).expect("compilar srv ws_puente_tcp");
+        let (bytes_srv, caps_srv) =
+            compilar_fuente(&codigo_srv).expect("compilar srv ws_puente_tcp");
         let (bytes_cli, caps_cli) = compilar_fuente(&codigo_cli).expect("compilar cli ws");
 
         let h_srv = std::thread::spawn(move || {
@@ -7686,39 +7885,93 @@ pide sistema "ffmpeg""#).expect("medio");
             .expect("ejecutar cripto jwt");
 
         assert!(
-            out.contains("SHA:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-"),
+            out.contains(
+                "SHA:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+"
+            ),
             "salida: {}",
             out
         );
         assert!(
-            out.contains("SHAB:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-"),
+            out.contains(
+                "SHAB:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+"
+            ),
             "salida: {}",
             out
         );
         assert!(
-            out.contains("HMAC:5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
-"),
+            out.contains(
+                "HMAC:5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+"
+            ),
             "salida: {}",
             out
         );
-        assert!(out.contains("B64:THV4IHYxLjg=
-"), "salida: {}", out);
-        assert!(out.contains("B64D:Lux v1.8
-"), "salida: {}", out);
-        assert!(out.contains("HEX:4f4b
-"), "salida: {}", out);
-        assert!(out.contains("HEXD:OK
-"), "salida: {}", out);
-        assert!(out.contains("RND_LEN:16
-"), "salida: {}", out);
-        assert!(out.contains("UUID_LEN:36
-"), "salida: {}", out);
-        assert!(out.contains("JWT_OK:verdadero:falso
-"), "salida: {}", out);
-        assert!(out.contains("JWT_SUB:carc3lt
-"), "salida: {}", out);
+        assert!(
+            out.contains(
+                "B64:THV4IHYxLjg=
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "B64D:Lux v1.8
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "HEX:4f4b
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "HEXD:OK
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "RND_LEN:16
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "UUID_LEN:36
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "JWT_OK:verdadero:falso
+"
+            ),
+            "salida: {}",
+            out
+        );
+        assert!(
+            out.contains(
+                "JWT_SUB:carc3lt
+"
+            ),
+            "salida: {}",
+            out
+        );
         assert!(out.contains("ERR_B64:base64 inválido"), "salida: {}", out);
         assert!(!out.contains("FALLO_ERR"), "salida: {}", out);
     }
@@ -8240,29 +8493,53 @@ pide sistema "ffmpeg""#).expect("medio");
 
         let cliente = thread::spawn(move || {
             // 1. Registro exitoso
-            let r1 = enviar("POST", "/registro", None, r#"{"user":"lesly","pass":"s3cr3t"}"#);
+            let r1 = enviar(
+                "POST",
+                "/registro",
+                None,
+                r#"{"user":"lesly","pass":"s3cr3t"}"#,
+            );
             assert!(r1.starts_with("HTTP/1.1 201 Created\r\n"), "r1={}", r1);
             assert!(r1.ends_with(r#"{"id":1}"#), "r1={}", r1);
 
             // 2. Registro duplicado -> 409
-            let r2 = enviar("POST", "/registro", None, r#"{"user":"lesly","pass":"otra"}"#);
+            let r2 = enviar(
+                "POST",
+                "/registro",
+                None,
+                r#"{"user":"lesly","pass":"otra"}"#,
+            );
             assert!(r2.starts_with("HTTP/1.1 409 Conflict\r\n"), "r2={}", r2);
 
             // 3. Login -> JWT
-            let r3 = enviar("POST", "/login", None, r#"{"user":"lesly","pass":"s3cr3t"}"#);
+            let r3 = enviar(
+                "POST",
+                "/login",
+                None,
+                r#"{"user":"lesly","pass":"s3cr3t"}"#,
+            );
             assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={}", r3);
             let token = r3.split("\r\n\r\n").nth(1).unwrap().trim().to_string();
             assert_eq!(token.split('.').count(), 3, "token={}", token);
 
             // 4. POST /notas con JWT -> persiste en SQLite
-            let r4 = enviar("POST", "/notas", Some(&token), r#"{"texto":"Hola desde Lux v1.9"}"#);
+            let r4 = enviar(
+                "POST",
+                "/notas",
+                Some(&token),
+                r#"{"texto":"Hola desde Lux v1.9"}"#,
+            );
             assert!(r4.starts_with("HTTP/1.1 201 Created\r\n"), "r4={}", r4);
             assert!(r4.ends_with("NOTA:1"), "r4={}", r4);
 
             // 5. GET /notas con JWT -> lee de SQLite en JSON
             let r5 = enviar("GET", "/notas", Some(&token), "");
             assert!(r5.starts_with("HTTP/1.1 200 OK\r\n"), "r5={}", r5);
-            assert!(r5.ends_with(r#"[{"id":1,"texto":"Hola desde Lux v1.9"}]"#), "r5={}", r5);
+            assert!(
+                r5.ends_with(r#"[{"id":1,"texto":"Hola desde Lux v1.9"}]"#),
+                "r5={}",
+                r5
+            );
 
             // 6. GET /notas sin JWT -> 401
             let r6 = enviar("GET", "/notas", None, "");
@@ -8366,7 +8643,11 @@ pide sistema "ffmpeg""#).expect("medio");
             "error_final={:?}",
             grab.error_final
         );
-        assert!(grab.snapshots.len() >= 2, "snapshots={}", grab.snapshots.len());
+        assert!(
+            grab.snapshots.len() >= 2,
+            "snapshots={}",
+            grab.snapshots.len()
+        );
 
         // Guardar y recargar desde disco (.luxrec con verificación SHA-256)
         let ruta_rec = std::path::Path::new("./.tmp_test_v20.luxrec");
@@ -8388,13 +8669,11 @@ pide sistema "ffmpeg""#).expect("medio");
         )
         .expect("rebobinar completo");
         assert_eq!(replay_completo.salida, salida_original);
-        assert!(
-            replay_completo
-                .error_final
-                .as_deref()
-                .unwrap_or("")
-                .contains("FALLO_CRITICO_EN_PRODUCCION")
-        );
+        assert!(replay_completo
+            .error_final
+            .as_deref()
+            .unwrap_or("")
+            .contains("FALLO_CRITICO_EN_PRODUCCION"));
 
         // 2. Viaje en el tiempo (--hasta): detenerse justo antes de la segunda petición (/boom)
         let paso_segundo_aceptar = recargada
@@ -8529,7 +8808,9 @@ pide sistema "ffmpeg""#).expect("medio");
             // 2. Disparar Hot-Swap v1 -> v2 mientras el WebSocket sigue abierto
             thread::sleep(Duration::from_millis(30));
             senal.store(true, std::sync::atomic::Ordering::SeqCst);
-            rx_listo_v2.recv_timeout(Duration::from_secs(5)).expect("v2 listo");
+            rx_listo_v2
+                .recv_timeout(Duration::from_secs(5))
+                .expect("v2 listo");
 
             // 3. Habla con v2 sobre el MISMO socket WebSocket (sin reconectar)
             red.enviar_texto(id, "quien_soy").expect("enviar a v2");
@@ -8538,16 +8819,12 @@ pide sistema "ffmpeg""#).expect("medio");
             red.cerrar(id);
         });
 
-        let recargo = sesion
-            .ejecutar_ciclo(&wasm_v1, &caps_v1)
-            .expect("ciclo v1");
+        let recargo = sesion.ejecutar_ciclo(&wasm_v1, &caps_v1).expect("ciclo v1");
         assert!(recargo, "v1 debía detenerse por señal de hot-swap");
 
         tx_listo_v2.send(()).unwrap();
 
-        let recargo2 = sesion
-            .ejecutar_ciclo(&wasm_v2, &caps_v2)
-            .expect("ciclo v2");
+        let recargo2 = sesion.ejecutar_ciclo(&wasm_v2, &caps_v2).expect("ciclo v2");
         assert!(!recargo2, "v2 debía terminar normalmente");
 
         cliente.join().unwrap();
@@ -8888,7 +9165,8 @@ muestra "RECUPERADO:" + estado_leer("sesion")
         assert_eq!(sanado.intentos_usados, 2);
 
         // 3. Reanudar en la MISMA SesionHotSwap y confirmar que `pide estado` sobrevivió al crash
-        let (wasm_sano, caps_sano) = compilar_fuente(&sanado.codigo_parcheado).expect("compilar sano");
+        let (wasm_sano, caps_sano) =
+            compilar_fuente(&sanado.codigo_parcheado).expect("compilar sano");
         let ciclo2 = sesion
             .ejecutar_ciclo_con_caja_negra("srv.lux", &wasm_sano, &caps_sano, true)
             .expect("ejecutar ciclo 2");
@@ -8981,10 +9259,7 @@ muestra "sub=" + sub["verbo"] + ":" + sub["ruta"] + "|in=" + inp["cuerpo"] + "|d
         let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar test luxnet v3.7");
         let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
             .expect("debe ejecutar test luxnet v3.7");
-        assert_eq!(
-            salida.trim(),
-            "sub=SUSCRIBIR:/pantalla|in=TECLA:A|delta=33"
-        );
+        assert_eq!(salida.trim(), "sub=SUSCRIBIR:/pantalla|in=TECLA:A|delta=33");
     }
 
     #[test]
@@ -9182,7 +9457,10 @@ muestra "py=" + r_py["salida"] + "|php=" + r_php["salida"] + "|bash=" + r_bash["
         let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
             .expect("debe ejecutar puente políglota v4.0");
         let limpia = salida.replace(['\n', '\r'], "");
-        assert_eq!(limpia, "py=42|php=LUX_PHP|bash=B:ok_bash|java=verdadero,verdadero");
+        assert_eq!(
+            limpia,
+            "py=42|php=LUX_PHP|bash=B:ok_bash|java=verdadero,verdadero"
+        );
     }
 
     #[test]
@@ -9441,7 +9719,8 @@ muestra fallo_corto + "|" + r2["estado"] + "|" + temp + "|" + r3["estado"] + "|"
         );
 
         let t0 = Instant::now();
-        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar http_enviar con timeout v4.1");
+        let (wasm, caps) =
+            compilar_fuente(&codigo).expect("debe compilar http_enviar con timeout v4.1");
         let salida = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
             .expect("debe ejecutar http_enviar con timeout v4.1");
         srv.join().unwrap();
@@ -9477,7 +9756,11 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
             "#,
         )
         .expect_err("pide archivos \"enlaces:\" vacío debe fallar");
-        assert!(err_vacio.contains("ruta inválida"), "error inesperado: {}", err_vacio);
+        assert!(
+            err_vacio.contains("ruta inválida"),
+            "error inesperado: {}",
+            err_vacio
+        );
 
         let err_espacios = compilar_fuente(
             r#"
@@ -9513,7 +9796,10 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
 
         let fifo = sub.join("trampa.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) }, 0);
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
         symlink("sub/trampa.pipe", caja.join("fifo_link")).unwrap();
 
         let caja_s = caja.to_string_lossy();
@@ -9583,14 +9869,38 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
             .expect("debería ejecutar E2E enlaces:");
 
         assert!(salida.contains("leer=hola-enlace\n"), "salida: {}", salida);
-        assert!(salida.contains("existe_ok=verdadero\n"), "salida: {}", salida);
+        assert!(
+            salida.contains("existe_ok=verdadero\n"),
+            "salida: {}",
+            salida
+        );
         assert!(salida.contains("existe_roto=falso\n"), "salida: {}", salida);
         assert!(salida.contains("listar=2\n"), "salida: {}", salida);
-        assert!(salida.contains("bloq_escr=permiso denegado:"), "salida: {}", salida);
-        assert!(salida.contains("bloq_carp=permiso denegado:"), "salida: {}", salida);
-        assert!(salida.contains("bloq_esc=permiso denegado:"), "salida: {}", salida);
-        assert!(salida.contains("bloq_abs=permiso denegado:"), "salida: {}", salida);
-        assert!(salida.contains("bloq_fifo=permiso denegado:"), "salida: {}", salida);
+        assert!(
+            salida.contains("bloq_escr=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("bloq_carp=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("bloq_esc=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("bloq_abs=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
+        assert!(
+            salida.contains("bloq_fifo=permiso denegado:"),
+            "salida: {}",
+            salida
+        );
         assert!(
             salida.contains("objetivo_tras_borrar=hola-enlace\n"),
             "salida: {}",
@@ -9614,7 +9924,11 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         // Sin 'pide archivos' debe fallar en verificación
         let err_cap = compilar_fuente(r#"sea m = info_archivo("a.txt")"#)
             .expect_err("info_archivo sin pide archivos debe fallar");
-        assert!(err_cap.contains("archivos"), "error inesperado: {}", err_cap);
+        assert!(
+            err_cap.contains("archivos"),
+            "error inesperado: {}",
+            err_cap
+        );
 
         let raiz_raw =
             std::env::temp_dir().join(format!("lux_v42_info_e2e_{}", std::process::id()));
@@ -9688,7 +10002,11 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
             "salida: {}",
             salida_e
         );
-        assert!(salida_e.contains("mod_pos=verdadero\n"), "salida: {}", salida_e);
+        assert!(
+            salida_e.contains("mod_pos=verdadero\n"),
+            "salida: {}",
+            salida_e
+        );
         assert!(salida_e.contains("ro=verdadero\n"), "salida: {}", salida_e);
         assert!(
             salida_e.contains("carp=verdadero:carpeta:0\n"),
@@ -9789,7 +10107,9 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         let id_confiable = luxnet::IdentidadLux::generar().expect("id confiable");
         let id_ajena = luxnet::IdentidadLux::generar().expect("id ajena");
         let key_path = raiz.join("confiable.key");
-        id_confiable.guardar_en_archivo(&key_path).expect("guardar key");
+        id_confiable
+            .guardar_en_archivo(&key_path)
+            .expect("guardar key");
 
         let firmado_path = raiz.join("firmado.wasm");
         compilar_archivo_con_firma(
@@ -9877,7 +10197,11 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
             &pol_ajena,
         )
         .expect_err("debe rechazar clave no confiable");
-        assert!(err_ajena.contains("Firmante no confiable"), "error: {}", err_ajena);
+        assert!(
+            err_ajena.contains("Firmante no confiable"),
+            "error: {}",
+            err_ajena
+        );
 
         // 5. Binario firmado con clave confiable debe ejecutarse correctamente
         ejecutar_archivo_con_politica(
@@ -9892,7 +10216,10 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         let bytes_firmado = fs::read(&firmado_path).expect("leer firmado");
         let rep_ok = inspeccionar_wasm(&bytes_firmado).expect("inspeccionar firmado");
         assert_eq!(rep_ok.firma_lux.as_deref(), Some("CARC3LT"));
-        assert!(matches!(rep_ok.sello_lux, Ok(sello::EstadoSello::Valido(_))));
+        assert!(matches!(
+            rep_ok.sello_lux,
+            Ok(sello::EstadoSello::Valido(_))
+        ));
 
         let caps_rep = permisos_a_capacidades(rep_ok.permisos_lux.as_deref());
         let json_ok = formatear_auditoria_json_con_reporte(
@@ -9901,9 +10228,21 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
             bytes_firmado.len(),
             Some(&rep_ok),
         );
-        assert!(json_ok.contains("\"etiqueta_compilador\": \"CARC3LT\""), "json: {}", json_ok);
-        assert!(json_ok.contains("\"estado\": \"valido\""), "json: {}", json_ok);
-        assert!(json_ok.contains("\"autor\": \"CARC3LT-QA\""), "json: {}", json_ok);
+        assert!(
+            json_ok.contains("\"etiqueta_compilador\": \"CARC3LT\""),
+            "json: {}",
+            json_ok
+        );
+        assert!(
+            json_ok.contains("\"estado\": \"valido\""),
+            "json: {}",
+            json_ok
+        );
+        assert!(
+            json_ok.contains("\"autor\": \"CARC3LT-QA\""),
+            "json: {}",
+            json_ok
+        );
 
         let rep_bad = inspeccionar_wasm(&bytes_manipulados).expect("inspeccionar manipulado");
         assert!(rep_bad.sello_lux.is_err());
@@ -9913,10 +10252,13 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
             bytes_manipulados.len(),
             Some(&rep_bad),
         );
-        assert!(json_bad.contains("\"estado\": \"invalido\""), "json: {}", json_bad);
+        assert!(
+            json_bad.contains("\"estado\": \"invalido\""),
+            "json: {}",
+            json_bad
+        );
 
-        auditar_archivo(firmado_path.to_str().unwrap(), true)
-            .expect("auditar .wasm en JSON");
+        auditar_archivo(firmado_path.to_str().unwrap(), true).expect("auditar .wasm en JSON");
 
         // 7. CLI firmar (sobrescritura atómica) y verificar
         ejecutar_cli_firmar(&[
@@ -9935,14 +10277,12 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         ])
         .expect("lux verificar tras firmar atómico");
 
-        assert!(
-            ejecutar_cli_verificar(&[
-                sin_firmar_path.to_string_lossy().to_string(),
-                "--clave-publica".to_string(),
-                id_ajena.id(),
-            ])
-            .is_err()
-        );
+        assert!(ejecutar_cli_verificar(&[
+            sin_firmar_path.to_string_lossy().to_string(),
+            "--clave-publica".to_string(),
+            id_ajena.id(),
+        ])
+        .is_err());
 
         let _ = fs::remove_dir_all(&raiz);
     }
@@ -9956,7 +10296,8 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         let sin_red = r#"
             sea _c = mqtt_conectar("mqtt://127.0.0.1:1883", "", "", "")
         "#;
-        let err_sin_red = compilar_fuente(sin_red).expect_err("mqtt_conectar sin pide red debe fallar");
+        let err_sin_red =
+            compilar_fuente(sin_red).expect_err("mqtt_conectar sin pide red debe fallar");
         assert!(err_sin_red.contains("pide red"), "error: {}", err_sin_red);
 
         // 2. Con pide red "permitido.local:1883", conectar a otro host queda bloqueado por allowlist
@@ -9970,11 +10311,20 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
                 muestra "BLOQ:" + err
             }
         "#;
-        let (bytes_bloq, caps_bloq) = compilar_fuente(bloqueo_allowlist).expect("compilar allowlist");
+        let (bytes_bloq, caps_bloq) =
+            compilar_fuente(bloqueo_allowlist).expect("compilar allowlist");
         let out_bloq = ejecutor::ejecutar_wasm_capturado(&bytes_bloq, &caps_bloq, vec![], "")
             .expect("ejecutar allowlist");
-        assert!(out_bloq.contains("BLOQ:permiso denegado"), "salida: {}", out_bloq);
-        assert!(!out_bloq.contains("NO_DEBE_CONECTAR"), "salida: {}", out_bloq);
+        assert!(
+            out_bloq.contains("BLOQ:permiso denegado"),
+            "salida: {}",
+            out_bloq
+        );
+        assert!(
+            !out_bloq.contains("NO_DEBE_CONECTAR"),
+            "salida: {}",
+            out_bloq
+        );
 
         // 3. Programa .lux completo con broker MQTT 3.1.1 mock local en 127.0.0.1:0
         fn mock_leer_pkt(s: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
@@ -10179,8 +10529,8 @@ salida = "../fuera.wasm"
 "#,
         )
         .unwrap();
-        let err_trav = ejecutar_cli_construir_en(&[], &tmp)
-            .expect_err("debe rechazar salida con '..'");
+        let err_trav =
+            ejecutar_cli_construir_en(&[], &tmp).expect_err("debe rechazar salida con '..'");
         assert!(
             err_trav.contains("..") || err_trav.contains("escapar") || err_trav.contains("salir"),
             "err: {}",
@@ -10258,16 +10608,18 @@ LUX_V43_PROD = "desde_perfil_prod"
         .unwrap();
 
         // 1. Perfil inexistente debe dar error claro
-        let err_perf = ejecutar_cli_construir_en(
-            &["--perfil".to_string(), "staging".to_string()],
-            &tmp,
-        )
-        .expect_err("perfil inexistente debe fallar");
+        let err_perf =
+            ejecutar_cli_construir_en(&["--perfil".to_string(), "staging".to_string()], &tmp)
+                .expect_err("perfil inexistente debe fallar");
         assert!(err_perf.contains("staging"), "err: {}", err_perf);
 
         // 2. lux construir --verificar --perfil prod no escribe a disco
         ejecutar_cli_construir_en(
-            &["--perfil".to_string(), "prod".to_string(), "--verificar".to_string()],
+            &[
+                "--perfil".to_string(),
+                "prod".to_string(),
+                "--verificar".to_string(),
+            ],
             &tmp,
         )
         .expect("--verificar debe aprobar");
@@ -10337,11 +10689,16 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
 
     #[test]
     fn test_v44_diagnostico_funcion_mal_escrita_recorte_y_sugerencia() {
-        let codigo = "pide red\nsea c = mqtt_conectra(\"mqtt://127.0.0.1:1883\", \"a\", \"\", \"\")\n";
+        let codigo =
+            "pide red\nsea c = mqtt_conectra(\"mqtt://127.0.0.1:1883\", \"a\", \"\", \"\")\n";
         let err = compilar_fuente(codigo).expect_err("función mal escrita debe fallar");
         assert!(!err.contains('\x1b'), "interno no debe tener ANSI: {}", err);
         assert!(err.contains("2 |"), "debe mostrar línea 2:\n{}", err);
-        assert!(err.contains("^^^^^^^^^^^^^"), "debe subrayar mqtt_conectra:\n{}", err);
+        assert!(
+            err.contains("^^^^^^^^^^^^^"),
+            "debe subrayar mqtt_conectra:\n{}",
+            err
+        );
         assert!(
             err.contains("mqtt_conectar") && err.contains("quisiste decir"),
             "debe sugerir mqtt_conectar:\n{}",
@@ -10351,7 +10708,8 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
 
     #[test]
     fn test_v44_diagnostico_variable_con_tildes_y_tab_alineacion() {
-        let codigo = "pide consola\nsea numero_anio = 42\n\tmuestra \"año y número: \" + numreo_anio\n";
+        let codigo =
+            "pide consola\nsea numero_anio = 42\n\tmuestra \"año y número: \" + numreo_anio\n";
         let err = compilar_fuente(codigo).expect_err("variable mal escrita debe fallar");
         assert!(!err.contains('\x1b'), "interno no debe tener ANSI: {}", err);
         assert!(
@@ -10392,13 +10750,21 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         assert!(err_campo.contains("nombre"), "err_campo:\n{}", err_campo);
 
         let err_sintaxis = compilar_fuente("pide consola\nsea = 1\n").unwrap_err();
-        assert!(err_sintaxis.contains("2 |") && err_sintaxis.contains('^'), "err_sintaxis:\n{}", err_sintaxis);
+        assert!(
+            err_sintaxis.contains("2 |") && err_sintaxis.contains('^'),
+            "err_sintaxis:\n{}",
+            err_sintaxis
+        );
 
         // Trap de división por cero formateado en español desde ejecutor
         let (bytes, caps) = compilar_fuente("pide consola\nsea x = 10 / 0\n").expect("compila");
         let err_trap =
             ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "").expect_err("trap /0");
-        assert!(err_trap.contains("división") && err_trap.contains("cero"), "err_trap: {}", err_trap);
+        assert!(
+            err_trap.contains("división") && err_trap.contains("cero"),
+            "err_trap: {}",
+            err_trap
+        );
     }
 
     #[test]
@@ -10417,7 +10783,11 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
             .expect_err("función mal escrita debe fallar");
         let _ = fs::remove_dir_all(&tmp);
         assert!(!err.contains('\x1b'), "no debe tener ANSI:\n{}", err);
-        assert!(err.contains("fallo.lux:2:"), "debe incluir archivo y línea:\n{}", err);
+        assert!(
+            err.contains("fallo.lux:2:"),
+            "debe incluir archivo y línea:\n{}",
+            err
+        );
         assert!(err.contains("mqtt_conectar"), "err:\n{}", err);
         assert!(err.contains("^^^"), "err:\n{}", err);
     }
@@ -10474,7 +10844,8 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let caja = std::env::temp_dir().join(format!("lux_v44_interp_fs_{}_{}", std::process::id(), ts));
+        let caja =
+            std::env::temp_dir().join(format!("lux_v44_interp_fs_{}_{}", std::process::id(), ts));
         let _ = fs::remove_dir_all(&caja);
         fs::create_dir_all(&caja).unwrap();
         let caja_str = caja.to_string_lossy().replace('\\', "/");
@@ -10565,7 +10936,11 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         // 1. ${} vacío y "hola ${x" sin cerrar
         let err_vacio = compilar_fuente("pide consola\nmuestra \"hola ${}\"\n")
             .expect_err("interpolación vacía debe fallar");
-        assert!(err_vacio.contains("2 |") && err_vacio.contains("vacía"), "err: {}", err_vacio);
+        assert!(
+            err_vacio.contains("2 |") && err_vacio.contains("vacía"),
+            "err: {}",
+            err_vacio
+        );
 
         let err_abierta =
             compilar_fuente("pide consola\nfuncion f() {\n    muestra \"hola ${x\"\n}\n")
@@ -10603,13 +10978,16 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         assert!(err_perm.contains("pide tiempo"), "err: {}", err_perm);
 
         // 4. Variable mal escrita dentro de ${contdor} sugiere contador con diagnostico.rs
-        let err_sug = compilar_fuente(
-            "pide consola\nsea contador = 10\nmuestra \"total=${contdor}\"\n",
-        )
-        .expect_err("contdor debe fallar y sugerir contador");
+        let err_sug =
+            compilar_fuente("pide consola\nsea contador = 10\nmuestra \"total=${contdor}\"\n")
+                .expect_err("contdor debe fallar y sugerir contador");
         assert!(!err_sug.contains('\x1b'));
         assert!(err_sug.contains("3 |"), "err:\n{}", err_sug);
-        assert!(err_sug.contains("^^^^^^^"), "debe subrayar contdor:\n{}", err_sug);
+        assert!(
+            err_sug.contains("^^^^^^^"),
+            "debe subrayar contdor:\n{}",
+            err_sug
+        );
         assert!(
             err_sug.contains("contador") && err_sug.contains("quisiste decir"),
             "debe sugerir contador:\n{}",
@@ -10829,14 +11207,9 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
             muestra "OK:${i}:${acum}"
         "#;
         let (bytes_ok, caps_ok) = compilar_fuente(codigo_dormir_1).expect("compilar dormir(1)");
-        let out_ok = ejecutor::ejecutar_wasm_capturado_con_limites(
-            &bytes_ok,
-            &caps_ok,
-            vec![],
-            "",
-            limites,
-        )
-        .expect("dormir(1) debe recargar combustible sin agotarse");
+        let out_ok =
+            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes_ok, &caps_ok, vec![], "", limites)
+                .expect("dormir(1) debe recargar combustible sin agotarse");
         assert_eq!(out_ok.trim(), "OK:250:93625");
 
         // 2. El mismo bucle con dormir(0) NO recarga combustible y debe agotarlo
@@ -10853,14 +11226,9 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
             muestra "OK:${i}:${acum}"
         "#;
         let (bytes_0, caps_0) = compilar_fuente(codigo_dormir_0).expect("compilar dormir(0)");
-        let err_0 = ejecutor::ejecutar_wasm_capturado_con_limites(
-            &bytes_0,
-            &caps_0,
-            vec![],
-            "",
-            limites,
-        )
-        .expect_err("dormir(0) no debe recargar combustible");
+        let err_0 =
+            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes_0, &caps_0, vec![], "", limites)
+                .expect_err("dormir(0) no debe recargar combustible");
         assert!(err_0.contains("combustible"), "err: {}", err_0);
 
         // 3. Bucle infinito con dormir(0) sigue detenido por el sandbox de combustible
@@ -10895,14 +11263,9 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
         "#;
         let (bytes_k1, caps_k1) =
             compilar_fuente(codigo_kernel_espera).expect("compilar kernel_recibir(1)");
-        let out_k1 = ejecutor::ejecutar_wasm_capturado_con_limites(
-            &bytes_k1,
-            &caps_k1,
-            vec![],
-            "",
-            limites,
-        )
-        .expect("kernel_recibir(1) debe recargar combustible");
+        let out_k1 =
+            ejecutor::ejecutar_wasm_capturado_con_limites(&bytes_k1, &caps_k1, vec![], "", limites)
+                .expect("kernel_recibir(1) debe recargar combustible");
         assert_eq!(out_k1.trim(), "KERNEL_OK:120");
 
         let codigo_kernel_0 = r#"
@@ -10935,10 +11298,8 @@ muestra "v2|" + var_entorno("LUX_V43_PROD")
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     if req.starts_with("POST /ok ") {
-                        let tiene_ua = req.contains(&format!(
-                            "User-Agent: Lux/{}",
-                            env!("CARGO_PKG_VERSION")
-                        ));
+                        let tiene_ua =
+                            req.contains(&format!("User-Agent: Lux/{}", env!("CARGO_PKG_VERSION")));
                         let body = if tiene_ua { "ua-ok" } else { "ua-mal" };
                         let resp = format!(
                             "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -11072,54 +11433,51 @@ requerir_sello = true
             Module as WasmEnc, TypeSection, ValType,
         };
 
-        let construir_wasm = |mod_imp: &str,
-                              nom_imp: &str,
-                              params: &[ValType],
-                              permisos: Option<&str>|
-         -> Vec<u8> {
-            let mut modulo = WasmEnc::new();
-            let mut tipos = TypeSection::new();
-            tipos.ty().function(params.iter().copied(), [ValType::I32]);
-            tipos.ty().function([], []);
-            modulo.section(&tipos);
+        let construir_wasm =
+            |mod_imp: &str, nom_imp: &str, params: &[ValType], permisos: Option<&str>| -> Vec<u8> {
+                let mut modulo = WasmEnc::new();
+                let mut tipos = TypeSection::new();
+                tipos.ty().function(params.iter().copied(), [ValType::I32]);
+                tipos.ty().function([], []);
+                modulo.section(&tipos);
 
-            let mut imps = ImportSection::new();
-            imps.import(mod_imp, nom_imp, EntityType::Function(0));
-            modulo.section(&imps);
+                let mut imps = ImportSection::new();
+                imps.import(mod_imp, nom_imp, EntityType::Function(0));
+                modulo.section(&imps);
 
-            let mut funcs = FunctionSection::new();
-            funcs.function(1);
-            modulo.section(&funcs);
+                let mut funcs = FunctionSection::new();
+                funcs.function(1);
+                modulo.section(&funcs);
 
-            let mut mem = MemorySection::new();
-            mem.memory(MemoryType {
-                minimum: 1,
-                maximum: None,
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            });
-            modulo.section(&mem);
-
-            let mut exps = ExportSection::new();
-            exps.export("_start", ExportKind::Func, 1);
-            exps.export("memory", ExportKind::Memory, 0);
-            modulo.section(&exps);
-
-            let mut cod = CodeSection::new();
-            let mut f = Function::new([]);
-            f.instruction(&Instruction::End);
-            cod.function(&f);
-            modulo.section(&cod);
-
-            if let Some(p) = permisos {
-                modulo.section(&CustomSection {
-                    name: Cow::Borrowed("lux.permisos"),
-                    data: Cow::Borrowed(p.as_bytes()),
+                let mut mem = MemorySection::new();
+                mem.memory(MemoryType {
+                    minimum: 1,
+                    maximum: None,
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
                 });
-            }
-            modulo.finish()
-        };
+                modulo.section(&mem);
+
+                let mut exps = ExportSection::new();
+                exps.export("_start", ExportKind::Func, 1);
+                exps.export("memory", ExportKind::Memory, 0);
+                modulo.section(&exps);
+
+                let mut cod = CodeSection::new();
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::End);
+                cod.function(&f);
+                modulo.section(&cod);
+
+                if let Some(p) = permisos {
+                    modulo.section(&CustomSection {
+                        name: Cow::Borrowed("lux.permisos"),
+                        data: Cow::Borrowed(p.as_bytes()),
+                    });
+                }
+                modulo.finish()
+            };
 
         let dir = env::temp_dir().join(format!("lux_v471_adv_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

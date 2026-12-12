@@ -3,7 +3,9 @@
 use crate::ast::Capacidades;
 use crate::ejecutor::{ejecutar_wasm_capturado_con_limites, LimitesEjecucion};
 use crate::luxnet::{DireccionLuxNet, IdentidadLux, LibretaLux, TAM_CLAVE_PUB};
-use crate::lxp::{CanalLxp, EstadoLxp, ManejadorLxp, PeticionLxp, RespuestaLxp, ServidorLxp, VerboLxp};
+use crate::lxp::{
+    CanalLxp, EstadoLxp, ManejadorLxp, PeticionLxp, RespuestaLxp, ServidorLxp, VerboLxp,
+};
 use crate::relay::AgenteRelay;
 use crate::{compilar_fuente, inspeccionar_wasm};
 use std::collections::BTreeMap;
@@ -179,7 +181,13 @@ impl SitioLuxNet {
         } else if canonica.is_dir() {
             recolectar_directorio(&canonica, &canonica, &mut recursos)?;
             if !recursos.contains_key("/") {
-                for candidato in ["/index.luxdoc", "/index.md", "/index.lux", "/index.wasm", "/index"] {
+                for candidato in [
+                    "/index.luxdoc",
+                    "/index.md",
+                    "/index.lux",
+                    "/index.wasm",
+                    "/index",
+                ] {
                     if let Some(rec) = recursos.get(candidato).cloned() {
                         recursos.insert("/".to_string(), rec);
                         break;
@@ -187,7 +195,10 @@ impl SitioLuxNet {
                 }
             }
         } else {
-            return Err(format!("'{}' no es un archivo ni un directorio válido", ruta.display()));
+            return Err(format!(
+                "'{}' no es un archivo ni un directorio válido",
+                ruta.display()
+            ));
         }
 
         Ok(Self { recursos })
@@ -264,7 +275,10 @@ impl SitioLuxNet {
             _ => vec![RespuestaLxp::error(
                 pet.id_flujo,
                 EstadoLxp::PeticionInvalida,
-                format!("Verbo {} no soportado por el publicador de cápsulas", pet.verbo.nombre()),
+                format!(
+                    "Verbo {} no soportado por el publicador de cápsulas",
+                    pet.verbo.nombre()
+                ),
             )],
         })
     }
@@ -530,7 +544,11 @@ pub fn navegar_endpoint(
             PoliticaCapsula::PermitirTodo => true,
         };
         let salida = if debe_ejecutar {
-            Some(ejecutar_capsula_auditada(&resp.cuerpo, &auditoria, Vec::new())?)
+            Some(ejecutar_capsula_auditada(
+                &resp.cuerpo,
+                &auditoria,
+                Vec::new(),
+            )?)
         } else {
             None
         };
@@ -541,8 +559,7 @@ pub fn navegar_endpoint(
             requiere_aprobacion,
             salida,
         }
-    } else if resp.tipo_contenido.starts_with("text/")
-        || resp.tipo_contenido == "application/json"
+    } else if resp.tipo_contenido.starts_with("text/") || resp.tipo_contenido == "application/json"
     {
         ContenidoNavegado::Texto {
             tipo_contenido: resp.tipo_contenido,
@@ -566,9 +583,9 @@ pub fn navegar_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use crate::luxnet::ahora_ms;
     use crate::relay::ServidorRelay;
+    use std::path::PathBuf;
 
     fn crear_dir_temporal(prefijo: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -687,8 +704,8 @@ mod tests {
 
         let srv_id = Arc::new(IdentidadLux::generar().unwrap());
         let cli_id = IdentidadLux::generar().unwrap();
-        let pub_srv = ServidorCapsulas::iniciar_directo("127.0.0.1:0", Arc::clone(&srv_id), &dir)
-            .unwrap();
+        let pub_srv =
+            ServidorCapsulas::iniciar_directo("127.0.0.1:0", Arc::clone(&srv_id), &dir).unwrap();
         let ep = pub_srv.direccion_local().unwrap().to_string();
 
         // Con SoloSeguras debe auditar pero NO ejecutar
@@ -755,8 +772,8 @@ mod tests {
 
         let srv_id = Arc::new(IdentidadLux::generar().unwrap());
         let cli_id = IdentidadLux::generar().unwrap();
-        let _pub = ServidorCapsulas::iniciar_por_relay(&relay_ep, Arc::clone(&srv_id), &dir, 2)
-            .unwrap();
+        let _pub =
+            ServidorCapsulas::iniciar_por_relay(&relay_ep, Arc::clone(&srv_id), &dir, 2).unwrap();
 
         let mut libreta = LibretaLux::nueva();
         libreta
@@ -797,8 +814,8 @@ mod tests {
 
         let srv_id = Arc::new(IdentidadLux::generar().unwrap());
         let cli_id = IdentidadLux::generar().unwrap();
-        let pub_srv = ServidorCapsulas::iniciar_directo("127.0.0.1:0", Arc::clone(&srv_id), &dir)
-            .unwrap();
+        let pub_srv =
+            ServidorCapsulas::iniciar_directo("127.0.0.1:0", Arc::clone(&srv_id), &dir).unwrap();
         let ep = pub_srv.direccion_local().unwrap().to_string();
 
         let r_bad = navegar_endpoint(

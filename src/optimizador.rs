@@ -58,7 +58,11 @@ fn es_expr_pura(e: &Expr) -> bool {
             .iter()
             .all(|(k, v)| es_expr_pura(k) && es_expr_pura(v)),
         Expr::CrearEstructura { campos, .. } => campos.iter().all(|(_, v)| es_expr_pura(v)),
-        Expr::Unaria { op: OpUnario::Negar, expr, .. } => {
+        Expr::Unaria {
+            op: OpUnario::Negar,
+            expr,
+            ..
+        } => {
             matches!(expr.as_ref(), Expr::Entero(v, _) if *v != i64::MIN)
                 || matches!(expr.as_ref(), Expr::Decimal(_, _))
                 || es_expr_pura_sin_trampas_enteras(expr)
@@ -81,15 +85,13 @@ fn es_expr_pura(e: &Expr) -> bool {
 }
 
 fn es_expr_pura_sin_trampas_enteras(e: &Expr) -> bool {
-    !matches!(e, Expr::Llamada { .. } | Expr::Indice { .. } | Expr::Campo { .. })
-        && es_expr_pura(e)
+    !matches!(
+        e,
+        Expr::Llamada { .. } | Expr::Indice { .. } | Expr::Campo { .. }
+    ) && es_expr_pura(e)
 }
 
-fn optimizar_bloque(
-    bloque: Vec<Sentencia>,
-    es_raiz: bool,
-    cambio: &mut bool,
-) -> Vec<Sentencia> {
+fn optimizar_bloque(bloque: Vec<Sentencia>, es_raiz: bool, cambio: &mut bool) -> Vec<Sentencia> {
     let mut salida = Vec::with_capacity(bloque.len());
     let mut inalcanzable = false;
 
@@ -170,9 +172,9 @@ fn optimizar_y_emitir_sentencia(
     cambio: &mut bool,
 ) {
     match s {
-        Sentencia::Pide { .. }
-        | Sentencia::Importar { .. }
-        | Sentencia::Estructura { .. } => salida.push(s),
+        Sentencia::Pide { .. } | Sentencia::Importar { .. } | Sentencia::Estructura { .. } => {
+            salida.push(s)
+        }
         Sentencia::Funcion {
             nombre,
             parametros,
@@ -251,7 +253,12 @@ fn optimizar_y_emitir_sentencia(
             bloque_si = optimizar_bloque(bloque_si, false, cambio);
             let mut ramas_opt: Vec<(Expr, Vec<Sentencia>)> = ramas_sino_si
                 .into_iter()
-                .map(|(c, b)| (optimizar_expr(c, cambio), optimizar_bloque(b, false, cambio)))
+                .map(|(c, b)| {
+                    (
+                        optimizar_expr(c, cambio),
+                        optimizar_bloque(b, false, cambio),
+                    )
+                })
                 .collect();
             bloque_sino = bloque_sino.map(|b| optimizar_bloque(b, false, cambio));
 
@@ -448,8 +455,12 @@ fn plegar_binaria(op: OpBinario, izq: &Expr, der: &Expr, linea: usize) -> Option
             OpBinario::BitY => Some(Expr::Entero(a & b, linea)),
             OpBinario::BitO => Some(Expr::Entero(a | b, linea)),
             OpBinario::BitXor => Some(Expr::Entero(a ^ b, linea)),
-            OpBinario::DespIzq => Some(Expr::Entero(a.wrapping_shl((*b as u64 & 63) as u32), linea)),
-            OpBinario::DespDer => Some(Expr::Entero(a.wrapping_shr((*b as u64 & 63) as u32), linea)),
+            OpBinario::DespIzq => {
+                Some(Expr::Entero(a.wrapping_shl((*b as u64 & 63) as u32), linea))
+            }
+            OpBinario::DespDer => {
+                Some(Expr::Entero(a.wrapping_shr((*b as u64 & 63) as u32), linea))
+            }
             OpBinario::Igual => Some(Expr::Booleano(a == b, linea)),
             OpBinario::Diferente => Some(Expr::Booleano(a != b, linea)),
             OpBinario::Menor => Some(Expr::Booleano(a < b, linea)),

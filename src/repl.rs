@@ -192,7 +192,11 @@ impl SesionRepl {
         self.ejecutar_turno_codigo(&codigo)
     }
 
-    fn evaluar_sentencia_unica(&mut self, sent: &Sentencia, fuente: &str) -> Result<String, String> {
+    fn evaluar_sentencia_unica(
+        &mut self,
+        sent: &Sentencia,
+        fuente: &str,
+    ) -> Result<String, String> {
         match sent {
             Sentencia::Pide {
                 capacidad, recurso, ..
@@ -265,10 +269,7 @@ impl SesionRepl {
                 }
                 let agregado = self.agregar_permiso(arg)?;
                 if agregado {
-                    Ok(AccionMeta::Mensaje(format!(
-                        "Capacidad agregada: {}",
-                        arg
-                    )))
+                    Ok(AccionMeta::Mensaje(format!("Capacidad agregada: {}", arg)))
                 } else {
                     Ok(AccionMeta::Mensaje(format!(
                         "La capacidad ya estaba activa: {}",
@@ -303,15 +304,16 @@ impl SesionRepl {
 
     pub fn cargar_archivo(&mut self, ruta: &str) -> Result<String, String> {
         let path = Path::new(ruta);
-        let contenido = fs::read_to_string(path)
-            .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+        let contenido =
+            fs::read_to_string(path).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
         let dir_archivo = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        let segmentos = parser::parsear_segmentos(&contenido)
-            .map_err(|e| diagnostico::formatear_error_cli(&e, Some(ruta), Some(&contenido), false))?;
+        let segmentos = parser::parsear_segmentos(&contenido).map_err(|e| {
+            diagnostico::formatear_error_cli(&e, Some(ruta), Some(&contenido), false)
+        })?;
         let mut candidato = self.clone();
         let mut salidas = Vec::new();
 
@@ -322,7 +324,10 @@ impl SesionRepl {
                     if imp_path.is_relative() {
                         let res = dir_archivo.join(imp_path);
                         if let Ok(canon) = fs::canonicalize(&res) {
-                            format!("importar \"{}\"", escapar_texto_lux(&canon.to_string_lossy()))
+                            format!(
+                                "importar \"{}\"",
+                                escapar_texto_lux(&canon.to_string_lossy())
+                            )
                         } else {
                             fuente
                         }
@@ -531,9 +536,7 @@ pub fn ejecutar_cli_repl(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--pide" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or("Falta la capacidad tras --pide")?;
+                let val = args.get(i + 1).ok_or("Falta la capacidad tras --pide")?;
                 capacidades_cli.push(val.clone());
                 i += 2;
             }
@@ -621,11 +624,7 @@ fn construir_sesion_desde_opciones(
         let lim = cfg.limites.aplicar_a(LimitesEjecucion::desde_entorno());
         (lim, cfg.entorno, cfg.permisos_permitidos)
     } else {
-        (
-            LimitesEjecucion::desde_entorno(),
-            BTreeMap::new(),
-            None,
-        )
+        (LimitesEjecucion::desde_entorno(), BTreeMap::new(), None)
     };
 
     if let Some(mb) = max_memoria_cli {
@@ -822,11 +821,7 @@ fn normalizar_espec_pide(espec: &str) -> Result<String, String> {
         } else {
             interior.to_string()
         };
-        return Ok(format!(
-            "pide {} \"{}\"",
-            cap,
-            escapar_texto_lux(&recurso)
-        ));
+        return Ok(format!("pide {} \"{}\"", cap, escapar_texto_lux(&recurso)));
     }
     Ok(format!("pide {}", t))
 }
@@ -868,11 +863,7 @@ fn extraer_salida_posterior_marcador(salida: &str) -> String {
     }
 }
 
-fn ensamblar_fuente(
-    permisos: &[String],
-    definiciones: &[String],
-    sentencias: &[String],
-) -> String {
+fn ensamblar_fuente(permisos: &[String], definiciones: &[String], sentencias: &[String]) -> String {
     let mut partes = Vec::new();
     if !permisos.is_empty() {
         partes.push(permisos.join("\n"));
@@ -906,7 +897,14 @@ fn construir_bloque_impresion_expr(
     let var_out = format!("__lux_repl_out{}", contador);
     contador += 1;
     lineas.push(format!("sea {}: texto = \"\"", var_out));
-    emitir_formateo_valor(&var_raiz, tipo, &var_out, programa, &mut contador, &mut lineas);
+    emitir_formateo_valor(
+        &var_raiz,
+        tipo,
+        &var_out,
+        programa,
+        &mut contador,
+        &mut lineas,
+    );
     lineas.push(format!("muestra {}", var_out));
     lineas
 }
@@ -988,9 +986,9 @@ fn emitir_formateo_valor(
                 .sentencias
                 .iter()
                 .find_map(|s| match s {
-                    Sentencia::Estructura { nombre: n, campos, .. } if n == nombre => {
-                        Some(campos.clone())
-                    }
+                    Sentencia::Estructura {
+                        nombre: n, campos, ..
+                    } if n == nombre => Some(campos.clone()),
                     _ => None,
                 })
                 .unwrap_or_default();
@@ -1006,10 +1004,7 @@ fn emitir_formateo_valor(
                     "{} = {} + \"{}: \"",
                     out_var, out_var, campo.nombre
                 ));
-                lineas.push(format!(
-                    "sea {} = {}.{}",
-                    cv, val_expr, campo.nombre
-                ));
+                lineas.push(format!("sea {} = {}.{}", cv, val_expr, campo.nombre));
                 emitir_formateo_valor(&cv, &campo.tipo, out_var, programa, contador, lineas);
             }
             lineas.push(format!("{} = {} + \" }}\"", out_var, out_var));
@@ -1026,7 +1021,9 @@ mod tests {
     fn unit_entrada_incompleta_bloques_cadenas_y_comentarios() {
         assert!(!entrada_incompleta(""));
         assert!(!entrada_incompleta("sea x = 10"));
-        assert!(!entrada_incompleta("funcion f(n: entero) -> entero { retorna n * 2 }"));
+        assert!(!entrada_incompleta(
+            "funcion f(n: entero) -> entero { retorna n * 2 }"
+        ));
         assert!(entrada_incompleta("funcion f(n: entero) -> entero {"));
         assert!(entrada_incompleta("sea xs = [1, 2,"));
         assert!(entrada_incompleta("doble((1 + 2)"));
@@ -1057,10 +1054,7 @@ mod tests {
                 .unwrap(),
             "hola Lux #14 ok ${x} $100"
         );
-        assert_eq!(
-            s.inferir_tipo_expresion("\"valor=${n}\"").unwrap(),
-            "texto"
-        );
+        assert_eq!(s.inferir_tipo_expresion("\"valor=${n}\"").unwrap(), "texto");
     }
 
     #[test]
@@ -1131,11 +1125,10 @@ mod tests {
         assert!(s.ejecutar_meta_comando(":pide tiempo").is_ok());
         assert!(s.evaluar_entrada("ahora_ms() > 0").unwrap() == "verdadero");
         assert!(s.ejecutar_meta_comando(":pide red(\"127.0.0.1\")").is_ok());
+        assert!(s.permisos.iter().any(|p| p == "pide red \"127.0.0.1\""));
         assert!(s
-            .permisos
-            .iter()
-            .any(|p| p == "pide red \"127.0.0.1\""));
-        assert!(s.ejecutar_meta_comando(":pide capacidad_inexistente").is_err());
+            .ejecutar_meta_comando(":pide capacidad_inexistente")
+            .is_err());
 
         // :codigo
         let AccionMeta::Mensaje(codigo) = s.ejecutar_meta_comando(":codigo").unwrap() else {
@@ -1150,7 +1143,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let ruta = std::env::temp_dir().join(format!("lux_repl_test_{}_{}.lux", std::process::id(), ts));
+        let ruta =
+            std::env::temp_dir().join(format!("lux_repl_test_{}_{}.lux", std::process::id(), ts));
         let ruta_str = ruta.to_string_lossy().to_string();
 
         s.ejecutar_meta_comando(&format!(":guardar {}", ruta_str))

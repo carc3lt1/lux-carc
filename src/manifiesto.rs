@@ -264,8 +264,7 @@ fn validar_config_salud_servicio(srv: &ServicioManifiesto, etiqueta: &str) -> Re
         }
     }
     if let Some(ref tcp) = srv.salud_tcp {
-        validar_host_puerto_tcp(tcp)
-            .map_err(|e| format!("En {}: {}", etiqueta, e))?;
+        validar_host_puerto_tcp(tcp).map_err(|e| format!("En {}: {}", etiqueta, e))?;
     }
     if let Some(ref latido) = srv.salud_latido {
         if latido.trim().is_empty() || latido.contains('\0') {
@@ -712,7 +711,10 @@ impl<'a> CursorToml<'a> {
                 c => out.push(c),
             }
         }
-        Err(format!("Línea {}: cadena '\"...\"' sin cerrar", linea_inicio))
+        Err(format!(
+            "Línea {}: cadena '\"...\"' sin cerrar",
+            linea_inicio
+        ))
     }
 
     fn parsear_cadena_literal(&mut self) -> Result<String, String> {
@@ -826,8 +828,14 @@ impl<'a> CursorToml<'a> {
     fn parsear_valor(&mut self) -> Result<(ValorToml, usize), String> {
         let linea_inicio = self.linea;
         match self.peek_byte() {
-            Some(b'"') => Ok((ValorToml::Cadena(self.parsear_cadena_basica()?), linea_inicio)),
-            Some(b'\'') => Ok((ValorToml::Cadena(self.parsear_cadena_literal()?), linea_inicio)),
+            Some(b'"') => Ok((
+                ValorToml::Cadena(self.parsear_cadena_basica()?),
+                linea_inicio,
+            )),
+            Some(b'\'') => Ok((
+                ValorToml::Cadena(self.parsear_cadena_literal()?),
+                linea_inicio,
+            )),
             Some(b'[') => Ok((self.parsear_arreglo()?, linea_inicio)),
             Some(b't') if self.src[self.pos..].starts_with("true") => {
                 let despues = self.bytes.get(self.pos + 4).copied();
@@ -864,10 +872,7 @@ impl<'a> CursorToml<'a> {
             .chars()
             .take_while(|c| !matches!(c, ' ' | '\t' | '\r' | '\n' | '#' | ',' | ']'))
             .collect();
-        Err(format!(
-            "Línea {}: valor TOML inválido '{}'",
-            linea, token
-        ))
+        Err(format!("Línea {}: valor TOML inválido '{}'", linea, token))
     }
 
     fn parsear_entero(&mut self, linea: usize) -> Result<i64, String> {
@@ -893,10 +898,7 @@ impl<'a> CursorToml<'a> {
             || cuerpo.contains("__")
             || !cuerpo.bytes().all(|b| b.is_ascii_digit() || b == b'_')
         {
-            return Err(format!(
-                "Línea {}: entero TOML inválido '{}'",
-                linea, raw
-            ));
+            return Err(format!("Línea {}: entero TOML inválido '{}'", linea, raw));
         }
 
         let limpio: String = cuerpo.chars().filter(|&c| c != '_').collect();
@@ -919,10 +921,7 @@ impl<'a> CursorToml<'a> {
         loop {
             self.saltar_espacios_y_comentarios_multilinea();
             if self.fin() {
-                return Err(format!(
-                    "Línea {}: arreglo '[' sin cerrar",
-                    linea_inicio
-                ));
+                return Err(format!("Línea {}: arreglo '[' sin cerrar", linea_inicio));
             }
             if self.peek_byte() == Some(b']') {
                 self.pos += 1;
@@ -942,10 +941,7 @@ impl<'a> CursorToml<'a> {
                     return Ok(ValorToml::Arreglo(items));
                 }
                 None => {
-                    return Err(format!(
-                        "Línea {}: arreglo '[' sin cerrar",
-                        linea_inicio
-                    ));
+                    return Err(format!("Línea {}: arreglo '[' sin cerrar", linea_inicio));
                 }
                 Some(otro) => {
                     return Err(format!(
@@ -1115,10 +1111,7 @@ fn as_combustible_positivo(ent: &EntradaToml, clave: &str) -> Result<u64, String
     Ok(comb)
 }
 
-fn parsear_limites_tabla(
-    tabla: &TablaToml,
-    seccion: &str,
-) -> Result<LimitesManifiesto, String> {
+fn parsear_limites_tabla(tabla: &TablaToml, seccion: &str) -> Result<LimitesManifiesto, String> {
     let mut lim = LimitesManifiesto::default();
     for (k, ent) in tabla {
         match k.as_str() {
@@ -1306,7 +1299,10 @@ pub fn resolver_spec_pub_servidor(
 ) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.contains('\0') {
-        return Err(format!("El campo '{}' no puede estar vacío ni contener NUL", campo));
+        return Err(format!(
+            "El campo '{}' no puede estar vacío ni contener NUL",
+            campo
+        ));
     }
     let sin_arroba = trimmed.strip_prefix('@').unwrap_or(trimmed);
     if trimmed.starts_with('@')
@@ -1340,10 +1336,17 @@ pub fn validar_boveda_resuelta_remota(
     Ok(())
 }
 
-pub fn resolver_ruta_llave(raiz_proyecto: &Path, raw: &str, campo: &str) -> Result<PathBuf, String> {
+pub fn resolver_ruta_llave(
+    raiz_proyecto: &Path,
+    raw: &str,
+    campo: &str,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.contains('\0') {
-        return Err(format!("La ruta '{}' no puede estar vacía ni contener NUL", campo));
+        return Err(format!(
+            "La ruta '{}' no puede estar vacía ni contener NUL",
+            campo
+        ));
     }
     let p = Path::new(trimmed);
     if p.is_absolute() {
@@ -1446,10 +1449,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                         }
                         [p, nombre, sub] if p == "perfil" && sub == "entorno" => {
                             if nombre.trim().is_empty() {
-                                return Err(format!(
-                                    "Línea {}: nombre de perfil vacío",
-                                    linea_enc
-                                ));
+                                return Err(format!("Línea {}: nombre de perfil vacío", linea_enc));
                             }
                             tablas_perfiles.entry(nombre.clone()).or_default();
                             tablas_perfiles_entorno.entry(nombre.clone()).or_default();
@@ -1460,10 +1460,7 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                         }
                         [p, nombre, sub] if p == "perfil" && sub == "limites" => {
                             if nombre.trim().is_empty() {
-                                return Err(format!(
-                                    "Línea {}: nombre de perfil vacío",
-                                    linea_enc
-                                ));
+                                return Err(format!("Línea {}: nombre de perfil vacío", linea_enc));
                             }
                             tablas_perfiles.entry(nombre.clone()).or_default();
                             tablas_perfiles_limites.entry(nombre.clone()).or_default();
@@ -1563,8 +1560,9 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
     }
 
     // [proyecto] (obligatorio)
-    let t_proy = tabla_proyecto
-        .ok_or_else(|| "Línea 1: falta la sección obligatoria [proyecto] en lux.toml".to_string())?;
+    let t_proy = tabla_proyecto.ok_or_else(|| {
+        "Línea 1: falta la sección obligatoria [proyecto] en lux.toml".to_string()
+    })?;
     let parsear_target_entrada = |ent: &EntradaToml, clave: &str| {
         let val = as_cadena_no_vacia(ent, clave)?;
         crate::codegen::TargetCompilacion::desde_str(&val)
@@ -1724,7 +1722,8 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
         }
         validar_boveda_manifiesto(&perf.boveda, &sec_label)?;
         if let Some(t_lim) = tablas_perfiles_limites.get(nombre_perfil) {
-            let sub_lim = parsear_limites_tabla(t_lim, &format!("[perfil.{}.limites]", nombre_perfil))?;
+            let sub_lim =
+                parsear_limites_tabla(t_lim, &format!("[perfil.{}.limites]", nombre_perfil))?;
             if let Some(mb) = sub_lim.max_memoria_mb {
                 if perf.limites.max_memoria_mb.is_some() {
                     return Err(format!(
@@ -1745,7 +1744,8 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             }
         }
         if let Some(t_env) = tablas_perfiles_entorno.get(nombre_perfil) {
-            perf.entorno = parsear_entorno_tabla(t_env, &format!("[perfil.{}.entorno]", nombre_perfil))?;
+            perf.entorno =
+                parsear_entorno_tabla(t_env, &format!("[perfil.{}.entorno]", nombre_perfil))?;
         }
         perfiles.insert(nombre_perfil.clone(), perf);
     }
@@ -1848,18 +1848,16 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
             }
         }
         validar_boveda_manifiesto(&boveda_srv, &sec_label)?;
-        let nombre_srv = nombre_srv.ok_or_else(|| {
-            format!("Falta el campo obligatorio 'nombre' en {}", sec_label)
-        })?;
+        let nombre_srv = nombre_srv
+            .ok_or_else(|| format!("Falta el campo obligatorio 'nombre' en {}", sec_label))?;
         if !nombres_servicios.insert(nombre_srv.clone()) {
             return Err(format!(
                 "Nombre de servicio duplicado '{}' en {}",
                 nombre_srv, sec_label
             ));
         }
-        let entrada_srv = entrada_srv.ok_or_else(|| {
-            format!("Falta el campo obligatorio 'entrada' en {}", sec_label)
-        })?;
+        let entrada_srv = entrada_srv
+            .ok_or_else(|| format!("Falta el campo obligatorio 'entrada' en {}", sec_label))?;
         let srv = ServicioManifiesto {
             nombre: nombre_srv,
             entrada: entrada_srv,
@@ -2136,7 +2134,8 @@ pub fn resolver_proyecto(
     let perf_opt = match perfil {
         Some(nombre_perf) => {
             let p = manifiesto.perfiles.get(nombre_perf).ok_or_else(|| {
-                let disponibles: Vec<&str> = manifiesto.perfiles.keys().map(|s| s.as_str()).collect();
+                let disponibles: Vec<&str> =
+                    manifiesto.perfiles.keys().map(|s| s.as_str()).collect();
                 if disponibles.is_empty() {
                     format!(
                         "El perfil '{}' no existe en '{}' (no hay perfiles declarados)",
@@ -2235,7 +2234,11 @@ pub fn resolver_proyecto(
     };
 
     let clave_firma = match manifiesto.seguridad.clave_firma.as_deref() {
-        Some(raw) => Some(resolver_ruta_llave(&raiz_proyecto, raw, "seguridad.clave_firma")?),
+        Some(raw) => Some(resolver_ruta_llave(
+            &raiz_proyecto,
+            raw,
+            "seguridad.clave_firma",
+        )?),
         None => None,
     };
 
@@ -2580,7 +2583,10 @@ ESCAPES="a\nb\t\"c\"\\"
 "#;
         let parsed = parsear_dotenv(raw).expect(".env válido");
         assert_eq!(parsed.get("VACIA").map(String::as_str), Some(""));
-        assert_eq!(parsed.get("API_HOST").map(String::as_str), Some("127.0.0.1"));
+        assert_eq!(
+            parsed.get("API_HOST").map(String::as_str),
+            Some("127.0.0.1")
+        );
         assert_eq!(
             parsed.get("SECRETO").map(String::as_str),
             Some(r"valor$literal\n")
@@ -2771,7 +2777,11 @@ depende_de = ["a"]
 "#;
         let err_ciclo = parsear_manifiesto(ciclo).expect_err("debe rechazar ciclo");
         assert!(err_ciclo.contains("Ciclo"), "err: {}", err_ciclo);
-        assert!(err_ciclo.contains("a") && err_ciclo.contains("b"), "err: {}", err_ciclo);
+        assert!(
+            err_ciclo.contains("a") && err_ciclo.contains("b"),
+            "err: {}",
+            err_ciclo
+        );
 
         // 2. Auto-dependencia
         let autodep = r#"
@@ -2784,7 +2794,11 @@ entrada = "a.lux"
 depende_de = ["a"]
 "#;
         let err_auto = parsear_manifiesto(autodep).expect_err("debe rechazar auto-dependencia");
-        assert!(err_auto.contains("Auto-dependencia") || err_auto.contains("sí mismo"), "err: {}", err_auto);
+        assert!(
+            err_auto.contains("Auto-dependencia") || err_auto.contains("sí mismo"),
+            "err: {}",
+            err_auto
+        );
 
         // 3. Dependencia inexistente
         let inexistente = r#"
@@ -2892,7 +2906,10 @@ requerir_sello = true
 
         let cfg = resolver_proyecto(&m, Path::new("/tmp/demo/lux.toml"), None).unwrap();
         assert!(cfg.firmar);
-        assert_eq!(cfg.clave_firma, Some(PathBuf::from("/tmp/demo/.lux/ci.key")));
+        assert_eq!(
+            cfg.clave_firma,
+            Some(PathBuf::from("/tmp/demo/.lux/ci.key"))
+        );
         assert_eq!(cfg.autor_firma.as_deref(), Some("CARC3LT-CI"));
         assert!(cfg.requerir_sello);
     }
@@ -2918,7 +2935,10 @@ frase_env = "LUX_FRASE_API"
 "#;
         let m = parsear_manifiesto(toml).expect("debe parsear [construccion] y boveda");
         assert_eq!(m.construccion.blindar, Some(true));
-        assert_eq!(m.construccion.llave_archivo.as_deref(), Some(".lux/app.key"));
+        assert_eq!(
+            m.construccion.llave_archivo.as_deref(),
+            Some(".lux/app.key")
+        );
         assert_eq!(
             m.seguridad.permisos_bloqueados.as_deref(),
             Some(&["sistema".to_string(), "docker".to_string()][..])
@@ -2998,7 +3018,10 @@ relay_boveda = "127.0.0.1:7000"
             Some("127.0.0.1:7000")
         );
         let cfg_rem = resolver_proyecto(&m_rem, Path::new("/tmp/demo/lux.toml"), None).unwrap();
-        assert_eq!(cfg_rem.llave_archivo.as_deref(), Some(Path::new("/tmp/demo/local_compilar.key")));
+        assert_eq!(
+            cfg_rem.llave_archivo.as_deref(),
+            Some(Path::new("/tmp/demo/local_compilar.key"))
+        );
         assert!(cfg_rem.llave_remota.is_none());
 
         let toml_remoto_sin_pub = r#"
@@ -3039,7 +3062,10 @@ llave_remota = "127.0.0.1:7443"
     fn test_v500_manifiesto_target_edge_y_precedencia() {
         let toml_def = "[proyecto]\nnombre = \"base\"\n";
         let m_def = parsear_manifiesto(toml_def).unwrap();
-        assert_eq!(m_def.proyecto.target, crate::codegen::TargetCompilacion::Wasm);
+        assert_eq!(
+            m_def.proyecto.target,
+            crate::codegen::TargetCompilacion::Wasm
+        );
         let cfg_def = resolver_proyecto(&m_def, Path::new("/tmp/p/lux.toml"), None).unwrap();
         assert_eq!(cfg_def.target, crate::codegen::TargetCompilacion::Wasm);
 

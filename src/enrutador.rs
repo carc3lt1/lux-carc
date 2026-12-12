@@ -239,7 +239,11 @@ impl ControlEnrutador {
 
     pub fn estadisticas(&self) -> Vec<(String, String)> {
         let evals = self.evaluaciones.load(Ordering::Relaxed);
-        let promedio_us = self.total_us.load(Ordering::Relaxed).checked_div(evals).unwrap_or(0);
+        let promedio_us = self
+            .total_us
+            .load(Ordering::Relaxed)
+            .checked_div(evals)
+            .unwrap_or(0);
         vec![
             (
                 "activo".to_string(),
@@ -508,13 +512,15 @@ impl EnrutadorWasm {
                                             data[base + 1],
                                             data[base + 2],
                                             data[base + 3],
-                                        ]) as usize;
+                                        ])
+                                            as usize;
                                         let len = u32::from_le_bytes([
                                             data[base + 4],
                                             data[base + 5],
                                             data[base + 6],
                                             data[base + 7],
-                                        ]) as usize;
+                                        ])
+                                            as usize;
                                         if ptr + len <= data.len() {
                                             buf.extend_from_slice(&data[ptr..ptr + len]);
                                         }
@@ -603,7 +609,9 @@ impl EnrutadorWasm {
                                 caller.data_mut().contar_tasa(clave, ventana_ms)
                             },
                         )
-                        .map_err(|e| format!("Error enlazando firewall_contar en enrutador: {}", e))?;
+                        .map_err(|e| {
+                            format!("Error enlazando firewall_contar en enrutador: {}", e)
+                        })?;
                 } else if mod_name == "lux" && field_name == "firewall_banear" {
                     linker
                         .func_wrap(
@@ -616,7 +624,9 @@ impl EnrutadorWasm {
                                 caller.data_mut().banear_ip(ip, duracion_ms);
                             },
                         )
-                        .map_err(|e| format!("Error enlazando firewall_banear en enrutador: {}", e))?;
+                        .map_err(|e| {
+                            format!("Error enlazando firewall_banear en enrutador: {}", e)
+                        })?;
                 } else {
                     let nombre_prohibido = format!("{}.{}", mod_name, field_name);
                     linker
@@ -671,9 +681,9 @@ impl EnrutadorWasm {
             if memoria_estatica.len() > actual {
                 let faltan = memoria_estatica.len() - actual;
                 let paginas = faltan.div_ceil(65536);
-                memory
-                    .grow(&mut store, paginas as u64)
-                    .map_err(|e| format!("Error reservando memoria estática del enrutador: {}", e))?;
+                memory.grow(&mut store, paginas as u64).map_err(|e| {
+                    format!("Error reservando memoria estática del enrutador: {}", e)
+                })?;
             }
             let dest = memory.data_mut(&mut store);
             dest[..memoria_estatica.len()].copy_from_slice(memoria_estatica);
@@ -776,7 +786,9 @@ impl EnrutadorWasm {
         let ip_ptr = self.escribir_texto(ip).ok()?;
         let payload_ptr = self.escribir_texto(payload).ok()?;
 
-        let res = self.func_enrutar.call(&mut self.store, (ip_ptr, payload_ptr));
+        let res = self
+            .func_enrutar
+            .call(&mut self.store, (ip_ptr, payload_ptr));
         let dur_us = t0.elapsed().as_micros() as u64;
         {
             let ctrl = &self.store.data().control;
@@ -1026,7 +1038,9 @@ mod tests {
     }
 
     /// Inicia un mini backend HTTP/TCP en Rust que responde con `etiqueta` y se cierra con `parar`.
-    fn iniciar_backend_eco(etiqueta: &'static str) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    fn iniciar_backend_eco(
+        etiqueta: &'static str,
+    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind backend");
         let puerto = listener.local_addr().unwrap().port();
         let _ = listener.set_nonblocking(true);
@@ -1170,7 +1184,11 @@ tcp_cerrar(srv)
         assert!(rb.contains("BACKEND_B"), "esperaba BACKEND_B: {}", rb);
 
         let r_blk = enviar_bytes_crudos(p_edge, b"GET /oculto HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(r_blk.is_empty(), "ruta no autorizada debía cortarse: {:?}", r_blk);
+        assert!(
+            r_blk.is_empty(),
+            "ruta no autorizada debía cortarse: {:?}",
+            r_blk
+        );
 
         let _ = enviar_bytes_crudos(p_edge, b"GET /parar HTTP/1.1\r\nHost: x\r\n\r\n");
 
@@ -1342,7 +1360,11 @@ tcp_cerrar(srv)
         });
 
         let r = enviar_bytes_crudos(p_edge, b"GET /robar HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(r.is_empty(), "SSRF debía ser bloqueado por capacidades: {:?}", r);
+        assert!(
+            r.is_empty(),
+            "SSRF debía ser bloqueado por capacidades: {:?}",
+            r
+        );
 
         let _ = enviar_bytes_crudos(p_edge, b"GET /parar HTTP/1.1\r\nHost: x\r\n\r\n");
         hilo.join().expect("hilo router").expect("router ok");
@@ -1409,11 +1431,18 @@ tcp_cerrar(srv)
 
         // 1. Ataque bloqueado por el firewall v2.6 antes del enrutador
         let r_atk = enviar_bytes_crudos(p_edge, b"GET /../../etc/passwd HTTP/1.1\r\n\r\n");
-        assert!(r_atk.is_empty(), "firewall v2.6 debía bloquear antes de enrutar");
+        assert!(
+            r_atk.is_empty(),
+            "firewall v2.6 debía bloquear antes de enrutar"
+        );
 
         // 2. TLS ClientHello con SNI "ws.lux.local" -> enrutado al backend en passthrough
         let r_sni = enviar_bytes_crudos(p_edge, &ch);
-        assert!(r_sni.contains("TLS_BACKEND_OK"), "SNI debía enrutar: {:?}", r_sni);
+        assert!(
+            r_sni.contains("TLS_BACKEND_OK"),
+            "SNI debía enrutar: {:?}",
+            r_sni
+        );
 
         // 3. Parada limpia
         let _ = enviar_bytes_crudos(p_edge, b"GET /parar HTTP/1.1\r\nHost: x\r\n\r\n");

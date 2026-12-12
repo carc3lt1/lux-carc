@@ -1021,3 +1021,40 @@ tarea_detener(cron_id)
 http_cerrar(srv)
 muestra "Lux v3.5.0 detenido limpiamente."
 ```
+---
+
+## Novedades de Sintaxis, Manifiesto y CLI (`v5.0.0`)
+
+### Hot-Swap atómico en Microkernel
+
+| Función | Descripción |
+| :--- | :--- |
+| `kernel_recargar(destino: texto, nuevo_codigo: texto, fuel: entero) -> entero` | Recarga un proceso preservando IPC FIFO, handles y memoria, con rollback ante fallos. |
+
+### Dependencias con capacidades acotadas
+
+```toml
+[dependencias.fechas]
+ruta = "libs/fechas.lux"
+sha256 = "<hex_64_opcional_en_local>"
+permisos = []
+```
+
+### Empaquetado autónomo
+
+```bash
+lux empaquetar programa.lux
+```
+
+### Compilación Edge ESM
+
+```bash
+lux compilar programa.lux --target edge
+```
+
+### Optimizador AST
+
+- Constant folding.
+- Eliminación de ramas muertas.
+- Dead Code Elimination (DCE).
+- Simplificación de expresiones constantes.

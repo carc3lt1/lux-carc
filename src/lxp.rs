@@ -177,8 +177,9 @@ impl PeticionLxp {
     }
 
     pub fn serializar(&self) -> Result<Vec<u8>, String> {
-        let mut out =
-            Vec::with_capacity(13 + self.ruta.len() + self.tipo_contenido.len() + self.cuerpo.len());
+        let mut out = Vec::with_capacity(
+            13 + self.ruta.len() + self.tipo_contenido.len() + self.cuerpo.len(),
+        );
         out.extend_from_slice(&self.id_flujo.to_le_bytes());
         out.push(self.verbo as u8);
         escribir_str_u16(&mut out, &self.ruta)?;
@@ -508,7 +509,9 @@ fn leer_siguiente_paquete_en_rx(
                         {
                             return Ok(None);
                         }
-                        Err(e) => return Err(format!("Conexión LXP cerrada o interrumpida: {}", e)),
+                        Err(e) => {
+                            return Err(format!("Conexión LXP cerrada o interrumpida: {}", e))
+                        }
                     }
                 }
                 let _ = rx.stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -643,7 +646,9 @@ impl CanalLxp {
             }
             (LxpVersion::V2, w.min(MAX_VENTANA_CREDITOS_LXP))
         } else {
-            return Err("Protocolo remoto incompatible (cabecera distinta de LXP1/LXP2)".to_string());
+            return Err(
+                "Protocolo remoto incompatible (cabecera distinta de LXP1/LXP2)".to_string(),
+            );
         };
 
         let mut resp_bytes = [0u8; TAM_SALUDO_RESPUESTA];
@@ -652,7 +657,15 @@ impl CanalLxp {
         let saludo_resp = SaludoRespuesta::deserializar(&resp_bytes)?;
         let sesion = hs.completar(&saludo_resp, servidor_esperado)?;
 
-        Self::construir_desde_sesion(stream, sesion, version, ventana_tx_remota, ventana_rx_local, config, timeout)
+        Self::construir_desde_sesion(
+            stream,
+            sesion,
+            version,
+            ventana_tx_remota,
+            ventana_rx_local,
+            config,
+            timeout,
+        )
     }
 
     pub fn aceptar(
@@ -724,7 +737,15 @@ impl CanalLxp {
         escribir_todo_resiliente(&mut stream, &salida)
             .map_err(|e| format!("Error enviando SaludoRespuesta LXP: {}", e))?;
 
-        Self::construir_desde_sesion(stream, sesion, version, ventana_tx_remota, ventana_rx_local, config, timeout)
+        Self::construir_desde_sesion(
+            stream,
+            sesion,
+            version,
+            ventana_tx_remota,
+            ventana_rx_local,
+            config,
+            timeout,
+        )
     }
 
     fn construir_desde_sesion(
@@ -1277,8 +1298,7 @@ impl GestorLuxNet {
     }
 
     fn asignar_id(&self) -> i64 {
-        self.siguiente_id
-            .fetch_add(1, Ordering::Relaxed)
+        self.siguiente_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn escuchar(&self, direccion: &str) -> Result<i64, String> {
@@ -1298,62 +1318,66 @@ impl GestorLuxNet {
                 let id_srv = Arc::clone(&self.identidad);
                 let det = Arc::clone(&detener);
                 let cola = Arc::clone(&aceptados);
-                let mut ranura_actual = if slot_idx == 0 { primera_opt.take() } else { None };
+                let mut ranura_actual = if slot_idx == 0 {
+                    primera_opt.take()
+                } else {
+                    None
+                };
                 thread::Builder::new()
                     .name(format!("luxnet-rt-relay-{}", slot_idx))
                     .spawn(move || {
-                    while !det.load(Ordering::Relaxed) {
-                        let mut stream = match ranura_actual.take() {
-                            Some(s) => s,
-                            None => match crate::relay::abrir_ranura_servidor(
-                                &relay_str,
-                                &id_srv,
-                                Duration::from_secs(5),
-                            ) {
-                                Ok(s) => s,
-                                Err(_) => {
-                                    thread::sleep(Duration::from_millis(100));
-                                    continue;
-                                }
-                            },
-                        };
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                        let mut listo = false;
-                        let mut aviso = [0u8; 1];
                         while !det.load(Ordering::Relaxed) {
-                            match stream.read_exact(&mut aviso) {
-                                Ok(()) if aviso[0] == crate::relay::ESTADO_EMPAREJADO => {
-                                    listo = true;
-                                    break;
+                            let mut stream = match ranura_actual.take() {
+                                Some(s) => s,
+                                None => match crate::relay::abrir_ranura_servidor(
+                                    &relay_str,
+                                    &id_srv,
+                                    Duration::from_secs(5),
+                                ) {
+                                    Ok(s) => s,
+                                    Err(_) => {
+                                        thread::sleep(Duration::from_millis(100));
+                                        continue;
+                                    }
+                                },
+                            };
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut listo = false;
+                            let mut aviso = [0u8; 1];
+                            while !det.load(Ordering::Relaxed) {
+                                match stream.read_exact(&mut aviso) {
+                                    Ok(()) if aviso[0] == crate::relay::ESTADO_EMPAREJADO => {
+                                        listo = true;
+                                        break;
+                                    }
+                                    Ok(()) => break,
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
                                 }
-                                Ok(()) => break,
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::TimedOut
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(_) => break,
+                            }
+                            if listo && !det.load(Ordering::Relaxed) {
+                                let id_c = Arc::clone(&id_srv);
+                                let cola_c = Arc::clone(&cola);
+                                let _ = thread::spawn(move || {
+                                    if let Ok(canal) = CanalLxp::aceptar(
+                                        stream,
+                                        &id_c,
+                                        None,
+                                        Duration::from_secs(10),
+                                    ) {
+                                        cola_c.empujar(canal);
+                                    }
+                                });
                             }
                         }
-                        if listo && !det.load(Ordering::Relaxed) {
-                            let id_c = Arc::clone(&id_srv);
-                            let cola_c = Arc::clone(&cola);
-                            let _ = thread::spawn(move || {
-                                if let Ok(canal) = CanalLxp::aceptar(
-                                    stream,
-                                    &id_c,
-                                    None,
-                                    Duration::from_secs(10),
-                                ) {
-                                    cola_c.empujar(canal);
-                                }
-                            });
-                        }
-                    }
                     })
                     .map_err(|e| format!("Error iniciando hilo relay LuxNet: {}", e))?;
             }
@@ -1574,7 +1598,12 @@ impl GestorLuxNet {
             .clone()
     }
 
-    pub fn sala_unir(&self, nombre_sala: &str, conn_id: i64, id_flujo: u32) -> Result<bool, String> {
+    pub fn sala_unir(
+        &self,
+        nombre_sala: &str,
+        conn_id: i64,
+        id_flujo: u32,
+    ) -> Result<bool, String> {
         let conn = self.obtener_conexion(conn_id)?;
         let sala = self.obtener_o_crear_sala(nombre_sala);
         {
@@ -1773,8 +1802,12 @@ impl ServidorLxp {
         identidad: Arc<IdentidadLux>,
         manejador: ManejadorLxp,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind(bind_addr)
-            .map_err(|e| format!("No se pudo iniciar servidor LXP/1 en '{}': {}", bind_addr, e))?;
+        let listener = TcpListener::bind(bind_addr).map_err(|e| {
+            format!(
+                "No se pudo iniciar servidor LXP/1 en '{}': {}",
+                bind_addr, e
+            )
+        })?;
         let direccion_local = listener
             .local_addr()
             .map_err(|e| format!("Error obteniendo dirección local LXP/1: {}", e))?;
@@ -1958,28 +1991,29 @@ mod tests {
         let cli_id = IdentidadLux::generar().unwrap();
         let otra_id = IdentidadLux::generar().unwrap();
 
-        let manejador: ManejadorLxp = Arc::new(|par_id, pet| match (pet.verbo, pet.ruta.as_str()) {
-            (VerboLxp::Obtener, "/inicio") => vec![RespuestaLxp::ok(
-                pet.id_flujo,
-                "text/lux",
-                format!("# Hola {}\nBienvenido a LXP/1", par_id).into_bytes(),
-            )],
-            (VerboLxp::Enviar, "/notas") => vec![RespuestaLxp::ok(
-                pet.id_flujo,
-                "text/plain",
-                format!("recibido:{} bytes", pet.cuerpo.len()).into_bytes(),
-            )],
-            (VerboLxp::Invocar, "/eco") => vec![RespuestaLxp::ok(
-                pet.id_flujo,
-                pet.tipo_contenido,
-                pet.cuerpo,
-            )],
-            _ => vec![RespuestaLxp::error(
-                pet.id_flujo,
-                EstadoLxp::NoEncontrado,
-                "Ruta no encontrada",
-            )],
-        });
+        let manejador: ManejadorLxp =
+            Arc::new(|par_id, pet| match (pet.verbo, pet.ruta.as_str()) {
+                (VerboLxp::Obtener, "/inicio") => vec![RespuestaLxp::ok(
+                    pet.id_flujo,
+                    "text/lux",
+                    format!("# Hola {}\nBienvenido a LXP/1", par_id).into_bytes(),
+                )],
+                (VerboLxp::Enviar, "/notas") => vec![RespuestaLxp::ok(
+                    pet.id_flujo,
+                    "text/plain",
+                    format!("recibido:{} bytes", pet.cuerpo.len()).into_bytes(),
+                )],
+                (VerboLxp::Invocar, "/eco") => vec![RespuestaLxp::ok(
+                    pet.id_flujo,
+                    pet.tipo_contenido,
+                    pet.cuerpo,
+                )],
+                _ => vec![RespuestaLxp::error(
+                    pet.id_flujo,
+                    EstadoLxp::NoEncontrado,
+                    "Ruta no encontrada",
+                )],
+            });
 
         let srv = ServidorLxp::iniciar("127.0.0.1:0", Arc::clone(&srv_id), manejador).unwrap();
         let ep = srv.direccion_local().to_string();
@@ -1994,7 +2028,9 @@ mod tests {
         .unwrap();
         assert_eq!(canal.par_remoto_id(), srv_id.id());
 
-        let r1 = canal.solicitar(&PeticionLxp::obtener(1, "/inicio")).unwrap();
+        let r1 = canal
+            .solicitar(&PeticionLxp::obtener(1, "/inicio"))
+            .unwrap();
         assert_eq!(r1.estado, EstadoLxp::Ok);
         assert!(String::from_utf8(r1.cuerpo).unwrap().contains(&cli_id.id()));
 
@@ -2126,7 +2162,8 @@ mod tests {
         let srv_id_bg = Arc::clone(&srv_id);
         let hilo_srv = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let canal = CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
+            let canal =
+                CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
             let (mut tx, mut rx) = canal.dividir().unwrap();
 
             // Hilo emisor de eventos de pantalla en paralelo con recepción de teclas
@@ -2165,7 +2202,12 @@ mod tests {
         let h_teclas = thread::spawn(move || {
             for k in ["UP", "DOWN", "ENTER"] {
                 tx_cli
-                    .enviar_peticion(&PeticionLxp::enviar(2, "/entrada", "text/plain", k.as_bytes().to_vec()))
+                    .enviar_peticion(&PeticionLxp::enviar(
+                        2,
+                        "/entrada",
+                        "text/plain",
+                        k.as_bytes().to_vec(),
+                    ))
                     .unwrap();
                 thread::sleep(Duration::from_millis(4));
             }
@@ -2197,7 +2239,8 @@ mod tests {
         let srv_id_bg = Arc::clone(&srv_id);
         let h = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let canal = CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
+            let canal =
+                CanalLxp::aceptar(stream, &srv_id_bg, None, Duration::from_secs(3)).unwrap();
             let (_tx, mut rx) = canal.dividir().unwrap();
 
             let t0 = std::time::Instant::now();
@@ -2218,7 +2261,12 @@ mod tests {
         let (mut tx_cli, _rx_cli) = canal_cli.dividir().unwrap();
         thread::sleep(Duration::from_millis(40));
         tx_cli
-            .enviar_peticion(&PeticionLxp::enviar(1, "/entrada", "text/plain", b"PING0".to_vec()))
+            .enviar_peticion(&PeticionLxp::enviar(
+                1,
+                "/entrada",
+                "text/plain",
+                b"PING0".to_vec(),
+            ))
             .unwrap();
 
         assert_eq!(h.join().unwrap(), "PING0");
@@ -2244,7 +2292,8 @@ mod tests {
         assert_eq!(gestor_srv.sala_contar("vnc"), 2);
 
         // Difundir delta a ambos visores en paralelo
-        let enviados = gestor_srv.sala_difundir("vnc", "application/vnd.lux.lmdf", b"DELTA1".to_vec());
+        let enviados =
+            gestor_srv.sala_difundir("vnc", "application/vnd.lux.lmdf", b"DELTA1".to_vec());
         assert_eq!(enviados, 2);
 
         let (_, r1) = gestor_c1.recibir_respuesta(c1, 2000).unwrap().unwrap();
@@ -2253,8 +2302,26 @@ mod tests {
         assert_eq!(r2.cuerpo, b"DELTA1");
 
         // Ambos visores envían teclas y el servidor las recibe multiplexadas
-        gestor_c1.enviar_peticion(c1, "ENVIAR", 2, "/entrada", "text/plain", b"TECLA:A".to_vec()).unwrap();
-        gestor_c2.enviar_peticion(c2, "ENVIAR", 2, "/entrada", "text/plain", b"TECLA:B".to_vec()).unwrap();
+        gestor_c1
+            .enviar_peticion(
+                c1,
+                "ENVIAR",
+                2,
+                "/entrada",
+                "text/plain",
+                b"TECLA:A".to_vec(),
+            )
+            .unwrap();
+        gestor_c2
+            .enviar_peticion(
+                c2,
+                "ENVIAR",
+                2,
+                "/entrada",
+                "text/plain",
+                b"TECLA:B".to_vec(),
+            )
+            .unwrap();
 
         let mut recibidas = Vec::new();
         for _ in 0..2 {
@@ -2312,7 +2379,11 @@ mod tests {
             }
             for id in 1..=18u32 {
                 canal
-                    .enviar_respuesta(&RespuestaLxp::ok(id, "text/plain", format!("ok:{}", id).into_bytes()))
+                    .enviar_respuesta(&RespuestaLxp::ok(
+                        id,
+                        "text/plain",
+                        format!("ok:{}", id).into_bytes(),
+                    ))
                     .unwrap();
             }
             let _ = rx_fin.recv_timeout(Duration::from_secs(3));
@@ -2398,7 +2469,12 @@ mod tests {
 
         for i in 1..=3u32 {
             canal_cli
-                .enviar_peticion(&PeticionLxp::enviar(i, "/llenar", "text/plain", b"x".to_vec()))
+                .enviar_peticion(&PeticionLxp::enviar(
+                    i,
+                    "/llenar",
+                    "text/plain",
+                    b"x".to_vec(),
+                ))
                 .unwrap();
         }
         assert_eq!(canal_cli.creditos_envio_disponibles(), 0);
@@ -2406,10 +2482,23 @@ mod tests {
         // El 4º envío debe bloquear hasta timeout_creditos y fallar con contrapresión controlada
         let t0 = Instant::now();
         let err = canal_cli
-            .enviar_peticion(&PeticionLxp::enviar(4, "/llenar", "text/plain", b"y".to_vec()))
+            .enviar_peticion(&PeticionLxp::enviar(
+                4,
+                "/llenar",
+                "text/plain",
+                b"y".to_vec(),
+            ))
             .expect_err("debe fallar por agotamiento de créditos");
-        assert!(err.contains("Contrapresión") || err.contains("créditos"), "{}", err);
-        assert!(t0.elapsed() < Duration::from_secs(1), "tardó {:?}", t0.elapsed());
+        assert!(
+            err.contains("Contrapresión") || err.contains("créditos"),
+            "{}",
+            err
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "tardó {:?}",
+            t0.elapsed()
+        );
 
         let _ = tx_done.send(());
         h_srv.join().unwrap();
@@ -2431,7 +2520,11 @@ mod tests {
             assert_eq!(canal.version(), LxpVersion::V1);
             let pet = canal.recibir_peticion().unwrap();
             canal
-                .enviar_respuesta(&RespuestaLxp::ok(pet.id_flujo, "text/plain", b"v1_ok".to_vec()))
+                .enviar_respuesta(&RespuestaLxp::ok(
+                    pet.id_flujo,
+                    "text/plain",
+                    b"v1_ok".to_vec(),
+                ))
                 .unwrap();
         });
         let mut c1 = CanalLxp::conectar_con_config(
@@ -2464,7 +2557,11 @@ mod tests {
             assert_eq!(canal.version(), LxpVersion::V1);
             let pet = canal.recibir_peticion().unwrap();
             canal
-                .enviar_respuesta(&RespuestaLxp::ok(pet.id_flujo, "text/plain", b"down_ok".to_vec()))
+                .enviar_respuesta(&RespuestaLxp::ok(
+                    pet.id_flujo,
+                    "text/plain",
+                    b"down_ok".to_vec(),
+                ))
                 .unwrap();
         });
         let mut c2 = CanalLxp::conectar(

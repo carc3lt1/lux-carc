@@ -238,8 +238,9 @@ pub fn firmar_wasm(wasm: &[u8], identidad: &IdentidadLux, autor: &str) -> Result
     let firma = identidad.firmar(&msg);
 
     let autor_len = autor_bytes.len() as u16;
-    let mut payload =
-        Vec::with_capacity(MAGIC_SELLO.len() + 1 + 8 + TAM_CLAVE_PUB + 2 + autor_bytes.len() + TAM_FIRMA);
+    let mut payload = Vec::with_capacity(
+        MAGIC_SELLO.len() + 1 + 8 + TAM_CLAVE_PUB + 2 + autor_bytes.len() + TAM_FIRMA,
+    );
     payload.extend_from_slice(MAGIC_SELLO);
     payload.push(ALG_ED25519_SHA256);
     payload.extend_from_slice(&timestamp_unix.to_le_bytes());
@@ -338,7 +339,13 @@ pub fn verificar_wasm(
     }
 
     let sha256_contenido = calcular_sha256(&analizado.contenido_sin_sello);
-    let msg = construir_mensaje_sello(alg, timestamp_unix, &clave_publica, autor_slice, &sha256_contenido);
+    let msg = construir_mensaje_sello(
+        alg,
+        timestamp_unix,
+        &clave_publica,
+        autor_slice,
+        &sha256_contenido,
+    );
 
     IdentidadLux::verificar_firma(&clave_publica, &msg, &firma).map_err(|_| {
         "Firma Ed25519 inválida en 'lux.sello': el binario fue alterado o el sello es corrupto"
@@ -407,7 +414,11 @@ mod tests {
         pajar.windows(aguja.len()).position(|w| w == aguja)
     }
 
-    fn encontrar_payload_seccion(wasm: &[u8], id_objetivo: u8, nombre_custom: Option<&str>) -> (usize, usize) {
+    fn encontrar_payload_seccion(
+        wasm: &[u8],
+        id_objetivo: u8,
+        nombre_custom: Option<&str>,
+    ) -> (usize, usize) {
         let mut pos = 8usize;
         while pos < wasm.len() {
             let id = wasm[pos];
@@ -430,7 +441,10 @@ mod tests {
             }
             pos = fin;
         }
-        panic!("No se encontró la sección solicitada (id={}, custom={:?})", id_objetivo, nombre_custom);
+        panic!(
+            "No se encontró la sección solicitada (id={}, custom={:?})",
+            id_objetivo, nombre_custom
+        );
     }
 
     fn extraer_seccion_cruda(wasm: &[u8], nombre_custom: &str) -> Vec<u8> {

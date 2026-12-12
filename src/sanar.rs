@@ -325,8 +325,7 @@ where
     let mut historial_fallos: Vec<String> = Vec::new();
 
     for intento in 1..=intentos {
-        let (sys, usr) =
-            construir_prompts_sanacion(codigo_original, grabacion, &historial_fallos);
+        let (sys, usr) = construir_prompts_sanacion(codigo_original, grabacion, &historial_fallos);
         let respuesta = proveedor(&sys, &usr)
             .map_err(|e| format!("Intento {}: error consultando proveedor IA: {}", intento, e))?;
         let candidato = extraer_codigo_lux(&respuesta);
@@ -347,7 +346,10 @@ where
             }
             Err(fallo) => {
                 let msg = fallo.describir();
-                eprintln!("[Sanar] Intento {}/{} rechazado: {}", intento, intentos, msg);
+                eprintln!(
+                    "[Sanar] Intento {}/{} rechazado: {}",
+                    intento, intentos, msg
+                );
                 historial_fallos.push(msg);
             }
         }
@@ -365,13 +367,8 @@ pub fn aplicar_parche_con_respaldo(ruta: &Path, codigo_parcheado: &str) -> Resul
     let mut nombre_bak = ruta.as_os_str().to_os_string();
     nombre_bak.push(".bak");
     let ruta_bak = PathBuf::from(nombre_bak);
-    fs::copy(ruta, &ruta_bak).map_err(|e| {
-        format!(
-            "No se pudo crear respaldo '{}': {}",
-            ruta_bak.display(),
-            e
-        )
-    })?;
+    fs::copy(ruta, &ruta_bak)
+        .map_err(|e| format!("No se pudo crear respaldo '{}': {}", ruta_bak.display(), e))?;
     fs::write(ruta, codigo_parcheado)
         .map_err(|e| format!("No se pudo escribir parche en '{}': {}", ruta.display(), e))?;
     Ok(ruta_bak)
@@ -574,8 +571,8 @@ impl<'a> JsonParser<'a> {
                         {
                             self.pos += 2;
                             let u2 = self.parsear_hex4()?;
-                            let cp = 0x10000
-                                + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
                             if let Some(c) = char::from_u32(cp) {
                                 out.push(c);
                             }
@@ -681,7 +678,10 @@ pub fn extraer_contenido_respuesta_llm(cuerpo_json: &str) -> Result<String, Stri
         return Ok(texto.to_string());
     }
 
-    Err("La respuesta JSON del LLM no contiene 'choices[0].message.content' ni 'message.content'".to_string())
+    Err(
+        "La respuesta JSON del LLM no contiene 'choices[0].message.content' ni 'message.content'"
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -690,12 +690,18 @@ mod tests {
 
     #[test]
     fn test_invariancia_capacidades_bloquea_escalada() {
-        let mut base = Capacidades { consola: true, ..Default::default() };
+        let mut base = Capacidades {
+            consola: true,
+            ..Default::default()
+        };
         base.agregar_red(Some("127.0.0.1:8085"));
         base.agregar_base_datos(Some(":memory:"));
 
         // Subconjunto estricto: válido
-        let mut menor = Capacidades { consola: true, ..Default::default() };
+        let mut menor = Capacidades {
+            consola: true,
+            ..Default::default()
+        };
         menor.agregar_red(Some("127.0.0.1:8085"));
         assert!(menor.es_subconjunto_de(&base).is_ok());
 

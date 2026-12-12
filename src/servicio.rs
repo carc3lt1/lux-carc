@@ -4,9 +4,15 @@ use crate::manifiesto::{
 use crate::red::escapar_json;
 use ring::digest;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,12 +20,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-#[cfg(unix)]
-use std::ffi::{CString, OsStr, OsString};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_MAX_RESPALDOS_LOG: usize = 3;
@@ -373,7 +373,9 @@ fn calcular_huella_servicio(srv: &ServicioResuelto) -> String {
 fn resolver_ruta_latido(raiz_proyecto: &Path, ruta_raw: &str) -> Result<PathBuf, String> {
     let trimmed = ruta_raw.trim();
     if trimmed.is_empty() || ruta_raw.contains('\0') {
-        return Err("La ruta 'salud_latido' no puede estar vacía ni contener caracteres nulos".to_string());
+        return Err(
+            "La ruta 'salud_latido' no puede estar vacía ni contener caracteres nulos".to_string(),
+        );
     }
     let p = Path::new(ruta_raw);
     if p.is_absolute() {
@@ -539,10 +541,7 @@ pub fn resolver_servicios_manifiesto(
 
         if let Some(ref url) = srv.salud_url {
             let _ = parsear_url_http(url).map_err(|e| {
-                format!(
-                    "URL de salud inválida en servicio '{}': {}",
-                    srv.nombre, e
-                )
+                format!("URL de salud inválida en servicio '{}': {}", srv.nombre, e)
             })?;
         }
         if let Some(ref tcp) = srv.salud_tcp {
@@ -576,7 +575,10 @@ pub fn resolver_servicios_manifiesto(
         }
 
         let politica_reinicio = srv.reiniciar.unwrap_or(PoliticaReinicioServicio::EnFallo);
-        let intervalo_ms = srv.intervalo_ms.unwrap_or(DEFAULT_INTERVALO_SALUD_MS).max(10);
+        let intervalo_ms = srv
+            .intervalo_ms
+            .unwrap_or(DEFAULT_INTERVALO_SALUD_MS)
+            .max(10);
         let latido_ttl_ms = srv
             .latido_ttl_ms
             .unwrap_or(manifiesto::DEFAULT_LATIDO_TTL_MS);
@@ -842,8 +844,7 @@ pub fn preparar_artefacto_servicio(
         }
         if es_salida_luxb {
             let fuente = fuente_credencial_servicio(srv)?;
-            let cred =
-                crate::boveda::cargar_credencial_desde_fuente(&fuente, Some(&srv.entorno))?;
+            let cred = crate::boveda::cargar_credencial_desde_fuente(&fuente, Some(&srv.entorno))?;
             let clave_str = srv
                 .clave_firma
                 .as_ref()
@@ -945,7 +946,12 @@ fn escribir_atomico(ruta: &Path, datos: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "archivo".to_string());
-    let tmp = ruta.with_file_name(format!(".{}.tmp.{}.{}", nombre_base, std::process::id(), seq));
+    let tmp = ruta.with_file_name(format!(
+        ".{}.tmp.{}.{}",
+        nombre_base,
+        std::process::id(),
+        seq
+    ));
     let res = (|| -> Result<(), String> {
         let mut f = OpenOptions::new()
             .create(true)
@@ -995,7 +1001,10 @@ impl<'a> GuardiaFlock<'a> {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(format!("Error adquiriendo flock para rotación de log: {}", err));
+            return Err(format!(
+                "Error adquiriendo flock para rotación de log: {}",
+                err
+            ));
         }
     }
 }
@@ -1318,7 +1327,12 @@ impl EscritorLogRotativo {
             if let Some(mut f) = self.archivo.take() {
                 let _ = f.flush();
             }
-            rotar_en_dir(&self.dir_fd, &self.nombre_archivo, &self.ruta, self.max_respaldos)?;
+            rotar_en_dir(
+                &self.dir_fd,
+                &self.nombre_archivo,
+                &self.ruta,
+                self.max_respaldos,
+            )?;
             let (nuevo, tamano) =
                 abrir_archivo_log_en_dir(&self.dir_fd, &self.nombre_archivo, &self.ruta)?;
             self.archivo = Some(nuevo);
@@ -1400,7 +1414,9 @@ impl EscritorLogRotativo {
                     .create(true)
                     .append(true)
                     .open(&self.ruta)
-                    .map_err(|e| format!("No se pudo abrir log '{}': {}", self.ruta.display(), e))?;
+                    .map_err(|e| {
+                        format!("No se pudo abrir log '{}': {}", self.ruta.display(), e)
+                    })?;
                 self.archivo = Some(f);
             }
         }
@@ -1583,18 +1599,26 @@ pub fn seguir_logs(
     bandera_parada: Option<&AtomicBool>,
 ) -> Result<(), String> {
     if !ruta_log.is_file() {
-        return Err(format!("No existe el archivo de log '{}'", ruta_log.display()));
+        return Err(format!(
+            "No existe el archivo de log '{}'",
+            ruta_log.display()
+        ));
     }
 
     let mut file = File::open(ruta_log)
         .map_err(|e| format!("No se pudo abrir log '{}': {}", ruta_log.display(), e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("No se pudo inspeccionar log '{}': {}", ruta_log.display(), e))?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "No se pudo inspeccionar log '{}': {}",
+            ruta_log.display(),
+            e
+        )
+    })?;
     let mut offset = meta.len();
     let mut id_actual = identidad_archivo(&meta);
 
-    let iniciales = leer_ultimas_lineas_desde_archivo(&mut file, offset, ruta_log, lineas_iniciales)?;
+    let iniciales =
+        leer_ultimas_lineas_desde_archivo(&mut file, offset, ruta_log, lineas_iniciales)?;
     for l in iniciales {
         if !escribir_linea_stream(salida, &l)? {
             return Ok(());
@@ -1604,8 +1628,13 @@ pub fn seguir_logs(
         return Ok(());
     }
 
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("Error posicionando al final de '{}': {}", ruta_log.display(), e))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| {
+        format!(
+            "Error posicionando al final de '{}': {}",
+            ruta_log.display(),
+            e
+        )
+    })?;
 
     let mut pendiente: Vec<u8> = Vec::new();
     let mut faltaba_en_ruta = false;
@@ -1643,7 +1672,11 @@ pub fn seguir_logs(
                         format!("No se pudo reabrir log '{}': {}", ruta_log.display(), e)
                     })?;
                     let nueva_meta = nuevo_file.metadata().map_err(|e| {
-                        format!("No se pudo inspeccionar log '{}': {}", ruta_log.display(), e)
+                        format!(
+                            "No se pudo inspeccionar log '{}': {}",
+                            ruta_log.display(),
+                            e
+                        )
                     })?;
                     file = nuevo_file;
                     id_actual = identidad_archivo(&nueva_meta);
@@ -1830,7 +1863,10 @@ pub fn verificar_salud_http(url: &str, timeout: Duration) -> Result<u16, String>
     }
 
     if leido == 0 {
-        return Err(format!("Conexión cerrada sin respuesta HTTP desde '{}'", url));
+        return Err(format!(
+            "Conexión cerrada sin respuesta HTTP desde '{}'",
+            url
+        ));
     }
     let cabecera = String::from_utf8_lossy(&resp[..leido]);
     let primera_linea = cabecera.lines().next().unwrap_or("").trim();
@@ -1838,7 +1874,10 @@ pub fn verificar_salud_http(url: &str, timeout: Duration) -> Result<u16, String>
     let proto = partes.next().unwrap_or("");
     let codigo_str = partes.next().unwrap_or("");
     if !proto.starts_with("HTTP/1.") {
-        return Err(format!("Respuesta no HTTP desde '{}': '{}'", url, primera_linea));
+        return Err(format!(
+            "Respuesta no HTTP desde '{}': '{}'",
+            url, primera_linea
+        ));
     }
     let codigo: u16 = codigo_str
         .parse()
@@ -1863,8 +1902,13 @@ pub fn verificar_salud_latido(ruta: &Path, ttl_ms: u64) -> Result<(), String> {
     if ttl_ms == 0 {
         return Err("latido_ttl_ms debe ser mayor que 0".to_string());
     }
-    let meta = fs::metadata(ruta)
-        .map_err(|e| format!("No se encontró archivo de latido '{}': {}", ruta.display(), e))?;
+    let meta = fs::metadata(ruta).map_err(|e| {
+        format!(
+            "No se encontró archivo de latido '{}': {}",
+            ruta.display(),
+            e
+        )
+    })?;
     if !meta.is_file() {
         return Err(format!(
             "La ruta de latido '{}' no es un archivo regular",
@@ -1878,7 +1922,9 @@ pub fn verificar_salud_latido(ruta: &Path, ttl_ms: u64) -> Result<(), String> {
             e
         )
     })?;
-    let edad = SystemTime::now().duration_since(mtime).unwrap_or(Duration::ZERO);
+    let edad = SystemTime::now()
+        .duration_since(mtime)
+        .unwrap_or(Duration::ZERO);
     let limite = Duration::from_millis(ttl_ms);
     if edad > limite {
         return Err(format!(
@@ -2002,7 +2048,12 @@ struct ServicioSupervisado {
 }
 
 impl ServicioSupervisado {
-    fn nuevo(cfg: ServicioResuelto, dir_estado: &Path, max_log_bytes: u64, max_respaldos: usize) -> Result<Self, String> {
+    fn nuevo(
+        cfg: ServicioResuelto,
+        dir_estado: &Path,
+        max_log_bytes: u64,
+        max_respaldos: usize,
+    ) -> Result<Self, String> {
         let ruta_log = dir_estado.join("logs").join(format!("{}.log", cfg.nombre));
         let log = Arc::new(Mutex::new(EscritorLogRotativo::nuevo(
             ruta_log.clone(),
@@ -2143,13 +2194,17 @@ fn lanzar_servicio(
     gracia_salud_ms: u64,
     forzar_recompilar: bool,
 ) -> Result<(), String> {
-    let ruta_wasm = match preparar_artefacto_servicio(&srv.cfg, ruta_manifiesto, forzar_recompilar) {
+    let ruta_wasm = match preparar_artefacto_servicio(&srv.cfg, ruta_manifiesto, forzar_recompilar)
+    {
         Ok(p) => p,
         Err(e) => {
             srv.estado = "rechazado".to_string();
             srv.ultimo_error = Some(e.clone());
             srv.proximo_reinicio = None;
-            srv.registrar_log(&format!("[supervisor] Rechazado al preparar '{}': {}", srv.cfg.nombre, e));
+            srv.registrar_log(&format!(
+                "[supervisor] Rechazado al preparar '{}': {}",
+                srv.cfg.nombre, e
+            ));
             return Err(e);
         }
     };
@@ -2287,10 +2342,7 @@ fn serializar_estado_json(rep: &ReporteEstadoSupervisor) -> String {
             None => out.push_str("      \"ultimo_codigo_salida\": null,\n"),
         }
         match &s.ultimo_error {
-            Some(err) => out.push_str(&format!(
-                "      \"ultimo_error\": {},\n",
-                escapar_json(err)
-            )),
+            Some(err) => out.push_str(&format!("      \"ultimo_error\": {},\n", escapar_json(err))),
             None => out.push_str("      \"ultimo_error\": null,\n"),
         }
         out.push_str(&format!(
@@ -2398,10 +2450,7 @@ impl<'a> ParserJson<'a> {
 
     fn parsear_valor(&mut self) -> Result<JsonVal, String> {
         self.saltar_ws();
-        let &b = self
-            .bytes
-            .get(self.pos)
-            .ok_or("Fin inesperado en JSON")?;
+        let &b = self.bytes.get(self.pos).ok_or("Fin inesperado en JSON")?;
         match b {
             b'{' => self.parsear_obj(),
             b'[' => self.parsear_arr(),
@@ -2561,9 +2610,7 @@ impl<'a> ParserJson<'a> {
 
 fn deserializar_estado_json(contenido: &str) -> Result<ReporteEstadoSupervisor, String> {
     let raiz = ParserJson::nuevo(contenido).parsear()?;
-    let obj = raiz
-        .as_obj()
-        .ok_or("estado.json debe ser un objeto JSON")?;
+    let obj = raiz.as_obj().ok_or("estado.json debe ser un objeto JSON")?;
 
     let supervisor_pid = obj
         .get("supervisor_pid")
@@ -2882,7 +2929,10 @@ fn evaluar_dependencias_pendientes(
 
         for dep_nombre in &srv.cfg.depende_de {
             let Some(snap) = snapshots.get(dep_nombre) else {
-                fallo_dep = Some(format!("La dependencia '{}' no está supervisada", dep_nombre));
+                fallo_dep = Some(format!(
+                    "La dependencia '{}' no está supervisada",
+                    dep_nombre
+                ));
                 break;
             };
             if matches!(snap.estado.as_str(), "rechazado" | "fallido" | "detenido") {
@@ -3169,10 +3219,11 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                     }
 
                     // Reconstruir lista en el nuevo orden topológico, preservando intactos los sin cambios
-                    let mut existentes_por_nombre: BTreeMap<String, ServicioSupervisado> = servicios
-                        .drain(..)
-                        .map(|s| (s.cfg.nombre.clone(), s))
-                        .collect();
+                    let mut existentes_por_nombre: BTreeMap<String, ServicioSupervisado> =
+                        servicios
+                            .drain(..)
+                            .map(|s| (s.cfg.nombre.clone(), s))
+                            .collect();
 
                     for nuevo_cfg in nuevos {
                         if let Some(mut existente) = existentes_por_nombre.remove(&nuevo_cfg.nombre)
@@ -3368,8 +3419,7 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                             );
                             srv.backoff_actual_ms = espera;
                             srv.estado = "esperando_reinicio".to_string();
-                            srv.proximo_reinicio =
-                                Some(ahora + Duration::from_millis(espera));
+                            srv.proximo_reinicio = Some(ahora + Duration::from_millis(espera));
                             srv.registrar_log(&format!(
                                 "[supervisor] Programado reinicio #{} de '{}' en {}ms",
                                 srv.reinicios + 1,
@@ -3397,12 +3447,12 @@ pub fn ejecutar_supervisor(ruta_manifiesto: &Path, cfg: &ConfigSupervisor) -> Re
                         if let Some(chequeo) = srv.cfg.chequeo_salud() {
                             let esperando_dep = dependencias_esperadas.contains(&srv.cfg.nombre)
                                 && srv.salud_estado != "saludable";
-                            let gracia_efectiva = srv.cfg.gracia_inicio_ms.unwrap_or(cfg.gracia_salud_ms);
-                            let toca_liveness = srv
-                                .proximo_chequeo_salud
-                                .is_some_and(|p| ahora >= p)
-                                && ahora.saturating_duration_since(proc.arrancado)
-                                    >= Duration::from_millis(gracia_efectiva);
+                            let gracia_efectiva =
+                                srv.cfg.gracia_inicio_ms.unwrap_or(cfg.gracia_salud_ms);
+                            let toca_liveness =
+                                srv.proximo_chequeo_salud.is_some_and(|p| ahora >= p)
+                                    && ahora.saturating_duration_since(proc.arrancado)
+                                        >= Duration::from_millis(gracia_efectiva);
                             let toca_sondeo_arranque = esperando_dep
                                 && srv.proximo_sondeo_arranque.is_none_or(|p| ahora >= p);
 
@@ -3479,8 +3529,7 @@ pub fn iniciar_segundo_plano(
     ruta_manifiesto: &Path,
     cfg: &ConfigSupervisor,
 ) -> Result<u32, String> {
-    let (manifiesto, ruta_man_abs) =
-        manifiesto::cargar_manifiesto_desde_archivo(ruta_manifiesto)?;
+    let (manifiesto, ruta_man_abs) = manifiesto::cargar_manifiesto_desde_archivo(ruta_manifiesto)?;
     let _ = resolver_servicios_manifiesto(&manifiesto, &ruta_man_abs, &cfg.solo_servicios)?;
 
     let raiz_proyecto = raiz_desde_manifiesto(&ruta_man_abs);
@@ -3577,10 +3626,7 @@ pub fn iniciar_segundo_plano(
             }
             Ok(None) => {}
             Err(e) => {
-                return Err(format!(
-                    "Error esperando arranque en segundo plano: {}",
-                    e
-                ));
+                return Err(format!("Error esperando arranque en segundo plano: {}", e));
             }
         }
         if Instant::now() >= limite {
@@ -3614,7 +3660,10 @@ pub fn detener_control(
                         return Ok(());
                     }
                 } else {
-                    return Err(format!("El servicio '{}' no está gestionado por el supervisor", nombre));
+                    return Err(format!(
+                        "El servicio '{}' no está gestionado por el supervisor",
+                        nombre
+                    ));
                 }
             }
             if Instant::now() >= limite {
@@ -3673,7 +3722,8 @@ fn resolver_manifiesto_cli(manifiesto_cli: Option<&str>) -> Result<PathBuf, Stri
             }
         }
         None => manifiesto::buscar_manifiesto(Path::new(".")).ok_or_else(|| {
-            "No se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)".to_string()
+            "No se encontró 'lux.toml' en el directorio actual (usa --manifiesto <ruta>)"
+                .to_string()
         }),
     }
 }
@@ -3852,7 +3902,10 @@ pub fn ejecutar_cli_servicio(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("Opción desconocida para 'lux servicio {}': '{}'", subcmd, arg));
+                return Err(format!(
+                    "Opción desconocida para 'lux servicio {}': '{}'",
+                    subcmd, arg
+                ));
             }
             arg => {
                 posicionales.push(arg.to_string());
@@ -4076,7 +4129,10 @@ mod tests {
         let ruta_grande = tmp.join("grande.log");
         let mut contenido = String::new();
         for i in 1..=400 {
-            contenido.push_str(&format!("linea_{:04}_contenido_de_relleno_para_superar_8kb\n", i));
+            contenido.push_str(&format!(
+                "linea_{:04}_contenido_de_relleno_para_superar_8kb\n",
+                i
+            ));
         }
         fs::write(&ruta_grande, contenido).unwrap();
         let ultimas_5 = leer_ultimas_lineas(&ruta_grande, 5).unwrap();
@@ -4113,7 +4169,8 @@ mod tests {
             if let Ok((mut s, _)) = listener_500.accept() {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+                let _ =
+                    s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
             }
         });
         let res_500 = verificar_salud_http(
@@ -4449,8 +4506,8 @@ entrada = "a.lux"
                 if let Ok(rep) = leer_estado(&dir_est_ord_h) {
                     let todos_activos = rep.servicios.len() == 3
                         && rep.servicios.iter().all(|s| s.estado == "activo");
-                    let c_listo = fs::read_to_string(&eventos_h)
-                        .is_ok_and(|t| t.contains("start:c"));
+                    let c_listo =
+                        fs::read_to_string(&eventos_h).is_ok_and(|t| t.contains("start:c"));
                     if todos_activos && c_listo {
                         break;
                     }
@@ -4476,14 +4533,7 @@ entrada = "a.lux"
         let lineas: Vec<&str> = ev_txt.lines().collect();
         assert_eq!(
             lineas,
-            vec![
-                "start:a",
-                "start:b",
-                "start:c",
-                "stop:c",
-                "stop:b",
-                "stop:a",
-            ],
+            vec!["start:a", "start:b", "start:c", "stop:c", "stop:b", "stop:a",],
             "orden inesperado:\n{}",
             ev_txt
         );
@@ -4519,7 +4569,9 @@ entrada = "a.lux"
         let ruta_log = tmp.join("srv.log");
         let mut escritor = EscritorLogRotativo::nuevo(ruta_log.clone(), 280, 3).unwrap();
         for i in 1..=3 {
-            escritor.escribir_linea(&format!("inicial_{:02}", i)).unwrap();
+            escritor
+                .escribir_linea(&format!("inicial_{:02}", i))
+                .unwrap();
         }
 
         let (tx, rx) = mpsc::channel::<String>();
@@ -4527,7 +4579,10 @@ entrada = "a.lux"
         let parar_h = Arc::clone(&parar);
         let ruta_h = ruta_log.clone();
         let handle = thread::spawn(move || {
-            let mut emisor = EmisorCanal { tx, buf: Vec::new() };
+            let mut emisor = EmisorCanal {
+                tx,
+                buf: Vec::new(),
+            };
             seguir_logs(&ruta_h, 2, &mut emisor, Some(&parar_h)).unwrap();
         });
 
@@ -4572,7 +4627,10 @@ entrada = "a.lux"
             let tag = format!("vivo_{:02}_", i);
             esperar_contiene(&tag);
         }
-        assert!(tmp.join("srv.log.1").is_file(), "debe haber rotado a srv.log.1");
+        assert!(
+            tmp.join("srv.log.1").is_file(),
+            "debe haber rotado a srv.log.1"
+        );
 
         // Truncado in-place del archivo actual
         drop(escritor);
@@ -4672,7 +4730,9 @@ entrada = "worker.lux"
         let bytes_firmados = fs::read(&wasm_out).unwrap();
         match crate::sello::verificar_wasm(&bytes_firmados, Some(id.clave_publica())).unwrap() {
             crate::sello::EstadoSello::Valido(info) => assert_eq!(info.autor, "CARC3LT-SRV"),
-            crate::sello::EstadoSello::SinSello => panic!("el artefacto del servicio debió quedar firmado"),
+            crate::sello::EstadoSello::SinSello => {
+                panic!("el artefacto del servicio debió quedar firmado")
+            }
         }
 
         let wasm_sin = dir.join("crudo.wasm");
@@ -4717,9 +4777,21 @@ entrada = "crudo.wasm"
         let contenido_actual = fs::read_to_string(&ruta_log).unwrap();
         let contenido_1 = fs::read_to_string(dir.join("prog.log.1")).unwrap();
         let contenido_2 = fs::read_to_string(dir.join("prog.log.2")).unwrap();
-        assert!(contenido_2.contains("lote_uno_"), "esperado lote 1 en .log.2: {}", contenido_2);
-        assert!(contenido_1.contains("lote_dos_"), "esperado lote 2 en .log.1: {}", contenido_1);
-        assert!(contenido_actual.contains("lote_tres_"), "esperado lote 3 en .log: {}", contenido_actual);
+        assert!(
+            contenido_2.contains("lote_uno_"),
+            "esperado lote 1 en .log.2: {}",
+            contenido_2
+        );
+        assert!(
+            contenido_1.contains("lote_dos_"),
+            "esperado lote 2 en .log.1: {}",
+            contenido_1
+        );
+        assert!(
+            contenido_actual.contains("lote_tres_"),
+            "esperado lote 3 en .log: {}",
+            contenido_actual
+        );
 
         // Siguiente rotación debe descartar .log.2 antiguo y promover .1 -> .2, .log -> .1
         escritor.escribir_linea("lote_cuatro_dddddddddddd").unwrap();
@@ -4781,7 +4853,12 @@ entrada = "crudo.wasm"
         let log_fifo = dir.join("pre_fifo.log");
         let c_fifo = CString::new(log_fifo.as_os_str().as_bytes()).unwrap();
         let rc_fifo = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
-        assert_eq!(rc_fifo, 0, "mkfifo falló: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            rc_fifo,
+            0,
+            "mkfifo falló: {}",
+            std::io::Error::last_os_error()
+        );
         let err_fifo = EscritorLogRotativo::nuevo(log_fifo, 100, 2)
             .err()
             .expect("debe rechazar FIFO");
@@ -4811,7 +4888,8 @@ entrada = "crudo.wasm"
         let log_atk2 = dir.join("atk2.log");
         let mut esc2 = EscritorLogRotativo::nuevo(log_atk2.clone(), 60, 2).unwrap();
         esc2.escribir_linea("linea_inicial_a_1234567890").unwrap();
-        esc2.escribir_linea("linea_dispara_rotacion_1_12345").unwrap();
+        esc2.escribir_linea("linea_dispara_rotacion_1_12345")
+            .unwrap();
         let resp1 = dir.join("atk2.log.1");
         assert!(resp1.is_file());
         fs::remove_file(&resp1).unwrap();

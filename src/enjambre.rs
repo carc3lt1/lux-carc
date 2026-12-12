@@ -107,7 +107,9 @@ impl PaqueteMigracion {
 
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         key.seal_in_place_append_tag(nonce, Aad::from(MAGIA_SWARM), &mut payload)
-            .map_err(|_| "error cifrando paquete Enjambre con AEAD ChaCha20-Poly1305".to_string())?;
+            .map_err(|_| {
+                "error cifrando paquete Enjambre con AEAD ChaCha20-Poly1305".to_string()
+            })?;
 
         let mut salida = Vec::with_capacity(MAGIA_SWARM.len() + NONCE_LEN + payload.len());
         salida.extend_from_slice(MAGIA_SWARM);
@@ -170,10 +172,18 @@ impl PaqueteMigracion {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         if ahora_ms.abs_diff(timestamp_ms) > VENTANA_REPLAY_MS {
-            return Err("paquete de migración expirado o fuera de ventana de tiempo (±60s)".to_string());
+            return Err(
+                "paquete de migración expirado o fuera de ventana de tiempo (±60s)".to_string(),
+            );
         }
 
-        registrar_y_verificar_replay(huella, timestamp_ms, ahora_ms, ruta_almacen, usar_cache_memoria)?;
+        registrar_y_verificar_replay(
+            huella,
+            timestamp_ms,
+            ahora_ms,
+            ruta_almacen,
+            usar_cache_memoria,
+        )?;
 
         let wasm_bytes = c.r_bytes()?;
         let permisos = c.r_str()?;
@@ -268,13 +278,19 @@ fn registrar_y_verificar_replay(
             }
         }
         if entradas_disco.contains_key(&huella_hex) {
-            return Err("ataque de repetición (replay) detectado en almacén persistente Enjambre".to_string());
+            return Err(
+                "ataque de repetición (replay) detectado en almacén persistente Enjambre"
+                    .to_string(),
+            );
         }
         entradas_disco.insert(huella_hex, timestamp_ms);
         let mut out = String::new();
         for (h, ts) in &entradas_disco {
-            out.push_str(&format!("{} {}
-", h, ts));
+            out.push_str(&format!(
+                "{} {}
+",
+                h, ts
+            ));
         }
         let _ = std::fs::write(ruta, out);
     }
@@ -325,10 +341,7 @@ pub fn enviar_migracion(
     }
 }
 
-pub fn recibir_migracion(
-    stream: &mut TcpStream,
-    clave: &str,
-) -> Result<PaqueteMigracion, String> {
+pub fn recibir_migracion(stream: &mut TcpStream, clave: &str) -> Result<PaqueteMigracion, String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -338,7 +351,10 @@ pub fn recibir_migracion(
         .map_err(|e| format!("error leyendo tamaño de paquete: {}", e))?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_TAMANO_PAQUETE {
-        return Err(format!("tamaño de paquete de migración inválido: {} bytes", len));
+        return Err(format!(
+            "tamaño de paquete de migración inválido: {} bytes",
+            len
+        ));
     }
 
     let mut datos = vec![0u8; len];
@@ -448,7 +464,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-
 // ==================== PUENTE IPC REMOTO DEL MICROKERNEL (lux://red/*) ====================
 
 const MAGIA_KIPC: &[u8; 9] = b"LUXKIPC01";
@@ -487,7 +502,11 @@ fn kipc_cifrar_marco(clave: &str, aad: &[u8], plano: &[u8]) -> Result<Vec<u8>, S
     Ok(marco)
 }
 
-fn kipc_descifrar_marco(clave: &str, aad: &[u8], marco: &[u8]) -> Result<(Vec<u8>, [u8; NONCE_LEN]), String> {
+fn kipc_descifrar_marco(
+    clave: &str,
+    aad: &[u8],
+    marco: &[u8],
+) -> Result<(Vec<u8>, [u8; NONCE_LEN]), String> {
     let min_len = MAGIA_KIPC.len() + NONCE_LEN + 16;
     if marco.len() < min_len || &marco[..MAGIA_KIPC.len()] != MAGIA_KIPC {
         return Err("Cabecera de paquete IPC remoto inválida".to_string());
@@ -499,13 +518,17 @@ fn kipc_descifrar_marco(clave: &str, aad: &[u8], marco: &[u8]) -> Result<(Vec<u8
     let mut buf = marco[MAGIA_KIPC.len() + NONCE_LEN..].to_vec();
     let plano = key
         .open_in_place(nonce, Aad::from(aad), &mut buf)
-        .map_err(|_| "Autenticación AEAD fallida en puente IPC remoto (clave incorrecta o paquete alterado)".to_string())?;
+        .map_err(|_| {
+            "Autenticación AEAD fallida en puente IPC remoto (clave incorrecta o paquete alterado)"
+                .to_string()
+        })?;
     Ok((plano.to_vec(), nonce_bytes))
 }
 
 fn kipc_verificar_replay(timestamp_ms: u64, nonce: &[u8; NONCE_LEN]) -> Result<(), String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u8; NONCE_LEN], u64>>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<[u8; NONCE_LEN], u64>>,
+    > = std::sync::OnceLock::new();
     let ahora = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -561,7 +584,10 @@ fn kipc_leer_str(buf: &[u8], pos: &mut usize) -> Result<String, String> {
 
 fn kipc_escribir_paquete(stream: &mut TcpStream, marco: &[u8]) -> Result<(), String> {
     if marco.len() > MAX_TAMANO_KIPC {
-        return Err(format!("Paquete IPC excede el límite ({} bytes)", marco.len()));
+        return Err(format!(
+            "Paquete IPC excede el límite ({} bytes)",
+            marco.len()
+        ));
     }
     let len = (marco.len() as u32).to_le_bytes();
     stream
@@ -578,7 +604,10 @@ fn kipc_leer_paquete(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Error leyendo longitud IPC remoto: {}", e))?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_TAMANO_KIPC {
-        return Err(format!("Tamaño de paquete IPC remoto inválido: {} bytes", len));
+        return Err(format!(
+            "Tamaño de paquete IPC remoto inválido: {} bytes",
+            len
+        ));
     }
     let mut buf = vec![0u8; len];
     stream
@@ -699,7 +728,13 @@ pub fn iniciar_puente_kernel_remoto(
     bind_addr: &str,
     clave: String,
     nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
-) -> Result<(std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>), String> {
+) -> Result<
+    (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
+    String,
+> {
     let listener = std::net::TcpListener::bind(bind_addr)
         .map_err(|e| format!("No se pudo abrir puente kernel en '{}': {}", bind_addr, e))?;
     let local_addr = listener
@@ -742,7 +777,11 @@ mod tests {
 
     #[test]
     fn roundtrip_paquete_enjambre_y_rechazo_hmac() {
-        let mut caps = Capacidades { consola: true, estado: true, ..Default::default() };
+        let mut caps = Capacidades {
+            consola: true,
+            estado: true,
+            ..Default::default()
+        };
         caps.agregar_red(Some("127.0.0.1:9000"));
 
         let mem = vec![0xABu8; 65536];
@@ -769,12 +808,16 @@ mod tests {
             .expect("verificar paquete");
         assert_eq!(rec.programa, "api.lux");
         assert_eq!(rec.estado_persistente.len(), 2);
-        assert!(rec.snapshot_memoria.as_ref().unwrap().verificar_integridad());
+        assert!(rec
+            .snapshot_memoria
+            .as_ref()
+            .unwrap()
+            .verificar_integridad());
         assert!(rec.capacidades().estado);
 
         // Rechazo con clave incorrecta
-        let err_clave = PaqueteMigracion::deserializar_verificado(&firmado, "otra-clave")
-            .unwrap_err();
+        let err_clave =
+            PaqueteMigracion::deserializar_verificado(&firmado, "otra-clave").unwrap_err();
         assert!(err_clave.contains("AEAD"), "err={}", err_clave);
 
         // Rechazo si se altera un solo byte del payload
@@ -788,24 +831,43 @@ mod tests {
 
     #[test]
     fn test_v31_enjambre_rechaza_replay_y_expirado() {
-        let caps = Capacidades { consola: true, ..Default::default() };
-        let mut p = PaqueteMigracion::nuevo("app.lux", "nodo-a", vec![0, 97, 115, 109], &caps, vec![], vec![], None);
+        let caps = Capacidades {
+            consola: true,
+            ..Default::default()
+        };
+        let mut p = PaqueteMigracion::nuevo(
+            "app.lux",
+            "nodo-a",
+            vec![0, 97, 115, 109],
+            &caps,
+            vec![],
+            vec![],
+            None,
+        );
         let firmado = p.serializar_firmado("clave-secreta-31").expect("firmar");
         assert!(PaqueteMigracion::deserializar_verificado(&firmado, "clave-secreta-31").is_ok());
         // Segundo intento con el mismo paquete debe ser bloqueado como replay
-        let err_rep = PaqueteMigracion::deserializar_verificado(&firmado, "clave-secreta-31").unwrap_err();
+        let err_rep =
+            PaqueteMigracion::deserializar_verificado(&firmado, "clave-secreta-31").unwrap_err();
         assert!(err_rep.contains("replay"), "err={}", err_rep);
 
         // Paquete con timestamp viejo (> 60s) debe ser rechazado
         p.timestamp_ms = p.timestamp_ms.saturating_sub(120_000);
-        let viejo = p.serializar_firmado("clave-secreta-31").expect("firmar viejo");
-        let err_exp = PaqueteMigracion::deserializar_verificado(&viejo, "clave-secreta-31").unwrap_err();
+        let viejo = p
+            .serializar_firmado("clave-secreta-31")
+            .expect("firmar viejo");
+        let err_exp =
+            PaqueteMigracion::deserializar_verificado(&viejo, "clave-secreta-31").unwrap_err();
         assert!(err_exp.contains("expirado"), "err={}", err_exp);
     }
 
     #[test]
     fn test_v32_enjambre_cifrado_confidencialidad_y_replay_persistente() {
-        let caps = Capacidades { consola: true, estado: true, ..Default::default() };
+        let caps = Capacidades {
+            consola: true,
+            estado: true,
+            ..Default::default()
+        };
         let secreto_estado = "TOKEN_SECRETO_CONFIDENCIAL_V32";
         let paq = PaqueteMigracion::nuevo(
             "servicio_pagos.lux",
@@ -819,11 +881,16 @@ mod tests {
         let cifrado = paq.serializar_firmado("clave-maestra-v32").expect("cifrar");
 
         // Confidencialidad: ningún secreto en claro puede aparecer en el paquete en tránsito
-        assert!(!cifrado.windows(secreto_estado.len()).any(|w| w == secreto_estado.as_bytes()));
-        assert!(!cifrado.windows(b"servicio_pagos.lux".len()).any(|w| w == b"servicio_pagos.lux"));
+        assert!(!cifrado
+            .windows(secreto_estado.len())
+            .any(|w| w == secreto_estado.as_bytes()));
+        assert!(!cifrado
+            .windows(b"servicio_pagos.lux".len())
+            .any(|w| w == b"servicio_pagos.lux"));
 
         // Persistencia anti-replay simulando reinicio del proceso (sin caché en memoria)
-        let almacen = std::env::temp_dir().join(format!("lux_v32_replay_{}.log", std::process::id()));
+        let almacen =
+            std::env::temp_dir().join(format!("lux_v32_replay_{}.log", std::process::id()));
         let _ = std::fs::remove_file(&almacen);
 
         let rec = PaqueteMigracion::deserializar_verificado_con_almacen(
@@ -842,7 +909,11 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err_replay_disco.contains("replay"), "err={}", err_replay_disco);
+        assert!(
+            err_replay_disco.contains("replay"),
+            "err={}",
+            err_replay_disco
+        );
 
         let _ = std::fs::remove_file(&almacen);
     }
