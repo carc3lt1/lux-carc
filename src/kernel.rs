@@ -2,11 +2,25 @@ use crate::ast::Capacidades;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_SALTOS_MONTAJE: usize = 8;
 const MAX_EVENTOS_KERNEL: usize = 256;
+const MAX_HISTORIAL_PROCESOS: usize = 256;
+const MAX_MONTAJES: usize = 256;
+
+fn lock_seguro<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_seguro<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_seguro<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Espacios reservados del direccionamiento lógico `lux://<espacio>/<ruta>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -309,7 +323,7 @@ impl BuzonIpc {
 
     /// Encola un mensaje en O(1). Devuelve `Ok(false)` si el buzón alcanzó su cuota (backpressure).
     pub fn enviar(&self, msg: MensajeIpc) -> Result<bool, String> {
-        let mut st = self.estado.lock().unwrap();
+        let mut st = lock_seguro(&self.estado);
         if st.cerrado {
             return Err("El buzón del proceso destino está cerrado".to_string());
         }
@@ -325,7 +339,7 @@ impl BuzonIpc {
 
     /// Recibe el siguiente mensaje bloqueando hasta `timeout_ms` (0 = no bloqueante).
     pub fn recibir(&self, timeout_ms: u64) -> Option<MensajeIpc> {
-        let mut st = self.estado.lock().unwrap();
+        let mut st = lock_seguro(&self.estado);
         if let Some(m) = st.cola.pop_front() {
             st.recibidos += 1;
             return Some(m);
@@ -346,19 +360,22 @@ impl BuzonIpc {
             if ahora >= limite {
                 return None;
             }
-            let (nuevo, _) = self.cv.wait_timeout(st, limite - ahora).unwrap();
+            let (nuevo, _) = self
+                .cv
+                .wait_timeout(st, limite - ahora)
+                .unwrap_or_else(|e| e.into_inner());
             st = nuevo;
         }
     }
 
     pub fn cerrar(&self) {
-        let mut st = self.estado.lock().unwrap();
+        let mut st = lock_seguro(&self.estado);
         st.cerrado = true;
         self.cv.notify_all();
     }
 
     pub fn metricas(&self) -> (usize, u64, u64, u64) {
-        let st = self.estado.lock().unwrap();
+        let st = lock_seguro(&self.estado);
         (st.cola.len(), st.enviados, st.recibidos, st.rechazados)
     }
 }
@@ -444,19 +461,19 @@ impl SenalSegmento {
     }
 
     fn notificar(&self, nueva_version: u64) {
-        let mut est = self.estado.lock().unwrap();
+        let mut est = lock_seguro(&self.estado);
         est.frame_version = nueva_version;
         self.condvar.notify_all();
     }
 
     fn cerrar(&self) {
-        let mut est = self.estado.lock().unwrap();
+        let mut est = lock_seguro(&self.estado);
         est.cerrado = true;
         self.condvar.notify_all();
     }
 
     fn esperar_cambio(&self, version_conocida: u64, timeout_ms: u64) -> u64 {
-        let mut est = self.estado.lock().unwrap();
+        let mut est = lock_seguro(&self.estado);
         if est.frame_version > version_conocida || est.cerrado || timeout_ms == 0 {
             return est.frame_version;
         }
@@ -467,7 +484,10 @@ impl SenalSegmento {
                 break;
             }
             let restante = limite.saturating_duration_since(ahora);
-            let (guard, res) = self.condvar.wait_timeout(est, restante).unwrap();
+            let (guard, res) = self
+                .condvar
+                .wait_timeout(est, restante)
+                .unwrap_or_else(|e| e.into_inner());
             est = guard;
             if res.timed_out() {
                 break;
@@ -698,7 +718,7 @@ pub struct RegistroProceso {
 
 impl RegistroProceso {
     pub fn estado(&self) -> EstadoProceso {
-        self.meta.lock().unwrap().estado.clone()
+        lock_seguro(&self.meta).estado.clone()
     }
 }
 
@@ -793,7 +813,13 @@ impl NucleoLux {
             return Err(format!("Montaje circular directo prohibido: '{}'", alias_c));
         }
 
-        let mut tabla = self.montajes.write().unwrap();
+        let mut tabla = write_seguro(&self.montajes);
+        if !tabla.contains_key(&alias_c) && tabla.len() >= MAX_MONTAJES {
+            return Err(format!(
+                "Límite máximo de montajes alcanzado ({})",
+                MAX_MONTAJES
+            ));
+        }
 
         // Verificar que no se introduzca un ciclo
         let mut cursor = destino_c.clone();
@@ -824,7 +850,7 @@ impl NucleoLux {
 
     pub fn desmontar(&self, alias_str: &str) -> Result<bool, String> {
         let (_, alias) = parsear_prefijo_montaje(alias_str, false)?;
-        let removido = self.montajes.write().unwrap().remove(&alias).is_some();
+        let removido = write_seguro(&self.montajes).remove(&alias).is_some();
         if removido {
             self.registrar_evento("desmontar", 0, &alias, "alias removido");
         }
@@ -834,7 +860,7 @@ impl NucleoLux {
     /// Resuelve una dirección siguiendo la tabla de montajes (exacta o por prefijo) hasta su destino canónico.
     pub fn resolver_direccion(&self, entrada: &str) -> Result<DireccionKernel, String> {
         let inicial = DireccionKernel::parsear(entrada)?;
-        let tabla = self.montajes.read().unwrap();
+        let tabla = read_seguro(&self.montajes);
         let mut actual = inicial.canonica();
         let mut visitados = HashSet::new();
         visitados.insert(actual.clone());
@@ -867,9 +893,7 @@ impl NucleoLux {
                 ruta,
             } => {
                 let canon = format!("lux://proc/{}", ruta);
-                self.rutas_proc
-                    .read()
-                    .unwrap()
+                read_seguro(&self.rutas_proc)
                     .get(&canon)
                     .copied()
                     .ok_or_else(|| format!("No existe ningún proceso activo en '{}'", canon))
@@ -929,8 +953,8 @@ impl NucleoLux {
         }
 
         // Reservar ruta lógica y verificar cuota de forma atómica (orden: rutas_proc -> procesos)
-        let mut rutas = self.rutas_proc.write().unwrap();
-        let mut procs = self.procesos.write().unwrap();
+        let mut rutas = write_seguro(&self.rutas_proc);
+        let mut procs = write_seguro(&self.procesos);
 
         let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
         if activos >= self.config.max_procesos {
@@ -984,20 +1008,20 @@ impl NucleoLux {
     }
 
     pub fn obtener_proceso(&self, pid: u64) -> Option<Arc<RegistroProceso>> {
-        self.procesos.read().unwrap().get(&pid).cloned()
+        read_seguro(&self.procesos).get(&pid).cloned()
     }
 
     pub fn actualizar_estado(&self, pid: u64, nuevo: EstadoProceso) -> Result<(), String> {
         let proc = self
             .obtener_proceso(pid)
             .ok_or_else(|| format!("Proceso @{} no encontrado", pid))?;
-        proc.meta.lock().unwrap().estado = nuevo;
+        lock_seguro(&proc.meta).estado = nuevo;
         Ok(())
     }
 
     pub fn registrar_fuel(&self, pid: u64, consumido: u64) {
         if let Some(proc) = self.obtener_proceso(pid) {
-            proc.meta.lock().unwrap().fuel_consumido = consumido;
+            lock_seguro(&proc.meta).fuel_consumido = consumido;
         }
     }
 
@@ -1016,7 +1040,7 @@ impl NucleoLux {
         }
         let ahora = Instant::now();
         let ventana = Duration::from_millis(self.config.ventana_reinicios_ms);
-        let mut meta = proc.meta.lock().unwrap();
+        let mut meta = lock_seguro(&proc.meta);
         meta.reinicios_recientes
             .retain(|&t| ahora.saturating_duration_since(t) <= ventana);
         if meta.reinicios_recientes.len() >= self.config.max_reinicios_ventana {
@@ -1030,12 +1054,12 @@ impl NucleoLux {
     pub fn registrar_reinicio(&self, pid: u64, motivo: &str) {
         if let Some(proc) = self.obtener_proceso(pid) {
             {
-                let mut meta = proc.meta.lock().unwrap();
+                let mut meta = lock_seguro(&proc.meta);
                 meta.estado = EstadoProceso::Iniciando;
                 meta.contextos_rpc.clear();
             }
-            self.circuit_breakers.lock().unwrap().remove(&pid);
-            let mut rpcs = self.rpcs.lock().unwrap();
+            lock_seguro(&self.circuit_breakers).remove(&pid);
+            let mut rpcs = lock_seguro(&self.rpcs);
             let huerfanos: Vec<u64> = rpcs
                 .iter()
                 .filter(|(_, e)| e.destino_pid == pid)
@@ -1043,7 +1067,7 @@ impl NucleoLux {
                 .collect();
             for cid in huerfanos {
                 if let Some(est) = rpcs.remove(&cid) {
-                    *est.resultado.lock().unwrap() = Some(Err(format!(
+                    *lock_seguro(&est.resultado) = Some(Err(format!(
                         "Proceso destino @{} ('{}') falló y se está reiniciando ({})",
                         pid, proc.direccion, motivo
                     )));
@@ -1058,7 +1082,7 @@ impl NucleoLux {
     /// Detiene todos los procesos activos excepto el indicado (limpieza al finalizar el proceso raíz).
     pub fn detener_todos_activos_excepto(&self, excluir_pid: u64) {
         let activos: Vec<u64> = {
-            let procs = self.procesos.read().unwrap();
+            let procs = read_seguro(&self.procesos);
             procs
                 .values()
                 .filter(|p| p.pid != excluir_pid && p.estado().esta_activo())
@@ -1081,16 +1105,16 @@ impl NucleoLux {
         };
 
         {
-            let mut meta = proc.meta.lock().unwrap();
+            let mut meta = lock_seguro(&proc.meta);
             meta.estado = estado_final.clone();
             meta.contextos_rpc.clear();
         }
         proc.buzon.cerrar();
-        self.circuit_breakers.lock().unwrap().remove(&pid);
+        lock_seguro(&self.circuit_breakers).remove(&pid);
 
         // Liberar ruta lógica si sigue apuntando a este PID
         {
-            let mut rutas = self.rutas_proc.write().unwrap();
+            let mut rutas = write_seguro(&self.rutas_proc);
             if rutas.get(&proc.direccion).copied() == Some(pid) {
                 rutas.remove(&proc.direccion);
             }
@@ -1101,7 +1125,7 @@ impl NucleoLux {
 
         // Desbloquear inmediatamente cualquier RPC síncrono esperando a este PID (anti-deadlock)
         {
-            let mut rpcs = self.rpcs.lock().unwrap();
+            let mut rpcs = lock_seguro(&self.rpcs);
             let huérfanos: Vec<u64> = rpcs
                 .iter()
                 .filter(|(_, e)| e.destino_pid == pid)
@@ -1109,7 +1133,7 @@ impl NucleoLux {
                 .collect();
             for cid in huérfanos {
                 if let Some(est) = rpcs.remove(&cid) {
-                    *est.resultado.lock().unwrap() = Some(Err(format!(
+                    *lock_seguro(&est.resultado) = Some(Err(format!(
                         "Proceso destino @{} ('{}') terminó antes de responder ({})",
                         pid, proc.direccion, detalle
                     )));
@@ -1141,6 +1165,23 @@ impl NucleoLux {
                         deadline: None,
                     };
                     let _ = padre.buzon.enviar(msg);
+                }
+            }
+        }
+
+        // Podar historial de procesos inactivos más antiguos conservando siempre activos y los más recientes
+        {
+            let mut procs = write_seguro(&self.procesos);
+            if procs.len() > MAX_HISTORIAL_PROCESOS {
+                let mut inactivos: Vec<u64> = procs
+                    .iter()
+                    .filter(|(_, p)| !p.estado().esta_activo())
+                    .map(|(&id, _)| id)
+                    .collect();
+                inactivos.sort_unstable();
+                let a_podar = (procs.len() - MAX_HISTORIAL_PROCESOS).min(inactivos.len());
+                for id in inactivos.into_iter().take(a_podar) {
+                    procs.remove(&id);
                 }
             }
         }
@@ -1192,21 +1233,21 @@ impl NucleoLux {
             .ok_or_else(|| format!("Proceso @{} no encontrado", pid))?;
         let estado_prev = proc.estado();
         if estado_prev == EstadoProceso::Ejecutando && timeout_ms > 0 {
-            proc.meta.lock().unwrap().estado = EstadoProceso::EsperandoIpc;
+            lock_seguro(&proc.meta).estado = EstadoProceso::EsperandoIpc;
         }
         let msg = proc.buzon.recibir(timeout_ms);
         if let Some(ref m) = msg {
             if let (Some(cid), Some(dl)) = (m.corr_id, m.deadline) {
                 let activos: HashSet<u64> = {
-                    let rpcs = self.rpcs.lock().unwrap();
-                    let meta = proc.meta.lock().unwrap();
+                    let rpcs = lock_seguro(&self.rpcs);
+                    let meta = lock_seguro(&proc.meta);
                     meta.contextos_rpc
                         .iter()
                         .filter(|(old_cid, _)| rpcs.contains_key(old_cid))
                         .map(|(old_cid, _)| *old_cid)
                         .collect()
                 };
-                let mut meta = proc.meta.lock().unwrap();
+                let mut meta = lock_seguro(&proc.meta);
                 if meta.estado == EstadoProceso::EsperandoIpc {
                     meta.estado = EstadoProceso::Ejecutando;
                 }
@@ -1215,7 +1256,7 @@ impl NucleoLux {
                 return Ok(msg);
             }
         }
-        let mut meta = proc.meta.lock().unwrap();
+        let mut meta = lock_seguro(&proc.meta);
         if meta.estado == EstadoProceso::EsperandoIpc {
             meta.estado = EstadoProceso::Ejecutando;
         }
@@ -1236,7 +1277,7 @@ impl NucleoLux {
         destino_uri: &str,
     ) -> Result<bool, ErrorRpc> {
         let ahora = Instant::now();
-        let mut cbs = self.circuit_breakers.lock().unwrap();
+        let mut cbs = lock_seguro(&self.circuit_breakers);
         match cbs.get_mut(&destino_pid) {
             None | Some(EstadoCircuitBreaker::Cerrado { .. }) => Ok(false),
             Some(st @ EstadoCircuitBreaker::Abierto { .. }) => {
@@ -1276,7 +1317,7 @@ impl NucleoLux {
     }
 
     fn registrar_exito_cb(&self, destino_pid: u64) {
-        let mut cbs = self.circuit_breakers.lock().unwrap();
+        let mut cbs = lock_seguro(&self.circuit_breakers);
         cbs.insert(
             destino_pid,
             EstadoCircuitBreaker::Cerrado {
@@ -1289,7 +1330,7 @@ impl NucleoLux {
         let umbral = self.umbral_cb_efectivo();
         let enfriamiento = self.enfriamiento_cb_efectivo();
         let ahora = Instant::now();
-        let mut cbs = self.circuit_breakers.lock().unwrap();
+        let mut cbs = lock_seguro(&self.circuit_breakers);
         match cbs.get_mut(&destino_pid) {
             Some(EstadoCircuitBreaker::Cerrado {
                 fallos_consecutivos,
@@ -1335,7 +1376,7 @@ impl NucleoLux {
     }
 
     fn liberar_sonda_cb(&self, destino_pid: u64) {
-        let mut cbs = self.circuit_breakers.lock().unwrap();
+        let mut cbs = lock_seguro(&self.circuit_breakers);
         if let Some(EstadoCircuitBreaker::SemiAbierto { sonda_en_vuelo }) = cbs.get_mut(&destino_pid)
         {
             *sonda_en_vuelo = false;
@@ -1402,9 +1443,7 @@ impl NucleoLux {
         let ahora = Instant::now();
         let deadline_propio = ahora + Duration::from_millis(timeout_ms.max(1));
         let deadline_padre = origen_proc.as_ref().and_then(|p| {
-            p.meta
-                .lock()
-                .unwrap()
+            lock_seguro(&p.meta)
                 .contextos_rpc
                 .iter()
                 .map(|(_, dl)| *dl)
@@ -1428,7 +1467,7 @@ impl NucleoLux {
 
         // Detección atómica de ciclos transitivos y registro de arista con guardia RAII.
         let _guardia_arista = if origen_pid != 0 {
-            let mut grafo = self.grafo_rpc.lock().unwrap();
+            let mut grafo = lock_seguro(&self.grafo_rpc);
             if let Some(camino) = buscar_camino_rpc(&grafo, destino_pid, origen_pid) {
                 self.ciclos_rpc_bloqueados.fetch_add(1, Ordering::Relaxed);
                 let mut traza = Vec::with_capacity(camino.len() + 1);
@@ -1473,10 +1512,7 @@ impl NucleoLux {
             cv: Condvar::new(),
         });
 
-        self.rpcs
-            .lock()
-            .unwrap()
-            .insert(corr_id, Arc::clone(&estado_rpc));
+        lock_seguro(&self.rpcs).insert(corr_id, Arc::clone(&estado_rpc));
 
         let msg = MensajeIpc {
             id: corr_id,
@@ -1493,7 +1529,7 @@ impl NucleoLux {
         match proc_dest.buzon.enviar(msg) {
             Ok(true) => {}
             Ok(false) => {
-                self.rpcs.lock().unwrap().remove(&corr_id);
+                lock_seguro(&self.rpcs).remove(&corr_id);
                 guardia_cb.registrar_fallo_si_activo(&proc_dest);
                 return Err(err_otro(format!(
                     "Buzón lleno en '{}' (@{}): backpressure activado",
@@ -1501,18 +1537,18 @@ impl NucleoLux {
                 )));
             }
             Err(e) => {
-                self.rpcs.lock().unwrap().remove(&corr_id);
+                lock_seguro(&self.rpcs).remove(&corr_id);
                 guardia_cb.registrar_fallo_si_activo(&proc_dest);
                 return Err(err_otro(e));
             }
         }
 
-        let mut res = estado_rpc.resultado.lock().unwrap();
+        let mut res = lock_seguro(&estado_rpc.resultado);
         while res.is_none() {
             let ahora_espera = Instant::now();
             if ahora_espera >= deadline_efectivo {
                 drop(res);
-                self.rpcs.lock().unwrap().remove(&corr_id);
+                lock_seguro(&self.rpcs).remove(&corr_id);
                 guardia_cb.registrar_fallo_si_activo(&proc_dest);
                 let espera_real_ms = deadline_efectivo.saturating_duration_since(ahora).as_millis();
                 return Err(ErrorRpc {
@@ -1531,13 +1567,13 @@ impl NucleoLux {
             let (nuevo, _) = estado_rpc
                 .cv
                 .wait_timeout(res, deadline_efectivo - ahora_espera)
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             res = nuevo;
         }
 
         let respuesta = res.take().unwrap();
         drop(res);
-        self.rpcs.lock().unwrap().remove(&corr_id);
+        lock_seguro(&self.rpcs).remove(&corr_id);
         match respuesta {
             Ok(val) => {
                 guardia_cb.registrar_exito();
@@ -1551,16 +1587,14 @@ impl NucleoLux {
     }
 
     pub fn responder(&self, corr_id: u64, carga: &str) -> Result<bool, String> {
-        let Some(estado_rpc) = self.rpcs.lock().unwrap().remove(&corr_id) else {
+        let Some(estado_rpc) = lock_seguro(&self.rpcs).remove(&corr_id) else {
             return Ok(false);
         };
         let destino_pid = estado_rpc.destino_pid;
-        *estado_rpc.resultado.lock().unwrap() = Some(Ok(carga.to_string()));
+        *lock_seguro(&estado_rpc.resultado) = Some(Ok(carga.to_string()));
         estado_rpc.cv.notify_all();
         if let Some(proc) = self.obtener_proceso(destino_pid) {
-            proc.meta
-                .lock()
-                .unwrap()
+            lock_seguro(&proc.meta)
                 .contextos_rpc
                 .retain(|(cid, _)| *cid != corr_id);
         }
@@ -1575,9 +1609,7 @@ impl NucleoLux {
     ) -> Result<bool, String> {
         if respondedor_pid != 0 {
             if let Some(proc) = self.obtener_proceso(respondedor_pid) {
-                proc.meta
-                    .lock()
-                    .unwrap()
+                lock_seguro(&proc.meta)
                     .contextos_rpc
                     .retain(|(cid, _)| *cid != corr_id);
             }
@@ -1614,12 +1646,12 @@ impl NucleoLux {
         }
         let canon = dir.canonica();
 
-        let mut segs = self.segmentos.write().unwrap();
+        let mut segs = write_seguro(&self.segmentos);
         if segs.contains_key(&canon) {
             return Err(format!("El segmento '{}' ya existe", canon));
         }
 
-        let mut usada = self.mem_usada_bytes.lock().unwrap();
+        let mut usada = lock_seguro(&self.mem_usada_bytes);
         if usada.saturating_add(tamano) > self.config.cuota_memoria_total_bytes {
             return Err(format!(
                 "Cuota global de memoria compartida excedida ({} + {} > {} bytes)",
@@ -1669,7 +1701,7 @@ impl NucleoLux {
         permiso: PermisoMem,
     ) -> Result<(), String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
-        let mut segs = self.segmentos.write().unwrap();
+        let mut segs = write_seguro(&self.segmentos);
         let seg = segs
             .get_mut(&canon)
             .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1693,7 +1725,7 @@ impl NucleoLux {
         let m = modo.trim().to_ascii_lowercase();
         if matches!(m.as_str(), "ninguno" | "revocar" | "none" | "") {
             let canon = self.resolver_direccion(direccion_str)?.canonica();
-            let mut segs = self.segmentos.write().unwrap();
+            let mut segs = write_seguro(&self.segmentos);
             let seg = segs
                 .get_mut(&canon)
                 .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1718,7 +1750,7 @@ impl NucleoLux {
     pub fn mem_presentar(&self, pid: u64, direccion_str: &str) -> Result<u64, String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
         let (nueva_version, senal) = {
-            let mut segs = self.segmentos.write().unwrap();
+            let mut segs = write_seguro(&self.segmentos);
             let seg = segs
                 .get_mut(&canon)
                 .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1766,7 +1798,7 @@ impl NucleoLux {
     ) -> Result<u64, String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
         let senal = {
-            let segs = self.segmentos.read().unwrap();
+            let segs = read_seguro(&self.segmentos);
             let seg = segs
                 .get(&canon)
                 .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1795,7 +1827,7 @@ impl NucleoLux {
         desde_version: u64,
     ) -> Result<Vec<u8>, String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
-        let segs = self.segmentos.read().unwrap();
+        let segs = read_seguro(&self.segmentos);
         let seg = segs
             .get(&canon)
             .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1835,7 +1867,7 @@ impl NucleoLux {
         datos: &[u8],
     ) -> Result<u64, String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
-        let mut segs = self.segmentos.write().unwrap();
+        let mut segs = write_seguro(&self.segmentos);
         let seg = segs
             .get_mut(&canon)
             .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1882,7 +1914,7 @@ impl NucleoLux {
         longitud: usize,
     ) -> Result<(Vec<u8>, u64), String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
-        let segs = self.segmentos.read().unwrap();
+        let segs = read_seguro(&self.segmentos);
         let seg = segs
             .get(&canon)
             .ok_or_else(|| format!("Segmento '{}' no encontrado", canon))?;
@@ -1919,7 +1951,7 @@ impl NucleoLux {
 
     pub fn mem_liberar(&self, pid: u64, direccion_str: &str) -> Result<bool, String> {
         let canon = self.resolver_direccion(direccion_str)?.canonica();
-        let mut segs = self.segmentos.write().unwrap();
+        let mut segs = write_seguro(&self.segmentos);
         let Some(seg) = segs.get(&canon) else {
             return Ok(false);
         };
@@ -1933,13 +1965,13 @@ impl NucleoLux {
         if let Some(eliminado) = segs.remove(&canon) {
             eliminado.senal.cerrar();
         }
-        let mut usada = self.mem_usada_bytes.lock().unwrap();
+        let mut usada = lock_seguro(&self.mem_usada_bytes);
         *usada = usada.saturating_sub(tam);
         Ok(true)
     }
 
     fn reclamar_segmentos_de(&self, pid: u64) -> usize {
-        let mut segs = self.segmentos.write().unwrap();
+        let mut segs = write_seguro(&self.segmentos);
         let mut a_borrar = Vec::new();
         let mut bytes_liberados = 0usize;
         for (clave, seg) in segs.iter() {
@@ -1954,7 +1986,7 @@ impl NucleoLux {
             }
         }
         if bytes_liberados > 0 {
-            let mut usada = self.mem_usada_bytes.lock().unwrap();
+            let mut usada = lock_seguro(&self.mem_usada_bytes);
             *usada = usada.saturating_sub(bytes_liberados);
         }
         a_borrar.len()
@@ -1978,13 +2010,13 @@ impl NucleoLux {
 
         match ruta.as_str() {
             "procesos" => {
-                let procs = self.procesos.read().unwrap();
+                let procs = read_seguro(&self.procesos);
                 let mut lista: Vec<&Arc<RegistroProceso>> = procs.values().collect();
                 lista.sort_by_key(|p| p.pid);
                 let items: Vec<String> = lista
                     .into_iter()
                     .map(|p| {
-                        let meta = p.meta.lock().unwrap();
+                        let meta = lock_seguro(&p.meta);
                         let (pend, env, rec, rech) = p.buzon.metricas();
                         format!(
                             "{{\"pid\":{},\"padre\":{},\"direccion\":{},\"estado\":{},\"politica\":{},\"max_fuel\":{},\"fuel_consumido\":{},\"reinicios\":{},\"buzon\":{{\"pendientes\":{},\"enviados\":{},\"recibidos\":{},\"rechazados\":{}}}}}",
@@ -2008,7 +2040,7 @@ impl NucleoLux {
                 Ok(format!("[{}]", items.join(",")))
             }
             "montajes" => {
-                let tabla = self.montajes.read().unwrap();
+                let tabla = read_seguro(&self.montajes);
                 let mut pares: Vec<(&String, &String)> = tabla.iter().collect();
                 pares.sort_by(|a, b| a.0.cmp(b.0));
                 let items: Vec<String> = pares
@@ -2018,8 +2050,8 @@ impl NucleoLux {
                 Ok(format!("[{}]", items.join(",")))
             }
             "memoria" => {
-                let segs = self.segmentos.read().unwrap();
-                let usada = *self.mem_usada_bytes.lock().unwrap();
+                let segs = read_seguro(&self.segmentos);
+                let usada = *lock_seguro(&self.mem_usada_bytes);
                 let mut nombres: Vec<&String> = segs.keys().collect();
                 nombres.sort();
                 let items: Vec<String> = nombres
@@ -2057,7 +2089,7 @@ impl NucleoLux {
                 ))
             }
             "eventos" => {
-                let evs = self.eventos.lock().unwrap();
+                let evs = lock_seguro(&self.eventos);
                 let items: Vec<String> = evs
                     .iter()
                     .map(|e| {
@@ -2075,18 +2107,15 @@ impl NucleoLux {
                 Ok(format!("[{}]", items.join(",")))
             }
             "resumen" => {
-                let procs = self.procesos.read().unwrap();
+                let procs = read_seguro(&self.procesos);
                 let total_procs = procs.len();
                 let activos = procs.values().filter(|p| p.estado().esta_activo()).count();
-                let montajes = self.montajes.read().unwrap().len();
-                let segmentos = self.segmentos.read().unwrap().len();
-                let usada = *self.mem_usada_bytes.lock().unwrap();
-                let rpcs_activos = self.rpcs.lock().unwrap().len();
+                let montajes = read_seguro(&self.montajes).len();
+                let segmentos = read_seguro(&self.segmentos).len();
+                let usada = *lock_seguro(&self.mem_usada_bytes);
+                let rpcs_activos = lock_seguro(&self.rpcs).len();
                 let ahora = Instant::now();
-                let cb_abiertos = self
-                    .circuit_breakers
-                    .lock()
-                    .unwrap()
+                let cb_abiertos = lock_seguro(&self.circuit_breakers)
                     .values()
                     .filter(|st| {
                         matches!(st, EstadoCircuitBreaker::Abierto { hasta } if ahora < *hasta)
@@ -2116,7 +2145,7 @@ impl NucleoLux {
     }
 
     fn registrar_evento(&self, tipo: &str, pid: u64, direccion: &str, detalle: &str) {
-        let mut evs = self.eventos.lock().unwrap();
+        let mut evs = lock_seguro(&self.eventos);
         if evs.len() >= MAX_EVENTOS_KERNEL {
             evs.pop_front();
         }
@@ -2139,18 +2168,17 @@ struct GuardiaAristaRpc<'a> {
 
 impl Drop for GuardiaAristaRpc<'_> {
     fn drop(&mut self) {
-        if let Ok(mut grafo) = self.grafo.lock() {
-            if let Some(dests) = grafo.get_mut(&self.origen_pid) {
-                if let Some(cnt) = dests.get_mut(&self.destino_pid) {
-                    if *cnt > 1 {
-                        *cnt -= 1;
-                    } else {
-                        dests.remove(&self.destino_pid);
-                    }
+        let mut grafo = lock_seguro(self.grafo);
+        if let Some(dests) = grafo.get_mut(&self.origen_pid) {
+            if let Some(cnt) = dests.get_mut(&self.destino_pid) {
+                if *cnt > 1 {
+                    *cnt -= 1;
+                } else {
+                    dests.remove(&self.destino_pid);
                 }
-                if dests.is_empty() {
-                    grafo.remove(&self.origen_pid);
-                }
+            }
+            if dests.is_empty() {
+                grafo.remove(&self.origen_pid);
             }
         }
     }
@@ -2983,5 +3011,191 @@ mod tests {
 
         assert_eq!(exitosos, 4, "no debe superar max_procesos bajo concurrencia");
         assert_eq!(rechazados, hilos - 4);
+    }
+
+    #[test]
+    fn test_v473_poda_historial_procesos_conserva_activos() {
+        let k = NucleoLux::por_defecto();
+
+        // Dos procesos activos con PIDs más antiguos deben conservarse siempre tras la poda.
+        let pid_activo_1 = k
+            .registrar_proceso(
+                None,
+                "lux://proc/activo_1",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        let pid_activo_2 = k
+            .registrar_proceso(
+                None,
+                "lux://proc/activo_2",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        k.actualizar_estado(pid_activo_1, EstadoProceso::Ejecutando)
+            .unwrap();
+        k.actualizar_estado(pid_activo_2, EstadoProceso::Ejecutando)
+            .unwrap();
+
+        let total_terminados = MAX_HISTORIAL_PROCESOS + 10;
+        let mut pids_terminados = Vec::with_capacity(total_terminados);
+        for i in 0..total_terminados {
+            let pid = k
+                .registrar_proceso(
+                    None,
+                    &format!("lux://proc/hist_{}", i),
+                    Capacidades::default(),
+                    0,
+                    PoliticaReinicio::Nunca,
+                )
+                .unwrap();
+            k.actualizar_estado(pid, EstadoProceso::Ejecutando)
+                .unwrap();
+            k.finalizar_proceso(pid, EstadoProceso::Terminado).unwrap();
+            pids_terminados.push(pid);
+        }
+
+        let procs = read_seguro(&k.procesos);
+        assert_eq!(procs.len(), MAX_HISTORIAL_PROCESOS);
+        assert!(procs.contains_key(&pid_activo_1));
+        assert!(procs.contains_key(&pid_activo_2));
+        drop(procs);
+
+        // Con 2 activos + (MAX_HISTORIAL_PROCESOS - 2) terminados recientes, los 12 más antiguos se podaron.
+        let podados_esperados = total_terminados - (MAX_HISTORIAL_PROCESOS - 2);
+        for &pid in &pids_terminados[..podados_esperados] {
+            assert!(
+                k.obtener_proceso(pid).is_none(),
+                "el PID terminado antiguo @{} debió podarse",
+                pid
+            );
+        }
+        for &pid in &pids_terminados[podados_esperados..] {
+            assert!(
+                k.obtener_proceso(pid).is_some(),
+                "el PID terminado reciente @{} debía conservarse",
+                pid
+            );
+        }
+
+        let resumen = k.inspeccionar("lux://sistema/resumen").unwrap();
+        assert!(resumen.contains(&format!("\"procesos_totales\":{}", MAX_HISTORIAL_PROCESOS)));
+        assert!(resumen.contains("\"procesos_activos\":2"));
+
+        // Si hay más de MAX_HISTORIAL_PROCESOS activos configurados, ninguno activo se poda.
+        let k_grande = NucleoLux::nuevo(ConfigKernel {
+            max_procesos: MAX_HISTORIAL_PROCESOS + 32,
+            ..ConfigKernel::default()
+        });
+        let mut pids_activos = Vec::new();
+        for i in 0..(MAX_HISTORIAL_PROCESOS + 10) {
+            let pid = k_grande
+                .registrar_proceso(
+                    None,
+                    &format!("lux://proc/vivo_{}", i),
+                    Capacidades::default(),
+                    0,
+                    PoliticaReinicio::Nunca,
+                )
+                .unwrap();
+            k_grande
+                .actualizar_estado(pid, EstadoProceso::Ejecutando)
+                .unwrap();
+            pids_activos.push(pid);
+        }
+        let pid_cerrado = pids_activos.remove(0);
+        k_grande
+            .finalizar_proceso(pid_cerrado, EstadoProceso::Terminado)
+            .unwrap();
+        assert!(k_grande.obtener_proceso(pid_cerrado).is_none());
+        assert_eq!(
+            read_seguro(&k_grande.procesos).len(),
+            MAX_HISTORIAL_PROCESOS + 9
+        );
+    }
+
+    #[test]
+    fn test_v473_tope_montajes_permite_hot_swap() {
+        let k = NucleoLux::por_defecto();
+
+        for i in 0..MAX_MONTAJES {
+            k.montar(
+                &format!("lux://servicio/srv_{}", i),
+                &format!("lux://proc/worker_{}", i),
+            )
+            .unwrap();
+        }
+
+        // Un alias nuevo por encima del límite debe fallar.
+        let err = k
+            .montar("lux://servicio/extra", "lux://proc/worker_extra")
+            .unwrap_err();
+        assert!(
+            err.contains("Límite máximo de montajes alcanzado"),
+            "error inesperado: {}",
+            err
+        );
+
+        // Sobrescribir un alias existente (hot-swap) debe seguir funcionando al tope.
+        k.montar("lux://servicio/srv_0", "lux://proc/worker_v2")
+            .unwrap();
+        assert_eq!(
+            k.resolver_direccion("lux://servicio/srv_0")
+                .unwrap()
+                .canonica(),
+            "lux://proc/worker_v2"
+        );
+
+        // Al desmontar uno, vuelve a haber espacio para un nuevo montaje.
+        assert!(k.desmontar("lux://servicio/srv_1").unwrap());
+        k.montar("lux://servicio/extra", "lux://proc/worker_extra")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_v473_recuperacion_poison_error_locks() {
+        let k = NucleoLux::por_defecto();
+
+        let k_rw = Arc::clone(&k);
+        let h1 = thread::spawn(move || {
+            let _guard = k_rw.montajes.write().unwrap();
+            panic!("envenenamiento simulado de RwLock");
+        });
+        assert!(h1.join().is_err());
+        assert!(k.montajes.is_poisoned());
+
+        let k_mx = Arc::clone(&k);
+        let h2 = thread::spawn(move || {
+            let _guard = k_mx.eventos.lock().unwrap();
+            panic!("envenenamiento simulado de Mutex");
+        });
+        assert!(h2.join().is_err());
+        assert!(k.eventos.is_poisoned());
+
+        // Las operaciones del núcleo deben recuperarse sin propagar pánico.
+        k.montar("lux://servicio/resiliente", "lux://proc/worker")
+            .unwrap();
+        assert_eq!(
+            k.resolver_direccion("lux://servicio/resiliente")
+                .unwrap()
+                .canonica(),
+            "lux://proc/worker"
+        );
+        let pid = k
+            .registrar_proceso(
+                None,
+                "lux://proc/worker",
+                Capacidades::default(),
+                0,
+                PoliticaReinicio::Nunca,
+            )
+            .unwrap();
+        k.finalizar_proceso(pid, EstadoProceso::Terminado).unwrap();
+        let eventos = k.inspeccionar("lux://sistema/eventos").unwrap();
+        assert!(eventos.contains("proceso_finalizado"));
     }
 }

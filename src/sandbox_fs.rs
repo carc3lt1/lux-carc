@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// Límite máximo de lectura en memoria por operación (64 MiB) para evitar DoS/OOM.
 pub const MAX_LECTURA_BYTES: u64 = 64 * 1024 * 1024;
+/// Límite máximo de longitud de ruta en bytes antes de normalizar o dividir componentes.
+pub const MAX_RUTA_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoliticaSymlinks {
@@ -85,6 +87,12 @@ enum RutaObjetivo {
 }
 
 fn validar_cadena_ruta(ruta: &str) -> Result<(), ErrorSandbox> {
+    if ruta.len() > MAX_RUTA_BYTES {
+        return Err(ErrorSandbox::PermisoDenegado(format!(
+            "permiso denegado: la ruta excede el límite máximo de {} bytes",
+            MAX_RUTA_BYTES
+        )));
+    }
     if ruta.trim().is_empty() {
         return Err(ErrorSandbox::PermisoDenegado(
             "ruta de archivo vacía".to_string(),
@@ -139,6 +147,12 @@ fn resolver_objetivo(ruta: &str, permitidas: &[String]) -> Result<RutaObjetivo, 
 
     for base in permitidas {
         let (politica, base_limpia) = analizar_regla_archivo(base);
+        if base_limpia.len() > MAX_RUTA_BYTES {
+            return Err(ErrorSandbox::PermisoDenegado(format!(
+                "permiso denegado: la ruta de regla permitida excede el límite máximo de {} bytes",
+                MAX_RUTA_BYTES
+            )));
+        }
         if base_limpia.as_bytes().contains(&0) || base_limpia.trim().is_empty() {
             continue;
         }
@@ -1527,6 +1541,7 @@ pub fn backend_kernel() -> &'static str {
     }
 
     pub fn borrar(ruta: &str, permitidas: &[String]) -> Result<(), ErrorSandbox> {
+        validar_cadena_ruta(ruta)?;
         let cwd_canon = std::env::current_dir()
             .and_then(std::fs::canonicalize)
             .map_err(ErrorSandbox::Io)?;
@@ -2772,6 +2787,83 @@ mod tests {
                 "respaldo manual debía bloquear {:?}",
                 caso
             );
+        }
+
+        let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn test_v473_rechaza_rutas_mayores_a_max_ruta_bytes() {
+        assert_eq!(MAX_RUTA_BYTES, 4096);
+
+        let raiz = dir_prueba("v473_max_ruta");
+        let caja = raiz.join("caja");
+        fs::create_dir_all(&caja).unwrap();
+        let permitidas = vec![caja.to_string_lossy().into_owned()];
+
+        let en_limite = "a".repeat(MAX_RUTA_BYTES);
+        assert!(validar_cadena_ruta(&en_limite).is_ok());
+
+        let excedida = "a".repeat(MAX_RUTA_BYTES + 1);
+        assert!(matches!(
+            validar_cadena_ruta(&excedida),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            resolver_objetivo(&excedida, &permitidas),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+        assert!(matches!(
+            resolver_objetivo(&excedida, &[]),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        let regla_excedida = vec![format!("/{}", "b".repeat(MAX_RUTA_BYTES))];
+        assert!(matches!(
+            resolver_objetivo("ok.txt", &regla_excedida),
+            Err(ErrorSandbox::PermisoDenegado(_))
+        ));
+
+        let ruta_larga_en_caja = format!("{}/{}", caja.to_string_lossy(), "c".repeat(MAX_RUTA_BYTES));
+        assert!(ruta_larga_en_caja.len() > MAX_RUTA_BYTES);
+
+        for ruta_caso in [&excedida, &ruta_larga_en_caja] {
+            assert!(matches!(
+                leer_bytes(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                leer_texto(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                escribir_bytes(ruta_caso, b"x", &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                agregar_bytes(ruta_caso, b"x", &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                existe(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                info_archivo(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                crear_carpeta(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                listar_carpeta(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
+            assert!(matches!(
+                borrar(ruta_caso, &permitidas),
+                Err(ErrorSandbox::PermisoDenegado(_))
+            ));
         }
 
         let _ = fs::remove_dir_all(&raiz);

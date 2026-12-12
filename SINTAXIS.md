@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v4.7.2
+# Diccionario de Sintaxis — Lux v4.7.3
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
