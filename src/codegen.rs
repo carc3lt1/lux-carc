@@ -450,6 +450,8 @@ fn firma_tipo_base(id: u32) -> (&'static [ValType], &'static [ValType]) {
         61 => (&[I64, I32, I32, I64, I32], &[I32]),
         62 => (&[I64, I32, I64], &[I32]),
         64 => (&[I32, I32, I32, I32, I32], &[I64]),
+        65 => (&[I64, I64, I32], &[I32]),
+        66 => (&[I64, I64, I32, I64], &[I32]),
         otro => unreachable!("tipo base desconocido: {}", otro),
     }
 }
@@ -711,6 +713,10 @@ pub fn compilar(programa: &Programa, caps: &Capacidades) -> Result<Vec<u8>, Stri
         add_host("kernel_recibir", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
         add_host("kernel_llamar", 35, Tipo::Texto);
         add_host("kernel_responder", 43, Tipo::Booleano);
+        add_host("kernel_abrir", 8, Tipo::Entero);
+        add_host("kernel_cerrar", 5, Tipo::Booleano);
+        add_host("kernel_enviar_id", 65, Tipo::Booleano);
+        add_host("kernel_llamar_id", 66, Tipo::Texto);
         add_host("kernel_mem_crear", 12, Tipo::Vacio);
         add_host("kernel_mem_otorgar", 44, Tipo::Vacio);
         add_host("kernel_mem_escribir", 40, Tipo::Entero);

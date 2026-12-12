@@ -280,6 +280,10 @@ pub(crate) fn capacidades_requeridas_import(
             | "kernel_recibir"
             | "kernel_llamar"
             | "kernel_responder"
+            | "kernel_abrir"
+            | "kernel_cerrar"
+            | "kernel_enviar_id"
+            | "kernel_llamar_id"
             | "kernel_mem_crear"
             | "kernel_mem_otorgar"
             | "kernel_mem_escribir"
@@ -2616,25 +2620,11 @@ pub(crate) fn construir_linker(
                         .and_then(|d| d.extraer_destino_remoto())
                     {
                         Ok(Some((nodo, destino_remoto))) => {
-                            if let Err(e) = verificar_acceso_red_kernel(&caller, &nodo) {
-                                lanzar_error_host(&mut caller, &e);
-                                return 0;
-                            }
-                            let clave = match obtener_clave_puente_kernel() {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    lanzar_error_host(&mut caller, &e);
-                                    return 0;
-                                }
-                            };
-                            let origen_uri = nucleo
-                                .obtener_proceso(pid)
-                                .map(|p| p.direccion.clone())
-                                .unwrap_or_else(|| format!("@{}", pid));
-                            match crate::enjambre::enviar_ipc_remoto(
+                            match despachar_ipc_remoto_kernel(
+                                &mut caller,
+                                &nucleo,
+                                pid,
                                 &nodo,
-                                &clave,
-                                &origen_uri,
                                 &destino_remoto,
                                 &asunto,
                                 &carga,
@@ -2737,25 +2727,11 @@ pub(crate) fn construir_linker(
                         .and_then(|d| d.extraer_destino_remoto())
                     {
                         Ok(Some((nodo, destino_remoto))) => {
-                            if let Err(e) = verificar_acceso_red_kernel(&caller, &nodo) {
-                                lanzar_error_host(&mut caller, &e);
-                                return ADDR_EMPTY_STR;
-                            }
-                            let clave = match obtener_clave_puente_kernel() {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    lanzar_error_host(&mut caller, &e);
-                                    return ADDR_EMPTY_STR;
-                                }
-                            };
-                            let origen_uri = nucleo
-                                .obtener_proceso(pid)
-                                .map(|p| p.direccion.clone())
-                                .unwrap_or_else(|| format!("@{}", pid));
-                            match crate::enjambre::enviar_ipc_remoto(
+                            match despachar_ipc_remoto_kernel(
+                                &mut caller,
+                                &nucleo,
+                                pid,
                                 &nodo,
-                                &clave,
-                                &origen_uri,
                                 &destino_remoto,
                                 &asunto,
                                 &carga,
@@ -2772,15 +2748,7 @@ pub(crate) fn construir_linker(
                         Ok(None) => match nucleo.llamar_detallado(pid, &dest, &asunto, &carga, t_ms) {
                             Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
                             Err(err) => {
-                                if matches!(
-                                    err.motivo,
-                                    crate::kernel::MotivoFalloRpc::CicloDetectado
-                                        | crate::kernel::MotivoFalloRpc::CircuitoAbierto
-                                ) {
-                                    let penalizacion = nucleo.config().penalizacion_fuel_ciclo_ipc;
-                                    aplicar_penalizacion_fuel_ipc(&mut caller, penalizacion);
-                                }
-                                lanzar_error_host(&mut caller, &err.mensaje);
+                                manejar_error_rpc_kernel(&mut caller, &nucleo, &err);
                                 ADDR_EMPTY_STR
                             }
                         },
@@ -2792,6 +2760,181 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando kernel_llamar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_abrir",
+                |mut caller: Caller<'_, EstadoHost>, dest_ptr: i32| -> i64 {
+                    let dest = leer_texto_wasm(&caller, dest_ptr);
+                    if let Err(e) = verificar_acceso_kernel(&caller, &dest) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                    let pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    if let Ok(Some((nodo, _))) = nucleo
+                        .resolver_direccion(&dest)
+                        .and_then(|d| d.extraer_destino_remoto())
+                    {
+                        if let Err(e) = verificar_acceso_red_kernel(&caller, &nodo) {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    }
+                    match nucleo.abrir_handle(pid, &dest) {
+                        Ok(h) => h as i64,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_abrir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_cerrar",
+                |mut caller: Caller<'_, EstadoHost>, handle: i64| -> i32 {
+                    let Ok(h) = u32::try_from(handle) else {
+                        return 0;
+                    };
+                    let pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    match nucleo.cerrar_handle(pid, h) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_cerrar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_enviar_id",
+                |mut caller: Caller<'_, EstadoHost>,
+                 handle: i64,
+                 op_id: i64,
+                 carga_ptr: i32|
+                 -> i32 {
+                    let Some(h) = u32::try_from(handle).ok().filter(|&v| v > 0) else {
+                        lanzar_error_host(&mut caller, &format!("Handle IPC inválido: {}", handle));
+                        return 0;
+                    };
+                    let Ok(op) = u32::try_from(op_id) else {
+                        lanzar_error_host(&mut caller, &format!("op_id IPC fuera de rango: {}", op_id));
+                        return 0;
+                    };
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    let pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    match nucleo.resolver_handle(pid, h) {
+                        Ok((_, crate::kernel::DestinoHandle::Local { .. })) => {
+                            match nucleo.enviar_por_handle(pid, h, op, &carga) {
+                                Ok(true) => 1,
+                                Ok(false) => 0,
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    0
+                                }
+                            }
+                        }
+                        Ok((_, crate::kernel::DestinoHandle::Remoto { nodo, destino_remoto })) => {
+                            let asunto = format!("op:{}", op);
+                            match despachar_ipc_remoto_kernel(
+                                &mut caller,
+                                &nucleo,
+                                pid,
+                                &nodo,
+                                &destino_remoto,
+                                &asunto,
+                                &carga,
+                                false,
+                                5000,
+                            ) {
+                                Ok(resp) => if resp == "1" { 1 } else { 0 },
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    0
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_enviar_id: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "kernel_llamar_id",
+                |mut caller: Caller<'_, EstadoHost>,
+                 handle: i64,
+                 op_id: i64,
+                 carga_ptr: i32,
+                 timeout_ms: i64|
+                 -> i32 {
+                    let Some(h) = u32::try_from(handle).ok().filter(|&v| v > 0) else {
+                        lanzar_error_host(&mut caller, &format!("Handle IPC inválido: {}", handle));
+                        return ADDR_EMPTY_STR;
+                    };
+                    let Ok(op) = u32::try_from(op_id) else {
+                        lanzar_error_host(&mut caller, &format!("op_id IPC fuera de rango: {}", op_id));
+                        return ADDR_EMPTY_STR;
+                    };
+                    let carga = leer_texto_wasm(&caller, carga_ptr);
+                    let pid = caller.data().kernel_pid;
+                    let nucleo = std::sync::Arc::clone(&caller.data().nucleo);
+                    let t_ms = timeout_ms.max(1) as u64;
+                    match nucleo.resolver_handle(pid, h) {
+                        Ok((_, crate::kernel::DestinoHandle::Local { .. })) => {
+                            match nucleo.llamar_por_handle_detallado(pid, h, op, &carga, t_ms) {
+                                Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                                Err(err) => {
+                                    manejar_error_rpc_kernel(&mut caller, &nucleo, &err);
+                                    ADDR_EMPTY_STR
+                                }
+                            }
+                        }
+                        Ok((_, crate::kernel::DestinoHandle::Remoto { nodo, destino_remoto })) => {
+                            let asunto = format!("op:{}", op);
+                            match despachar_ipc_remoto_kernel(
+                                &mut caller,
+                                &nucleo,
+                                pid,
+                                &nodo,
+                                &destino_remoto,
+                                &asunto,
+                                &carga,
+                                true,
+                                t_ms,
+                            ) {
+                                Ok(resp) => escribir_texto_wasm(&mut caller, &resp),
+                                Err(e) => {
+                                    lanzar_error_host(&mut caller, &e);
+                                    ADDR_EMPTY_STR
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando kernel_llamar_id: {}", e))?;
 
         linker
             .func_wrap(
@@ -6442,6 +6585,52 @@ fn ejecutar_interno_origen(
 }
 
 // ======================== MICROKERNEL: SUPERVISOR Y PERMISOS ========================
+
+#[allow(clippy::too_many_arguments)]
+fn despachar_ipc_remoto_kernel(
+    caller: &mut Caller<'_, EstadoHost>,
+    nucleo: &std::sync::Arc<crate::kernel::NucleoLux>,
+    pid: u64,
+    nodo: &str,
+    destino_remoto: &str,
+    asunto: &str,
+    carga: &str,
+    esperar_respuesta: bool,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    verificar_acceso_red_kernel(caller, nodo)?;
+    let clave = obtener_clave_puente_kernel()?;
+    let origen_uri = nucleo
+        .obtener_proceso(pid)
+        .map(|p| p.direccion.clone())
+        .unwrap_or_else(|| format!("@{}", pid));
+    crate::enjambre::enviar_ipc_remoto(
+        nodo,
+        &clave,
+        &origen_uri,
+        destino_remoto,
+        asunto,
+        carga,
+        esperar_respuesta,
+        timeout_ms,
+    )
+}
+
+fn manejar_error_rpc_kernel(
+    caller: &mut Caller<'_, EstadoHost>,
+    nucleo: &std::sync::Arc<crate::kernel::NucleoLux>,
+    err: &crate::kernel::ErrorRpc,
+) {
+    if matches!(
+        err.motivo,
+        crate::kernel::MotivoFalloRpc::CicloDetectado
+            | crate::kernel::MotivoFalloRpc::CircuitoAbierto
+    ) {
+        let penalizacion = nucleo.config().penalizacion_fuel_ciclo_ipc;
+        aplicar_penalizacion_fuel_ipc(caller, penalizacion);
+    }
+    lanzar_error_host(caller, &err.mensaje);
+}
 
 fn verificar_acceso_kernel(caller: &Caller<'_, EstadoHost>, direccion: &str) -> Result<(), String> {
     let d = caller.data();
