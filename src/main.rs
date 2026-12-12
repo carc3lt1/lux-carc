@@ -24,6 +24,7 @@ mod firewall;
 mod cache;
 mod colas;
 mod observabilidad;
+mod optimizador;
 mod enrutador;
 mod workers;
 mod enjambre;
