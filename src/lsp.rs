@@ -461,6 +461,7 @@ const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
     ("kernel_mi_pid", 3, "kernel_mi_pid() -> entero", "Devuelve el PID monotónico propio dentro del microkernel Lux (requiere `pide kernel`)."),
     ("kernel_lanzar", 3, "kernel_lanzar(direccion: texto, codigo_o_ruta: texto, max_fuel: entero, politica: texto) -> entero", "Lanza un proceso WASM aislado bajo `lux://proc/<nombre>` con cuota de fuel y política (`nunca`, `si_falla`, `siempre`)."),
     ("kernel_detener", 3, "kernel_detener(destino: texto) -> booleano", "Detiene un proceso por dirección lógica o `@pid` y reclama sus segmentos de memoria."),
+    ("kernel_recargar", 3, "kernel_recargar(destino: texto, nuevo_codigo: texto, fuel: entero) -> entero", "Recarga en caliente (hot-swap atómico sin caída) un proceso vivo en `destino`, preservando buzón pendiente, handles IPC y segmentos `lux://mem/*` con rollback automático si falla."),
     ("kernel_montar", 3, "kernel_montar(alias: texto, destino: texto)", "Monta un alias o prefijo lógico estilo Plan 9 hacia otra dirección `lux://` o `@pid`."),
     ("kernel_desmontar", 3, "kernel_desmontar(alias: texto) -> booleano", "Elimina un alias montado en la tabla de direccionamiento del kernel."),
     ("kernel_enviar", 3, "kernel_enviar(destino: texto, asunto: texto, carga: texto) -> booleano", "Envía un mensaje IPC asíncrono al buzón acotado del destino (devuelve `falso` por backpressure si está lleno)."),

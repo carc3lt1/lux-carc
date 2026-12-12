@@ -299,6 +299,7 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         ("kernel_mi_pid", vec![], Tipo::Entero),
         ("kernel_lanzar", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero, Tipo::Texto], Tipo::Entero),
         ("kernel_detener", vec![Tipo::Texto], Tipo::Booleano),
+        ("kernel_recargar", vec![Tipo::Texto, Tipo::Texto, Tipo::Entero], Tipo::Entero),
         ("kernel_montar", vec![Tipo::Texto, Tipo::Texto], Tipo::Vacio),
         ("kernel_desmontar", vec![Tipo::Texto], Tipo::Booleano),
         ("kernel_enviar", vec![Tipo::Texto, Tipo::Texto, Tipo::Texto], Tipo::Booleano),
@@ -2385,6 +2386,7 @@ impl Verificador {
                     "kernel_mi_pid"
                     | "kernel_lanzar"
                     | "kernel_detener"
+                    | "kernel_recargar"
                     | "kernel_montar"
                     | "kernel_desmontar"
                     | "kernel_enviar"
