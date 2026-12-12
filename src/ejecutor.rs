@@ -37,27 +37,76 @@ impl Default for LimitesEjecucion {
 
 impl LimitesEjecucion {
     pub fn desde_entorno() -> Self {
+        Self::desde_vars(
+            env::var("LUX_MAX_MEMORIA_MB").ok().as_deref(),
+            env::var("LUX_MAX_PASOS").ok().as_deref(),
+            env::var("LUX_PERMITIR_SIN_LIMITES").ok().as_deref(),
+        )
+    }
+
+    /// Resuelve límites de ejecución desde variables explícitas (fail-closed ante 0 o valores inválidos).
+    pub fn desde_vars(
+        max_memoria_mb: Option<&str>,
+        max_pasos: Option<&str>,
+        permitir_sin_limites: Option<&str>,
+    ) -> Self {
         let mut lim = Self::default();
-        if let Ok(v) = env::var("LUX_MAX_MEMORIA_MB") {
+        if let Some(v) = max_memoria_mb {
             if let Ok(mb) = v.trim().parse::<usize>() {
-                lim.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                if mb > 0 {
+                    lim.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+                }
             }
         }
-        if let Ok(v) = env::var("LUX_MAX_PASOS") {
+        let sin_limites_explicito = permitir_sin_limites.is_some_and(|v| v.trim() == "1");
+        if let Some(v) = max_pasos {
             if let Ok(pasos) = v.trim().parse::<u64>() {
-                lim.max_combustible = pasos;
+                if pasos > 0 || (pasos == 0 && sin_limites_explicito) {
+                    lim.max_combustible = pasos;
+                }
             }
         }
         lim
     }
 }
 
-fn construir_limites_store(max_memoria_bytes: usize) -> StoreLimits {
-    let mut builder = StoreLimitsBuilder::new();
-    if max_memoria_bytes > 0 {
-        builder = builder.memory_size(max_memoria_bytes);
+pub fn parsear_max_memoria_mb(val: &str, bandera: &str) -> Result<usize, String> {
+    let mb: usize = val
+        .parse()
+        .map_err(|_| format!("Valor inválido para {}: '{}'", bandera, val))?;
+    if mb == 0 {
+        return Err(format!(
+            "Valor inválido para {}: debe ser mayor que 0 MiB (no se permite desactivar el límite de memoria)",
+            bandera
+        ));
     }
-    builder.tables(16).instances(16).build()
+    Ok(mb)
+}
+
+pub fn parsear_max_pasos(val: &str, bandera: &str) -> Result<u64, String> {
+    let pasos: u64 = val
+        .parse()
+        .map_err(|_| format!("Valor inválido para {}: '{}'", bandera, val))?;
+    if pasos == 0 {
+        return Err(format!(
+            "Valor inválido para {}: debe ser mayor que 0 (si realmente necesitas desactivar el límite de pasos en desarrollo, define LUX_MAX_PASOS=0 junto con LUX_PERMITIR_SIN_LIMITES=1)",
+            bandera
+        ));
+    }
+    Ok(pasos)
+}
+
+fn construir_limites_store(max_memoria_bytes: usize) -> StoreLimits {
+    let bytes_efectivos = if max_memoria_bytes == 0 {
+        LimitesEjecucion::default().max_memoria_bytes
+    } else {
+        max_memoria_bytes
+    };
+    StoreLimitsBuilder::new()
+        .memory_size(bytes_efectivos)
+        .tables(16)
+        .instances(16)
+        .build()
 }
 
 pub(crate) type PoolsWorkers = std::sync::Arc<
@@ -121,6 +170,298 @@ pub(crate) struct EstadoHost {
     kernel_pid: u64,
     luxnet: std::sync::Arc<crate::lxp::GestorLuxNet>,
     puente: std::sync::Arc<crate::puente::GestorPuente>,
+}
+
+fn exigir_permiso_archivos(caller: &Caller<'_, EstadoHost>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.archivos {
+        return Err("permiso denegado: operación de archivos requiere 'pide archivos'".to_string());
+    }
+    Ok(d.rutas_archivos.clone())
+}
+
+fn exigir_permiso_red(caller: &Caller<'_, EstadoHost>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.red {
+        return Err("permiso denegado: operación de red requiere 'pide red'".to_string());
+    }
+    Ok(d.destinos_red.clone())
+}
+
+fn exigir_permiso_sistema(caller: &Caller<'_, EstadoHost>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.sistema {
+        return Err("permiso denegado: operación de sistema requiere 'pide sistema'".to_string());
+    }
+    Ok(d.comandos_sistema.clone())
+}
+
+fn exigir_permiso_entorno(caller: &Caller<'_, EstadoHost>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.entorno {
+        return Err("permiso denegado: lectura de entorno requiere 'pide entorno'".to_string());
+    }
+    Ok(d.vars_entorno.clone())
+}
+
+fn tiene_capacidad_por_nombre(caps: &Capacidades, nombre: &str) -> bool {
+    match nombre {
+        "consola" => caps.consola,
+        "teclado" => caps.teclado,
+        "tiempo" => caps.tiempo,
+        "cripto" => caps.cripto,
+        "archivos" => caps.archivos,
+        "base_datos" => caps.base_datos,
+        "estado" => caps.estado,
+        "kernel" => caps.kernel,
+        "luxnet" => caps.luxnet,
+        "puente" => caps.puente,
+        "docker" => caps.docker,
+        "sistema" => caps.sistema,
+        "entorno" => caps.entorno,
+        "red" => caps.red,
+        _ => false,
+    }
+}
+
+/// Mapeo canónico entre imports WASM `(modulo, nombre)` y las capacidades `pide` requeridas.
+pub(crate) fn capacidades_requeridas_import(
+    modulo: &str,
+    nombre: &str,
+) -> Result<&'static [&'static str], String> {
+    match (modulo, nombre) {
+        ("wasi_snapshot_preview1", "fd_write") => Ok(&["consola"]),
+        ("wasi_snapshot_preview1", "fd_read") => Ok(&["teclado"]),
+        (
+            "lux",
+            "leer_archivo"
+            | "escribir_archivo"
+            | "agregar_archivo"
+            | "existe_archivo"
+            | "borrar_archivo"
+            | "crear_carpeta"
+            | "listar_carpeta"
+            | "leer_bytes"
+            | "escribir_bytes"
+            | "info_archivo",
+        ) => Ok(&["archivos"]),
+        ("lux", "ejecutar_comando" | "ejecutar_shell" | "argumentos") => Ok(&["sistema"]),
+        ("lux", "var_entorno") => Ok(&["entorno"]),
+        ("lux", "tarea_cada" | "tarea_detener" | "ahora_ms" | "dormir") => Ok(&["tiempo"]),
+        (
+            "lux",
+            "estado_guardar"
+            | "estado_leer"
+            | "estado_existe"
+            | "estado_borrar"
+            | "kv_poner"
+            | "kv_obtener"
+            | "kv_incrementar"
+            | "kv_cas"
+            | "kv_borrar"
+            | "kv_estadisticas"
+            | "cola_crear"
+            | "cola_enviar"
+            | "cola_consumir_con"
+            | "cola_dlq_leer"
+            | "cola_estadisticas"
+            | "metricas_prometheus"
+            | "recarga_pendiente",
+        ) => Ok(&["estado"]),
+        ("lux", "enjambre_migrar") => Ok(&["estado", "red"]),
+        (
+            "lux",
+            "kernel_mi_pid"
+            | "kernel_lanzar"
+            | "kernel_detener"
+            | "kernel_montar"
+            | "kernel_desmontar"
+            | "kernel_enviar"
+            | "kernel_recibir"
+            | "kernel_llamar"
+            | "kernel_responder"
+            | "kernel_mem_crear"
+            | "kernel_mem_otorgar"
+            | "kernel_mem_escribir"
+            | "kernel_mem_leer"
+            | "kernel_mem_liberar"
+            | "kernel_mem_otorgar_modo"
+            | "kernel_mem_presentar"
+            | "kernel_mem_esperar"
+            | "kernel_mem_delta"
+            | "kernel_inspeccionar",
+        ) => Ok(&["kernel"]),
+        (
+            "lux",
+            "luxnet_mi_id"
+            | "luxnet_escuchar"
+            | "luxnet_puerto"
+            | "luxnet_aceptar"
+            | "luxnet_conectar"
+            | "luxnet_enviar"
+            | "luxnet_recibir"
+            | "luxnet_responder"
+            | "luxnet_emitir"
+            | "luxnet_recibir_respuesta"
+            | "luxnet_cuerpo_bytes"
+            | "luxnet_cerrar"
+            | "luxnet_sala_unir"
+            | "luxnet_sala_salir"
+            | "luxnet_sala_difundir"
+            | "luxnet_sala_recibir"
+            | "luxnet_sala_contar",
+        ) => Ok(&["luxnet"]),
+        (
+            "lux",
+            "puente_disponible"
+            | "puente_ejecutar"
+            | "puente_lanzar"
+            | "puente_lanzar_politica"
+            | "puente_llamar"
+            | "puente_detener"
+            | "puente_estado",
+        ) => Ok(&["puente"]),
+        (
+            "lux",
+            "docker_ping" | "docker_listar" | "docker_ejecutar" | "docker_logs" | "docker_detener",
+        ) => Ok(&["docker"]),
+        (
+            "lux",
+            "db_abrir"
+            | "db_ejecutar"
+            | "db_consultar"
+            | "db_consultar_uno"
+            | "db_ultimo_id"
+            | "db_iniciar"
+            | "db_confirmar"
+            | "db_revertir"
+            | "db_cerrar",
+        ) => Ok(&["base_datos"]),
+        (
+            "lux",
+            "sha256"
+            | "sha256_bytes"
+            | "hmac_sha256"
+            | "hmac_sha256_bytes"
+            | "hex_codificar"
+            | "hex_decodificar"
+            | "base64_codificar"
+            | "base64_decodificar"
+            | "base64url_codificar"
+            | "base64url_decodificar"
+            | "aleatorio_bytes"
+            | "uuid_v4"
+            | "comparar_constante",
+        ) => Ok(&["cripto"]),
+        ("lux", "https_escuchar" | "tls_escuchar") => Ok(&["red", "archivos"]),
+        (
+            "lux",
+            "ws_conectar"
+            | "ws_escuchar"
+            | "ws_puerto"
+            | "ws_aceptar"
+            | "ws_enviar"
+            | "ws_recibir"
+            | "ws_enviar_bytes"
+            | "ws_recibir_bytes"
+            | "ws_cerrar"
+            | "tcp_escuchar"
+            | "tcp_puerto"
+            | "tcp_aceptar"
+            | "tcp_conectar"
+            | "tcp_leer"
+            | "tcp_escribir"
+            | "tcp_timeout"
+            | "tcp_cerrar"
+            | "tcp_puente"
+            | "ws_puente_tcp"
+            | "tls_conectar"
+            | "tls_aceptar"
+            | "http_obtener"
+            | "http_enviar"
+            | "http_enviar_timeout"
+            | "http_peticion"
+            | "http_peticion_timeout"
+            | "http_escuchar"
+            | "http_puerto"
+            | "http_aceptar"
+            | "http_responder"
+            | "http_cerrar"
+            | "red_filtrar_con"
+            | "red_filtro_estadisticas"
+            | "firewall_contar"
+            | "firewall_banear"
+            | "http_servir_con"
+            | "http_servir_detener"
+            | "http_workers_estadisticas"
+            | "red_enrutar_con"
+            | "red_enrutador_estadisticas"
+            | "enrutador_balancear"
+            | "enrutador_sni"
+            | "enrutador_sano"
+            | "enrutador_detener"
+            | "http_cache_activar"
+            | "http_responder_cache"
+            | "cache_invalidar"
+            | "cache_invalidar_prefijo"
+            | "http_cache_estadisticas"
+            | "traza_otlp_enviar"
+            | "mqtt_conectar"
+            | "mqtt_publicar"
+            | "mqtt_publicar_opciones"
+            | "mqtt_suscribir"
+            | "mqtt_desuscribir"
+            | "mqtt_recibir"
+            | "mqtt_ping"
+            | "mqtt_cerrar"
+            | "mqtt_conectar_opciones"
+            | "mqtt_reconectar",
+        ) => Ok(&["red"]),
+        _ => Err(format!(
+            "import host '{}.{}' no reconocido o prohibido por la frontera WASM de Lux",
+            modulo, nombre
+        )),
+    }
+}
+
+pub(crate) fn detectar_inconsistencias_imports_capacidades<'a>(
+    imports: impl Iterator<Item = (&'a str, &'a str)>,
+    caps: &Capacidades,
+) -> Vec<String> {
+    let mut errores = Vec::new();
+    for (modulo, nombre) in imports {
+        match capacidades_requeridas_import(modulo, nombre) {
+            Err(msg) => errores.push(msg),
+            Ok(req_caps) => {
+                for &req in req_caps {
+                    if !tiene_capacidad_por_nombre(caps, req) {
+                        errores.push(format!(
+                            "inconsistencia de capacidades: import real '{}.{}' requiere '{}' pero no está declarado en 'lux.permisos'",
+                            modulo, nombre, req
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    errores
+}
+
+pub(crate) fn validar_imports_modulo_wasm(
+    module: &Module,
+    caps: &Capacidades,
+) -> Result<(), String> {
+    let incons = detectar_inconsistencias_imports_capacidades(
+        module.imports().map(|imp| (imp.module(), imp.name())),
+        caps,
+    );
+    if !incons.is_empty() {
+        return Err(format!(
+            "permiso denegado / manipulación detectada antes de instanciar WASM: {}",
+            incons.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 fn verificar_acceso_luxnet(caller: &Caller<'_, EstadoHost>, destino: &str) -> Result<(), String> {
@@ -963,7 +1304,13 @@ pub(crate) fn construir_linker(
                 "leer_archivo",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
                     match crate::sandbox_fs::leer_texto(&ruta, &permitidas) {
                         Ok(contenido) => escribir_texto_wasm(&mut caller, &contenido),
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -989,7 +1336,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::escribir_bytes(&ruta, cont.as_bytes(), &permitidas) {
                         Ok(()) => 1,
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1009,7 +1362,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let cont = leer_texto_wasm(&caller, cont_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::agregar_bytes(&ruta, cont.as_bytes(), &permitidas) {
                         Ok(()) => 1,
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1028,7 +1387,13 @@ pub(crate) fn construir_linker(
                 "existe_archivo",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::existe(&ruta, &permitidas) {
                         Ok(true) => 1,
                         Ok(false) => 0,
@@ -1048,7 +1413,13 @@ pub(crate) fn construir_linker(
                 "borrar_archivo",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::borrar(&ruta, &permitidas) {
                         Ok(()) => 1,
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1067,7 +1438,13 @@ pub(crate) fn construir_linker(
                 "crear_carpeta",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::crear_carpeta(&ruta, &permitidas) {
                         Ok(()) => 1,
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1086,7 +1463,13 @@ pub(crate) fn construir_linker(
                 "listar_carpeta",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::listar_carpeta(&ruta, &permitidas) {
                         Ok(nombres) => escribir_lista_textos_wasm(&mut caller, &nombres),
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1111,7 +1494,13 @@ pub(crate) fn construir_linker(
                 "leer_bytes",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
                     match crate::sandbox_fs::leer_bytes(&ruta, &permitidas) {
                         Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1137,7 +1526,13 @@ pub(crate) fn construir_linker(
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32, datos_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
                     let datos = leer_bytes_wasm(&caller, datos_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match crate::sandbox_fs::escribir_bytes(&ruta, &datos, &permitidas) {
                         Ok(()) => 1,
                         Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
@@ -1156,7 +1551,13 @@ pub(crate) fn construir_linker(
                 "info_archivo",
                 |mut caller: Caller<'_, EstadoHost>, ruta_ptr: i32| -> i32 {
                     let ruta = leer_texto_wasm(&caller, ruta_ptr);
-                    let permitidas = caller.data().rutas_archivos.clone();
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return escribir_mapa_textos_wasm(&mut caller, &[]);
+                        }
+                    };
                     match crate::sandbox_fs::info_archivo(&ruta, &permitidas) {
                         Ok(info) => {
                             let existe_s = if info.existe { "verdadero" } else { "falso" };
@@ -1201,7 +1602,13 @@ pub(crate) fn construir_linker(
                 "ejecutar_comando",
                 |mut caller: Caller<'_, EstadoHost>, prog_ptr: i32, args_ptr: i32| -> i32 {
                     let prog = leer_texto_wasm(&caller, prog_ptr);
-                    let permitidos = caller.data().comandos_sistema.clone();
+                    let permitidos = match exigir_permiso_sistema(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
                     if !permitidos.is_empty() && !permitidos.iter().any(|c| c == &prog) {
                         lanzar_error_host(
                             &mut caller,
@@ -1239,7 +1646,14 @@ pub(crate) fn construir_linker(
                 "lux",
                 "ejecutar_shell",
                 |mut caller: Caller<'_, EstadoHost>, cmd_ptr: i32| -> i32 {
-                    if !caller.data().comandos_sistema.is_empty() {
+                    let permitidos = match exigir_permiso_sistema(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    if !permitidos.is_empty() {
                         lanzar_error_host(
                             &mut caller,
                             "permiso denegado: 'ejecutar_shell' no está permitido con 'pide sistema' restringido",
@@ -1278,6 +1692,10 @@ pub(crate) fn construir_linker(
                 "lux",
                 "argumentos",
                 |mut caller: Caller<'_, EstadoHost>| -> i32 {
+                    if let Err(e) = exigir_permiso_sistema(&caller) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
                     let args = caller.data().args.clone();
                     escribir_lista_textos_wasm(&mut caller, &args)
                 },
@@ -1293,7 +1711,13 @@ pub(crate) fn construir_linker(
                 "var_entorno",
                 |mut caller: Caller<'_, EstadoHost>, nombre_ptr: i32| -> i32 {
                     let nombre = leer_texto_wasm(&caller, nombre_ptr);
-                    let permitidas = caller.data().vars_entorno.clone();
+                    let permitidas = match exigir_permiso_entorno(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
                     if !permitidas.is_empty() && !permitidas.iter().any(|v| v == &nombre) {
                         lanzar_error_host(
                             &mut caller,
@@ -1906,7 +2330,20 @@ pub(crate) fn construir_linker(
                      -> i32 {
                         let destino = leer_texto_wasm(&caller, dest_ptr);
                         let clave = leer_texto_wasm(&caller, clave_ptr);
-                        let permitidos = caller.data().destinos_red.clone();
+                        if !caller.data().caps.estado {
+                            lanzar_error_host(
+                                &mut caller,
+                                "permiso denegado: 'enjambre_migrar' requiere 'pide estado'",
+                            );
+                            return ADDR_EMPTY_STR;
+                        }
+                        let permitidos = match exigir_permiso_red(&caller) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return ADDR_EMPTY_STR;
+                            }
+                        };
                         if let Err(e) =
                             crate::red::validar_destino_cadena(&destino, &permitidos)
                         {
@@ -3391,6 +3828,13 @@ pub(crate) fn construir_linker(
                         PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
                         PasoReplay::NoActivo => {}
                     }
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_abrir' requiere 'pide base_datos'",
+                        );
+                        return -1;
+                    }
                     let permitidas = caller.data().rutas_base_datos.clone();
                     let libre = caller.data().base_datos_libre;
                     match caller.data_mut().bd.abrir(&ruta, &permitidas, libre) {
@@ -3985,7 +4429,13 @@ pub(crate) fn construir_linker(
                 "ws_conectar",
                 |mut caller: Caller<'_, EstadoHost>, url_ptr: i32| -> i64 {
                     let url = leer_texto_wasm(&caller, url_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller.data_mut().red.conectar(&url, &permitidos) {
                         Ok(id) => id,
                         Err(e) => {
@@ -4003,7 +4453,13 @@ pub(crate) fn construir_linker(
                 "ws_escuchar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller.data_mut().red.escuchar(&dir, &permitidos) {
                         Ok(id) => id,
                         Err(e) => {
@@ -4150,7 +4606,13 @@ pub(crate) fn construir_linker(
                 "tcp_escuchar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller.data_mut().red.tcp_escuchar(&dir, &permitidos) {
                         Ok(id) => id,
                         Err(e) => {
@@ -4206,7 +4668,13 @@ pub(crate) fn construir_linker(
                 "tcp_conectar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller.data_mut().red.tcp_conectar(&dir, &permitidos) {
                         Ok(id) => id,
                         Err(e) => {
@@ -4303,7 +4771,13 @@ pub(crate) fn construir_linker(
                 "tls_conectar",
                 |mut caller: Caller<'_, EstadoHost>, dir_ptr: i32| -> i64 {
                     let dir = leer_texto_wasm(&caller, dir_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller.data_mut().red.tls_conectar(&dir, &permitidos) {
                         Ok(id) => id,
                         Err(e) => {
@@ -4343,7 +4817,13 @@ pub(crate) fn construir_linker(
                 "http_obtener",
                 |mut caller: Caller<'_, EstadoHost>, url_ptr: i32| -> i32 {
                     let url = leer_texto_wasm(&caller, url_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match caller.data_mut().red.http_obtener(&url, &permitidos) {
                         Ok(resp) => {
                             let estado = resp.estado.to_string();
@@ -4380,7 +4860,13 @@ pub(crate) fn construir_linker(
                     let url = leer_texto_wasm(&caller, url_ptr);
                     let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
                     let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match caller
                         .data_mut()
                         .red
@@ -4422,7 +4908,13 @@ pub(crate) fn construir_linker(
                     let url = leer_texto_wasm(&caller, url_ptr);
                     let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
                     let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match caller.data_mut().red.http_enviar_con_timeout(
                         &metodo,
                         &url,
@@ -4466,7 +4958,13 @@ pub(crate) fn construir_linker(
                     let url = leer_texto_wasm(&caller, url_ptr);
                     let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
                     let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match caller.data_mut().red.http_enviar_con_timeout(
                         &metodo,
                         &url,
@@ -4529,7 +5027,13 @@ pub(crate) fn construir_linker(
                     let url = leer_texto_wasm(&caller, url_ptr);
                     let cabeceras = leer_mapa_textos_wasm(&caller, cab_ptr);
                     let cuerpo = leer_texto_wasm(&caller, cuerpo_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match caller.data_mut().red.http_enviar_con_timeout(
                         &metodo,
                         &url,
@@ -4592,7 +5096,13 @@ pub(crate) fn construir_linker(
                         PasoReplay::Detenido | PasoReplay::Valor(_) => return -1,
                         PasoReplay::NoActivo => {}
                     }
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller.data_mut().red.http_escuchar(&dir, &permitidos) {
                         Ok(id) => {
                             registrar_evento_wasm(
@@ -5372,7 +5882,13 @@ pub(crate) fn construir_linker(
                     let servicio = leer_texto_wasm(&caller, srv_ptr);
                     let operacion = leer_texto_wasm(&caller, op_ptr);
                     let attrs = leer_mapa_textos_wasm(&caller, attrs_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     let payload = crate::observabilidad::construir_payload_otlp_json(
                         &servicio,
                         &operacion,
@@ -5403,8 +5919,20 @@ pub(crate) fn construir_linker(
                         let dir = leer_texto_wasm(&caller, dir_ptr);
                         let cert = leer_texto_wasm(&caller, cert_ptr);
                         let clave = leer_texto_wasm(&caller, clave_ptr);
-                        let permitidos = caller.data().destinos_red.clone();
-                        let rutas = caller.data().rutas_archivos.clone();
+                        let permitidos = match exigir_permiso_red(&caller) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        let rutas = match exigir_permiso_archivos(&caller) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
 
                         let cert_path = match validar_ruta_archivo(&cert, &rutas) {
                             Ok(p) => p,
@@ -5447,8 +5975,20 @@ pub(crate) fn construir_linker(
                         let dir = leer_texto_wasm(&caller, dir_ptr);
                         let cert = leer_texto_wasm(&caller, cert_ptr);
                         let clave = leer_texto_wasm(&caller, clave_ptr);
-                        let permitidos = caller.data().destinos_red.clone();
-                        let rutas = caller.data().rutas_archivos.clone();
+                        let permitidos = match exigir_permiso_red(&caller) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
+                        let rutas = match exigir_permiso_archivos(&caller) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                lanzar_error_host(&mut caller, &e);
+                                return -1;
+                            }
+                        };
 
                         let cert_path = match validar_ruta_archivo(&cert, &rutas) {
                             Ok(p) => p,
@@ -5496,7 +6036,13 @@ pub(crate) fn construir_linker(
                     let cid = leer_texto_wasm(&caller, cid_ptr);
                     let user = leer_texto_wasm(&caller, user_ptr);
                     let pass = leer_texto_wasm(&caller, pass_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller
                         .data_mut()
                         .mqtt
@@ -5674,7 +6220,13 @@ pub(crate) fn construir_linker(
                     let user = leer_texto_wasm(&caller, user_ptr);
                     let pass = leer_texto_wasm(&caller, pass_ptr);
                     let opts = leer_texto_wasm(&caller, opts_ptr);
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return -1;
+                        }
+                    };
                     match caller
                         .data_mut()
                         .mqtt
@@ -5694,7 +6246,13 @@ pub(crate) fn construir_linker(
                 "lux",
                 "mqtt_reconectar",
                 |mut caller: Caller<'_, EstadoHost>, id: i64| -> i32 {
-                    let permitidos = caller.data().destinos_red.clone();
+                    let permitidos = match exigir_permiso_red(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
                     match caller.data_mut().mqtt.reconectar(id, &permitidos) {
                         Ok(true) => 1,
                         Ok(false) => 0,
@@ -5780,6 +6338,7 @@ fn ejecutar_interno_origen(
             .set_fuel(fuel_inicial)
             .map_err(|e| format!("Error configurando combustible WASM: {}", e))?;
     }
+    validar_imports_modulo_wasm(&module, caps)?;
     let linker = construir_linker(&engine, caps)?;
 
     let instance = linker
@@ -5886,6 +6445,9 @@ fn ejecutar_interno_origen(
 
 fn verificar_acceso_kernel(caller: &Caller<'_, EstadoHost>, direccion: &str) -> Result<(), String> {
     let d = caller.data();
+    if !d.caps.kernel {
+        return Err("Permiso de kernel denegado: requiere 'pide kernel'".to_string());
+    }
     if d.caps.kernel_libre {
         return Ok(());
     }
@@ -6446,5 +7008,187 @@ mod tests_v31_seguridad {
         assert_eq!(exitos.load(std::sync::atomic::Ordering::SeqCst), MAX_TAREAS_CRON);
         // Al soltar todas las guardias, el cupo vuelve a estar completamente disponible
         assert!(reservar_cupo_cron(&tareas).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests_v471_blindaje {
+    use super::*;
+    use std::borrow::Cow;
+    use wasm_encoder::{
+        CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
+        FunctionSection, ImportSection, Instruction, MemorySection, MemoryType, Module as WasmEnc,
+        TypeSection, ValType,
+    };
+
+    fn construir_wasm_sintetico(
+        paginas_min: u32,
+        imports: &[(&str, &str, &[ValType], &[ValType])],
+        permisos_custom: Option<&str>,
+    ) -> Vec<u8> {
+        let mut modulo = WasmEnc::new();
+        let mut tipos = TypeSection::new();
+        for (_, _, params, results) in imports {
+            tipos.ty().function(params.iter().copied(), results.iter().copied());
+        }
+        let tipo_inicio = imports.len() as u32;
+        tipos.ty().function([], []);
+        modulo.section(&tipos);
+
+        if !imports.is_empty() {
+            let mut secc_imp = ImportSection::new();
+            for (idx, (m, n, _, _)) in imports.iter().enumerate() {
+                secc_imp.import(m, n, EntityType::Function(idx as u32));
+            }
+            modulo.section(&secc_imp);
+        }
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(tipo_inicio);
+        modulo.section(&funcs);
+
+        let mut mem = MemorySection::new();
+        mem.memory(MemoryType {
+            minimum: paginas_min as u64,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        modulo.section(&mem);
+
+        let mut exports = ExportSection::new();
+        exports.export("_start", ExportKind::Func, tipo_inicio);
+        exports.export("memory", ExportKind::Memory, 0);
+        modulo.section(&exports);
+
+        let mut codigo = CodeSection::new();
+        let mut f = Function::new([]);
+        f.instruction(&Instruction::End);
+        codigo.function(&f);
+        modulo.section(&codigo);
+
+        if let Some(perms) = permisos_custom {
+            modulo.section(&CustomSection {
+                name: Cow::Borrowed("lux.permisos"),
+                data: Cow::Borrowed(perms.as_bytes()),
+            });
+        }
+
+        modulo.finish()
+    }
+
+    #[test]
+    fn test_v471_limites_fail_closed_memoria_y_combustible() {
+        // 1. LUX_MAX_MEMORIA_MB=0 o inválido NO debe desactivar el límite de 64 MiB.
+        let lim_mem_cero = LimitesEjecucion::desde_vars(Some("0"), None, None);
+        assert_eq!(lim_mem_cero.max_memoria_bytes, 64 * 1024 * 1024);
+
+        let lim_mem_inv = LimitesEjecucion::desde_vars(Some("abc"), None, None);
+        assert_eq!(lim_mem_inv.max_memoria_bytes, 64 * 1024 * 1024);
+
+        // 2. LUX_MAX_PASOS=0 NO otorga combustible ilimitado sin LUX_PERMITIR_SIN_LIMITES=1.
+        let lim_pasos_cero = LimitesEjecucion::desde_vars(None, Some("0"), None);
+        assert_eq!(lim_pasos_cero.max_combustible, 500_000_000);
+
+        let lim_pasos_explicitos = LimitesEjecucion::desde_vars(None, Some("0"), Some("1"));
+        assert_eq!(lim_pasos_explicitos.max_combustible, 0);
+
+        // 3. Parsers CLI rechazan "0" explícitamente.
+        assert!(parsear_max_memoria_mb("0", "--max-memoria").is_err());
+        assert!(parsear_max_pasos("0", "--max-pasos").is_err());
+
+        // 4. construir_limites_store(0) aplica el límite por defecto (fail-closed)
+        // y bloquea un módulo WASM que intenta reservar >64 MiB (1100 páginas = ~68.75 MiB).
+        let mut store_lim = construir_limites_store(0);
+        assert!(
+            !wasmi::ResourceLimiter::memory_growing(
+                &mut store_lim,
+                65_536,
+                70 * 1024 * 1024,
+                None
+            )
+            .unwrap()
+        );
+        let wasm_grande = construir_wasm_sintetico(1100, &[], None);
+        let err = ejecutar_wasm_con_limites(
+            &wasm_grande,
+            &Capacidades::default(),
+            Vec::new(),
+            LimitesEjecucion {
+                max_memoria_bytes: 0,
+                max_combustible: 1_000_000,
+            },
+        )
+        .expect_err("construir_limites_store(0) no debe permitir >64 MiB");
+        assert!(
+            err.contains("instanciar") || err.contains("memory") || err.contains("memoria"),
+            "error inesperado al exceder límite fail-closed: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_v471_ejecutor_rechaza_imports_sinteticos_sin_capacidad() {
+        let wasm_arch = construir_wasm_sintetico(
+            1,
+            &[("lux", "leer_archivo", &[ValType::I32], &[ValType::I32])],
+            Some("consola"),
+        );
+        let err_arch = ejecutar_wasm_con_limites(
+            &wasm_arch,
+            &Capacidades::default(),
+            Vec::new(),
+            LimitesEjecucion::default(),
+        )
+        .expect_err("debe rechazar import lux.leer_archivo sin capacidad archivos");
+        assert!(
+            err_arch.contains("leer_archivo") && err_arch.contains("archivos"),
+            "{}",
+            err_arch
+        );
+
+        let wasm_sis = construir_wasm_sintetico(
+            1,
+            &[(
+                "lux",
+                "ejecutar_comando",
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )],
+            None,
+        );
+        let err_sis = ejecutar_wasm_con_limites(
+            &wasm_sis,
+            &Capacidades {
+                consola: true,
+                ..Default::default()
+            },
+            Vec::new(),
+            LimitesEjecucion::default(),
+        )
+        .expect_err("debe rechazar lux.ejecutar_comando sin capacidad sistema");
+        assert!(
+            err_sis.contains("ejecutar_comando") && err_sis.contains("sistema"),
+            "{}",
+            err_sis
+        );
+
+        let wasm_env = construir_wasm_sintetico(
+            1,
+            &[("env", "http_get", &[ValType::I32], &[ValType::I32])],
+            Some("red"),
+        );
+        let err_env = ejecutar_wasm_con_limites(
+            &wasm_env,
+            &Capacidades {
+                red: true,
+                ..Default::default()
+            },
+            Vec::new(),
+            LimitesEjecucion::default(),
+        )
+        .expect_err("debe rechazar imports de módulo extranjero env.*");
+        assert!(err_env.contains("env.http_get"), "{}", err_env);
     }
 }

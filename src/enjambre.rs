@@ -6,7 +6,7 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_L
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIA_SWARM: &[u8; 10] = b"LUXSWARM02";
@@ -299,14 +299,8 @@ pub fn enviar_migracion(
         ));
     }
 
-    let addr = destino
-        .to_socket_addrs()
-        .map_err(|e| format!("no se pudo resolver destino '{}': {}", destino, e))?
-        .next()
-        .ok_or_else(|| format!("destino '{}' sin direcciones resolubles", destino))?;
-
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("error conectando al nodo '{}': {}", destino, e))?;
+    let (host, port) = crate::red::parsear_host_puerto(destino)?;
+    let mut stream = crate::red::conectar_tcp_con_timeout(&host, port, destino)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -621,15 +615,9 @@ pub fn enviar_ipc_remoto(
 
     let marco = kipc_cifrar_marco(clave, AAD_KIPC_REQ, &plano)?;
 
-    let addr = nodo
-        .to_socket_addrs()
-        .map_err(|e| format!("No se pudo resolver nodo remoto '{}': {}", nodo, e))?
-        .next()
-        .ok_or_else(|| format!("Nodo remoto '{}' sin direcciones resolubles", nodo))?;
-
+    let (host, port) = crate::red::parsear_host_puerto(nodo)?;
+    let mut stream = crate::red::conectar_tcp_con_timeout(&host, port, nodo)?;
     let io_timeout = Duration::from_millis(timeout_ms.max(1000).saturating_add(1500));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("Error conectando al nodo remoto '{}': {}", nodo, e))?;
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
 

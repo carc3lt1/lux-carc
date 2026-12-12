@@ -89,6 +89,12 @@ struct RecursoPublicado {
 
 pub fn auditar_capsula_wasm(bytes: &[u8]) -> Result<AuditoriaCapsula, String> {
     let reporte = inspeccionar_wasm(bytes)?;
+    if !reporte.inconsistencias_permisos.is_empty() {
+        return Err(format!(
+            "Cápsula WASM rechazada por manipulación o inconsistencia de capacidades: {}",
+            reporte.inconsistencias_permisos.join("; ")
+        ));
+    }
     let capacidades = Capacidades::desde_permisos(reporte.permisos_lux.as_deref());
 
     let mut permisos_sensibles = Vec::new();

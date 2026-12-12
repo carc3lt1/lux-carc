@@ -518,9 +518,7 @@ pub fn ejecutar_cli_repl(args: &[String]) -> Result<(), String> {
                 let val = args
                     .get(i + 1)
                     .ok_or("Falta el valor en MB para --max-memoria")?;
-                let mb: usize = val
-                    .parse()
-                    .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                 max_memoria_cli = Some(mb);
                 i += 2;
             }
@@ -528,9 +526,7 @@ pub fn ejecutar_cli_repl(args: &[String]) -> Result<(), String> {
                 let val = args
                     .get(i + 1)
                     .ok_or("Falta el valor numérico para --max-pasos")?;
-                let pasos: u64 = val
-                    .parse()
-                    .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                let pasos = ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                 max_pasos_cli = Some(pasos);
                 i += 2;
             }

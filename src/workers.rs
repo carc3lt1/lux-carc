@@ -196,6 +196,9 @@ pub fn ejecutar_pool_http(
             );
         }
     };
+    if let Err(e) = crate::ejecutor::validar_imports_modulo_wasm(&module, &cfg.caps) {
+        return (extraido, Err(e));
+    }
 
     let filtro_compartido = extraido.filtro.take().map(|f| Arc::new(Mutex::new(f)));
     let cache_http_srv = cfg

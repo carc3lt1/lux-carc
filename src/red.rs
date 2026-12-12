@@ -528,14 +528,15 @@ impl GestorRed {
 
     pub fn conectar(&mut self, url: &str, permitidos: &[String]) -> Result<i64, String> {
         let (es_tls, host, port, path, host_header) = parsear_url_ws(url)?;
-        validar_destino_red(&host, port, permitidos)?;
-
-        let tcp = conectar_tcp_con_timeout(&host, port, url)?;
-        let mut stream = if es_tls {
-            envolver_tls_cliente(&host, tcp)?
-        } else {
-            Flujo::Plano(tcp)
-        };
+        let mut stream = conectar_flujo_validado(
+            &host,
+            port,
+            url,
+            es_tls,
+            permitidos,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -802,9 +803,8 @@ impl GestorRed {
 
     pub fn tcp_conectar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
-
-        let stream = conectar_tcp_con_timeout(&host, port, direccion)?;
+        let stream =
+            conectar_tcp_validado(&host, port, direccion, permitidos, Duration::from_secs(5))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -816,10 +816,15 @@ impl GestorRed {
 
     pub fn tls_conectar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
-
-        let tcp = conectar_tcp_con_timeout(&host, port, direccion)?;
-        let flujo = envolver_tls_cliente(&host, tcp)?;
+        let flujo = conectar_flujo_validado(
+            &host,
+            port,
+            direccion,
+            true,
+            permitidos,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )?;
         let id = self.nuevo_id();
         self.conexiones_tcp.insert(id, flujo);
         Ok(id)
@@ -1569,27 +1574,45 @@ impl GestorRed {
 
         let mut url_actual = url.trim().to_string();
         let mut cuerpo_actual = cuerpo.to_string();
-        let mut origen_inicial: Option<(bool, String, u16)> = None;
+        let mut origen_inicial: Option<(bool, String, u16, bool)> = None;
         let mut cambio_origen = false;
 
-        for saltos in 0..=MAX_HTTP_REDIRECTS {
+        for _saltos in 0..=MAX_HTTP_REDIRECTS {
             let (es_tls, host, port, path, host_header) = parsear_url_http(&url_actual)?;
-            validar_destino_red(&host, port, permitidos)?;
+            let host_norm = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
 
             if let Some(ref orig) = origen_inicial {
                 if orig.0 != es_tls || !orig.1.eq_ignore_ascii_case(&host) || orig.2 != port {
                     cambio_origen = true;
                 }
+                if cambio_origen
+                    && !orig.3
+                    && es_host_interno_literal(&host_norm)
+                    && permitidos.is_empty()
+                {
+                    return Err(format!(
+                        "bloqueo anti-SSRF: redirección HTTP desde origen externo hacia destino interno '{}' bloqueada",
+                        host
+                    ));
+                }
             } else {
-                origen_inicial = Some((es_tls, host.clone(), port));
+                origen_inicial = Some((
+                    es_tls,
+                    host.clone(),
+                    port,
+                    es_host_interno_literal(&host_norm),
+                ));
             }
 
-            let tcp = conectar_tcp_con_limite(&host, port, &url_actual, timeout_connect)?;
-            let mut flujo = if es_tls {
-                envolver_tls_cliente_con_timeout(&host, tcp, timeout_dur)?
-            } else {
-                Flujo::Plano(tcp)
-            };
+            let mut flujo = conectar_flujo_validado(
+                &host,
+                port,
+                &url_actual,
+                es_tls,
+                permitidos,
+                timeout_connect,
+                timeout_dur,
+            )?;
             let _ = flujo.set_nodelay(true);
             let _ = flujo.set_read_timeout(Some(timeout_dur));
             let _ = flujo.set_write_timeout(Some(timeout_dur));
@@ -1658,7 +1681,7 @@ impl GestorRed {
 
             if matches!(estado, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = mapa_cabs.get("location") {
-                    if saltos == MAX_HTTP_REDIRECTS {
+                    if _saltos == MAX_HTTP_REDIRECTS {
                         return Err(format!(
                             "demasiadas redirecciones HTTP (máximo {})",
                             MAX_HTTP_REDIRECTS
@@ -2190,11 +2213,21 @@ fn es_ip_interna_restringida(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return es_ip_interna_restringida(std::net::IpAddr::V4(v4));
             }
+            if let Some(v4) = v6.to_ipv4() {
+                return es_ip_interna_restringida(std::net::IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix 64:ff9b::/96
+            let seg = v6.segments();
+            if seg[0] == 0x0064 && seg[1] == 0xff9b {
+                let emb = std::net::Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+                return es_ip_interna_restringida(std::net::IpAddr::V4(emb));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
         }
     }
 }
@@ -2216,6 +2249,25 @@ pub(crate) fn validar_ip_resuelta_anti_rebinding(
     Ok(())
 }
 
+pub(crate) fn resolver_y_validar_direcciones(
+    host: &str,
+    port: u16,
+    etiqueta: &str,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let host_limpio = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = (host_limpio, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("error resolviendo '{}': {}", etiqueta, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no se resolvió ninguna dirección para '{}'", etiqueta));
+    }
+    for addr in &addrs {
+        validar_ip_resuelta_anti_rebinding(host_limpio, addr.ip())?;
+    }
+    Ok(addrs)
+}
+
 pub(crate) fn conectar_tcp_con_timeout(host: &str, port: u16, etiqueta: &str) -> Result<TcpStream, String> {
     conectar_tcp_con_limite(host, port, etiqueta, Duration::from_secs(5))
 }
@@ -2226,16 +2278,7 @@ fn conectar_tcp_con_limite(
     etiqueta: &str,
     limite: Duration,
 ) -> Result<TcpStream, String> {
-    let addrs: Vec<std::net::SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("error resolviendo '{}': {}", etiqueta, e))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("no se resolvió ninguna dirección para '{}'", etiqueta));
-    }
-    for addr in &addrs {
-        validar_ip_resuelta_anti_rebinding(host, addr.ip())?;
-    }
+    let addrs = resolver_y_validar_direcciones(host, port, etiqueta)?;
 
     let mut ultimo_err = None;
     for addr in addrs {
@@ -2251,8 +2294,32 @@ fn conectar_tcp_con_limite(
     ))
 }
 
-pub(crate) fn envolver_tls_cliente(host: &str, stream: TcpStream) -> Result<Flujo, String> {
-    envolver_tls_cliente_con_timeout(host, stream, Duration::from_secs(30))
+pub(crate) fn conectar_tcp_validado(
+    host: &str,
+    port: u16,
+    etiqueta: &str,
+    permitidos: &[String],
+    timeout_connect: Duration,
+) -> Result<TcpStream, String> {
+    validar_destino_red(host, port, permitidos)?;
+    conectar_tcp_con_limite(host, port, etiqueta, timeout_connect)
+}
+
+pub(crate) fn conectar_flujo_validado(
+    host: &str,
+    port: u16,
+    etiqueta: &str,
+    es_tls: bool,
+    permitidos: &[String],
+    timeout_connect: Duration,
+    timeout_tls: Duration,
+) -> Result<Flujo, String> {
+    let tcp = conectar_tcp_validado(host, port, etiqueta, permitidos, timeout_connect)?;
+    if es_tls {
+        envolver_tls_cliente_con_timeout(host, tcp, timeout_tls)
+    } else {
+        Ok(Flujo::Plano(tcp))
+    }
 }
 
 fn envolver_tls_cliente_con_timeout(
@@ -2517,10 +2584,11 @@ pub fn validar_destino_cadena(destino: &str, permitidos: &[String]) -> Result<()
 }
 
 fn es_host_interno_literal(host_norm: &str) -> bool {
-    if host_norm == "localhost" || host_norm.ends_with(".localhost") {
+    let sin_zona = host_norm.split('%').next().unwrap_or(host_norm);
+    if sin_zona == "localhost" || sin_zona.ends_with(".localhost") {
         return true;
     }
-    if let Ok(ip) = host_norm.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = sin_zona.parse::<std::net::IpAddr>() {
         return es_ip_interna_restringida(ip);
     }
     false
@@ -2536,7 +2604,9 @@ pub(crate) fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) 
     for regla in permitidos {
         let r = regla.trim();
         let sin_esq = r
-            .strip_prefix("ws://")
+            .strip_prefix("https://")
+            .or_else(|| r.strip_prefix("http://"))
+            .or_else(|| r.strip_prefix("ws://"))
             .or_else(|| r.strip_prefix("wss://"))
             .or_else(|| r.strip_prefix("mqtt://"))
             .or_else(|| r.strip_prefix("mqtts://"))
@@ -2564,7 +2634,7 @@ pub(crate) fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) 
         if !puerto_ok {
             continue;
         }
-        if r_host == host_norm {
+        if r_host == host_norm || ips_equivalentes(&r_host, &host_norm) {
             return Ok(());
         }
         if r_host == "*" {
@@ -2588,6 +2658,23 @@ pub(crate) fn validar_destino_red(host: &str, port: u16, permitidos: &[String]) 
         port,
         permitidos.join(", ")
     ))
+}
+
+fn ips_equivalentes(a: &str, b: &str) -> bool {
+    let Ok(ip_a) = a.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(ip_b) = b.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let canon = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        otro => otro,
+    };
+    canon(ip_a) == canon(ip_b)
 }
 
 // ======================== PROTOCOLO RFC 6455 ========================
@@ -2948,5 +3035,137 @@ mod tests {
         let explicito = vec!["*".to_string(), "127.0.0.1:8080".to_string()];
         assert!(validar_destino_red("127.0.0.1", 8080, &explicito).is_ok());
         assert!(validar_destino_red("169.254.169.254", 80, &explicito).is_err());
+    }
+
+    #[test]
+    fn test_v471_ssrf_ipv6_mapeado_ula_link_local_y_rutas_salientes() {
+        use std::io::{Read, Write};
+        use std::net::{IpAddr, TcpListener};
+        use std::thread;
+
+        let ips_restringidas = [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "fd00::1",
+            "fe80::1",
+            "fec0::1",
+            "100.64.0.1",
+        ];
+        for s in ips_restringidas {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(
+                es_ip_interna_restringida(ip),
+                "{} debe clasificarse como IP interna restringida",
+                s
+            );
+            assert!(
+                validar_ip_resuelta_anti_rebinding("servicio.publico.example", ip).is_err(),
+                "anti-DNS-rebinding debe rechazar {} para hostname público",
+                s
+            );
+        }
+
+        let comodin = vec!["*".to_string()];
+        let mut gestor = GestorRed::default();
+        for destino_tcp in [
+            "[::ffff:127.0.0.1]:8080",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:443",
+            "[fd00::1]:8080",
+            "[fe80::1]:8080",
+            "[fe80::1%eth0]:8080",
+        ] {
+            assert!(
+                gestor.tcp_conectar(destino_tcp, &comodin).is_err(),
+                "tcp_conectar debe bloquear {}",
+                destino_tcp
+            );
+            assert!(
+                gestor.tls_conectar(destino_tcp, &comodin).is_err(),
+                "tls_conectar debe bloquear {}",
+                destino_tcp
+            );
+            assert!(
+                gestor
+                    .conectar(&format!("ws://{}/ws", destino_tcp), &comodin)
+                    .is_err(),
+                "WebSocket ws:// debe bloquear {}",
+                destino_tcp
+            );
+            assert!(
+                gestor
+                    .http_obtener(&format!("http://{}/", destino_tcp), &comodin)
+                    .is_err(),
+                "HTTP debe bloquear {}",
+                destino_tcp
+            );
+        }
+
+        // Verificar que una redirección HTTP 302 hacia IPv4-mapped metadata o IP privada se rechaza
+        for loc in [
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[fd00::1]/admin",
+        ] {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let puerto = srv.local_addr().unwrap().port();
+            let loc_resp = loc.to_string();
+            let h = thread::spawn(move || {
+                let (mut sock, _) = srv.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    loc_resp
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            });
+            let allow = vec![format!("127.0.0.1:{}", puerto)];
+            let err = gestor
+                .http_obtener(&format!("http://127.0.0.1:{}/inicio", puerto), &allow)
+                .err()
+                .expect("redirección hacia IP interna/metadata debe fallar");
+            assert!(
+                err.contains("permiso denegado")
+                    || err.contains("prohibido")
+                    || err.contains("bloqueo")
+                    || err.contains("no está autorizado"),
+                "error inesperado en redirección {}: {}",
+                loc,
+                err
+            );
+            h.join().unwrap();
+
+            // También comprobar con comodín '*' + origen explícito autorizado
+            let srv2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let puerto2 = srv2.local_addr().unwrap().port();
+            let loc_resp2 = loc.to_string();
+            let h2 = thread::spawn(move || {
+                let (mut sock, _) = srv2.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    loc_resp2
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            });
+            let allow_comodin = vec!["*".to_string(), format!("127.0.0.1:{}", puerto2)];
+            let err2 = gestor
+                .http_obtener(&format!("http://127.0.0.1:{}/inicio", puerto2), &allow_comodin)
+                .err()
+                .expect("redirección hacia IP interna/metadata bajo comodín debe fallar");
+            assert!(
+                err2.contains("permiso denegado")
+                    || err2.contains("prohibido")
+                    || err2.contains("bloqueo")
+                    || err2.contains("no está autorizado"),
+                "error inesperado en redirección con comodín {}: {}",
+                loc,
+                err2
+            );
+            h2.join().unwrap();
+        }
     }
 }

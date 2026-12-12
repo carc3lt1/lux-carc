@@ -352,6 +352,7 @@ pub fn arrancar_consumidores_cola(
     let engine = Engine::new(&cfg);
     let module = Module::new(&engine, &wasm_bytes)
         .map_err(|e| format!("Error compilando módulo para cola '{}': {}", nombre_cola, e))?;
+    crate::ejecutor::validar_imports_modulo_wasm(&module, &caps)?;
 
     {
         let mut st = cola
@@ -616,6 +617,7 @@ pub fn arrancar_tarea_cron(
     let engine = Engine::new(&cfg);
     let module = Module::new(&engine, &wasm_bytes)
         .map_err(|e| format!("Error compilando módulo para tarea cron: {}", e))?;
+    crate::ejecutor::validar_imports_modulo_wasm(&module, &caps)?;
 
     let heap_base = if memoria_estatica.len() >= 256 {
         memoria_estatica.len() as u32

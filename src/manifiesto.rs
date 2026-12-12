@@ -55,10 +55,14 @@ pub struct LimitesManifiesto {
 impl LimitesManifiesto {
     pub fn aplicar_a(&self, mut base: LimitesEjecucion) -> LimitesEjecucion {
         if let Some(mb) = self.max_memoria_mb {
-            base.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+            if mb > 0 {
+                base.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
+            }
         }
         if let Some(comb) = self.max_combustible {
-            base.max_combustible = comb;
+            if comb > 0 {
+                base.max_combustible = comb;
+            }
         }
         base
     }
@@ -968,6 +972,28 @@ fn validar_lista_permisos(items: &[String], linea: usize) -> Result<(), String> 
     Ok(())
 }
 
+fn as_memoria_mb_positiva(ent: &EntradaToml, clave: &str) -> Result<usize, String> {
+    let mb = as_usize(ent, clave)?;
+    if mb == 0 {
+        return Err(format!(
+            "Línea {}: '{}' debe ser mayor que 0 MiB en lux.toml",
+            ent.linea, clave
+        ));
+    }
+    Ok(mb)
+}
+
+fn as_combustible_positivo(ent: &EntradaToml, clave: &str) -> Result<u64, String> {
+    let comb = as_u64(ent, clave)?;
+    if comb == 0 {
+        return Err(format!(
+            "Línea {}: '{}' debe ser mayor que 0 en lux.toml",
+            ent.linea, clave
+        ));
+    }
+    Ok(comb)
+}
+
 fn parsear_limites_tabla(
     tabla: &TablaToml,
     seccion: &str,
@@ -975,8 +1001,8 @@ fn parsear_limites_tabla(
     let mut lim = LimitesManifiesto::default();
     for (k, ent) in tabla {
         match k.as_str() {
-            "max_memoria_mb" => lim.max_memoria_mb = Some(as_usize(ent, k)?),
-            "max_combustible" => lim.max_combustible = Some(as_u64(ent, k)?),
+            "max_memoria_mb" => lim.max_memoria_mb = Some(as_memoria_mb_positiva(ent, k)?),
+            "max_combustible" => lim.max_combustible = Some(as_combustible_positivo(ent, k)?),
             otro => {
                 return Err(format!(
                     "Línea {}: clave desconocida '{}' en {}",
@@ -1519,8 +1545,12 @@ pub fn parsear_manifiesto(contenido: &str) -> Result<ManifiestoLux, String> {
                 "entrada" => perf.entrada = Some(as_cadena_no_vacia(ent, k)?),
                 "salida" => perf.salida = Some(as_cadena_no_vacia(ent, k)?),
                 "env_archivo" => perf.env_archivo = Some(as_cadena_no_vacia(ent, k)?),
-                "max_memoria_mb" => perf.limites.max_memoria_mb = Some(as_usize(ent, k)?),
-                "max_combustible" => perf.limites.max_combustible = Some(as_u64(ent, k)?),
+                "max_memoria_mb" => {
+                    perf.limites.max_memoria_mb = Some(as_memoria_mb_positiva(ent, k)?)
+                }
+                "max_combustible" => {
+                    perf.limites.max_combustible = Some(as_combustible_positivo(ent, k)?)
+                }
                 "permisos_permitidos" => {
                     let lista = as_lista_cadenas(ent, k)?;
                     validar_lista_permisos(&lista, ent.linea)?;
@@ -2791,5 +2821,22 @@ llave_archivo = "a.key"
 llave_remota = "127.0.0.1:7443"
 "#;
         assert!(parsear_manifiesto(toml_mezcla).is_err());
+    }
+
+    #[test]
+    fn test_v471_manifiesto_rechaza_limites_cero() {
+        let casos = [
+            "[proyecto]\nnombre = \"x\"\n[limites]\nmax_memoria_mb = 0\n",
+            "[proyecto]\nnombre = \"x\"\n[limites]\nmax_combustible = 0\n",
+            "[proyecto]\nnombre = \"x\"\n[perfil.prod]\nmax_memoria_mb = 0\n",
+            "[proyecto]\nnombre = \"x\"\n[perfil.prod]\nmax_combustible = 0\n",
+        ];
+        for toml in casos {
+            assert!(
+                parsear_manifiesto(toml).is_err(),
+                "manifiesto con límite 0 debe rechazarse:\n{}",
+                toml
+            );
+        }
     }
 }

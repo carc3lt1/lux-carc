@@ -119,9 +119,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                         cfg.limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
@@ -129,10 +127,8 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        cfg.limites.max_combustible = pasos;
+                        cfg.limites.max_combustible =
+                            ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                         i += 2;
                     }
                     arg if arg.starts_with("--") => {
@@ -360,9 +356,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                         cfg.limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
@@ -370,10 +364,8 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        cfg.limites.max_combustible = pasos;
+                        cfg.limites.max_combustible =
+                            ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                         i += 2;
                     }
                     arg if arg.starts_with("--") => {
@@ -414,9 +406,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
@@ -424,10 +414,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
+                        limites.max_combustible = ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                         i += 2;
                     }
                     arg if arg.starts_with("--") => {
@@ -541,9 +528,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
@@ -551,10 +536,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
+                        limites.max_combustible = ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                         i += 2;
                     }
                     "--exigir-firma" => {
@@ -586,6 +568,13 @@ fn ejecutar_cli() -> Result<(), String> {
                     .map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
                 validar_sello_antes_de_cargar_wasm(&bytes, &politica, &entrada)?;
                 let rep = inspeccionar_wasm(&bytes)?;
+                if !rep.inconsistencias_permisos.is_empty() {
+                    return Err(format!(
+                        "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                        entrada,
+                        rep.inconsistencias_permisos.join("; ")
+                    ));
+                }
                 let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
                 (bytes, caps)
             } else {
@@ -646,9 +635,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor en MB para --max-memoria")?;
-                        let mb: usize = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                        let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                         limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                         i += 2;
                     }
@@ -656,10 +643,7 @@ fn ejecutar_cli() -> Result<(), String> {
                         let val = args
                             .get(i + 1)
                             .ok_or("Falta el valor numérico para --max-pasos")?;
-                        let pasos: u64 = val
-                            .parse()
-                            .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
-                        limites.max_combustible = pasos;
+                        limites.max_combustible = ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                         i += 2;
                     }
                     arg if arg.starts_with("--") => {
@@ -917,6 +901,13 @@ fn ejecutar_cli() -> Result<(), String> {
             } else {
                 let reporte = inspeccionar_wasm(&bytes)?;
                 imprimir_reporte(&ruta, &reporte);
+                if !reporte.inconsistencias_permisos.is_empty() {
+                    return Err(format!(
+                        "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                        ruta,
+                        reporte.inconsistencias_permisos.join("; ")
+                    ));
+                }
                 Ok(())
             }
         }
@@ -985,7 +976,11 @@ fn mostrar_ayuda() {
                                                       REPL interactivo o evaluación rápida en sandbox WASM\n\
            lux rebobinar <f.luxrec> [--hasta N]       Inspecciona o rebobina offline paso a paso\n\
            lux --version                              Muestra la versión instalada\n\
-           lux ayuda                                  Muestra esta ayuda",
+           lux ayuda                                  Muestra esta ayuda\n\n\
+         Variables de entorno de límites:\n\
+           LUX_MAX_MEMORIA_MB=<N>                     Límite de memoria WASM (> 0 MiB; por defecto 64 MiB)\n\
+           LUX_MAX_PASOS=<N>                          Límite de pasos WASM (> 0; por defecto 500000000)\n\
+           LUX_PERMITIR_SIN_LIMITES=1                 Habilita LUX_MAX_PASOS=0 explícito en desarrollo",
         env!("CARGO_PKG_VERSION")
     );
     println!();
@@ -2171,6 +2166,13 @@ fn ejecutar_binario_desde_bytes(
         }
         validar_sello_antes_de_cargar_wasm(&bytes, politica, ruta_display)?;
         let rep = inspeccionar_wasm(&bytes)?;
+        if !rep.inconsistencias_permisos.is_empty() {
+            return Err(format!(
+                "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                ruta_display,
+                rep.inconsistencias_permisos.join("; ")
+            ));
+        }
         let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
         manifiesto::validar_politica_permisos_completa(
             &caps,
@@ -2534,9 +2536,7 @@ fn ejecutar_cli_ejecutar_capturado_en(
                 let val = args
                     .get(i + 1)
                     .ok_or("Falta el valor en MB para --max-memoria")?;
-                let mb: usize = val
-                    .parse()
-                    .map_err(|_| format!("Valor inválido para --max-memoria: '{}'", val))?;
+                let mb = ejecutor::parsear_max_memoria_mb(val, "--max-memoria")?;
                 max_memoria_cli = Some(mb);
                 i += 2;
             }
@@ -2544,9 +2544,7 @@ fn ejecutar_cli_ejecutar_capturado_en(
                 let val = args
                     .get(i + 1)
                     .ok_or("Falta el valor numérico para --max-pasos")?;
-                let pasos: u64 = val
-                    .parse()
-                    .map_err(|_| format!("Valor inválido para --max-pasos: '{}'", val))?;
+                let pasos = ejecutor::parsear_max_pasos(val, "--max-pasos")?;
                 max_pasos_cli = Some(pasos);
                 i += 2;
             }
@@ -3250,11 +3248,25 @@ fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
         let rep = inspeccionar_wasm(&bytes)?;
+        if !rep.inconsistencias_permisos.is_empty() {
+            return Err(format!(
+                "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                entrada,
+                rep.inconsistencias_permisos.join("; ")
+            ));
+        }
         let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
         (bytes, caps, rep)
     } else {
         let (bytes, caps) = compilar_desde_archivo(entrada)?;
         let rep = inspeccionar_wasm(&bytes)?;
+        if !rep.inconsistencias_permisos.is_empty() {
+            return Err(format!(
+                "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                entrada,
+                rep.inconsistencias_permisos.join("; ")
+            ));
+        }
         (bytes, caps, rep)
     };
     if en_json {
@@ -3463,6 +3475,7 @@ pub(crate) struct WasmReporte {
     pub(crate) sello_lux: Result<sello::EstadoSello, String>,
     pub(crate) imports: Vec<String>,
     pub(crate) exports: Vec<String>,
+    pub(crate) inconsistencias_permisos: Vec<String>,
 }
 
 pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
@@ -3474,6 +3487,7 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
     let mut permisos_lux = None;
     let mut firma_lux = None;
     let mut imports = Vec::new();
+    let mut imports_pares: Vec<(String, String)> = Vec::new();
     let mut exports = Vec::new();
 
     while pos < bytes.len() {
@@ -3521,6 +3535,7 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
                         otro => return Err(format!("Tipo de import desconocido: 0x{:02x}", otro)),
                     }
                     imports.push(format!("{}.{}", modulo, campo));
+                    imports_pares.push((modulo, campo));
                 }
             }
             7 => {
@@ -3548,6 +3563,13 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
     }
 
     let sello_lux = sello::verificar_wasm(bytes, None);
+    let caps_declaradas = permisos_a_capacidades(permisos_lux.as_deref());
+    let inconsistencias_permisos = ejecutor::detectar_inconsistencias_imports_capacidades(
+        imports_pares
+            .iter()
+            .map(|(m, n)| (m.as_str(), n.as_str())),
+        &caps_declaradas,
+    );
 
     Ok(WasmReporte {
         tamano: bytes.len(),
@@ -3556,6 +3578,7 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
         sello_lux,
         imports,
         exports,
+        inconsistencias_permisos,
     })
 }
 
@@ -3576,6 +3599,13 @@ fn imprimir_reporte(ruta: &str, r: &WasmReporte) {
         println!("Imports reales del SO ({}):", r.imports.len());
         for imp in &r.imports {
             println!("  - {}", imp);
+        }
+    }
+
+    if !r.inconsistencias_permisos.is_empty() {
+        println!("ALERTA inconsistencias permisos <-> imports:");
+        for inc in &r.inconsistencias_permisos {
+            println!("  ! {}", inc);
         }
     }
 
@@ -10115,6 +10145,144 @@ requerir_sello = true
             sello::verificar_wasm(&wasm_sin, None).unwrap(),
             sello::EstadoSello::SinSello
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v471_auditor_capsula_y_ejecutor_rechazan_wasm_sintetico_manipulado() {
+        use std::borrow::Cow;
+        use wasm_encoder::{
+            CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
+            FunctionSection, ImportSection, Instruction, MemorySection, MemoryType,
+            Module as WasmEnc, TypeSection, ValType,
+        };
+
+        let construir_wasm = |mod_imp: &str,
+                              nom_imp: &str,
+                              params: &[ValType],
+                              permisos: Option<&str>|
+         -> Vec<u8> {
+            let mut modulo = WasmEnc::new();
+            let mut tipos = TypeSection::new();
+            tipos.ty().function(params.iter().copied(), [ValType::I32]);
+            tipos.ty().function([], []);
+            modulo.section(&tipos);
+
+            let mut imps = ImportSection::new();
+            imps.import(mod_imp, nom_imp, EntityType::Function(0));
+            modulo.section(&imps);
+
+            let mut funcs = FunctionSection::new();
+            funcs.function(1);
+            modulo.section(&funcs);
+
+            let mut mem = MemorySection::new();
+            mem.memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            modulo.section(&mem);
+
+            let mut exps = ExportSection::new();
+            exps.export("_start", ExportKind::Func, 1);
+            exps.export("memory", ExportKind::Memory, 0);
+            modulo.section(&exps);
+
+            let mut cod = CodeSection::new();
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::End);
+            cod.function(&f);
+            modulo.section(&cod);
+
+            if let Some(p) = permisos {
+                modulo.section(&CustomSection {
+                    name: Cow::Borrowed("lux.permisos"),
+                    data: Cow::Borrowed(p.as_bytes()),
+                });
+            }
+            modulo.finish()
+        };
+
+        let dir = env::temp_dir().join(format!("lux_v471_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Caso A: importa lux.leer_archivo pero miente declarando solo lux.permisos = "consola"
+        let bytes_mentiroso =
+            construir_wasm("lux", "leer_archivo", &[ValType::I32], Some("consola"));
+        let ruta_mentiroso = dir.join("mentiroso.wasm");
+        fs::write(&ruta_mentiroso, &bytes_mentiroso).unwrap();
+
+        let rep = inspeccionar_wasm(&bytes_mentiroso).expect("inspector devuelve reporte");
+        assert!(
+            !rep.inconsistencias_permisos.is_empty(),
+            "debe detectar inconsistencia entre imports reales y lux.permisos"
+        );
+        let ruta_str = ruta_mentiroso.to_string_lossy().to_string();
+        assert!(
+            auditar_archivo(&ruta_str, false).is_err(),
+            "auditar_archivo texto debe rechazar .wasm manipulado"
+        );
+        assert!(
+            auditar_archivo(&ruta_str, true).is_err(),
+            "auditar_archivo --json debe rechazar .wasm manipulado"
+        );
+        assert!(
+            capsula::auditar_capsula_wasm(&bytes_mentiroso).is_err(),
+            "auditar_capsula_wasm debe rechazar .wasm manipulado"
+        );
+
+        let polit = PoliticaFirmaWasm {
+            exigir_firma: false,
+            clave_publica: None,
+        };
+        let err_ej = ejecutar_binario_desde_bytes(
+            bytes_mentiroso,
+            &ruta_str,
+            Vec::new(),
+            ejecutor::LimitesEjecucion::default(),
+            &polit,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect_err("ejecutor CLI debe rechazar .wasm manipulado");
+        assert!(
+            err_ej.contains("manipulación") || err_ej.contains("leer_archivo"),
+            "{}",
+            err_ej
+        );
+
+        // Caso B: importa lux.ejecutar_comando sin sección lux.permisos alguna
+        let bytes_sin_perms = construir_wasm(
+            "lux",
+            "ejecutar_comando",
+            &[ValType::I32, ValType::I32],
+            None,
+        );
+        let ruta_sin = dir.join("sin_permisos.wasm");
+        fs::write(&ruta_sin, &bytes_sin_perms).unwrap();
+        let ruta_sin_str = ruta_sin.to_string_lossy().to_string();
+        assert!(auditar_archivo(&ruta_sin_str, false).is_err());
+        assert!(ejecutar_binario_desde_bytes(
+            bytes_sin_perms,
+            &ruta_sin_str,
+            Vec::new(),
+            ejecutor::LimitesEjecucion::default(),
+            &polit,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

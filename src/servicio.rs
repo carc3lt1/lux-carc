@@ -741,6 +741,14 @@ pub fn preparar_artefacto_servicio(
             return Ok(srv.entrada.clone());
         }
         let rep = crate::inspeccionar_wasm(&bytes)?;
+        if !rep.inconsistencias_permisos.is_empty() {
+            return Err(format!(
+                "Servicio '{}' rechazado por manipulación/inconsistencia de capacidades en '{}': {}",
+                srv.nombre,
+                srv.entrada.display(),
+                rep.inconsistencias_permisos.join("; ")
+            ));
+        }
         let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
         manifiesto::validar_politica_permisos_completa(
             &caps,
@@ -786,6 +794,14 @@ pub fn preparar_artefacto_servicio(
             }
         } else {
             let rep = crate::inspeccionar_wasm(&bytes)?;
+            if !rep.inconsistencias_permisos.is_empty() {
+                return Err(format!(
+                    "Servicio '{}' rechazado por manipulación/inconsistencia de capacidades en '{}': {}",
+                    srv.nombre,
+                    srv.salida.display(),
+                    rep.inconsistencias_permisos.join("; ")
+                ));
+            }
             let caps = crate::permisos_a_capacidades(rep.permisos_lux.as_deref());
             manifiesto::validar_politica_permisos_completa(
                 &caps,

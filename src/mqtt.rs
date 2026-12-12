@@ -1,6 +1,5 @@
 use crate::red::{
-    conectar_tcp_con_timeout, envolver_tls_cliente, escapar_json, parsear_host_puerto,
-    validar_destino_red, Flujo,
+    conectar_flujo_validado, escapar_json, parsear_host_puerto, validar_destino_red, Flujo,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
@@ -255,6 +254,7 @@ impl GestorMqtt {
             es_tls,
             &host,
             port,
+            permitidos,
             &cid_efectivo,
             usuario,
             clave,
@@ -306,11 +306,11 @@ impl GestorMqtt {
         }
 
         let nuevo_flujo = match abrir_y_autenticar_flujo(
-            &url, es_tls, &host, port, &cid, &usuario, &clave, &opciones,
+            &url, es_tls, &host, port, permitidos, &cid, &usuario, &clave, &opciones,
         ) {
             Ok(f) => f,
             Err(e) => {
-                if e.contains("bloqueo anti-DNS-rebinding/SSRF") {
+                if e.contains("bloqueo anti-DNS-rebinding/SSRF") || e.contains("prohibido por") {
                     return Err(e);
                 }
                 return Ok(false);
@@ -687,18 +687,22 @@ fn abrir_y_autenticar_flujo(
     es_tls: bool,
     host: &str,
     port: u16,
+    permitidos: &[String],
     cliente_id: &str,
     usuario: &str,
     clave: &str,
     opciones: &OpcionesConexionMqtt,
 ) -> Result<Flujo, String> {
-    let tcp = conectar_tcp_con_timeout(host, port, url)?;
-    let mut flujo = if es_tls {
-        envolver_tls_cliente(host, tcp)?
-    } else {
-        let _ = tcp.set_nodelay(true);
-        Flujo::Plano(tcp)
-    };
+    let mut flujo = conectar_flujo_validado(
+        host,
+        port,
+        url,
+        es_tls,
+        permitidos,
+        Duration::from_secs(10),
+        DEFAULT_IO_TIMEOUT,
+    )?;
+    let _ = flujo.set_nodelay(true);
     let _ = flujo.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
     let _ = flujo.set_write_timeout(Some(DEFAULT_IO_TIMEOUT));
 
@@ -2632,5 +2636,30 @@ mod tests {
         assert!(err_v3.contains("3.1.1"), "{}", err_v3);
         assert!(gestor.cerrar(id_v3));
         h_v3.join().unwrap();
+    }
+
+    #[test]
+    fn test_v471_mqtt_bloquea_destinos_internos_e_ipv6_mapeado() {
+        let mut gestor = GestorMqtt::default();
+        let comodin = vec!["*".to_string()];
+        for url in [
+            "mqtt://127.0.0.1:1883",
+            "mqtt://169.254.169.254:1883",
+            "mqtt://[::ffff:127.0.0.1]:1883",
+            "mqtt://[::ffff:169.254.169.254]:1883",
+            "mqtts://[::ffff:10.0.0.1]:8883",
+            "mqtt://[fd00::1]:1883",
+            "mqtt://[fe80::1]:1883",
+        ] {
+            let err = gestor
+                .conectar(url, "cli-ssrf", "", "", &comodin)
+                .expect_err("MQTT debe rechazar destinos internos bajo comodín");
+            assert!(
+                err.contains("prohibido") || err.contains("bloqueo") || err.contains("no está"),
+                "error inesperado para {}: {}",
+                url,
+                err
+            );
+        }
     }
 }

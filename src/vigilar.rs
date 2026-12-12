@@ -394,13 +394,15 @@ pub fn parsear_args_vigilar(args: &[String]) -> Result<AccionCliVigilar, String>
                 i += 2;
             }
             "--max-memoria" => {
-                let mb = parsear_usize_opcion(args, i, "--max-memoria")?;
+                let val = leer_valor_opcion(args, i, "--max-memoria")?;
+                let mb = ejecutor::parsear_max_memoria_mb(&val, "--max-memoria")?;
                 limites.max_memoria_bytes = mb.saturating_mul(1024 * 1024);
                 uso_limites_wasm = true;
                 i += 2;
             }
             "--max-pasos" | "--max-combustible" => {
-                limites.max_combustible = parsear_u64_opcion(args, i, "--max-pasos")?;
+                let val = leer_valor_opcion(args, i, "--max-pasos")?;
+                limites.max_combustible = ejecutor::parsear_max_pasos(&val, "--max-pasos")?;
                 uso_limites_wasm = true;
                 i += 2;
             }
