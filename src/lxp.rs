@@ -299,7 +299,7 @@ struct EstadoRxLxp {
     ventana_rx: u32,
 }
 
-fn leer_exacto_resiliente(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+fn leer_exacto_resiliente<R: Read>(stream: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
     let mut pos = 0usize;
     while pos < buf.len() {
         match stream.read(&mut buf[pos..]) {
@@ -341,7 +341,7 @@ fn escribir_todo_resiliente(stream: &mut TcpStream, buf: &[u8]) -> std::io::Resu
     }
 }
 
-fn leer_trama_cruda(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+pub(crate) fn leer_trama_desde_reader<R: Read>(stream: &mut R) -> Result<Vec<u8>, String> {
     let mut len_buf = [0u8; 4];
     leer_exacto_resiliente(stream, &mut len_buf)
         .map_err(|e| format!("Error leyendo tamaño de trama LXP: {}", e))?;
@@ -349,10 +349,21 @@ fn leer_trama_cruda(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     if len == 0 || len > MAX_TRAMA_LXP {
         return Err(format!("Tamaño de trama LXP inválido: {} bytes", len));
     }
-    let mut buf = vec![0u8; len];
-    leer_exacto_resiliente(stream, &mut buf)
-        .map_err(|e| format!("Error leyendo cuerpo de trama LXP: {}", e))?;
-    Ok(buf)
+    let mut out = Vec::with_capacity(len.min(65_536));
+    let mut chunk = [0u8; 65_536];
+    let mut restante = len;
+    while restante > 0 {
+        let tomar = restante.min(chunk.len());
+        leer_exacto_resiliente(stream, &mut chunk[..tomar])
+            .map_err(|e| format!("Error leyendo cuerpo de trama LXP: {}", e))?;
+        out.extend_from_slice(&chunk[..tomar]);
+        restante -= tomar;
+    }
+    Ok(out)
+}
+
+fn leer_trama_cruda(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    leer_trama_desde_reader(stream)
 }
 
 fn escribir_trama_cruda(stream: &mut TcpStream, cifrado: &[u8]) -> Result<(), String> {
@@ -440,6 +451,21 @@ fn decodificar_trama_descifrada(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn validar_trama_descifrada_lxp(version_v2: bool, plano: Vec<u8>) -> Result<(), String> {
+    let ver = if version_v2 {
+        LxpVersion::V2
+    } else {
+        LxpVersion::V1
+    };
+    let ventana = ControlVentanaLxp {
+        creditos_envio: Mutex::new(MAX_VENTANA_CREDITOS_LXP),
+        cv_creditos: Condvar::new(),
+    };
+    let _ = decodificar_trama_descifrada(ver, plano, &ventana)?;
+    Ok(())
 }
 
 fn leer_siguiente_paquete_en_rx(

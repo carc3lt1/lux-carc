@@ -44,6 +44,8 @@ mod servicio;
 mod herramientas;
 mod verificador;
 mod vigilar;
+#[cfg(test)]
+mod fuzz_parsers;
 
 use std::env;
 use std::fs;
@@ -5794,6 +5796,69 @@ cfg["host"] = "b"
                 "k300=300 k1499=4497 n1800=1\n",
             )
         );
+    }
+
+    #[test]
+    fn test_v471_mapa_anti_hashdos_patrones_adversos() {
+        // Módulo puro de prueba (sin host imports para la lógica del mapa salvo salida consola)
+        let puro = r#"
+            sea m: mapa<entero> = {}
+            para i en 0..250 {
+                m["prefijo_largo_comun_anti_hashdos_" + i] = i
+                m["0000_" + i + "_0000"] = i + 1000
+            }
+            sea acc = 0
+            para i en 0..250 {
+                acc = acc + m["prefijo_largo_comun_anti_hashdos_" + i] + m["0000_" + i + "_0000"]
+            }
+        "#;
+        let (bytes_puro, caps_puro) =
+            compilar_fuente(puro).expect("mapa puro adversarial debe compilar");
+        let rep = inspeccionar_wasm(&bytes_puro).unwrap();
+        assert!(
+            rep.imports.is_empty(),
+            "runtime_mapa endurecido no debe agregar imports al WASM puro: {:?}",
+            rep.imports
+        );
+        // Debe completar con amplia holgura bajo límite estricto de combustible (10M vs 500M) y memoria (16 MiB)
+        ejecutor::ejecutar_wasm_con_limites(
+            &bytes_puro,
+            &caps_puro,
+            Vec::new(),
+            ejecutor::LimitesEjecucion {
+                max_memoria_bytes: 16 * 1024 * 1024,
+                max_combustible: 10_000_000,
+            },
+        )
+        .expect("patrones adversos en mapa puro deben completar dentro del presupuesto normal");
+
+        // Verificación funcional de valores tras sondeos, colisiones sintéticas y tombstones
+        let codigo = r#"
+            pide consola
+            sea m: mapa<entero> = {}
+            para i en 0..300 {
+                m["aaaa_" + i + "_bbbb"] = i * 2
+                m["Aa_" + i] = i
+                m["BB_" + i] = i + 500
+            }
+            para i en 0..150 {
+                eliminar(m, "Aa_" + i)
+            }
+            sea suma = 0
+            para i en 0..300 {
+                suma = suma + m["aaaa_" + i + "_bbbb"] + m["BB_" + i]
+                si i >= 150 {
+                    suma = suma + m["Aa_" + i]
+                }
+            }
+            muestra "len=" + longitud(m) + " suma=" + suma + " libre=" + contiene(m, "Aa_10")
+        "#;
+        let (bytes, caps) = compilar_fuente(codigo).expect("debe compilar prueba anti-HashDoS");
+        let salida = ejecutor::ejecutar_wasm_capturado(&bytes, &caps, vec![], "")
+            .expect("debe ejecutar prueba anti-HashDoS");
+        // suma esperada: sum_{0..300}(2i) + sum_{0..300}(i+500) + sum_{150..300}(i)
+        // = 2*44850 + (44850 + 150000) + 33675 = 318225
+        assert_eq!(salida, "len=750 suma=318225 libre=falso\n");
     }
 
     #[test]

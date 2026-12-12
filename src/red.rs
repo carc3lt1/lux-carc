@@ -1729,7 +1729,22 @@ fn validar_metodo_http(metodo: &str) -> Result<String, String> {
     }
 }
 
-fn parsear_url_http(url: &str) -> Result<(bool, String, u16, String, String), String> {
+fn leer_exacto_acotado_reader<R: Read>(lector: &mut R, total: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(total.min(65_536));
+    let mut chunk = [0u8; 65_536];
+    let mut restante = total;
+    while restante > 0 {
+        let tomar = restante.min(chunk.len());
+        lector
+            .read_exact(&mut chunk[..tomar])
+            .map_err(|e| format!("error leyendo payload HTTP/WS ({} bytes restantes): {}", restante, e))?;
+        out.extend_from_slice(&chunk[..tomar]);
+        restante -= tomar;
+    }
+    Ok(out)
+}
+
+pub(crate) fn parsear_url_http(url: &str) -> Result<(bool, String, u16, String, String), String> {
     let u = url.trim();
     let sin_frag = match u.find('#') {
         Some(idx) => &u[..idx],
@@ -1935,6 +1950,13 @@ fn serializar_mapa_json_http(mapa: &BTreeMap<String, String>) -> String {
 fn leer_peticion_http_entrante(
     flujo: &mut Flujo,
 ) -> Result<(String, String, String, BTreeMap<String, String>, Vec<u8>), String> {
+    leer_peticion_http_de(flujo)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn leer_peticion_http_de<R: Read>(
+    flujo: &mut R,
+) -> Result<(String, String, String, BTreeMap<String, String>, Vec<u8>), String> {
     let mut lector = BufReader::new(flujo);
     let mut total_hdr = 0usize;
 
@@ -2004,13 +2026,7 @@ fn leer_peticion_http_entrante(
         if cl > MAX_HTTP_BODY {
             return Err("cuerpo de petición HTTP excede el límite máximo (16 MB)".to_string());
         }
-        let mut body = vec![0u8; cl];
-        if cl > 0 {
-            lector
-                .read_exact(&mut body)
-                .map_err(|e| format!("error leyendo cuerpo de petición HTTP: {}", e))?;
-        }
-        body
+        leer_exacto_acotado_reader(&mut lector, cl)?
     } else {
         Vec::new()
     };
@@ -2021,6 +2037,14 @@ fn leer_peticion_http_entrante(
 #[allow(clippy::type_complexity)]
 fn leer_respuesta_http(
     flujo: &mut Flujo,
+    metodo: &str,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    leer_respuesta_http_de(flujo, metodo)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn leer_respuesta_http_de<R: Read>(
+    flujo: &mut R,
     metodo: &str,
 ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
     let mut lector = BufReader::new(flujo);
@@ -2086,13 +2110,7 @@ fn leer_respuesta_http(
         if cl > MAX_HTTP_BODY {
             return Err("respuesta HTTP excede el límite máximo permitido (16 MB)".to_string());
         }
-        let mut body = vec![0u8; cl];
-        if cl > 0 {
-            lector
-                .read_exact(&mut body)
-                .map_err(|e| format!("error leyendo cuerpo HTTP: {}", e))?;
-        }
-        body
+        leer_exacto_acotado_reader(&mut lector, cl)?
     } else {
         leer_hasta_eof_http(&mut lector)?
     };
@@ -2121,11 +2139,8 @@ fn leer_cuerpo_chunked<R: BufRead>(lector: &mut R) -> Result<Vec<u8>, String> {
         if body.len().saturating_add(tam) > MAX_HTTP_BODY {
             return Err("respuesta HTTP chunked excede el límite máximo (16 MB)".to_string());
         }
-        let inicio = body.len();
-        body.resize(inicio + tam, 0);
-        lector
-            .read_exact(&mut body[inicio..])
-            .map_err(|e| format!("error leyendo bloque chunked HTTP: {}", e))?;
+        let chunk_bytes = leer_exacto_acotado_reader(lector, tam)?;
+        body.extend_from_slice(&chunk_bytes);
         let _ = leer_linea_http(lector, 256)?;
     }
     Ok(body)
@@ -2466,7 +2481,8 @@ fn leer_frame_nb(flujo: &mut Flujo) -> Result<Option<(bool, u8, Vec<u8>)>, Strin
             let mut b = [0u8; 8];
             leer_exacto_nb(flujo, &mut b)
                 .map_err(|e| format!("error leyendo longitud WebSocket TLS: {}", e))?;
-            u64::from_be_bytes(b) as usize
+            usize::try_from(u64::from_be_bytes(b))
+                .map_err(|_| "frame WebSocket excede el límite máximo permitido (16 MB)".to_string())?
         }
         _ => unreachable!(),
     };
@@ -2501,7 +2517,7 @@ fn leer_frame_nb(flujo: &mut Flujo) -> Result<Option<(bool, u8, Vec<u8>)>, Strin
 
 // ======================== SANDBOX DE RED ========================
 
-fn parsear_url_ws(url: &str) -> Result<(bool, String, u16, String, String), String> {
+pub(crate) fn parsear_url_ws(url: &str) -> Result<(bool, String, u16, String, String), String> {
     let u = url.trim();
     let (es_tls, puerto_defecto, resto) = if let Some(r) = u.strip_prefix("wss://") {
         (true, 443u16, r)
@@ -2679,7 +2695,7 @@ fn ips_equivalentes(a: &str, b: &str) -> bool {
 
 // ======================== PROTOCOLO RFC 6455 ========================
 
-fn leer_cabeceras_http<S: Read>(stream: &mut S) -> Result<String, String> {
+pub(crate) fn leer_cabeceras_http<S: Read>(stream: &mut S) -> Result<String, String> {
     let mut buf = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     loop {
@@ -2750,7 +2766,7 @@ fn enviar_frame<S: Write>(
         .map_err(|e| format!("error enviando frame WebSocket: {}", e))
 }
 
-fn leer_frame<S: Read>(stream: &mut S) -> Result<(bool, u8, Vec<u8>), String> {
+pub(crate) fn leer_frame<S: Read>(stream: &mut S) -> Result<(bool, u8, Vec<u8>), String> {
     let mut hdr = [0u8; 2];
     stream
         .read_exact(&mut hdr)
@@ -2775,7 +2791,8 @@ fn leer_frame<S: Read>(stream: &mut S) -> Result<(bool, u8, Vec<u8>), String> {
             stream
                 .read_exact(&mut b)
                 .map_err(|e| format!("error leyendo longitud WebSocket: {}", e))?;
-            u64::from_be_bytes(b) as usize
+            usize::try_from(u64::from_be_bytes(b))
+                .map_err(|_| "frame WebSocket excede el límite máximo permitido (16 MB)".to_string())?
         }
         _ => unreachable!(),
     };
@@ -2794,12 +2811,7 @@ fn leer_frame<S: Read>(stream: &mut S) -> Result<(bool, u8, Vec<u8>), String> {
         None
     };
 
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        stream
-            .read_exact(&mut payload)
-            .map_err(|e| format!("error leyendo payload WebSocket: {}", e))?;
-    }
+    let mut payload = leer_exacto_acotado_reader(stream, payload_len)?;
 
     if let Some(m) = mask {
         for (i, b) in payload.iter_mut().enumerate() {

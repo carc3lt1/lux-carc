@@ -1289,7 +1289,7 @@ fn escribir_todo_mqtt(flujo: &mut Flujo, mut datos: &[u8]) -> std::io::Result<()
     }
 }
 
-fn leer_exacto_mqtt(flujo: &mut Flujo, buf: &mut [u8]) -> std::io::Result<()> {
+fn leer_exacto_mqtt<R: Read>(flujo: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
     let mut pos = 0usize;
     while pos < buf.len() {
         match flujo.read(&mut buf[pos..]) {
@@ -1345,29 +1345,46 @@ fn leer_paquete(
         return Err("conexión MQTT cerrada por el servidor".to_string());
     }
 
+    let cuerpo = leer_cuerpo_paquete_mqtt(flujo)?;
+    Ok(Some((cab[0], cuerpo)))
+}
+
+fn leer_cuerpo_paquete_mqtt<R: Read>(r: &mut R) -> Result<Vec<u8>, String> {
     let mut mult: usize = 1;
     let mut remaining_len: usize = 0;
     let mut b_rl = [0u8; 1];
     for i in 0..4 {
-        leer_exacto_mqtt(flujo, &mut b_rl)
+        leer_exacto_mqtt(r, &mut b_rl)
             .map_err(|e| format!("error leyendo Remaining Length MQTT: {}", e))?;
         if avanzar_remaining_length(b_rl[0], i, &mut mult, &mut remaining_len)? {
             break;
         }
     }
-
     if remaining_len > MAX_PAQUETE_MQTT {
         return Err(format!(
             "paquete MQTT excede el límite máximo de {} bytes",
             MAX_PAQUETE_MQTT
         ));
     }
-    let mut cuerpo = vec![0u8; remaining_len];
-    if remaining_len > 0 {
-        leer_exacto_mqtt(flujo, &mut cuerpo)
+    let mut cuerpo = Vec::with_capacity(remaining_len.min(65_536));
+    let mut chunk = [0u8; 65_536];
+    let mut restante = remaining_len;
+    while restante > 0 {
+        let tomar = restante.min(chunk.len());
+        leer_exacto_mqtt(r, &mut chunk[..tomar])
             .map_err(|e| format!("error leyendo cuerpo de paquete MQTT: {}", e))?;
+        cuerpo.extend_from_slice(&chunk[..tomar]);
+        restante -= tomar;
     }
-    Ok(Some((cab[0], cuerpo)))
+    Ok(cuerpo)
+}
+
+#[cfg(test)]
+pub(crate) fn parsear_paquete_mqtt_de<R: Read>(r: &mut R) -> Result<(u8, Vec<u8>), String> {
+    let mut cab = [0u8; 1];
+    leer_exacto_mqtt(r, &mut cab).map_err(|e| format!("error leyendo cabecera MQTT: {}", e))?;
+    let cuerpo = leer_cuerpo_paquete_mqtt(r)?;
+    Ok((cab[0], cuerpo))
 }
 
 fn validar_codigo_connack(codigo: u8) -> Result<(), String> {
@@ -1583,6 +1600,19 @@ fn procesar_publish_entrante(
     cab: u8,
     cuerpo: &[u8],
 ) -> Result<MensajeMqtt, String> {
+    let (msg, packet_id) = decodificar_publish_datos(version, cab, cuerpo)?;
+    if let Some(pid) = packet_id {
+        let puback = [TIPO_PUBACK << 4, 0x02, (pid >> 8) as u8, (pid & 0xFF) as u8];
+        escribir_paquete(flujo, &puback)?;
+    }
+    Ok(msg)
+}
+
+fn decodificar_publish_datos(
+    version: VersionMqtt,
+    cab: u8,
+    cuerpo: &[u8],
+) -> Result<(MensajeMqtt, Option<u16>), String> {
     let qos = (cab >> 1) & 0x03;
     if qos > 1 {
         return Err(format!("PUBLISH entrante con QoS no soportado: {}", qos));
@@ -1611,18 +1641,27 @@ fn procesar_publish_entrante(
     };
 
     let mensaje = String::from_utf8_lossy(&cuerpo[pos..]).into_owned();
-    if let Some(pid) = packet_id {
-        let puback = [TIPO_PUBACK << 4, 0x02, (pid >> 8) as u8, (pid & 0xFF) as u8];
-        escribir_paquete(flujo, &puback)?;
-    }
+    Ok((
+        MensajeMqtt {
+            tema,
+            mensaje,
+            qos,
+            retenido,
+            propiedades,
+        },
+        packet_id,
+    ))
+}
 
-    Ok(MensajeMqtt {
-        tema,
-        mensaje,
-        qos,
-        retenido,
-        propiedades,
-    })
+#[cfg(test)]
+pub(crate) fn fuzz_decodificar_publish_y_props(cab: u8, cuerpo: &[u8], v5: bool) -> Result<(), String> {
+    let ver = if v5 {
+        VersionMqtt::V5_0
+    } else {
+        VersionMqtt::V3_1_1
+    };
+    let _ = decodificar_publish_datos(ver, cab, cuerpo)?;
+    Ok(())
 }
 
 fn encolar_mensaje(cola: &mut VecDeque<MensajeMqtt>, msg: MensajeMqtt) -> Result<(), String> {

@@ -17,6 +17,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  WASMTIME_VERSION: v48.0.11
+  WASMTIME_SHA256: 662d75719d9619feb70f4b365592c195dc9f62adf9707d4c7f10b0feac938192
 
 jobs:
   ci:
@@ -50,11 +52,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/wasmtime "$HOME/.wasmtime/bin"
-          gh release download --repo bytecodealliance/wasmtime \
-            --pattern 'wasmtime-v*-x86_64-linux.tar.xz' \
+          ARCHIVE="wasmtime-${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          gh release download "$WASMTIME_VERSION" \
+            --repo bytecodealliance/wasmtime \
+            --pattern "$ARCHIVE" \
             -D /tmp/wasmtime
-          tar -xf /tmp/wasmtime/wasmtime-v*-x86_64-linux.tar.xz -C /tmp/wasmtime
-          cp /tmp/wasmtime/wasmtime-v*-x86_64-linux/wasmtime "$HOME/.wasmtime/bin/wasmtime"
+          echo "${WASMTIME_SHA256}  /tmp/wasmtime/${ARCHIVE}" | sha256sum -c -
+          tar -xf "/tmp/wasmtime/${ARCHIVE}" -C /tmp/wasmtime
+          cp "/tmp/wasmtime/wasmtime-${WASMTIME_VERSION}-x86_64-linux/wasmtime" "$HOME/.wasmtime/bin/wasmtime"
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
 
       - name: Verificar interoperabilidad Wasmtime (estadisticas.lux)
@@ -65,11 +70,12 @@ jobs:
           grep -q "Promedio: 8.875" /tmp/salida_est.txt
           grep -q "Lista grande OK -> len=5000 ultimo=4999" /tmp/salida_est.txt
 
-      - name: Verificar runtime independiente wasmi (demos clásicos)
+      - name: Verificar runtime independiente wasmi (demos clásicos) y paridad diferencial
         run: |
           set -euo pipefail
           ./target/release/lux ejecutar ejemplos/estadisticas.lux | tee /tmp/salida_wasmi.txt
           grep -q "Promedio: 8.875" /tmp/salida_wasmi.txt
+          diff -u /tmp/salida_est.txt /tmp/salida_wasmi.txt
           ./target/release/lux ejecutar ejemplos/sistema.lux uno dos | tee /tmp/salida_sis.txt
           grep -q "Generado por Lux v1.2" /tmp/salida_sis.txt
           grep -q "Argumentos recibidos: 2" /tmp/salida_sis.txt
