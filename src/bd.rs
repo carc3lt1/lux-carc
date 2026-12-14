@@ -94,7 +94,6 @@ impl GestorBd {
             .map_err(|e| format!("error preparando consulta SQL: {}", e))?;
         let columnas: Vec<String> = stmt
             .column_names()
-            .into_iter()
             .map(|c| c.to_string())
             .collect();
 
@@ -170,7 +169,6 @@ impl GestorBd {
             .map_err(|e| format!("error preparando consulta SQL: {}", e))?;
         let columnas: Vec<String> = stmt
             .column_names()
-            .into_iter()
             .map(|c| c.to_string())
             .collect();
 
