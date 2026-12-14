@@ -161,6 +161,12 @@ impl Capacidades {
             true,
             &mut violaciones,
         );
+        if self.red_vpn() && !limite.red_vpn() {
+            violaciones.push(
+                "intento de escalar permiso 'pide red \"vpn\"': el modo VPN/túnel requiere autorización explícita"
+                    .to_string(),
+            );
+        }
         check_granular(
             "base_datos",
             self.base_datos,
@@ -431,19 +437,33 @@ impl Capacidades {
         }
     }
 
+    /// `pide red` sin destino = internet pública (equivale a `"*"`: bloquea direcciones internas).
+    /// `pide red "vpn"` = modo VPN/túnel explícito (sin restricción, incluye direcciones internas);
+    /// ese token sobrevive al orden de las declaraciones.
     pub fn agregar_red(&mut self, recurso: Option<&str>) {
         self.red = true;
         match recurso {
             None => {
                 self.red_libre = true;
-                self.destinos_red.clear();
+                self.destinos_red
+                    .retain(|d| d.trim().eq_ignore_ascii_case("vpn"));
             }
             Some(dest) => {
-                if !self.red_libre && !self.destinos_red.iter().any(|d| d == dest) {
+                let es_vpn = dest.trim().eq_ignore_ascii_case("vpn");
+                if (es_vpn || !self.red_libre) && !self.destinos_red.iter().any(|d| d == dest) {
                     self.destinos_red.push(dest.to_string());
                 }
             }
         }
+    }
+
+    /// `true` si se pidió el modo VPN/túnel (`pide red "vpn"`).
+    pub fn red_vpn(&self) -> bool {
+        self.red
+            && self
+                .destinos_red
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case("vpn"))
     }
 
     pub fn serializar_permisos(&self) -> String {

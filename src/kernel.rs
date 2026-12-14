@@ -3530,7 +3530,7 @@ mod tests {
             .is_empty());
 
         // Fotograma 1: escribir cabecera y presentar
-        k.mem_escribir(app, "lux://mem/vnc_fb", 0, b"A ").unwrap();
+        k.mem_escribir(app, "lux://mem/vnc_fb", 0, b"A\x07\x00\x01").unwrap();
         assert_eq!(k.mem_presentar(app, "lux://mem/vnc_fb").unwrap(), 1);
 
         let pkg1 = k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap();
@@ -3541,10 +3541,10 @@ mod tests {
             1
         );
         assert_eq!(pantalla_cliente.len(), tam);
-        assert_eq!(&pantalla_cliente[0..4], b"A ");
+        assert_eq!(&pantalla_cliente[0..4], b"A\x07\x00\x01");
 
         // Modificación parcial en back buffer SIN presentar no debe filtrarse al front buffer
-        k.mem_escribir(app, "lux://mem/vnc_fb", 400, b"Z ")
+        k.mem_escribir(app, "lux://mem/vnc_fb", 400, b"Z\x0f\x04\x00")
             .unwrap();
         assert!(k
             .mem_delta(padre, "lux://mem/vnc_fb", 1)
@@ -3564,7 +3564,7 @@ mod tests {
             aplicar_delta_memoria(&mut pantalla_cliente, &pkg2).unwrap(),
             2
         );
-        assert_eq!(&pantalla_cliente[400..404], b"Z ");
+        assert_eq!(&pantalla_cliente[400..404], b"Z\x0f\x04\x00");
 
         // Cliente atrasado (pidiendo desde v0 cuando estamos en v2) recibe fotograma completo
         let pkg_sync = k.mem_delta(padre, "lux://mem/vnc_fb", 0).unwrap();

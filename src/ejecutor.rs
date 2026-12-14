@@ -6868,7 +6868,7 @@ fn verificar_acceso_red_kernel(caller: &Caller<'_, EstadoHost>, nodo: &str) -> R
             nodo
         ));
     }
-    if d.caps.red_libre {
+    if d.caps.red_libre || d.caps.red_vpn() {
         return Ok(());
     }
     let nodo_norm = nodo.trim().to_ascii_lowercase();

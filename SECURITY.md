@@ -8,8 +8,8 @@ Este documento describe de forma directa qué fronteras de seguridad impone **Lu
 
 | Serie | Soporte de seguridad | Notas |
 | --- | --- | --- |
-| `4.7.x` | Activo | Rama actual con Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
-| `< 4.7.0` | Sin soporte | Se recomienda actualizar a `4.7.x` |
+| `5.0.x` | Activo | Rama actual: Edge sin JS, Hot-Swap atómico, binarios autónomos, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
+| `< 5.0.0` | Sin soporte | Se recomienda actualizar a `5.0.x` |
 
 ---
 
@@ -32,7 +32,8 @@ Cuando ejecutas código WASM no confiable o parcialmente confiable sobre `lux`:
    - En Unix, los archivos llave `0600` y la rotación de logs usan `O_DIRECTORY`, `O_NOFOLLOW`, verificación `fstat`/`fstatat` de archivo regular (`S_IFREG`), `flock(LOCK_EX)` y `renameat` sobre `dirfd` para cerrar carreras TOCTOU.
 
 4. **Red saliente anti-SSRF y *DNS pinning* (`src/red.rs`, `src/mqtt.rs`, `src/enjambre.rs`)**
-   - Las rutas salientes (`http*`, `tcp_conectar`, `tls_conectar`, `ws://`/`wss://`, `mqtt://`/`mqtts://` y comunicación de nodos) pasan por validación centralizada de lista blanca (`pide red`) y bloquean direcciones internas o de metadatos cloud: IPv4 privadas/loopback/link-local/CGNAT, IPv6 ULA (`fc00::/7`), link-local (`fe80::/10`), site-local (`fec0::/10`), NAT64 (`64:ff9b::/96`), IPv4-mapeadas (`::ffff:*`) e identificadores de zona (`%...`).
+   - Las rutas salientes (`http*`, `tcp_conectar`, `tls_conectar`, `ws://`/`wss://`, `mqtt://`/`mqtts://` y comunicación de nodos) pasan por validación centralizada de lista blanca (`pide red`) y bloquean direcciones internas o de metadatos cloud: IPv4 privadas/loopback/link-local/CGNAT/`0.0.0.0/8`/`192.0.0.0/24`/`240.0.0.0/4`, IPv6 loopback (`::1`) y `::`, ULA (`fc00::/7`), link-local (`fe80::/10`), site-local (`fec0::/10`), NAT64 (`64:ff9b::/96` y `64:ff9b:1::/48`), 6to4 (`2002::/16`), IPv4-mapeadas (`::ffff:*`) e identificadores de zona (`%...`). El rango `198.18.0.0/15` no se bloquea a propósito, porque los proxies/VPN *fake-IP* resuelven todos los dominios a él.
+   - Las URLs `http(s)://` y `ws(s)://` que contienen caracteres de control (CR, LF, NUL…) se rechazan antes de construir la petición, para evitar inyección de cabeceras o de una segunda petición; los espacios del *path* se codifican como `%20`.
    - Cada conexión resuelve DNS **una sola vez**, valida las direcciones resultantes y conecta directamente por `SocketAddr` validado (*DNS pinning*), pasando el *hostname* a `rustls` únicamente para SNI/SAN y revalidando cada salto en redirecciones HTTP 3xx.
    - Los lectores de protocolo (`HTTP`, `WebSocket`, `MQTT`, `LXP`) leen cuerpos de longitud declarada de forma incremental acotada antes de aceptar tamaños grandes para evitar OOM por cabeceras truncadas.
 
@@ -52,6 +53,11 @@ Debes diseñar tu despliegue considerando explícitamente estas limitaciones:
 
 - **`pide puente` (`src/puente.rs`):** lanza intérpretes o binarios externos del sistema (Python, Bash, PHP, Java, etc.) con los privilegios del usuario del sistema operativo que ejecuta `lux`. Aunque en Unix se aplican medidas *best-effort* (`env_clear()`, `setpgid`, `PR_SET_NO_NEW_PRIVS`, `setrlimit` acotado y namespaces opcionales sin root en Linux cuando el kernel los permite), el código ejecutado por el proceso hijo **corre fuera del sandbox WASM** y su aislamiento efectivo depende del kernel y del contenedor/usuario del anfitrión.
 - **`pide docker` (`src/docker.rs`):** el acceso a la API o socket del Docker Engine es una capacidad privilegiada de alto riesgo; dependiendo de cómo esté expuesto el demonio Docker en el host, puede permitir elevación de privilegios o control sobre contenedores e host. Solo debe concederse a módulos auditados y acotarse con políticas estrictas (`permisos_bloqueados` / listas blancas).
+- **`pide red` es seguro por defecto (desde 5.0.2):** sin lista equivale a `"*"`: internet pública, con bloqueo de loopback, redes privadas, link-local y metadatos cloud (también como IP literal), y solo permite escuchar en loopback. Para exponer un servicio hay que declarar la dirección (`pide red "0.0.0.0:8080"`) y para conectar a un destino interno, declararlo (`pide red "127.0.0.1:22"`).
+- **Modo VPN/túnel explícito (`pide red "vpn"`):** desactiva el filtro de destinos internos y de escucha, para túneles WebSocket/TCP, proxies y VPN (estilo HTTP Injector). Nunca se concede implícitamente: `lux auditar` lo marca con advertencia, el manifiesto debe autorizarlo con `permisos_permitidos = ["red", "vpn"]` (con solo `"red"` se rechaza), las dependencias necesitan `"vpn"` en su `permisos`, y un proceso hijo no puede escalar a él. Antes de 5.0.2, `pide red` sin lista tenía este alcance.
+- **`pide sistema` sin comandos** sigue permitiendo cualquier ejecutable y `ejecutar_shell`; en producción declara siempre la lista (`pide sistema "comando"`).
+- **`LUXPACK1` (`src/empaquetar.rs`) da integridad, no autenticidad:** el SHA-256 viaja dentro del mismo archivo, así que quien pueda modificar el binario puede recalcularlo. Para autenticidad usa el sello `lux.sello` (Ed25519) verificado contra una clave pública conocida, o la firma/atestación de tu distribución.
+- **`lux.firma` es solo una etiqueta informativa** (`CARC3LT`): no es una firma criptográfica. La firma real del módulo es `lux.sello`.
 - **`BufferSecreto` (`src/boveda.rs`):** limpia llaves y binarios descifrados de la memoria del proceso mediante `std::ptr::write_volatile` y barrera de compilador en `Drop`, reduciendo la ventana de exposición en RAM. Sin embargo, ningún mecanismo de espacio de usuario puede borrar copias ya volcadas por el sistema operativo, hipervisor o hardware hacia *swap*, *core dumps*, hibernación o cachés/registros de CPU.
 - **Madurez y auditoría externa:** aunque el compilador, runtime y parsers críticos cuentan con suite automatizada E2E, compilación estricta (`clippy -D warnings`) y pruebas deterministas de mutación (*fuzzing*), **Lux aún no ha sido sometido a una auditoría criptográfica ni de seguridad externa independiente**. Para cargas hostiles multi-tenant no confiables, combina `lux` con aislamiento adicional a nivel de SO (contenedores sin root, *seccomp*, microVMs o cuentas sin privilegios).
 

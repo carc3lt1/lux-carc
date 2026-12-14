@@ -155,7 +155,7 @@ fn nivel_riesgo_caps(caps: &Capacidades) -> &'static str {
     if caps.archivos_libre
         || caps.sistema_libre
         || caps.entorno_libre
-        || caps.red_libre
+        || caps.red_vpn()
         || caps.base_datos_libre
         || caps.kernel_libre
         || caps.luxnet_libre

@@ -3177,9 +3177,9 @@ fn clasificar_riesgo(caps: &ast::Capacidades) -> (&'static str, Vec<String>) {
                 .to_string(),
         );
     }
-    if caps.red_libre {
+    if caps.red_vpn() {
         advertencias.push(
-            "'pide red' sin destino restringido permite conexiones a cualquier host".to_string(),
+            "'pide red \"vpn\"' (modo VPN/túnel) permite conectar a cualquier destino, incluidas direcciones internas (loopback, redes privadas, metadatos cloud) y escuchar en cualquier interfaz".to_string(),
         );
     }
     if caps.base_datos_libre {
@@ -3738,8 +3738,10 @@ fn imprimir_capacidades_y_advertencias_texto(caps: &ast::Capacidades) {
         "  red     : {}",
         if !caps.red {
             "no".to_string()
+        } else if caps.red_vpn() {
+            "VPN (cualquier destino, incluye direcciones internas)".to_string()
         } else if caps.red_libre {
-            "LIBRE (cualquier destino)".to_string()
+            "internet pública (bloquea direcciones internas; escucha solo en loopback)".to_string()
         } else {
             format!("restringido a {:?}", caps.destinos_red)
         }
@@ -8828,7 +8830,7 @@ pide sistema "ffmpeg""#,
             let url = format!("ws://127.0.0.1:{}/ws", puerto);
             let mut ws_id = None;
             for _ in 0..40 {
-                if let Ok(id) = red.conectar(&url, &[]) {
+                if let Ok(id) = red.conectar(&url, &[format!("127.0.0.1:{}", puerto)]) {
                     ws_id = Some(id);
                     break;
                 }

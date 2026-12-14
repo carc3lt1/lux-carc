@@ -22,6 +22,8 @@ pub const CAPACIDADES_VALIDAS: &[&str] = &[
     "sistema",
     "entorno",
     "red",
+    // Autorización explícita del modo VPN/túnel (`pide red "vpn"`); `red` por sí sola no la concede.
+    "vpn",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2372,6 +2374,9 @@ pub fn capacidades_solicitadas(caps: &Capacidades) -> Vec<&'static str> {
     if caps.red {
         out.push("red");
     }
+    if caps.red_vpn() {
+        out.push("vpn");
+    }
     out
 }
 
@@ -3191,5 +3196,46 @@ sha256 = "{hash}"
         )
         .unwrap();
         assert!(resolver_proyecto(&m_trav, Path::new("/tmp/proy/lux.toml"), None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests_vpn_v502 {
+    use super::*;
+
+    #[test]
+    fn modo_vpn_requiere_autorizacion_explicita() {
+        let mut vpn = Capacidades::default();
+        vpn.agregar_red(Some("vpn"));
+        assert!(vpn.red_vpn());
+        assert!(capacidades_solicitadas(&vpn).contains(&"vpn"));
+
+        // Política: "red" sola NO concede el modo VPN; hace falta "vpn".
+        let solo_red = vec!["red".to_string()];
+        let err = validar_permisos_contra_politica(&vpn, Some(&solo_red)).unwrap_err();
+        assert!(err.contains("vpn"), "{}", err);
+        let con_vpn = vec!["red".to_string(), "vpn".to_string()];
+        assert!(validar_permisos_contra_politica(&vpn, Some(&con_vpn)).is_ok());
+        // Y se puede prohibir explícitamente.
+        let bloqueados = vec!["vpn".to_string()];
+        assert!(validar_permisos_bloqueados(&vpn, Some(&bloqueados)).is_err());
+
+        // `pide red` sin lista (internet pública) no necesita "vpn".
+        let mut publico = Capacidades::default();
+        publico.agregar_red(None);
+        assert!(!publico.red_vpn());
+        assert!(validar_permisos_contra_politica(&publico, Some(&solo_red)).is_ok());
+
+        // Atenuación: no se puede escalar a "vpn" desde un límite de red pública.
+        assert!(vpn.es_subconjunto_de(&publico).is_err());
+        let mut limite_vpn = Capacidades::default();
+        limite_vpn.agregar_red(Some("vpn"));
+        assert!(vpn.es_subconjunto_de(&limite_vpn).is_ok());
+    }
+
+    #[test]
+    fn vpn_es_un_permiso_valido_del_manifiesto() {
+        assert!(CAPACIDADES_VALIDAS.contains(&"vpn"));
+        assert!(CAPACIDADES_VALIDAS.contains(&"red"));
     }
 }

@@ -403,7 +403,10 @@ pub fn consultar_llm_http(
     }
 
     let mut red = GestorRed::default();
-    let resp = red.http_enviar("POST", &cfg.endpoint, &cabeceras, &cuerpo, &[])?;
+    // El endpoint lo elige el operador (a menudo un servidor local: Ollama, llama-server...).
+    // Se autoriza exactamente ese host:puerto; cualquier redirección a otro destino queda bloqueada.
+    let permitidos = destino_autorizado_endpoint(&cfg.endpoint)?;
+    let resp = red.http_enviar("POST", &cfg.endpoint, &cabeceras, &cuerpo, &permitidos)?;
     if resp.estado < 200 || resp.estado >= 300 {
         return Err(format!(
             "HTTP {} desde {}: {}",
@@ -684,6 +687,16 @@ pub fn extraer_contenido_respuesta_llm(cuerpo_json: &str) -> Result<String, Stri
     )
 }
 
+/// Lista de `pide red` equivalente al endpoint configurado: solo ese `host:puerto`.
+fn destino_autorizado_endpoint(endpoint: &str) -> Result<Vec<String>, String> {
+    let (_tls, host, port, _path, _host_header) = crate::red::parsear_url_http(endpoint)?;
+    if host.contains(':') {
+        Ok(vec![format!("[{}]:{}", host, port)])
+    } else {
+        Ok(vec![format!("{}:{}", host, port)])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +755,27 @@ mod tests {
             extraer_contenido_respuesta_llm(ollama_json).expect("parse ollama"),
             "pide consola\nmuestra \"OK\""
         );
+    }
+
+    #[test]
+    fn endpoint_se_autoriza_como_host_puerto_exacto() {
+        assert_eq!(
+            destino_autorizado_endpoint("http://127.0.0.1:8080/v1/chat/completions").unwrap(),
+            vec!["127.0.0.1:8080".to_string()]
+        );
+        assert_eq!(
+            destino_autorizado_endpoint("https://api.ejemplo.com/v1").unwrap(),
+            vec!["api.ejemplo.com:443".to_string()]
+        );
+        assert_eq!(
+            destino_autorizado_endpoint("http://[::1]:11434/api").unwrap(),
+            vec!["[::1]:11434".to_string()]
+        );
+        assert!(destino_autorizado_endpoint("ftp://x").is_err());
+        // Un endpoint autorizado permite su destino y bloquea cualquier otro.
+        let l = destino_autorizado_endpoint("http://127.0.0.1:8080/x").unwrap();
+        assert!(crate::red::validar_destino_red("127.0.0.1", 8080, &l).is_ok());
+        assert!(crate::red::validar_destino_red("127.0.0.1", 9999, &l).is_err());
+        assert!(crate::red::validar_destino_red("169.254.169.254", 80, &l).is_err());
     }
 }

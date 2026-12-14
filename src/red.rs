@@ -586,7 +586,7 @@ impl GestorRed {
 
     pub fn escuchar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
+        validar_destino_escucha(&host, port, permitidos)?;
 
         if port != 0 {
             if let Some(&id_ex) = self.servidores_dir.get(direccion) {
@@ -748,7 +748,7 @@ impl GestorRed {
 
     pub fn tcp_escuchar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
+        validar_destino_escucha(&host, port, permitidos)?;
 
         let listener = TcpListener::bind(direccion)
             .map_err(|e| format!("error al escuchar TCP en '{}': {}", direccion, e))?;
@@ -838,7 +838,7 @@ impl GestorRed {
         permitidos: &[String],
     ) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
+        validar_destino_escucha(&host, port, permitidos)?;
 
         let cert_bytes = std::fs::read(cert_path)
             .map_err(|e| format!("error leyendo certificado '{}': {}", cert_path.display(), e))?;
@@ -1269,7 +1269,7 @@ impl GestorRed {
 
     pub fn http_escuchar(&mut self, direccion: &str, permitidos: &[String]) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
+        validar_destino_escucha(&host, port, permitidos)?;
         if port != 0 {
             if let Some(&id_ex) = self.servidores_http_dir.get(direccion) {
                 if self.servidores_http.contains_key(&id_ex) {
@@ -1296,7 +1296,7 @@ impl GestorRed {
         permitidos: &[String],
     ) -> Result<i64, String> {
         let (host, port) = parsear_host_puerto(direccion)?;
-        validar_destino_red(&host, port, permitidos)?;
+        validar_destino_escucha(&host, port, permitidos)?;
 
         let cert_bytes = std::fs::read(cert_path)
             .map_err(|e| format!("error leyendo certificado '{}': {}", cert_path.display(), e))?;
@@ -1781,8 +1781,23 @@ fn leer_exacto_acotado_reader<R: Read>(lector: &mut R, total: usize) -> Result<V
     Ok(out)
 }
 
+/// Rechaza URLs con caracteres de control (CR, LF, NUL, ...). El `path` y el host se
+/// interpolan después en la línea de petición y en `Host:`; un salto de línea permitiría
+/// inyectar cabeceras o una segunda petición. No se imprime la URL original: podría
+/// contener justamente esos saltos de línea (inyección en logs).
+fn rechazar_url_con_control(url: &str, esquema: &str) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "URL {} inválida: contiene caracteres de control (posible inyección de cabeceras)",
+            esquema
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parsear_url_http(url: &str) -> Result<(bool, String, u16, String, String), String> {
     let u = url.trim();
+    rechazar_url_con_control(u, "HTTP")?;
     let sin_frag = match u.find('#') {
         Some(idx) => &u[..idx],
         None => u,
@@ -1810,6 +1825,11 @@ pub(crate) fn parsear_url_http(url: &str) -> Result<(bool, String, u16, String, 
     if autoridad.is_empty() {
         return Err(format!("URL HTTP sin host: '{}'", url));
     }
+    if autoridad.chars().any(char::is_whitespace) {
+        return Err("URL HTTP inválida: el host contiene espacios".to_string());
+    }
+    // Un espacio sin codificar partiría la línea de petición ("GET /a b HTTP/1.1").
+    let path = path.replace(' ', "%20");
 
     let (host, port) = if let Some(rest_v6) = autoridad.strip_prefix('[') {
         let cierre = rest_v6
@@ -2255,30 +2275,55 @@ fn crear_config_tls_cliente() -> Result<Arc<ClientConfig>, String> {
 fn es_ip_interna_restringida(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+                // 0.0.0.0/8 ("esta red"): Linux enruta 0.x.y.z hacia el propio host.
+                || o[0] == 0
+                // 100.64.0.0/10 (CGNAT; incluye el metadata de Alibaba Cloud 100.100.100.200).
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+                // 192.0.0.0/24 (IETF Protocol Assignments).
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 240.0.0.0/4 (reservado; 255.255.255.255 ya cae aquí).
+                || o[0] >= 240
+            // 198.18.0.0/15 NO se bloquea a propósito: los proxies/VPN "fake-IP"
+            // (p. ej. Clash en Android) resuelven todos los dominios a ese rango.
         }
         std::net::IpAddr::V6(v6) => {
+            // IMPORTANTE: loopback y "::" se evalúan ANTES de cualquier conversión a IPv4.
+            // `Ipv6Addr::to_ipv4()` convierte "::1" en 0.0.0.1, que no es loopback IPv4, y
+            // dejaba pasar el loopback IPv6 como destino público.
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return es_ip_interna_restringida(std::net::IpAddr::V4(v4));
             }
-            if let Some(v4) = v6.to_ipv4() {
-                return es_ip_interna_restringida(std::net::IpAddr::V4(v4));
-            }
-            // NAT64 well-known prefix 64:ff9b::/96
             let seg = v6.segments();
-            if seg[0] == 0x0064 && seg[1] == 0xff9b {
+            // IPv4-compatible obsoleta (::a.b.c.d): los primeros 96 bits son cero.
+            if seg[..6].iter().all(|s| *s == 0) {
                 let emb = std::net::Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
                 return es_ip_interna_restringida(std::net::IpAddr::V4(emb));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
+            // NAT64 64:ff9b::/96 (IPv4 embebida en los últimos 32 bits).
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0) {
+                let emb = std::net::Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+                return es_ip_interna_restringida(std::net::IpAddr::V4(emb));
+            }
+            // NAT64 de uso local 64:ff9b:1::/48 (RFC 8215): no es destino público.
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 2002::/16: IPv4 embebida en seg[1..3].
+            if seg[0] == 0x2002 {
+                let emb = std::net::Ipv4Addr::from(((seg[1] as u32) << 16) | (seg[2] as u32));
+                return es_ip_interna_restringida(std::net::IpAddr::V4(emb));
+            }
+            v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
                 || (seg[0] & 0xffc0) == 0xfec0
@@ -2339,7 +2384,33 @@ fn conectar_tcp_con_limite(
     etiqueta: &str,
     limite: Duration,
 ) -> Result<TcpStream, String> {
-    let addrs = resolver_y_validar_direcciones(host, port, etiqueta)?;
+    conectar_tcp_resuelto(host, port, etiqueta, limite, true)
+}
+
+/// `filtrar_internas = false` solo lo usa el modo `pide red "vpn"` (destinos internos permitidos).
+fn conectar_tcp_resuelto(
+    host: &str,
+    port: u16,
+    etiqueta: &str,
+    limite: Duration,
+    filtrar_internas: bool,
+) -> Result<TcpStream, String> {
+    let addrs = if filtrar_internas {
+        resolver_y_validar_direcciones(host, port, etiqueta)?
+    } else {
+        let host_limpio = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let r: Vec<std::net::SocketAddr> = (host_limpio, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("error resolviendo '{}': {}", etiqueta, e))?
+            .collect();
+        if r.is_empty() {
+            return Err(format!(
+                "no se resolvió ninguna dirección para '{}'",
+                etiqueta
+            ));
+        }
+        r
+    };
 
     let mut ultimo_err = None;
     for addr in addrs {
@@ -2363,7 +2434,13 @@ pub(crate) fn conectar_tcp_validado(
     timeout_connect: Duration,
 ) -> Result<TcpStream, String> {
     validar_destino_red(host, port, permitidos)?;
-    conectar_tcp_con_limite(host, port, etiqueta, timeout_connect)
+    conectar_tcp_resuelto(
+        host,
+        port,
+        etiqueta,
+        timeout_connect,
+        !es_modo_vpn(permitidos),
+    )
 }
 
 pub(crate) fn conectar_flujo_validado(
@@ -2577,6 +2654,7 @@ fn leer_frame_nb(flujo: &mut Flujo) -> Result<Option<(bool, u8, Vec<u8>)>, Strin
 
 pub(crate) fn parsear_url_ws(url: &str) -> Result<(bool, String, u16, String, String), String> {
     let u = url.trim();
+    rechazar_url_con_control(u, "WebSocket")?;
     let (es_tls, puerto_defecto, resto) = if let Some(r) = u.strip_prefix("wss://") {
         (true, 443u16, r)
     } else if let Some(r) = u.strip_prefix("ws://") {
@@ -2594,6 +2672,10 @@ pub(crate) fn parsear_url_ws(url: &str) -> Result<(bool, String, u16, String, St
     if autoridad.is_empty() {
         return Err(format!("URL WebSocket sin host: '{}'", url));
     }
+    if autoridad.chars().any(char::is_whitespace) {
+        return Err("URL WebSocket inválida: el host contiene espacios".to_string());
+    }
+    let path = path.replace(' ', "%20");
     let (host, port) = if let Some(rest_v6) = autoridad.strip_prefix('[') {
         let cierre = rest_v6
             .find(']')
@@ -2668,14 +2750,59 @@ fn es_host_interno_literal(host_norm: &str) -> bool {
     false
 }
 
-pub(crate) fn validar_destino_red(
+/// Destino reservado que activa el modo VPN/túnel: `pide red "vpn"`.
+pub(crate) const DESTINO_VPN: &str = "vpn";
+
+/// `true` si la lista de `pide red` contiene el token explícito `vpn`: acceso sin restricción
+/// de destino (incluye loopback, redes privadas y metadatos cloud), pensado para túneles
+/// WebSocket/TCP, proxies y VPN. Debe solicitarse a propósito; `pide red` solo NO lo concede.
+pub(crate) fn es_modo_vpn(permitidos: &[String]) -> bool {
+    permitidos
+        .iter()
+        .any(|p| p.trim().eq_ignore_ascii_case(DESTINO_VPN))
+}
+
+/// Validación para ESCUCHAR (bind). `pide red` sin lista solo permite loopback; exponer el
+/// servicio a la red exige declarar la dirección (`pide red "0.0.0.0:8080"`) o el modo VPN.
+pub(crate) fn validar_destino_escucha(
     host: &str,
     port: u16,
     permitidos: &[String],
 ) -> Result<(), String> {
     if permitidos.is_empty() {
+        let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        let sin_zona = h.split('%').next().unwrap_or(h.as_str());
+        let es_loopback = sin_zona == "localhost"
+            || sin_zona
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        if es_loopback {
+            return Ok(());
+        }
+        return Err(format!(
+            "permiso denegado: 'pide red' sin lista solo permite escuchar en loopback; declara 'pide red \"{}:{}\"' o 'pide red \"vpn\"' para exponer '{}'",
+            host, port, host
+        ));
+    }
+    validar_destino_red(host, port, permitidos)
+}
+
+pub(crate) fn validar_destino_red(
+    host: &str,
+    port: u16,
+    permitidos: &[String],
+) -> Result<(), String> {
+    if es_modo_vpn(permitidos) {
         return Ok(());
     }
+    // `pide red` sin lista equivale a "*": internet pública, sin destinos internos.
+    let comodin_implicito = [String::from("*")];
+    let permitidos: &[String] = if permitidos.is_empty() {
+        &comodin_implicito
+    } else {
+        permitidos
+    };
     let host_norm = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
     let mut comodin_coincidio = false;
 
@@ -2723,7 +2850,7 @@ pub(crate) fn validar_destino_red(
     if comodin_coincidio {
         if es_host_interno_literal(&host_norm) {
             return Err(format!(
-                "bloqueo anti-SSRF: el comodín '*' no autoriza destinos internos ('{}'); decláralo explícitamente en 'pide red'",
+                "bloqueo anti-SSRF: el comodín '*' no autoriza destinos internos ('{}'); decláralo explícitamente en 'pide red' o usa 'pide red \"vpn\"' para modo túnel/VPN",
                 host
             ));
         }
@@ -3245,5 +3372,219 @@ mod tests {
             );
             h2.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_endurecimiento_v501 {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn ssrf_bloquea_loopback_ipv6_y_rangos_reservados() {
+        // "::1" escapaba del filtro: to_ipv4() lo convertía en 0.0.0.1 antes de is_loopback().
+        for s in [
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "::2",
+            "0.1.2.3",
+            "192.0.0.192",
+            "240.0.0.1",
+            "255.255.255.255",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "fe80::1",
+            "fd00::1",
+            "100.100.100.200",
+            "169.254.169.254",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(es_ip_interna_restringida(ip), "{} debe ser interna", s);
+        }
+        for s in [
+            "93.184.216.34",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "2002:5db8:d822::1",
+            "::ffff:93.184.216.34",
+            "64:ff9b::5db8:d822",
+            // Rango de proxies fake-IP (Clash, etc.): no se bloquea a propósito.
+            "198.18.0.5",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!es_ip_interna_restringida(ip), "{} debe ser pública", s);
+        }
+    }
+
+    #[test]
+    fn ssrf_comodin_bloquea_loopback_ipv6_literal() {
+        let comodin = vec!["*".to_string()];
+        assert!(validar_destino_red("::1", 8080, &comodin).is_err());
+        assert!(validar_destino_red("[::1]", 8080, &comodin).is_err());
+        assert!(validar_destino_red("0.0.0.0", 8080, &comodin).is_err());
+        // Permiso explícito sigue prevaleciendo sobre el comodín.
+        let explicito = vec!["*".to_string(), "[::1]:8080".to_string()];
+        assert!(validar_destino_red("::1", 8080, &explicito).is_ok());
+        let mut gestor = GestorRed::default();
+        assert!(gestor.tcp_conectar("[::1]:8080", &comodin).is_err());
+        assert!(gestor.http_obtener("http://[::1]:8080/", &comodin).is_err());
+    }
+
+    #[test]
+    fn urls_http_y_ws_rechazan_caracteres_de_control() {
+        for url in [
+            "http://ejemplo.com/a HTTP/1.1\r\nHost: evil\r\n\r\nGET /x",
+            "http://ejemplo.com/a\nX-Inyectada: 1",
+            "http://ejemplo.com/a\0b",
+            "http://ejemplo.com\r\nX: 1/",
+            "https://ejemplo.com/ruta?q=1\r\n",
+        ] {
+            // `trim()` quita saltos solo en los extremos; los internos deben rechazarse.
+            let r = parsear_url_http(url);
+            let interno = url.trim().chars().any(|c| c.is_control());
+            assert_eq!(r.is_err(), interno, "http: {:?}", url);
+        }
+        assert!(parsear_url_http("http://ejemplo.com/a\r\nX: 1").is_err());
+        assert!(parsear_url_http("http://ejemplo.com/a\x7fb").is_err());
+        assert!(parsear_url_ws("ws://ejemplo.com/a\r\nX: 1").is_err());
+        assert!(parsear_url_ws("wss://ejemplo.com\r\nX: 1/ws").is_err());
+        // El mensaje no debe repetir la URL con los saltos de línea (inyección en logs).
+        let e = parsear_url_http("http://ejemplo.com/a\r\nX: 1").unwrap_err();
+        assert!(!e.contains('\r') && !e.contains('\n'));
+    }
+
+    #[test]
+    fn urls_http_y_ws_codifican_espacios_en_el_path() {
+        let (_, host, port, path, _) =
+            parsear_url_http("http://ejemplo.com/historia de guate?q=a b").unwrap();
+        assert_eq!((host.as_str(), port), ("ejemplo.com", 80));
+        assert_eq!(path, "/historia%20de%20guate?q=a%20b");
+        let (_, _, _, path_ws, _) = parsear_url_ws("ws://ejemplo.com/chat sala").unwrap();
+        assert_eq!(path_ws, "/chat%20sala");
+        assert!(parsear_url_http("http://ejem plo.com/").is_err());
+        assert!(parsear_url_ws("ws://ejem plo.com/").is_err());
+        // Una URL normal no cambia.
+        let (_, _, _, p, hh) =
+            parsear_url_http("https://es.wikipedia.org:443/w/api.php?a=1").unwrap();
+        assert_eq!(p, "/w/api.php?a=1");
+        assert_eq!(hh, "es.wikipedia.org");
+    }
+}
+
+#[cfg(test)]
+mod tests_red_segura_v502 {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn lista(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pide_red_sin_lista_es_internet_publica_y_bloquea_internas() {
+        let vacia: Vec<String> = Vec::new();
+        for (host, puerto) in [
+            ("127.0.0.1", 80),
+            ("localhost", 80),
+            ("::1", 80),
+            ("[::1]", 80),
+            ("192.168.1.10", 22),
+            ("10.0.0.5", 22),
+            ("169.254.169.254", 80),
+            ("100.100.100.200", 80),
+            ("0.0.0.0", 80),
+        ] {
+            assert!(
+                validar_destino_red(host, puerto, &vacia).is_err(),
+                "{}:{} debe bloquearse con 'pide red' sin lista",
+                host,
+                puerto
+            );
+        }
+        for host in ["93.184.216.34", "ejemplo.com", "es.wikipedia.org"] {
+            assert!(validar_destino_red(host, 443, &vacia).is_ok(), "{}", host);
+        }
+    }
+
+    #[test]
+    fn modo_vpn_explicito_permite_destinos_internos() {
+        assert!(!es_modo_vpn(&[]));
+        assert!(!es_modo_vpn(&lista(&["*"])));
+        assert!(!es_modo_vpn(&lista(&["vpn:443"])));
+        for token in ["vpn", " VPN ", "Vpn"] {
+            let permitidos = lista(&[token]);
+            assert!(es_modo_vpn(&permitidos), "{:?}", token);
+            for (host, puerto) in [
+                ("127.0.0.1", 22),
+                ("::1", 22),
+                ("192.168.1.10", 8080),
+                ("169.254.169.254", 80),
+                ("ejemplo.com", 443),
+            ] {
+                assert!(
+                    validar_destino_red(host, puerto, &permitidos).is_ok(),
+                    "{}:{} con {:?}",
+                    host,
+                    puerto,
+                    token
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn listas_explicitas_no_cambian() {
+        let l = lista(&["127.0.0.1:8080"]);
+        assert!(validar_destino_red("127.0.0.1", 8080, &l).is_ok());
+        assert!(validar_destino_red("127.0.0.1", 9090, &l).is_err());
+        assert!(validar_destino_red("ejemplo.com", 443, &l).is_err());
+        let comodin = lista(&["*"]);
+        assert!(validar_destino_red("ejemplo.com", 443, &comodin).is_ok());
+        assert!(validar_destino_red("127.0.0.1", 80, &comodin).is_err());
+    }
+
+    #[test]
+    fn escuchar_sin_lista_solo_en_loopback() {
+        let vacia: Vec<String> = Vec::new();
+        for host in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            assert!(
+                validar_destino_escucha(host, 8080, &vacia).is_ok(),
+                "{}",
+                host
+            );
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.10", "ejemplo.com"] {
+            let e = validar_destino_escucha(host, 8080, &vacia).unwrap_err();
+            assert!(
+                e.contains("loopback") && e.contains("vpn"),
+                "{}: {}",
+                host,
+                e
+            );
+        }
+        assert!(validar_destino_escucha("0.0.0.0", 8080, &lista(&["0.0.0.0:8080"])).is_ok());
+        assert!(validar_destino_escucha("0.0.0.0", 9999, &lista(&["0.0.0.0:8080"])).is_err());
+        assert!(validar_destino_escucha("0.0.0.0", 8080, &lista(&["vpn"])).is_ok());
+    }
+
+    #[test]
+    fn conexion_real_a_loopback_requiere_vpn_o_destino_explicito() {
+        let oyente = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let puerto = oyente.local_addr().unwrap().port();
+        let destino = format!("127.0.0.1:{}", puerto);
+        let mut gestor = GestorRed::default();
+
+        let sin_lista: Vec<String> = Vec::new();
+        let e = gestor.tcp_conectar(&destino, &sin_lista).unwrap_err();
+        assert!(e.contains("anti-SSRF"), "{}", e);
+        assert!(gestor.tcp_conectar(&destino, &lista(&["*"])).is_err());
+        assert!(gestor.tcp_conectar(&destino, &lista(&["vpn"])).is_ok());
+        assert!(gestor
+            .tcp_conectar(&destino, &lista(&[destino.as_str()]))
+            .is_ok());
     }
 }

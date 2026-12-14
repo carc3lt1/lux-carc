@@ -236,3 +236,22 @@ jobs:
 
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty
+
+  auditoria-dependencias:
+    name: Auditoría de dependencias (cargo audit)
+    runs-on: ubuntu-latest
+    # Informativo: un aviso nuevo en RustSec no debe tumbar el CI principal.
+    continue-on-error: true
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v7
+
+      - name: Configurar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Auditar Cargo.lock contra RustSec
+        run: cargo audit

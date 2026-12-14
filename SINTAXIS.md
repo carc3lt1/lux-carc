@@ -261,8 +261,9 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide base_datos "./app.db"` / `":memory:"` | **Sandbox granular** | Restringe `db_abrir` a las bases de datos declaradas |
 | `pide sistema` | Sistema operativo completo | `ejecutar_comando`, `ejecutar_shell`, `var_entorno`, `argumentos` |
 | `pide sistema "git"` | **Sandbox granular** | Lista blanca de comandos permitidos (bloquea `ejecutar_shell`) |
-| `pide red` | Red abierta | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, `mqtt_*`, puentes, migración y `lux://red/*` |
+| `pide red` | Internet pública (seguro por defecto: equivale a `"*"`, bloquea destinos internos y solo escucha en loopback) | Todas las funciones `ws_*`, `tcp_*`, `tls_*`, `http_*`, `https_escuchar`, `mqtt_*`, puentes, migración y `lux://red/*` |
 | `pide red "api.github.com:443"` | **Sandbox granular** | Restringe conexiones salientes, clientes MQTT, redirecciones HTTP, puertos de escucha y nodos remotos de `enjambre_migrar` o `lux://red/*` a los `host:puerto` declarados |
+| `pide red "vpn"` | **Modo VPN/túnel explícito** | Quita el filtro de destinos internos y de escucha (túneles WebSocket/TCP, proxies, VPN). Requiere autorización explícita: `permisos_permitidos = ["red", "vpn"]` en `lux.toml`; `lux auditar` lo advierte |
 | `pide luxnet` | Red soberana LXP/1 (`v3.7.0`) | Habilita sesiones cifradas `luxnet_*`, salas multi-cliente `luxnet_sala_*` y conexiones vía *relay* ciego |
 | `pide luxnet "127.0.0.1:9443"` | **Sandbox granular** (`v3.7.0`) | Restringe las sesiones y *relays* `luxnet_*` a los destinos autorizados |
 | `pide puente` | Puente políglota abierto (`v4.0.0`) | Permite invocar cualquier binario del sistema mediante `puente_*` (riesgo ALTO) |
