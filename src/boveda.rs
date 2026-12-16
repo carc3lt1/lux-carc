@@ -74,9 +74,187 @@ pub fn limpiar_memoria_volatil(datos: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Wrapper RAII para material secreto o binarios descifrados en RAM; limpia con `write_volatile` en `Drop`.
+/// Estado del hardening anti-dump aplicado al proceso actual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EstadoAntidump {
+    pub core_desactivado: bool,
+    pub no_dumpeable: bool,
+}
+
+static ANTIDUMP_PROCESO: std::sync::OnceLock<EstadoAntidump> = std::sync::OnceLock::new();
+
+/// Desactiva volcados de memoria (`RLIMIT_CORE = 0`) y `ptrace`/core-dumps (`PR_SET_DUMPABLE = 0` en Linux/Android).
+/// Es idempotente y se invoca automáticamente al manipular llaves o bóvedas `.luxb`.
+pub fn activar_proteccion_antidump_proceso() -> EstadoAntidump {
+    *ANTIDUMP_PROCESO.get_or_init(|| {
+        #[cfg(unix)]
+        let core_desactivado = {
+            let lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `lim` es una estructura `rlimit` válida en el stack.
+            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) == 0 }
+        };
+        #[cfg(not(unix))]
+        let core_desactivado = false;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let no_dumpeable = {
+            // SAFETY: `PR_SET_DUMPABLE` con argumento 0 desactiva core dumps y adjunción `ptrace` no privilegiada.
+            unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let no_dumpeable = false;
+
+        EstadoAntidump {
+            core_desactivado,
+            no_dumpeable,
+        }
+    })
+}
+
+#[cfg(unix)]
+mod bloqueo_paginas {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    struct RegistroPaginas {
+        conteos: HashMap<usize, usize>,
+        bloqueadas_mlock: HashMap<usize, bool>,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        marcadas_dontdump: HashMap<usize, bool>,
+    }
+
+    fn registro() -> &'static Mutex<RegistroPaginas> {
+        static REG: OnceLock<Mutex<RegistroPaginas>> = OnceLock::new();
+        REG.get_or_init(|| {
+            Mutex::new(RegistroPaginas {
+                conteos: HashMap::new(),
+                bloqueadas_mlock: HashMap::new(),
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                marcadas_dontdump: HashMap::new(),
+            })
+        })
+    }
+
+    fn tamano_pagina() -> usize {
+        static TAM: OnceLock<usize> = OnceLock::new();
+        *TAM.get_or_init(|| {
+            // SAFETY: consulta de solo lectura al tamaño de página del sistema.
+            let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if p > 0 { p as usize } else { 4096 }
+        })
+    }
+
+    fn rango_paginas(ptr: usize, len: usize) -> Option<(usize, usize, usize)> {
+        if ptr == 0 || len == 0 {
+            return None;
+        }
+        let tam = tamano_pagina();
+        let inicio = ptr & !(tam - 1);
+        let fin_exclusivo = ptr.checked_add(len)?;
+        let ultima = (fin_exclusivo - 1) & !(tam - 1);
+        Some((inicio, ultima, tam))
+    }
+
+    pub fn bloquear(ptr: usize, len: usize) -> Option<(usize, usize)> {
+        let (inicio, ultima, tam) = rango_paginas(ptr, len)?;
+        let mut reg = registro().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pag = inicio;
+        loop {
+            let es_primera = {
+                let c = reg.conteos.entry(pag).or_insert(0);
+                let prev = *c;
+                *c += 1;
+                prev == 0
+            };
+            if es_primera {
+                // SAFETY: `pag` es una página válida que contiene el buffer activo y `tam` es el tamaño de página.
+                let ok_mlock = unsafe { libc::mlock(pag as *const libc::c_void, tam) == 0 };
+                reg.bloqueadas_mlock.insert(pag, ok_mlock);
+
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    // SAFETY: `pag` está alineada a página y `tam` es el tamaño de página.
+                    let ok_dd = unsafe {
+                        libc::madvise(pag as *mut libc::c_void, tam, libc::MADV_DONTDUMP) == 0
+                    };
+                    reg.marcadas_dontdump.insert(pag, ok_dd);
+                }
+            }
+            if pag == ultima {
+                break;
+            }
+            pag += tam;
+        }
+        Some((ptr, len))
+    }
+
+    pub fn desbloquear(ptr: usize, len: usize) {
+        let Some((inicio, ultima, tam)) = rango_paginas(ptr, len) else {
+            return;
+        };
+        let mut reg = registro().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pag = inicio;
+        loop {
+            let liberar = match reg.conteos.get_mut(&pag) {
+                Some(c) if *c > 1 => {
+                    *c -= 1;
+                    false
+                }
+                Some(_) => {
+                    reg.conteos.remove(&pag);
+                    true
+                }
+                None => false,
+            };
+            if liberar {
+                if reg.bloqueadas_mlock.remove(&pag).unwrap_or(false) {
+                    // SAFETY: esta página fue bloqueada previamente con `mlock(pag, tam)`.
+                    unsafe {
+                        let _ = libc::munlock(pag as *const libc::c_void, tam);
+                    }
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if reg.marcadas_dontdump.remove(&pag).unwrap_or(false) {
+                    // SAFETY: restaura el comportamiento normal de la página tras limpiar el secreto.
+                    unsafe {
+                        let _ = libc::madvise(pag as *mut libc::c_void, tam, libc::MADV_DODUMP);
+                    }
+                }
+            }
+            if pag == ultima {
+                break;
+            }
+            pag += tam;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn paginas_rastreadas() -> usize {
+        registro().lock().unwrap_or_else(|e| e.into_inner()).conteos.len()
+    }
+}
+
+#[cfg(not(unix))]
+mod bloqueo_paginas {
+    pub fn bloquear(_ptr: usize, _len: usize) -> Option<(usize, usize)> {
+        None
+    }
+
+    pub fn desbloquear(_ptr: usize, _len: usize) {}
+
+    #[cfg(test)]
+    pub fn paginas_rastreadas() -> usize {
+        0
+    }
+}
+
+/// Wrapper RAII para material secreto o binarios descifrados en RAM; protege páginas y limpia con `write_volatile` en `Drop`.
 pub struct BufferSecreto<B: AsRef<[u8]> + AsMut<[u8]> = Vec<u8>> {
     datos: B,
+    rango_bloqueado: Option<(usize, usize)>,
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> BufferSecreto<B> {
@@ -99,26 +277,34 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> BufferSecreto<B> {
 
 impl BufferSecreto<Vec<u8>> {
     pub fn desde_vec(datos: Vec<u8>) -> Self {
-        Self { datos }
+        let rango_bloqueado = bloqueo_paginas::bloquear(datos.as_ptr() as usize, datos.len());
+        Self {
+            datos,
+            rango_bloqueado,
+        }
     }
 
     pub fn con_ceros(len: usize) -> Self {
-        Self {
-            datos: vec![0u8; len],
-        }
+        Self::desde_vec(vec![0u8; len])
     }
 }
 
 impl<const N: usize> BufferSecreto<[u8; N]> {
     pub fn arreglo_ceros() -> Self {
-        Self { datos: [0u8; N] }
+        Self {
+            datos: [0u8; N],
+            rango_bloqueado: None,
+        }
     }
 }
 
 #[cfg(test)]
 impl<'a> BufferSecreto<&'a mut [u8]> {
     pub fn sobre_slice(datos: &'a mut [u8]) -> Self {
-        Self { datos }
+        Self {
+            datos,
+            rango_bloqueado: None,
+        }
     }
 }
 
@@ -150,6 +336,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> fmt::Debug for BufferSecreto<B> {
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Drop for BufferSecreto<B> {
     fn drop(&mut self) {
         limpiar_memoria_volatil(self.datos.as_mut());
+        if let Some((ptr, len)) = self.rango_bloqueado.take() {
+            bloqueo_paginas::desbloquear(ptr, len);
+        }
     }
 }
 
@@ -234,6 +423,7 @@ pub fn huella_boveda_sha256(bytes: &[u8]) -> String {
 }
 
 pub fn generar_llave_256() -> Result<BufferSecreto, String> {
+    let _ = activar_proteccion_antidump_proceso();
     let mut llave = BufferSecreto::con_ceros(TAM_LLAVE_256);
     SystemRandom::new()
         .fill(llave.como_mut_slice())
@@ -615,6 +805,7 @@ pub fn cargar_credencial_para_boveda(
     huella_boveda: Option<&str>,
     entorno_extra: Option<&BTreeMap<String, String>>,
 ) -> Result<CredencialCargada, String> {
+    let _ = activar_proteccion_antidump_proceso();
     match fuente {
         FuenteCredencial::LlaveArchivo(ruta) => Ok(CredencialCargada::Llave256(
             leer_archivo_llave_seguro(ruta)?,
@@ -806,6 +997,7 @@ pub fn sellar_boveda(
     credencial: CredencialBoveda<'_>,
     opciones: &OpcionesBoveda,
 ) -> Result<Vec<u8>, String> {
+    let _ = activar_proteccion_antidump_proceso();
     let permisos = sello::extraer_permisos_wasm(wasm)?;
     let permisos_bytes = permisos.as_bytes();
     if permisos_bytes.len() > MAX_PERMISOS_AAD_BYTES {
@@ -1127,6 +1319,7 @@ pub fn abrir_boveda(
     credencial: CredencialBoveda<'_>,
     clave_esperada: Option<&[u8; 32]>,
 ) -> Result<WasmDescifrado, String> {
+    let _ = activar_proteccion_antidump_proceso();
     let parseada = parsear_boveda(bytes)?;
     // Encrypt-then-Sign: verificar firma primero antes de derivar claves o tocar AEAD.
     verificar_firma_parseada(&parseada, clave_esperada)?;
@@ -1867,4 +2060,54 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn antidump_desactiva_core_dumps_y_marca_no_dumpeable() {
+        let estado = activar_proteccion_antidump_proceso();
+        #[cfg(unix)]
+        {
+            assert!(estado.core_desactivado, "RLIMIT_CORE debe poder fijarse en 0");
+            let mut lim = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
+            assert_eq!(rc, 0);
+            assert_eq!(lim.rlim_cur, 0);
+            assert_eq!(lim.rlim_max, 0);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(estado.no_dumpeable, "PR_SET_DUMPABLE debe aplicarse en Linux/Android");
+            let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+            assert_eq!(dumpable, 0, "El proceso no debe ser dumpeable");
+        }
+    }
+
+    #[test]
+    fn buffer_secreto_bloqueo_paginas_compartidas_sin_fugas() {
+        let antes = bloqueo_paginas::paginas_rastreadas();
+        {
+            let b1 = BufferSecreto::desde_vec(vec![0xAA; 64]);
+            let b2 = BufferSecreto::desde_vec(vec![0xBB; 64]);
+            #[cfg(unix)]
+            assert!(
+                bloqueo_paginas::paginas_rastreadas() >= 1,
+                "Las páginas de los secretos deben quedar rastreadas"
+            );
+            drop(b1);
+            assert_eq!(b2.como_slice(), &[0xBB; 64]);
+            #[cfg(unix)]
+            assert!(
+                bloqueo_paginas::paginas_rastreadas() >= 1,
+                "Soltar el primer secreto no debe desproteger la página del segundo"
+            );
+        }
+        assert_eq!(
+            bloqueo_paginas::paginas_rastreadas(),
+            antes,
+            "Al soltar todos los BufferSecreto no deben quedar páginas retenidas"
+        );
+    }
+
 }

@@ -1,0 +1,89 @@
+{
+  "entorno": {
+    "arquitectura": "aarch64",
+    "sistema": "Android",
+    "repeticiones": 7,
+    "lux_bin_bytes": 6465992,
+    "lux_bin_mib": 6.17,
+    "hola_wasm_bytes": 293,
+    "fib_wasm_bytes": 663,
+    "suma_wasm_bytes": 642,
+    "compilar_hola_ms": 14.39,
+    "compilar_fib_ms": 13.94,
+    "compilar_suma_ms": 12.71
+  },
+  "resultados": [
+    {
+      "runtime": "Lux (`.wasm` precompilado)",
+      "hola": {
+        "tiempo_ms_mediana": 13.45,
+        "tiempo_ms_min": 11.1,
+        "rss_mib_mediana": 17.34
+      },
+      "fib25": {
+        "tiempo_ms_mediana": 30.48,
+        "tiempo_ms_min": 28.98,
+        "rss_mib_mediana": 17.34
+      },
+      "suma_1m": {
+        "tiempo_ms_mediana": 31.4,
+        "tiempo_ms_min": 28.38,
+        "rss_mib_mediana": 17.34
+      }
+    },
+    {
+      "runtime": "Lux (compilar + ejecutar `.lux`)",
+      "hola": {
+        "tiempo_ms_mediana": 9.88,
+        "tiempo_ms_min": 8.64,
+        "rss_mib_mediana": 17.34
+      },
+      "fib25": {
+        "tiempo_ms_mediana": 29.19,
+        "tiempo_ms_min": 27.36,
+        "rss_mib_mediana": 17.34
+      },
+      "suma_1m": {
+        "tiempo_ms_mediana": 41.46,
+        "tiempo_ms_min": 37.53,
+        "rss_mib_mediana": 17.34
+      }
+    },
+    {
+      "runtime": "Python 3.14.10",
+      "hola": {
+        "tiempo_ms_mediana": 44.13,
+        "tiempo_ms_min": 39.41,
+        "rss_mib_mediana": 17.34
+      },
+      "fib25": {
+        "tiempo_ms_mediana": 70.52,
+        "tiempo_ms_min": 66.2,
+        "rss_mib_mediana": 17.34
+      },
+      "suma_1m": {
+        "tiempo_ms_mediana": 416.53,
+        "tiempo_ms_min": 384.52,
+        "rss_mib_mediana": 17.34
+      }
+    },
+    {
+      "runtime": "Node.js v24.23.0",
+      "hola": {
+        "tiempo_ms_mediana": 271.22,
+        "tiempo_ms_min": 250.47,
+        "rss_mib_mediana": 45.48
+      },
+      "fib25": {
+        "tiempo_ms_mediana": 280.29,
+        "tiempo_ms_min": 273.04,
+        "rss_mib_mediana": 50.17
+      },
+      "suma_1m": {
+        "tiempo_ms_mediana": 290.97,
+        "tiempo_ms_min": 283.53,
+        "rss_mib_mediana": 52.18
+      }
+    }
+  ]
+}

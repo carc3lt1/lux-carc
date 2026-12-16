@@ -9,6 +9,7 @@
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.0.3-informational.svg" alt="Lux v5.0.3" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-388%20en%20verde-brightgreen.svg" alt="388 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
+  <a href="https://carc3lt1.github.io/lux-carc/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
@@ -17,6 +18,8 @@
 Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un programa no declara `pide`, se compila como una **caja cerrada pura con 0 imports del sistema operativo** y sus permisos quedan incrustados en la sección personalizada `lux.permisos` (junto con la firma `lux.firma` del compilador).
 
 ---
+
+⚡ **Pruébalo en el navegador:** [Lux Playground (100 % WebAssembly)](https://carc3lt1.github.io/lux-carc/) — compila código `.lux`, ejecuta en sandbox y audita `lux.permisos` e imports reales sin instalar nada.
 
 📖 **Referencia del lenguaje:** consulta el [Diccionario completo de sintaxis y funciones nativas (`SINTAXIS.md`)](https://github.com/carc3lt1/lux-carc/blob/main/SINTAXIS.md).
 
