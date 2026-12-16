@@ -193,11 +193,12 @@ jobs:
             install -m 0755 "$bin" "$stg/data/data/com.termux/files/usr/bin/lux"
             local kb; kb=$(du -sk "$stg/data" | awk '{print $1}')
             cat <<EOF > "$stg/DEBIAN/control"
-          Package: lux
+          Package: lux-carc
           Version: ${VER}
           Section: devel
           Priority: optional
           Architecture: aarch64
+          Conflicts: lux
           Installed-Size: ${kb}
           Maintainer: carc3lt1 <carc3lt1@users.noreply.github.com>
           Homepage: https://github.com/carc3lt1/lux-carc

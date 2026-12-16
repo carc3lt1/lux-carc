@@ -45,7 +45,7 @@ sudo apt update && sudo apt install -y lux
 mkdir -p "$PREFIX/share/keyrings" "$PREFIX/etc/apt/sources.list.d"
 curl -fsSL https://carc3lt1.github.io/lux-carc/termux/lux-archive-keyring.gpg -o "$PREFIX/share/keyrings/lux-archive-keyring.gpg"
 echo "deb [arch=$(dpkg --print-architecture) signed-by=$PREFIX/share/keyrings/lux-archive-keyring.gpg] https://carc3lt1.github.io/lux-carc/termux stable main" > "$PREFIX/etc/apt/sources.list.d/lux.list"
-pkg update && pkg install -y lux
+pkg update && pkg install -y lux-carc
 ```
 
 ### Binarios precompilados

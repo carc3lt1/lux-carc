@@ -7,6 +7,7 @@ TERMUX_PKG_SRCURL=https://github.com/carc3lt1/lux-carc/archive/refs/tags/v${TERM
 TERMUX_PKG_SHA256=55439c0e641fcbe40f48126bae1eddd4e34b5d30b5552d4b508be2afd64e9fa0
 TERMUX_PKG_AUTO_UPDATE=true
 TERMUX_PKG_BUILD_IN_SRC=true
+TERMUX_PKG_CONFLICTS="lux"
 
 termux_step_pre_configure() {
 	termux_setup_rust
