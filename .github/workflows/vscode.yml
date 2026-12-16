@@ -90,7 +90,7 @@ jobs:
           ls -lh editors/vscode/*.vsix
 
       - name: Subir artefacto .vsix
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lux-vscode-vsix
           path: editors/vscode/*.vsix

@@ -31,6 +31,12 @@ Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un pr
 cargo install lux-compiler
 ```
 
+### Instalador automático (Debian, Ubuntu, Raspberry Pi OS y Termux)
+
+```bash
+curl -fsSL https://carc3lt1.github.io/lux-carc/instalar.sh | bash
+```
+
 ### Debian, Ubuntu y Raspberry Pi OS (`apt`)
 
 ```bash
