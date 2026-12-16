@@ -11,8 +11,9 @@ keywords = ["wasm", "webassembly", "compiler", "spanish", "sandbox"]
 categories = ["compilers", "wasm"]
 
 [features]
-default = ["cli"]
+default = ["cli", "diccionario"]
 cli = ["dep:wasmi", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:rusqlite"]
+diccionario = []
 playground = []
 
 [lib]

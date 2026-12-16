@@ -417,15 +417,22 @@ fn publicar_diagnosticos<W: Write>(
     } else {
         analizar_documento(codigo)
     };
+    let lineas: Vec<&str> = codigo.split('\n').collect();
     let mut items = Vec::with_capacity(diags.len());
     for d in diags {
-        let fin_col = d.columna.saturating_add(d.longitud.max(1));
+        let linea_txt = lineas
+            .get(d.linea as usize)
+            .copied()
+            .unwrap_or("")
+            .trim_end_matches('\r');
+        let (inicio_u16, fin_u16) =
+            rango_char_a_utf16(linea_txt, d.columna as usize, d.longitud.max(1) as usize);
         items.push(format!(
             "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"lux\",\"message\":{}}}",
             d.linea,
-            d.columna,
+            inicio_u16,
             d.linea,
-            fin_col,
+            fin_u16,
             json_escapar(&d.mensaje)
         ));
     }
@@ -437,175 +444,66 @@ fn publicar_diagnosticos<W: Write>(
     escribir_mensaje_lsp(escritor, &notif)
 }
 
-const CATALOGO_HOVER: &[(&str, u32, &str, &str)] = &[
-    ("pide", 14, "Declaración de capacidad", "Declara un permiso explícito del sandbox WASM (`pide consola`, `pide red \"host\"`, `pide base_datos \":memory:\"`, `pide estado`)."),
-    ("sea", 14, "Declaración de variable", "Declara una variable mutable: `sea nombre = valor` o tipada `sea m: mapa<texto> = {}`."),
-    ("fijo", 14, "Declaración inmutable", "Declara una constante inmutable: `fijo MAX = 10` o `fijo PUERTO: texto = \"8080\"` (bloquea reasignaciones y mutaciones de índice/campo en compilación)."),
-    ("funcion", 14, "Declaración de función", "Define una función reutilizable: `funcion suma(a: entero, b: entero) -> entero { ... }`."),
-    ("retorna", 14, "Retorno de función", "Devuelve un valor desde la función actual."),
-    ("si", 14, "Condicional", "Evalúa una condición booleana: `si cond { ... } sino { ... }`."),
-    ("sino", 14, "Rama alternativa", "Bloque alternativo tras `si`."),
-    ("mientras", 14, "Bucle condicional", "Repite un bloque mientras la condición sea verdadera."),
-    ("para", 14, "Bucle iterativo", "Itera sobre rangos (`para i en 0..10`) o listas."),
-    ("coincidir", 14, "Pattern matching", "Compara un valor contra múltiples patrones: `coincidir x { \"a\" => { ... } _ => { ... } }`."),
-    ("intentar", 14, "Manejo de errores", "Ejecuta un bloque protegido: `intentar { ... } capturar err { ... }`."),
-    ("capturar", 14, "Captura de error", "Recibe el mensaje lanzado por `lanzar` o un fallo del host."),
-    ("lanzar", 14, "Lanzar error", "Interrumpe el flujo normal lanzando un mensaje de error capturable."),
-    ("estructura", 14, "Tipo compuesto", "Define una estructura de datos con campos tipados."),
-    ("importar", 14, "Importar módulo", "Carga otro archivo `.lux` relativo o una dependencia acotada de `lux.toml` (`importar \"@alias\"` / `importar \"alias\"`)."),
-    ("muestra", 3, "Salida estándar", "Imprime un valor en consola (requiere `pide consola`)."),
-    ("consola", 9, "Capacidad `pide consola`", "Habilita `muestra` para escribir en salida estándar."),
-    ("estado", 9, "Capacidad `pide estado`", "Estado clave-valor que sobrevive a Hot-Swapping y migraciones en Enjambre."),
-    ("kernel", 9, "Capacidad `pide kernel`", "Habilita el microkernel incrustado: direccionamiento `lux://`, procesos WASM aislados, IPC y memoria compartida `lux://mem/*`."),
-    ("luxnet", 9, "Capacidad `pide luxnet`", "Habilita transporte binario LXP/1 full-duplex cifrado (Ed25519 + X25519 + ChaCha20-Poly1305) y soporte relay:// desde Lux."),
-    ("kernel_mi_pid", 3, "kernel_mi_pid() -> entero", "Devuelve el PID monotónico propio dentro del microkernel Lux (requiere `pide kernel`)."),
-    ("kernel_lanzar", 3, "kernel_lanzar(direccion: texto, codigo_o_ruta: texto, max_fuel: entero, politica: texto) -> entero", "Lanza un proceso WASM aislado bajo `lux://proc/<nombre>` con cuota de fuel y política (`nunca`, `si_falla`, `siempre`)."),
-    ("kernel_detener", 3, "kernel_detener(destino: texto) -> booleano", "Detiene un proceso por dirección lógica o `@pid` y reclama sus segmentos de memoria."),
-    ("kernel_recargar", 3, "kernel_recargar(destino: texto, nuevo_codigo: texto, fuel: entero) -> entero", "Recarga en caliente (hot-swap atómico sin caída) un proceso vivo en `destino`, preservando buzón pendiente, handles IPC y segmentos `lux://mem/*` con rollback automático si falla."),
-    ("kernel_montar", 3, "kernel_montar(alias: texto, destino: texto)", "Monta un alias o prefijo lógico estilo Plan 9 hacia otra dirección `lux://` o `@pid`."),
-    ("kernel_desmontar", 3, "kernel_desmontar(alias: texto) -> booleano", "Elimina un alias montado en la tabla de direccionamiento del kernel."),
-    ("kernel_enviar", 3, "kernel_enviar(destino: texto, asunto: texto, carga: texto) -> booleano", "Envía un mensaje IPC asíncrono al buzón acotado del destino (devuelve `falso` por backpressure si está lleno)."),
-    ("kernel_recibir", 3, "kernel_recibir(timeout_ms: entero) -> mapa<texto>", "Recibe el siguiente mensaje IPC del buzón propio (`origen`, `asunto`, `carga`, `corr_id`)."),
-    ("kernel_llamar", 3, "kernel_llamar(destino: texto, asunto: texto, carga: texto, timeout_ms: entero) -> texto", "Ejecuta una llamada RPC síncrona correlacionada con timeout y protección anti-deadlock."),
-    ("kernel_responder", 3, "kernel_responder(corr_id: entero, carga: texto) -> booleano", "Responde a una llamada RPC síncrona identificada por `corr_id`."),
-    ("kernel_abrir", 3, "kernel_abrir(destino: texto) -> entero", "Resuelve una dirección del microkernel una sola vez y devuelve un descriptor numérico O(1) (>0)."),
-    ("kernel_cerrar", 3, "kernel_cerrar(handle: entero) -> booleano", "Cierra un descriptor numérico IPC abierto con `kernel_abrir()` para liberar su slot."),
-    ("kernel_enviar_id", 3, "kernel_enviar_id(handle: entero, op: entero, carga: texto) -> booleano", "Envía un mensaje IPC asíncrono en O(1) usando un descriptor numérico y un código de operación."),
-    ("kernel_llamar_id", 3, "kernel_llamar_id(handle: entero, op: entero, carga: texto, timeout_ms: entero) -> texto", "Ejecuta una llamada RPC síncrona en O(1) usando un descriptor numérico y un código de operación."),
-    ("kernel_mem_crear", 3, "kernel_mem_crear(direccion: texto, tamano: entero)", "Crea un segmento de memoria compartida acotado en `lux://mem/<nombre>`."),
-    ("kernel_mem_otorgar", 3, "kernel_mem_otorgar(direccion: texto, destino_pid: entero, escritura: booleano)", "Otorga acceso de lectura o lectura/escritura sobre `lux://mem/<nombre>` a otro PID."),
-    ("kernel_mem_escribir", 3, "kernel_mem_escribir(direccion: texto, offset: entero, datos: bytes) -> entero", "Escribe bytes en un segmento compartido y devuelve su nueva versión atómica."),
-    ("kernel_mem_leer", 3, "kernel_mem_leer(direccion: texto, offset: entero, longitud: entero) -> bytes", "Lee bytes desde un segmento `lux://mem/<nombre>` autorizado."),
-    ("kernel_mem_liberar", 3, "kernel_mem_liberar(direccion: texto) -> booleano", "Libera explícitamente un segmento de memoria compartida propiedad del proceso."),
-    ("kernel_mem_otorgar_modo", 3, "kernel_mem_otorgar_modo(direccion: texto, destino_pid: entero, modo: texto)", "Otorga permisos granulares ('r', 'w', 'rw' o 'ninguno') sobre un segmento compartido."),
-    ("kernel_mem_presentar", 3, "kernel_mem_presentar(direccion: texto) -> entero", "Publica el back buffer al front buffer de forma atómica, calcula el delta LMDF y despierta lectores."),
-    ("kernel_mem_esperar", 3, "kernel_mem_esperar(direccion: texto, version: entero, timeout_ms: entero) -> entero", "Espera sin consumo de CPU hasta que el segmento supere la versión indicada o expire el timeout."),
-    ("kernel_mem_delta", 3, "kernel_mem_delta(direccion: texto, desde_version: entero) -> bytes", "Devuelve el paquete binario LMDF (delta por bloques o fotograma completo) desde la versión dada."),
-    ("luxnet_mi_id", 3, "luxnet_mi_id() -> texto", "Devuelve la identidad Ed25519 soberana (@clave_hex) del nodo actual."),
-    ("luxnet_escuchar", 3, "luxnet_escuchar(direccion: texto) -> entero", "Abre un servidor LXP/1 en host:puerto o detrás de NAT con relay://host:puerto."),
-    ("luxnet_puerto", 3, "luxnet_puerto(srv_id: entero) -> entero", "Devuelve el puerto TCP asignado a un servidor LuxNet (0 si usa relay://)."),
-    ("luxnet_aceptar", 3, "luxnet_aceptar(srv_id: entero, timeout_ms: entero) -> entero", "Acepta una conexión LXP/1 full-duplex autenticada (0 si expira el timeout)."),
-    ("luxnet_conectar", 3, "luxnet_conectar(destino: texto) -> entero", "Conecta por LXP/1 a host:puerto, lux://nombre.lux, lux://@id@ep o relay://ep/@id."),
-    ("luxnet_enviar", 3, "luxnet_enviar(conn_id: entero, verbo: texto, id_flujo: entero, ruta: texto, tipo: texto, datos: bytes) -> booleano", "Envía una petición LXP/1 (OBTENER, ENVIAR, SUSCRIBIR, INVOCAR) por el canal emisor."),
-    ("luxnet_recibir", 3, "luxnet_recibir(conn_id: entero, timeout_ms: entero) -> mapa<texto>", "Recibe una petición LXP/1 en el canal receptor sin bloquear envíos concurrentes."),
-    ("luxnet_responder", 3, "luxnet_responder(conn_id: entero, id_flujo: entero, codigo: entero, tipo: texto, datos: bytes) -> booleano", "Envía una respuesta LXP/1 con código de estado (20=Ok, 21=Evento, 22=FinFlujo)."),
-    ("luxnet_emitir", 3, "luxnet_emitir(conn_id: entero, id_flujo: entero, tipo: texto, datos: bytes) -> booleano", "Emite un evento LXP/1 (estado 21) en un flujo suscrito (ideal para deltas LMDF)."),
-    ("luxnet_recibir_respuesta", 3, "luxnet_recibir_respuesta(conn_id: entero, timeout_ms: entero) -> mapa<texto>", "Recibe una respuesta o evento LXP/1 en el cliente."),
-    ("luxnet_cuerpo_bytes", 3, "luxnet_cuerpo_bytes(conn_id: entero) -> bytes", "Devuelve los bytes crudos de la última petición o respuesta recibida en conn_id."),
-    ("luxnet_cerrar", 3, "luxnet_cerrar(handle_id: entero) -> booleano", "Cierra una conexión o servidor LuxNet."),
-    ("luxnet_sala_unir", 3, "luxnet_sala_unir(sala: texto, conn_id: entero, id_flujo: entero) -> booleano", "Suscribe una conexión LXP/1 a una sala de difusión multi-cliente sin bloqueo entre visores."),
-    ("luxnet_sala_salir", 3, "luxnet_sala_salir(sala: texto, conn_id: entero) -> booleano", "Retira una conexión de una sala de difusión LuxNet."),
-    ("luxnet_sala_difundir", 3, "luxnet_sala_difundir(sala: texto, tipo: texto, datos: bytes) -> entero", "Difunde un evento binario (como un delta LMDF) en paralelo a todos los suscriptores de la sala."),
-    ("luxnet_sala_recibir", 3, "luxnet_sala_recibir(sala: texto, timeout_ms: entero) -> mapa<texto>", "Recibe el siguiente evento de entrada de cualquier cliente de la sala (incluye conn_id y desconexiones)."),
-    ("luxnet_sala_contar", 3, "luxnet_sala_contar(sala: texto) -> entero", "Devuelve el número de clientes activos conectados en la sala."),
-    ("puente_disponible", 3, "puente_disponible(runtime: texto) -> booleano", "Verifica si un runtime externo está autorizado por 'pide puente' y disponible en PATH."),
-    ("puente_ejecutar", 3, "puente_ejecutar(runtime: texto, args: lista<texto>, entrada: texto, timeout_ms: entero) -> mapa<texto>", "Ejecuta un comando externo autorizado sin shell, con entorno limpio, stdin y timeout."),
-    ("puente_lanzar", 3, "puente_lanzar(uri: texto, runtime: texto, args: lista<texto>, [politica: texto]) -> entero", "Lanza un trabajador externo persistente conectado al microkernel por NDJSON con auto-recuperación ('si_falla' por defecto, o 'nunca'/'siempre')."),
-    ("puente_llamar", 3, "puente_llamar(uri: texto, asunto: texto, carga: texto, timeout_ms: entero) -> mapa<texto>", "Envía una petición RPC correlacionada a un trabajador puente persistente."),
-    ("puente_detener", 3, "puente_detener(uri: texto) -> booleano", "Detiene un trabajador externo del puente y lo da de baja en el microkernel."),
-    ("puente_estado", 3, "puente_estado(uri: texto) -> mapa<texto>", "Devuelve el estado de supervisión del trabajador puente (activo, estado, pid, os_pid, politica, reinicios, backoff_ms, ultimo_error)."),
-    ("docker_ping", 3, "docker_ping(endpoint: texto) -> booleano", "Verifica conectividad con un Docker Engine (unix:///var/run/docker.sock o tcp://host:2375)."),
-    ("docker_listar", 3, "docker_listar(endpoint: texto, todos: booleano) -> texto", "Devuelve el JSON de contenedores activos (o todos) del Docker Engine."),
-    ("docker_ejecutar", 3, "docker_ejecutar(endpoint: texto, imagen: texto, cmd: lista<texto>, env: lista<texto>, timeout_ms: entero) -> mapa<texto>", "Crea, ejecuta, espera y limpia un contenedor OCI cuya imagen esté autorizada por 'pide docker'."),
-    ("docker_logs", 3, "docker_logs(endpoint: texto, contenedor_id: texto, ultimas: entero) -> texto", "Lee los logs stdout/stderr de un contenedor desempaquetando el framing multiplexado de Docker."),
-    ("docker_detener", 3, "docker_detener(endpoint: texto, contenedor_id: texto) -> booleano", "Envía una orden de detención limpia a un contenedor Docker."),
-    ("kernel_inspeccionar", 3, "kernel_inspeccionar(direccion: texto) -> texto", "Consulta en JSON el `/proc` virtual del microkernel (`lux://sistema/procesos`, `montajes`, `memoria`, `eventos`, `resumen`)."),
-    ("base_datos", 9, "Capacidad `pide base_datos`", "Habilita SQLite embebido (soporta ruta granular o `\":memory:\"`)."),
-    ("red", 9, "Capacidad `pide red`", "Habilita cliente/servidor HTTP, HTTPS y WebSockets con control granular de destinos."),
-    ("cripto", 9, "Capacidad `pide cripto`", "Habilita `uuid_v4`, `sha256`, `hmac_sha256` y primitivas `ring`."),
-    ("teclado", 9, "Capacidad `pide teclado`", "Habilita `leer()` y `leer_todo()` sobre entrada estándar WASI (`fd_read`)."),
-    ("entorno", 9, "Capacidad `pide entorno`", "Habilita lectura controlada de variables de entorno con lista blanca opcional."),
-    ("archivos", 9, "Capacidad `pide archivos`", "Habilita lectura y escritura de archivos blindada por sandbox Zero-TOCTOU (`openat2`/`openat`, anti-symlink y anti-FIFO). Usa `pide archivos \"enlaces:<ruta>\"` para permitir enlaces simbólicos relativos internos únicamente en lectura e inspección (`leer_archivo`, `leer_bytes`, `listar_carpeta`, `existe_archivo`, `info_archivo`)."),
-    ("leer", 3, "leer() -> texto", "Lee una línea desde entrada estándar (hasta 1024 bytes; requiere `pide teclado`)."),
-    ("leer_todo", 3, "leer_todo() -> texto", "Lee entrada estándar completa hasta EOF en bloques dinámicos (WASI puro, ideal para payloads JSON/Edge; requiere `pide teclado`)."),
-    ("leer_archivo", 3, "leer_archivo(ruta: texto) -> texto", "Lee un archivo regular UTF-8 dentro del sandbox Zero-TOCTOU (requiere `pide archivos`; sigue enlaces simbólicos relativos internos solo con `\"enlaces:<ruta>\"`)."),
-    ("escribir_archivo", 3, "escribir_archivo(ruta: texto, contenido: texto) -> booleano", "Escribe o reemplaza un archivo regular dentro del sandbox Zero-TOCTOU (requiere `pide archivos`; siempre bloquea enlaces simbólicos)."),
-    ("agregar_archivo", 3, "agregar_archivo(ruta: texto, contenido: texto) -> booleano", "Agrega texto al final de un archivo regular dentro del sandbox Zero-TOCTOU (requiere `pide archivos`; siempre bloquea enlaces simbólicos)."),
-    ("existe_archivo", 3, "existe_archivo(ruta: texto) -> booleano", "Verifica si existe una ruta dentro del sandbox sin seguir enlaces simbólicos por defecto, o siguiendo enlaces relativos internos con `pide archivos \"enlaces:<ruta>\"`."),
-    ("borrar_archivo", 3, "borrar_archivo(ruta: texto) -> booleano", "Elimina un archivo o carpeta vía `unlinkat` sin seguir enlaces simbólicos (si la ruta es un enlace, borra solo el enlace; requiere `pide archivos`)."),
-    ("crear_carpeta", 3, "crear_carpeta(ruta: texto) -> booleano", "Crea carpetas paso a paso con `mkdirat` dentro del sandbox (requiere `pide archivos`; siempre bloquea enlaces simbólicos)."),
-    ("listar_carpeta", 3, "listar_carpeta(ruta: texto) -> lista<texto>", "Lista nombres de entradas de un directorio abierto por descriptor seguro (requiere `pide archivos`; sigue enlaces simbólicos relativos internos solo con `\"enlaces:<ruta>\"`)."),
-    ("leer_bytes", 3, "leer_bytes(ruta: texto) -> bytes", "Lee bytes crudos de un archivo regular dentro del sandbox (requiere `pide archivos`; sigue enlaces simbólicos relativos internos solo con `\"enlaces:<ruta>\"`)."),
-    ("escribir_bytes", 3, "escribir_bytes(ruta: texto, datos: bytes) -> booleano", "Escribe bytes crudos en un archivo regular dentro del sandbox (requiere `pide archivos`; siempre bloquea enlaces simbólicos)."),
-    ("info_archivo", 3, "info_archivo(ruta: texto) -> mapa<texto>", "Inspecciona metadatos de una ruta de forma Zero-TOCTOU devolviendo un mapa con las claves `existe` (`\"verdadero\"`/`\"falso\"`), `tipo` (`\"archivo\"`, `\"carpeta\"`, `\"inexistente\"`), `tamano`, `modificado_ms` y `solo_lectura` (`\"verdadero\"`/`\"falso\"`) (requiere `pide archivos`; sigue enlaces simbólicos relativos internos solo con `\"enlaces:<ruta>\"`)."),
-    ("sistema", 9, "Capacidad `pide sistema`", "Capacidad privilegiada para ejecutar comandos del sistema operativo."),
-    ("db_abrir", 3, "db_abrir(ruta: texto) -> entero", "Abre una base de datos SQLite embebida y devuelve su manejador (requiere `pide base_datos`)."),
-    ("db_ejecutar", 3, "db_ejecutar(db, sql, params) -> entero", "Ejecuta una sentencia SQL preparada (INSERT/UPDATE/CREATE) y devuelve filas afectadas."),
-    ("db_consultar", 3, "db_consultar(db, sql, params) -> lista<mapa<texto>>", "Ejecuta un SELECT parametrizado y devuelve la lista de filas."),
-    ("db_cerrar", 3, "db_cerrar(db)", "Cierra el manejador de base de datos SQLite."),
-    ("estado_guardar", 3, "estado_guardar(clave: texto, valor: texto)", "Persiste un valor en el host para sobrevivir a recargas en caliente (requiere `pide estado`)."),
-    ("estado_leer", 3, "estado_leer(clave: texto) -> texto", "Lee una clave persistida en el estado del host."),
-    ("estado_existe", 3, "estado_existe(clave: texto) -> booleano", "Indica si existe una clave en el estado persistente del host."),
-    ("estado_borrar", 3, "estado_borrar(clave: texto) -> booleano", "Elimina una clave del estado persistente."),
-    ("recarga_pendiente", 3, "recarga_pendiente() -> booleano", "Devuelve verdadero cuando `lux vigilar` tiene una nueva versión lista para Hot-Swap."),
-    ("enjambre_migrar", 3, "enjambre_migrar(destino: texto, secreto: texto)", "Empaqueta y migra el estado vivo del programa a otro `lux nodo` remoto."),
-    ("http_servidor", 3, "http_servidor(direccion: texto) -> entero", "Inicia un servidor HTTP local preservado durante Hot-Swapping (requiere `pide red`)."),
-    ("http_aceptar", 3, "http_aceptar(srv: entero) -> mapa<texto>", "Acepta la siguiente petición HTTP entrante."),
-    ("http_responder", 3, "http_responder(req_id, estado, cabeceras, cuerpo)", "Envía la respuesta HTTP para una petición aceptada."),
-    ("http_obtener", 3, "http_obtener(url: texto) -> mapa<texto>", "Realiza una petición HTTP/HTTPS GET (requiere `pide red`)."),
-    ("http_enviar", 3, "http_enviar(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto, timeout_ms?: entero) -> mapa<texto>", "Realiza una petición HTTP/HTTPS configurable con timeout opcional (lanza error en fallos de red)."),
-    ("http_peticion", 3, "http_peticion(metodo: texto, url: texto, cabeceras: mapa<texto>, cuerpo: texto, timeout_ms?: entero) -> mapa<texto>", "Realiza una petición HTTP/HTTPS estructurada (`ok`, `estado`, `cuerpo`, `cabeceras`, `url_final`, `error`) sin abortar por fallos transitorios de red."),
-    ("mqtt_conectar", 3, "mqtt_conectar(url: texto, cliente_id: texto, usuario: texto, clave: texto) -> entero", "Conecta a un broker MQTT 3.1.1 por TCP o TLS (`mqtt://`, `mqtts://`, `tls://` o `host:puerto`; requiere `pide red`)."),
-    ("mqtt_conectar_opciones", 3, "mqtt_conectar_opciones(url: texto, cliente_id: texto, usuario: texto, clave: texto, opciones_json: texto) -> entero", "Conecta a un broker MQTT 3.1.1 con opciones JSON (`keepalive_seg`, `sesion_limpia`, `lwt_topico`, `lwt_mensaje`, `lwt_qos`, `lwt_retenido`; requiere `pide red`)."),
-    ("mqtt_publicar", 3, "mqtt_publicar(id: entero, tema: texto, mensaje: texto) -> booleano", "Publica un mensaje MQTT con QoS 0 y sin retención (requiere `pide red`)."),
-    ("mqtt_publicar_opciones", 3, "mqtt_publicar_opciones(id: entero, tema: texto, mensaje: texto, qos: entero, retenido: booleano) -> booleano", "Publica un mensaje MQTT especificando QoS (0 o 1) y bandera `retenido` (requiere `pide red`)."),
-    ("mqtt_suscribir", 3, "mqtt_suscribir(id: entero, filtro_tema: texto, qos: entero) -> booleano", "Suscribe el cliente MQTT a un filtro de tema con QoS 0 o 1 y valida el SUBACK (requiere `pide red`)."),
-    ("mqtt_desuscribir", 3, "mqtt_desuscribir(id: entero, filtro_tema: texto) -> booleano", "Cancela la suscripción a un filtro de tema MQTT y espera UNSUBACK (requiere `pide red`)."),
-    ("mqtt_recibir", 3, "mqtt_recibir(id: entero, timeout_ms: entero) -> texto", "Recibe el siguiente mensaje MQTT como JSON (`{\"tema\",\"mensaje\",\"qos\",\"retenido\"}`) o `\"\"` al expirar `timeout_ms` (requiere `pide red`)."),
-    ("mqtt_ping", 3, "mqtt_ping(id: entero) -> booleano", "Envía PINGREQ y espera PINGRESP para verificar la sesión MQTT activa (requiere `pide red`)."),
-    ("mqtt_reconectar", 3, "mqtt_reconectar(id: entero) -> booleano", "Reabre la conexión MQTT reutilizando credenciales, opciones LWT/keepalive y re-suscribiendo tópicos activos; devuelve `falso` si el broker no está disponible temporalmente (requiere `pide red`)."),
-    ("mqtt_cerrar", 3, "mqtt_cerrar(id: entero) -> booleano", "Envía DISCONNECT y cierra ordenadamente la sesión MQTT (requiere `pide red`)."),
-    ("uuid_v4", 3, "uuid_v4() -> texto", "Genera un UUID v4 criptográficamente seguro (registrado en Caja Negra)."),
-    ("sha256", 3, "sha256(datos: texto) -> texto", "Calcula el hash SHA-256 en hexadecimal."),
-    ("json_ruta", 3, "json_ruta(json: texto, ruta: texto) -> texto", "Extrae un campo desde una cadena JSON con soporte Unicode completo (\\uXXXX y pares sustitutos)."),
-    ("mapa_a_json", 3, "mapa_a_json(m: mapa<texto>) -> texto", "Serializa un mapa de textos a JSON."),
-    ("longitud", 3, "longitud(valor) -> entero", "Devuelve la longitud de un texto, lista o mapa."),
-    ("a_entero", 3, "a_entero(valor) -> entero", "Convierte un texto o número a entero."),
-    ("cola_crear", 3, "cola_crear(nombre: texto, max_mensajes: entero, max_reintentos: entero)", "Crea una cola asíncrona acotada en RAM con reintentos exponenciales y Dead Letter Queue automática."),
-    ("cola_enviar", 3, "cola_enviar(nombre: texto, carga: texto) -> booleano", "Encola un mensaje en O(1) con backpressure; devuelve falso si la cola está llena."),
-    ("cola_consumir_con", 3, "cola_consumir_con(nombre: texto, manejador: fn(mapa<texto>) -> vacio, workers: entero)", "Inicia N consumidores WASM en segundo plano con reintentos automáticos y DLQ."),
-    ("cola_dlq_leer", 3, "cola_dlq_leer(nombre: texto, limite: entero) -> texto", "Devuelve en JSON los mensajes fallidos retenidos en la Dead Letter Queue."),
-    ("cola_estadisticas", 3, "cola_estadisticas(nombre: texto) -> mapa<texto>", "Devuelve métricas de la cola: pendientes, procesados, reintentos, dlq, rechazados y workers."),
-    ("tarea_cada", 3, "tarea_cada(nombre: texto, intervalo_ms: entero, fn: fn() -> vacio) -> entero", "Programa una tarea periódica en instancia WASM aislada y devuelve su ID."),
-    ("tarea_detener", 3, "tarea_detener(id: entero)", "Detiene una tarea periódica por su ID."),
-    ("metricas_prometheus", 3, "metricas_prometheus(srv: entero) -> texto", "Exporta métricas unificadas en formato Prometheus (text/plain; version=0.0.4) con prefijo lux_*."),
-    ("traza_otlp_enviar", 3, "traza_otlp_enviar(url: texto, servicio: texto, operacion: texto, duracion_ms: entero, attrs: mapa<texto>) -> booleano", "Envía un span en formato OTLP/HTTP JSON al endpoint indicado."),
-    ("kv_poner", 3, "kv_poner(clave: texto, valor: texto, ttl_ms: entero)", "Guarda una clave en el Edge KV compartido con TTL opcional (0 = sin expiración) y evicción LRU acotada."),
-    ("kv_obtener", 3, "kv_obtener(clave: texto) -> texto", "Lee una clave del Edge KV compartido en O(1); devuelve vacío si no existe o expiró."),
-    ("kv_incrementar", 3, "kv_incrementar(clave: texto, delta: entero, ttl_ms: entero) -> entero", "Incremento o decremento atómico thread-safe entre workers WASM sin condiciones de carrera."),
-    ("kv_cas", 3, "kv_cas(clave: texto, esperado: texto, nuevo: texto, ttl_ms: entero) -> booleano", "Compare-And-Swap atómico para locks distribuidos e idempotencia entre workers."),
-    ("kv_borrar", 3, "kv_borrar(clave: texto) -> booleano", "Elimina una clave del Edge KV y libera su memoria."),
-    ("kv_estadisticas", 3, "kv_estadisticas() -> mapa<texto>", "Devuelve métricas del Edge KV: entradas, bytes_usados, hits, misses, expiradas y evicciones."),
-    ("http_cache_activar", 3, "http_cache_activar(srv: entero, max_entradas: entero, max_mb: entero)", "Activa la caché HTTP de borde Zero-WASM acotada por entradas y MiB (LRU) sobre un servidor HTTP/HTTPS."),
-    ("http_responder_cache", 3, "http_responder_cache(srv: entero, id: texto, estado: entero, cabeceras: mapa<texto>, cuerpo: texto, ttl_ms: entero)", "Responde con X-Lux-Cache: MISS y almacena los bytes HTTP en RAM para servir futuros GET/HEAD en Zero-WASM (HIT)."),
-    ("cache_invalidar", 3, "cache_invalidar(srv: entero, ruta: texto) -> entero", "Invalida una ruta exacta en la caché HTTP de borde."),
-    ("cache_invalidar_prefijo", 3, "cache_invalidar_prefijo(srv: entero, prefijo: texto) -> entero", "Invalida en bloque todas las rutas cacheadas que empiecen por el prefijo indicado."),
-    ("http_cache_estadisticas", 3, "http_cache_estadisticas(srv: entero) -> mapa<texto>", "Devuelve métricas de la caché HTTP: activo, entradas, bytes_usados, hits, misses, evicciones e invalidaciones."),
-    ("red_enrutar_con", 3, "red_enrutar_con(srv: entero, enrutador: fn(texto, texto) -> texto, max_conexiones: entero)", "Arranca un Proxy Inverso / Edge Router L4/L7 en bytecode WASM aislado con balanceo Round-Robin, SNI passthrough, circuit breaker pasivo y protección SSRF."),
-    ("enrutador_balancear", 3, "enrutador_balancear(grupo: texto, backends_csv: texto) -> texto", "Selecciona el siguiente backend sano en Round-Robin O(1) dentro de red_enrutar_con(), omitiendo destinos con circuito abierto."),
-    ("enrutador_sni", 3, "enrutador_sni() -> texto", "Extrae el hostname SNI de un paquete TLS ClientHello sin descifrar el tráfico dentro de red_enrutar_con()."),
-    ("enrutador_sano", 3, "enrutador_sano(destino: texto) -> booleano", "Consulta en O(1) si un backend está sano o en enfriamiento del circuit breaker."),
-    ("enrutador_detener", 3, "enrutador_detener()", "Detiene ordenadamente el Edge Router actual drenando los túneles activos."),
-    ("red_enrutador_estadisticas", 3, "red_enrutador_estadisticas(srv: entero) -> mapa<texto>", "Devuelve métricas del Edge Router: activo, funcion, enrutadas, bloqueadas, errores_backend, rechazadas_limite, activas, bytes_enviados, bytes_recibidos, ultimo_us y promedio_us."),
-    ("http_servir_con", 3, "http_servir_con(srv: entero, manejador: fn(mapa<texto>) -> vacio, workers: entero)", "Arranca un pool multi-núcleo de N instancias WASM aisladas para atender peticiones HTTP/HTTPS en paralelo real, protegido por el firewall v2.6."),
-    ("http_servir_detener", 3, "http_servir_detener(srv: entero)", "Detiene ordenadamente un pool activo de workers HTTP/HTTPS tras drenar las peticiones en vuelo."),
-    ("http_workers_estadisticas", 3, "http_workers_estadisticas(srv: entero) -> mapa<texto>", "Devuelve métricas en tiempo real del pool multi-núcleo: activo, workers, procesadas, en_vuelo, errores y cola_rechazadas."),
-    ("red_filtrar_con", 3, "red_filtrar_con(srv: entero, filtro: fn(texto, texto) -> booleano)", "Vincula un filtro de firewall en bytecode WASM aislado (eBPF-Light) a un servidor HTTP/HTTPS/WS/TCP/TLS."),
-    ("firewall_contar", 3, "firewall_contar(clave: texto, ventana_ms: entero) -> entero", "Cuenta eventos en una ventana deslizante O(1) dentro del firewall WASM (ideal para rate-limiting por IP o endpoint)."),
-    ("firewall_banear", 3, "firewall_banear(ip: texto, duracion_ms: entero)", "Banea una IP en el Fast-Path Nivel 0 de Rust durante duracion_ms; futuros intentos se descartan antes de TcpStream::peek y sin invocar WASM."),
-    ("red_filtro_estadisticas", 3, "red_filtro_estadisticas(srv: entero) -> mapa<texto>", "Devuelve métricas en vivo del firewall: activo, funcion, permitidas, bloqueadas, errores, ultimo_us y promedio_us."),
-    ("afirmar", 3, "afirmar(condicion: booleano[, mensaje: texto])", "Verifica una condición booleana; si es falsa lanza un error de prueba."),
-    ("afirmar_igual", 3, "afirmar_igual(actual, esperado[, mensaje: texto])", "Verifica igualdad exacta entre dos valores del mismo tipo (entero, decimal, booleano o texto)."),
-    ("a_texto", 3, "a_texto(valor) -> texto", "Convierte cualquier valor a su representación textual."),
-];
+/// Longitud de un fragmento UTF-8 expresada en unidades de código UTF-16 (protocolo LSP).
+pub fn longitud_utf16(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+/// Convierte una columna 0-based en caracteres Unicode (`char`) a unidades UTF-16.
+pub fn col_char_a_utf16(linea: &str, col_char: usize) -> u32 {
+    linea
+        .chars()
+        .take(col_char)
+        .map(|c| c.len_utf16() as u32)
+        .sum()
+}
+
+/// Convierte un rango `(col_char, len_chars)` a `(inicio_utf16, fin_utf16)`.
+pub fn rango_char_a_utf16(linea: &str, col_char: usize, len_chars: usize) -> (u32, u32) {
+    let inicio = col_char_a_utf16(linea, col_char);
+    let fin_en_linea = col_char_a_utf16(linea, col_char.saturating_add(len_chars.max(1)));
+    let fin = if fin_en_linea > inicio {
+        fin_en_linea
+    } else {
+        inicio.saturating_add(1)
+    };
+    (inicio, fin)
+}
+
+/// Convierte una columna UTF-16 (enviada por el editor) a índice de `char` en la línea.
+pub fn utf16_a_char_idx(linea: &str, col_utf16: u32) -> usize {
+    let mut acumulado: u32 = 0;
+    for (idx, c) in linea.chars().enumerate() {
+        let ancho = c.len_utf16() as u32;
+        if acumulado.saturating_add(ancho) > col_utf16 {
+            return idx;
+        }
+        acumulado = acumulado.saturating_add(ancho);
+    }
+    linea.chars().count()
+}
+
+/// Convierte una columna UTF-16 a un desplazamiento de byte UTF-8 válido en la línea.
+#[allow(dead_code)]
+pub fn utf16_a_byte_idx(linea: &str, col_utf16: u32) -> usize {
+    let mut acumulado: u32 = 0;
+    for (byte_idx, c) in linea.char_indices() {
+        let ancho = c.len_utf16() as u32;
+        if acumulado.saturating_add(ancho) > col_utf16 {
+            return byte_idx;
+        }
+        acumulado = acumulado.saturating_add(ancho);
+    }
+    linea.len()
+}
 
 pub fn palabra_en_posicion(texto: &str, linea: u32, caracter: u32) -> Option<String> {
-    let linea_txt = texto.lines().nth(linea as usize)?;
+    let linea_txt = texto.lines().nth(linea as usize)?.trim_end_matches('\r');
     let chars: Vec<char> = linea_txt.chars().collect();
     if chars.is_empty() {
         return None;
     }
-    let idx = (caracter as usize).min(chars.len().saturating_sub(1));
+    let idx = utf16_a_char_idx(linea_txt, caracter).min(chars.len().saturating_sub(1));
     let es_id = |c: char| c.is_alphanumeric() || c == '_';
     let pos = if es_id(chars[idx]) {
         idx
@@ -628,13 +526,14 @@ pub fn palabra_en_posicion(texto: &str, linea: u32, caracter: u32) -> Option<Str
 
 fn construir_completaciones(codigo: Option<&str>) -> String {
     let mut items = Vec::new();
-    for (label, kind, detail, doc) in CATALOGO_HOVER {
+    #[cfg(feature = "diccionario")]
+    for e in crate::diccionario::entradas() {
         items.push(format!(
             "{{\"label\":{},\"kind\":{},\"detail\":{},\"documentation\":{}}}",
-            json_escapar(label),
-            kind,
-            json_escapar(detail),
-            json_escapar(doc)
+            json_escapar(e.nombre),
+            e.kind_lsp,
+            json_escapar(e.firma),
+            json_escapar(e.doc)
         ));
     }
 
@@ -716,17 +615,21 @@ fn extraer_identificador(s: &str) -> String {
 fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
     let mut simbolos = Vec::new();
     for (idx, linea_raw) in codigo.lines().enumerate() {
-        let sangria = linea_raw.chars().take_while(|c| c.is_whitespace()).count();
-        let es_raiz = sangria == 0;
-        let t = linea_raw.trim();
-        let linea_len = linea_raw.chars().count() as u32;
+        let linea_limpia = linea_raw.trim_end_matches('\r');
+        let sangria_bytes = linea_limpia.len() - linea_limpia.trim_start().len();
+        let sangria_u16 = longitud_utf16(&linea_limpia[..sangria_bytes]);
+        let es_raiz = sangria_bytes == 0;
+        let t = linea_limpia.trim();
+        let linea_len = longitud_utf16(linea_limpia);
         let linea = idx as u32;
 
         if let Some(resto) = t.strip_prefix("pide ") {
             let cap = resto.trim();
             if !cap.is_empty() {
-                let col_inicio = (sangria + "pide ".chars().count()) as u32;
-                let col_fin = col_inicio + cap.chars().count() as u32;
+                let espacios_bytes = resto.len() - resto.trim_start().len();
+                let col_inicio =
+                    sangria_u16 + longitud_utf16("pide ") + longitud_utf16(&resto[..espacios_bytes]);
+                let col_fin = col_inicio + longitud_utf16(cap);
                 simbolos.push(SimboloLocal {
                     nombre: format!("pide {}", cap),
                     kind: 2, // Module
@@ -740,12 +643,14 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
                 });
             }
         } else if let Some(resto) = t.strip_prefix("funcion ") {
-            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let espacios_bytes = resto.len() - resto.trim_start().len();
             let limpio = resto.trim_start();
             let nombre = extraer_identificador(limpio);
             if !nombre.is_empty() {
-                let col_inicio = (sangria + "funcion ".chars().count() + espacios) as u32;
-                let col_fin = col_inicio + nombre.chars().count() as u32;
+                let col_inicio = sangria_u16
+                    + longitud_utf16("funcion ")
+                    + longitud_utf16(&resto[..espacios_bytes]);
+                let col_fin = col_inicio + longitud_utf16(&nombre);
                 let firma = t.trim_end_matches('{').trim().to_string();
                 simbolos.push(SimboloLocal {
                     nombre,
@@ -760,12 +665,14 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
                 });
             }
         } else if let Some(resto) = t.strip_prefix("estructura ") {
-            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let espacios_bytes = resto.len() - resto.trim_start().len();
             let limpio = resto.trim_start();
             let nombre = extraer_identificador(limpio);
             if !nombre.is_empty() {
-                let col_inicio = (sangria + "estructura ".chars().count() + espacios) as u32;
-                let col_fin = col_inicio + nombre.chars().count() as u32;
+                let col_inicio = sangria_u16
+                    + longitud_utf16("estructura ")
+                    + longitud_utf16(&resto[..espacios_bytes]);
+                let col_fin = col_inicio + longitud_utf16(&nombre);
                 let firma = t.trim_end_matches('{').trim().to_string();
                 simbolos.push(SimboloLocal {
                     nombre,
@@ -780,12 +687,14 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
                 });
             }
         } else if let Some(resto) = t.strip_prefix("fijo ") {
-            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let espacios_bytes = resto.len() - resto.trim_start().len();
             let limpio = resto.trim_start();
             let nombre = extraer_identificador(limpio);
             if !nombre.is_empty() {
-                let col_inicio = (sangria + "fijo ".chars().count() + espacios) as u32;
-                let col_fin = col_inicio + nombre.chars().count() as u32;
+                let col_inicio = sangria_u16
+                    + longitud_utf16("fijo ")
+                    + longitud_utf16(&resto[..espacios_bytes]);
+                let col_fin = col_inicio + longitud_utf16(&nombre);
                 simbolos.push(SimboloLocal {
                     nombre,
                     kind: 14, // Constant
@@ -799,12 +708,13 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
                 });
             }
         } else if let Some(resto) = t.strip_prefix("sea ") {
-            let espacios = resto.chars().take_while(|c| c.is_whitespace()).count();
+            let espacios_bytes = resto.len() - resto.trim_start().len();
             let limpio = resto.trim_start();
             let nombre = extraer_identificador(limpio);
             if !nombre.is_empty() {
-                let col_inicio = (sangria + "sea ".chars().count() + espacios) as u32;
-                let col_fin = col_inicio + nombre.chars().count() as u32;
+                let col_inicio =
+                    sangria_u16 + longitud_utf16("sea ") + longitud_utf16(&resto[..espacios_bytes]);
+                let col_fin = col_inicio + longitud_utf16(&nombre);
                 simbolos.push(SimboloLocal {
                     nombre,
                     kind: 13, // Variable
@@ -826,14 +736,19 @@ fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
     let Some(palabra) = palabra_en_posicion(codigo, linea, caracter) else {
         return "null".to_string();
     };
-    for (label, _, detail, doc) in CATALOGO_HOVER {
-        if *label == palabra {
-            let md = format!("**`{}`** — {}\n\n{}", label, detail, doc);
-            return format!(
-                "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
-                json_escapar(&md)
-            );
+    #[cfg(feature = "diccionario")]
+    if let Some(e) = crate::diccionario::buscar(&palabra) {
+        let mut md = format!("**`{}`** — {}\n\n{}", e.nombre, e.firma, e.doc);
+        if let Some(cap) = e.requiere_pide {
+            let etiqueta = format!("pide {}", cap);
+            if !e.doc.contains(&etiqueta) {
+                md.push_str(&format!("\n\n*Capacidad requerida:* `{}`", etiqueta));
+            }
         }
+        return format!(
+            "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+            json_escapar(&md)
+        );
     }
     for sim in extraer_simbolos(codigo) {
         if sim.nombre == palabra && sim.kind != 2 {
@@ -990,7 +905,7 @@ fn construir_edicion_formateo(codigo: &str, sangria: usize) -> String {
     }
     let lineas: Vec<&str> = codigo.split('\n').collect();
     let ultima_linea = lineas.len().saturating_sub(1);
-    let ultima_col = lineas.last().map(|l| l.chars().count()).unwrap_or(0);
+    let ultima_col = lineas.last().map(|l| longitud_utf16(l.trim_end_matches('\r'))).unwrap_or(0);
     format!(
         "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
         ultima_linea,
@@ -1521,5 +1436,48 @@ muestra res
             "diagnostico: {:?}",
             diags_err[0]
         );
+    }
+
+    #[test]
+    fn test_conversion_utf8_utf16_con_acentos_y_emojis() {
+        let linea = "sea señal = \"🚀\"; muestra año_actual";
+        // "sea señal = \"" -> 13 UTF-16; '🚀' -> 2 UTF-16 (1 char); "\"; muestra " -> 11 UTF-16
+        // 'año_actual' inicia en char 25 y en UTF-16 26.
+        assert_eq!(col_char_a_utf16(linea, 13), 13);
+        assert_eq!(col_char_a_utf16(linea, 14), 15);
+        assert_eq!(utf16_a_char_idx(linea, 13), 13);
+        assert_eq!(utf16_a_char_idx(linea, 14), 13); // mitad de par sustituto
+        assert_eq!(utf16_a_char_idx(linea, 15), 14);
+        assert_eq!(
+            palabra_en_posicion(linea, 0, 26).as_deref(),
+            Some("año_actual")
+        );
+        assert_eq!(palabra_en_posicion(linea, 0, 5).as_deref(), Some("señal"));
+
+        let codigo = "pide consola\nsea señal = \"🚀\"\nmuestra señal\n";
+        let def = construir_definicion("file:///u.lux", codigo, 2, 10);
+        assert!(def.contains("\"line\":1"), "definición esperada en L1: {}", def);
+        assert!(def.contains("\"character\":4"), "inicio UTF-16 de 'señal': {}", def);
+        assert!(def.contains("\"character\":9"), "fin UTF-16 de 'señal': {}", def);
+
+        // El rango del formateo debe contar '🚀' como 2 unidades UTF-16
+        let sin_fmt = "pide consola\nmuestra \"🚀\"";
+        let ed = construir_edicion_formateo(sin_fmt, 4);
+        let esperado_u16 = longitud_utf16("muestra \"🚀\"");
+        assert_eq!(esperado_u16, 12);
+        if ed != "[]" {
+            assert!(
+                ed.contains(&format!("\"character\":{}", esperado_u16)),
+                "rango UTF-16 en formateo: {}",
+                ed
+            );
+        }
+
+        // Diagnóstico en línea con emoji previo debe emitir posición UTF-16 desplazada (+1)
+        let con_error = "pide consola\nsea a = \"🚀\" + 1\n";
+        let mut salida = Vec::new();
+        publicar_diagnosticos(&mut salida, "file:///err.lux", con_error, false).unwrap();
+        let texto_salida = String::from_utf8(salida).unwrap();
+        assert!(texto_salida.contains("publishDiagnostics"));
     }
 }

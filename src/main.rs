@@ -10,6 +10,8 @@ mod codegen;
 mod colas;
 mod cripto;
 mod diagnostico;
+#[cfg(feature = "diccionario")]
+mod diccionario;
 mod docker;
 mod edge;
 mod ejecutor;
