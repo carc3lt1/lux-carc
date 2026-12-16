@@ -1,0 +1,97 @@
+name: VS Code Extension (LSP E2E & VSIX)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "editors/vscode/**"
+      - "src/lsp.rs"
+      - "src/lux.pest"
+      - "src/verificador.rs"
+      - ".github/workflows/vscode.yml"
+  pull_request:
+    paths:
+      - "editors/vscode/**"
+      - "src/lsp.rs"
+      - "src/lux.pest"
+      - "src/verificador.rs"
+  workflow_dispatch:
+
+jobs:
+  vscode-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compilar binario lux (debug para E2E)
+        run: cargo build --locked
+
+      - name: Validar sintaxis JS, JSON y cobertura TextMate
+        run: |
+          node --check editors/vscode/lsp_client.js
+          node --check editors/vscode/extension.js
+          node - << 'JS'
+          const fs = require("fs");
+          for (const f of [
+            "editors/vscode/package.json",
+            "editors/vscode/language-configuration.json",
+            "editors/vscode/syntaxes/lux.tmLanguage.json",
+            "editors/vscode/snippets/lux.json"
+          ]) {
+            JSON.parse(fs.readFileSync(f, "utf8"));
+          }
+          const grammar = JSON.parse(fs.readFileSync("editors/vscode/syntaxes/lux.tmLanguage.json", "utf8"));
+          const patrones = [];
+          (function rec(o) {
+            if (!o || typeof o !== "object") return;
+            for (const [k, v] of Object.entries(o)) {
+              if ((k === "match" || k === "begin" || k === "end") && typeof v === "string") {
+                new RegExp(v);
+                patrones.push(v);
+              } else {
+                rec(v);
+              }
+            }
+          })(grammar);
+          const corpus = patrones.join("\n").replace(/\\b/g, " ");
+          const pest = fs.readFileSync("src/lux.pest", "utf8");
+          const bloqueKw = pest.match(/palabra_clave\s*=\s*@\{\s*\(([\s\S]*?)\)/)[1];
+          for (const [, kw] of bloqueKw.matchAll(/"([a-z_]+)"/g)) {
+            if (!new RegExp(`\\b${kw}\\b`).test(corpus)) {
+              console.error("Falta keyword en TextMate:", kw);
+              process.exit(1);
+            }
+          }
+          const verif = fs.readFileSync("src/verificador.rs", "utf8");
+          const bloqueCaps = verif.match(/const CAPACIDADES_DISPONIBLES:[^=]*=\s*&\[([\s\S]*?)\];/)[1];
+          for (const [, cap] of bloqueCaps.matchAll(/"([a-z_]+)"/g)) {
+            if (!new RegExp(`\\b${cap}\\b`).test(corpus)) {
+              console.error("Falta capacidad en TextMate:", cap);
+              process.exit(1);
+            }
+          }
+          console.log("Cobertura TextMate 100 % OK");
+          JS
+
+      - name: Pruebas E2E de cliente LSP y extensión
+        env:
+          LUX_BIN: ${{ github.workspace }}/target/debug/lux
+        run: |
+          node editors/vscode/test_lsp_e2e.js
+          node editors/vscode/test_extension_e2e.js
+
+      - name: Empaquetar y verificar .vsix
+        run: |
+          python3 editors/vscode/empaquetar_vsix.py
+          ls -lh editors/vscode/*.vsix
+
+      - name: Subir artefacto .vsix
+        uses: actions/upload-artifact@v4
+        with:
+          name: lux-vscode-vsix
+          path: editors/vscode/*.vsix
+          if-no-files-found: error

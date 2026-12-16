@@ -1,0 +1,86 @@
+{
+  "Programa base con consola": {
+    "prefix": "luxmain",
+    "body": [
+      "pide consola",
+      "",
+      "muestra \"${1:Hola desde Lux}\"$0"
+    ],
+    "description": "Plantilla inicial de programa Lux con permiso de consola"
+  },
+  "Declarar capacidad (pide)": {
+    "prefix": "pide",
+    "body": [
+      "pide ${1|consola,teclado,archivos,red,tiempo,cripto,entorno,sistema,base_datos,estado,kernel,luxnet,puente,docker|}${2}"
+    ],
+    "description": "Declara una capacidad auditable al inicio del archivo"
+  },
+  "Función": {
+    "prefix": "fn",
+    "body": [
+      "funcion ${1:nombre}(${2:param}: ${3:texto}) -> ${4:texto} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Declaración de función tipada"
+  },
+  "Estructura": {
+    "prefix": "est",
+    "body": [
+      "estructura ${1:Nombre} {",
+      "    ${2:campo}: ${3:texto}",
+      "}"
+    ],
+    "description": "Declaración de estructura"
+  },
+  "Condicional si / sino": {
+    "prefix": "si",
+    "body": [
+      "si ${1:condicion} {",
+      "    ${2}",
+      "} sino {",
+      "    $0",
+      "}"
+    ],
+    "description": "Bloque condicional si / sino"
+  },
+  "Coincidir (pattern matching)": {
+    "prefix": "coincidir",
+    "body": [
+      "coincidir ${1:valor} {",
+      "    ${2:1} => ${3:muestra \"uno\"},",
+      "    _ => ${4:muestra \"otro\"}",
+      "}"
+    ],
+    "description": "Bloque coincidir con rama comodín"
+  },
+  "Bucle para (rango)": {
+    "prefix": "para",
+    "body": [
+      "para ${1:i} en ${2:0}..${3:10} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Bucle para sobre un rango numérico"
+  },
+  "Bucle mientras": {
+    "prefix": "mientras",
+    "body": [
+      "mientras ${1:condicion} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Bucle mientras"
+  },
+  "Bloque intentar / capturar": {
+    "prefix": "intentar",
+    "body": [
+      "intentar {",
+      "    ${1}",
+      "} capturar ${2:err} {",
+      "    ${3:muestra \"Error: \" + ${2:err}}",
+      "}"
+    ],
+    "description": "Manejo de errores con intentar / capturar"
+  }
+}

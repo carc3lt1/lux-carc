@@ -1,0 +1,126 @@
+{
+  "name": "lux-vscode",
+  "displayName": "Lux — WebAssembly en Español",
+  "description": "Soporte oficial para el lenguaje Lux: resaltado de sintaxis, snippets, auditoría de capacidades y servidor LSP nativo.",
+  "version": "5.0.3",
+  "publisher": "carc3lt",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/carc3lt1/lux-carc"
+  },
+  "homepage": "https://carc3lt1.github.io/lux-carc/",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Snippets"
+  ],
+  "keywords": [
+    "lux",
+    "wasm",
+    "webassembly",
+    "espanol",
+    "sandbox",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:lux"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "lux",
+        "aliases": [
+          "Lux",
+          "lux"
+        ],
+        "extensions": [
+          ".lux"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lux",
+        "scopeName": "source.lux",
+        "path": "./syntaxes/lux.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "lux",
+        "path": "./snippets/lux.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "lux.ejecutar",
+        "title": "Lux: Ejecutar archivo actual"
+      },
+      {
+        "command": "lux.compilar",
+        "title": "Lux: Compilar a WebAssembly (.wasm)"
+      },
+      {
+        "command": "lux.auditar",
+        "title": "Lux: Auditar permisos WASM"
+      },
+      {
+        "command": "lux.reiniciarLsp",
+        "title": "Lux: Reiniciar servidor de lenguaje (LSP)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == lux",
+          "command": "lux.ejecutar",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "resourceLangId == lux",
+          "command": "lux.ejecutar",
+          "group": "lux@1"
+        },
+        {
+          "when": "resourceLangId == lux",
+          "command": "lux.compilar",
+          "group": "lux@2"
+        },
+        {
+          "when": "resourceLangId == lux",
+          "command": "lux.auditar",
+          "group": "lux@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Lux",
+      "properties": {
+        "lux.rutaBinario": {
+          "type": "string",
+          "default": "lux",
+          "description": "Ruta al ejecutable del compilador Lux (ej. 'lux' o '/usr/local/bin/lux')."
+        },
+        "lux.habilitarLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Inicia automáticamente 'lux lsp' para diagnósticos, hover, autocompletado, definiciones y formateo."
+        },
+        "lux.trazarLsp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Registra los mensajes JSON-RPC en el canal de salida 'Lux LSP' para depuración."
+        }
+      }
+    }
+  }
+}

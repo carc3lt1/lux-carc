@@ -1,0 +1,167 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lux",
+  "scopeName": "source.lux",
+  "patterns": [
+    { "include": "#comentarios" },
+    { "include": "#directivas" },
+    { "include": "#declaraciones" },
+    { "include": "#cadenas" },
+    { "include": "#numeros" },
+    { "include": "#constantes" },
+    { "include": "#palabras_clave" },
+    { "include": "#tipos" },
+    { "include": "#operadores" },
+    { "include": "#llamadas" }
+  ],
+  "repository": {
+    "comentarios": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.lux",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "directivas": {
+      "patterns": [
+        {
+          "match": "\\b(pide)\\s+(consola|teclado|estado|kernel|luxnet|puente|docker|base_datos|archivos|sistema|entorno|cripto|tiempo|red)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.directive.lux" },
+            "2": { "name": "support.type.capability.lux" }
+          }
+        },
+        {
+          "match": "\\b(pide|importar)\\b",
+          "name": "keyword.control.directive.lux"
+        }
+      ]
+    },
+    "declaraciones": {
+      "patterns": [
+        {
+          "match": "\\b(funcion)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "storage.type.function.lux" },
+            "2": { "name": "entity.name.function.lux" }
+          }
+        },
+        {
+          "match": "\\b(estructura)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "storage.type.struct.lux" },
+            "2": { "name": "entity.name.type.struct.lux" }
+          }
+        },
+        {
+          "match": "\\b(sea|fijo)\\b",
+          "name": "storage.type.variable.lux"
+        }
+      ]
+    },
+    "cadenas": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.lux",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.lux",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.embedded.expression.lux",
+              "begin": "\\$\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.interpolation.begin.lux" }
+              },
+              "endCaptures": {
+                "0": { "name": "punctuation.section.interpolation.end.lux" }
+              },
+              "patterns": [
+                { "include": "#cadenas" },
+                { "include": "#numeros" },
+                { "include": "#constantes" },
+                { "include": "#operadores" },
+                { "include": "#llamadas" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "numeros": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.lux",
+          "match": "\\b0[xX][0-9A-Fa-f]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.lux",
+          "match": "\\b[0-9]+\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.lux",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "constantes": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.lux",
+          "match": "\\b(verdadero|falso)\\b"
+        },
+        {
+          "name": "variable.language.wildcard.lux",
+          "match": "\\b_\\b(?=\\s*=>)"
+        }
+      ]
+    },
+    "palabras_clave": {
+      "patterns": [
+        {
+          "name": "keyword.control.lux",
+          "match": "\\b(si|sino|coincidir|mientras|para|en|retorna|romper|continuar|intentar|capturar|lanzar)\\b"
+        },
+        {
+          "name": "support.function.builtin.lux",
+          "match": "\\bmuestra\\b"
+        }
+      ]
+    },
+    "tipos": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.lux",
+          "match": "\\b(entero|decimal|booleano|texto|bytes|vacio|lista|mapa)\\b"
+        }
+      ]
+    },
+    "operadores": {
+      "patterns": [
+        {
+          "name": "keyword.operator.logical.lux",
+          "match": "\\b(y|o|no)\\b"
+        },
+        {
+          "name": "keyword.operator.lux",
+          "match": "->|=>|\\.\\.|==|!=|<=|>=|<<|>>|&&|\\|\\||[+\\-*/%<>&|^~!=]"
+        }
+      ]
+    },
+    "llamadas": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.lux" }
+          }
+        }
+      ]
+    }
+  }
+}
