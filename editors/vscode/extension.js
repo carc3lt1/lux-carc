@@ -19,7 +19,10 @@ function obtenerConfig() {
   return {
     rutaBinario: cfg.get("rutaBinario", "lux") || "lux",
     habilitarLsp: cfg.get("habilitarLsp", true),
-    trazarLsp: cfg.get("trazarLsp", false)
+    trazarLsp: cfg.get("trazarLsp", false),
+    diccionarioHabilitado: cfg.get("diccionario.habilitado", true),
+    diccionarioSnippets: cfg.get("diccionario.snippets", true),
+    auditoriaHabilitada: cfg.get("auditoria.habilitada", true)
   };
 }
 
@@ -102,9 +105,34 @@ function aCompletacionesVsCode(res) {
         ? new vscode.MarkdownString(it.documentation)
         : new vscode.MarkdownString(it.documentation.value || "");
     }
-    if (it.insertText) item.insertText = it.insertText;
+    if (it.sortText) item.sortText = it.sortText;
+    if (it.insertText) {
+      item.insertText = it.insertTextFormat === 2
+        ? new vscode.SnippetString(it.insertText)
+        : it.insertText;
+    }
     return item;
   });
+}
+
+function aSignatureHelpVsCode(res) {
+  if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) return null;
+  const help = new vscode.SignatureHelp();
+  help.signatures = res.signatures.map((s) => {
+    const doc = typeof s.documentation === "string"
+      ? new vscode.MarkdownString(s.documentation)
+      : (s.documentation && s.documentation.value
+        ? new vscode.MarkdownString(s.documentation.value)
+        : undefined);
+    const info = new vscode.SignatureInformation(s.label || "", doc);
+    if (Array.isArray(s.parameters)) {
+      info.parameters = s.parameters.map((p) => new vscode.ParameterInformation(p.label || ""));
+    }
+    return info;
+  });
+  help.activeSignature = typeof res.activeSignature === "number" ? res.activeSignature : 0;
+  help.activeParameter = typeof res.activeParameter === "number" ? res.activeParameter : 0;
+  return help;
 }
 
 function aAccionesVsCode(actions) {
@@ -112,6 +140,7 @@ function aAccionesVsCode(actions) {
   return actions.map((a) => {
     const kind = a.kind === "quickfix" ? vscode.CodeActionKind.QuickFix : undefined;
     const accion = new vscode.CodeAction(a.title || "Corrección de Lux", kind);
+    if (a.isPreferred) accion.isPreferred = true;
     if (a.edit && a.edit.changes) {
       const wsEdit = new vscode.WorkspaceEdit();
       for (const [uriStr, edits] of Object.entries(a.edit.changes)) {
@@ -176,7 +205,13 @@ async function iniciarLsp() {
 
   try {
     const info = await nuevoCliente.iniciar({
-      rootUri: carpeta ? carpeta.uri.toString() : null
+      rootUri: carpeta ? carpeta.uri.toString() : null,
+      snippetSupport: cfg.diccionarioSnippets,
+      initializationOptions: {
+        diccionario: cfg.diccionarioHabilitado,
+        snippets: cfg.diccionarioSnippets,
+        auditoria: cfg.auditoriaHabilitada
+      }
     });
     cliente = nuevoCliente;
     avisoBinarioMostrado = false;
@@ -319,7 +354,28 @@ async function activate(context) {
       },
       ".",
       "_",
-      "\""
+      "\"",
+      " "
+    ),
+
+    vscode.languages.registerSignatureHelpProvider(
+      SELECTOR_LUX,
+      {
+        async provideSignatureHelp(doc, pos) {
+          if (!cliente || !cliente.iniciado) return null;
+          try {
+            const res = await cliente.solicitar("textDocument/signatureHelp", {
+              textDocument: { uri: doc.uri.toString() },
+              position: { line: pos.line, character: pos.character }
+            });
+            return aSignatureHelpVsCode(res);
+          } catch {
+            return null;
+          }
+        }
+      },
+      "(",
+      ","
     ),
 
     vscode.languages.registerDefinitionProvider(SELECTOR_LUX, {

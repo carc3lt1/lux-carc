@@ -2,11 +2,30 @@ use crate::{cargador, diagnostico, formateador, verificador};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigLsp {
+    pub diccionario: bool,
+    pub snippets: bool,
+    pub auditoria: bool,
+}
+
+impl Default for ConfigLsp {
+    fn default() -> Self {
+        Self {
+            diccionario: true,
+            snippets: true,
+            auditoria: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Diagnostico {
     linea: u32,
     columna: u32,
     longitud: u32,
+    severidad: u32,
+    codigo: Option<String>,
     mensaje: String,
 }
 
@@ -51,6 +70,14 @@ impl JsonVal {
     fn as_u32(&self) -> Option<u32> {
         if let JsonVal::Num(n) = self {
             n.parse::<u32>().ok()
+        } else {
+            None
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        if let JsonVal::Bool(b) = self {
+            Some(*b)
         } else {
             None
         }
@@ -375,7 +402,393 @@ pub fn extraer_posicion_error(mensaje: &str, total_lineas: usize) -> (u32, u32) 
     (0, 0)
 }
 
-fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
+fn distancia_edicion(a: &str, b: &str) -> usize {
+    let va: Vec<char> = a.chars().collect();
+    let vb: Vec<char> = b.chars().collect();
+    let m = va.len();
+    let n = vb.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let costo = usize::from(va[i - 1] != vb[j - 1]);
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + costo);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+fn quitar_comentario_linea(linea: &str) -> &str {
+    let mut en_cadena = false;
+    let mut escape = false;
+    let bytes = linea.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if en_cadena {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                en_cadena = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            en_cadena = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &linea[..i];
+        }
+        i += 1;
+    }
+    linea
+}
+
+fn extraer_identificadores_texto(texto: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut actual = String::new();
+    for c in texto.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            actual.push(c);
+        } else if !actual.is_empty() {
+            out.push(std::mem::take(&mut actual));
+        }
+    }
+    if !actual.is_empty() {
+        out.push(actual);
+    }
+    out
+}
+
+fn sugerir_similares_en_codigo(
+    palabra: &str,
+    codigo: &str,
+    usar_diccionario: bool,
+) -> Vec<String> {
+    if palabra.chars().count() < 2 {
+        return Vec::new();
+    }
+    let max_dist = if palabra.chars().count() <= 3 { 1 } else { 2 };
+    let mut candidatas: Vec<(usize, String)> = Vec::new();
+    let mut vistas = std::collections::HashSet::new();
+
+    #[cfg(feature = "diccionario")]
+    if usar_diccionario {
+        for e in crate::diccionario::sugerir_similares(palabra, max_dist, 4) {
+            if vistas.insert(e.nombre.to_string()) {
+                let d = distancia_edicion(palabra, e.nombre);
+                candidatas.push((d, e.nombre.to_string()));
+            }
+        }
+    }
+    #[cfg(not(feature = "diccionario"))]
+    let _ = usar_diccionario;
+
+    for sim in extraer_simbolos(codigo) {
+        if sim.kind == 2 || sim.nombre == palabra {
+            continue;
+        }
+        let d = distancia_edicion(palabra, &sim.nombre);
+        if d > 0 && d <= max_dist && vistas.insert(sim.nombre.clone()) {
+            candidatas.push((d, sim.nombre));
+        }
+    }
+
+    candidatas.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidatas.into_iter().take(3).map(|(_, s)| s).collect()
+}
+
+fn extraer_token_citado_en_error(mensaje: &str) -> Option<String> {
+    for delim in ['\'', '`'] {
+        let mut resto = mensaje;
+        while let Some(ini) = resto.find(delim) {
+            let despues = &resto[ini + 1..];
+            let Some(fin) = despues.find(delim) else {
+                break;
+            };
+            let cand = despues[..fin].trim();
+            if !cand.is_empty()
+                && !cand.starts_with("pide ")
+                && cand
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_')
+            {
+                return Some(cand.to_string());
+            }
+            resto = &despues[fin + 1..];
+        }
+    }
+    None
+}
+
+fn ubicar_token_en_linea(linea: &str, token: &str) -> Option<(u32, u32)> {
+    let chars: Vec<char> = linea.chars().collect();
+    let tok: Vec<char> = token.chars().collect();
+    if tok.is_empty() || tok.len() > chars.len() {
+        return None;
+    }
+    let es_id = |c: char| c.is_alphanumeric() || c == '_';
+    for i in 0..=(chars.len() - tok.len()) {
+        if chars[i..i + tok.len()] == tok[..] {
+            let antes_ok = i == 0 || !es_id(chars[i - 1]);
+            let despues_ok = i + tok.len() == chars.len() || !es_id(chars[i + tok.len()]);
+            if antes_ok && despues_ok {
+                return Some((i as u32, tok.len() as u32));
+            }
+        }
+    }
+    None
+}
+
+fn enriquecer_error_con_sugerencia(
+    codigo: &str,
+    mut diag: Diagnostico,
+    cfg: &ConfigLsp,
+) -> Diagnostico {
+    if diag.mensaje.contains("¿Quisiste decir") || diag.mensaje.contains("¿quisiste decir") {
+        return diag;
+    }
+    let linea_txt = codigo
+        .lines()
+        .nth(diag.linea as usize)
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    let col_u16 = col_char_a_utf16(linea_txt, diag.columna as usize);
+    let token = extraer_token_citado_en_error(&diag.mensaje)
+        .or_else(|| palabra_en_posicion(codigo, diag.linea, col_u16));
+    let Some(tok) = token else {
+        return diag;
+    };
+    if let Some((col_c, len_c)) = ubicar_token_en_linea(linea_txt, &tok) {
+        diag.columna = col_c;
+        diag.longitud = len_c;
+    }
+    let sugerencias = sugerir_similares_en_codigo(&tok, codigo, cfg.diccionario);
+    if !sugerencias.is_empty() {
+        let lista = sugerencias
+            .iter()
+            .map(|s| format!("'{}'", s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        diag.mensaje
+            .push_str(&format!(" — Sugerencia: ¿quisiste decir {}?", lista));
+    }
+    diag
+}
+
+fn auditar_coherencia(codigo: &str, cfg: &ConfigLsp) -> Vec<Diagnostico> {
+    if !cfg.auditoria {
+        return Vec::new();
+    }
+    let mut diags = Vec::new();
+    let lineas: Vec<&str> = codigo.lines().collect();
+    let tiene_importar = lineas
+        .iter()
+        .any(|l| quitar_comentario_linea(l).trim_start().starts_with("importar "));
+
+    // 1) Capacidades `pide` duplicadas y mapa de uso en el cuerpo
+    let mut pider_vistos = std::collections::HashSet::new();
+    let mut capacidades_declaradas: Vec<(usize, u32, u32, String, String)> = Vec::new();
+    let mut ids_cuerpo = std::collections::HashSet::new();
+    let mut conteo_ids: HashMap<String, usize> = HashMap::new();
+
+    for (idx, linea_raw) in lineas.iter().enumerate() {
+        let limpia = quitar_comentario_linea(linea_raw.trim_end_matches('\r'));
+        let t = limpia.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(resto) = t.strip_prefix("pide ") {
+            let directiva = format!(
+                "pide {}",
+                resto.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+            let sangria = limpia.chars().take_while(|c| c.is_whitespace()).count() as u32;
+            let len_t = t.chars().count().max(1) as u32;
+            if !pider_vistos.insert(directiva.clone()) {
+                diags.push(Diagnostico {
+                    linea: idx as u32,
+                    columna: sangria,
+                    longitud: len_t,
+                    severidad: 2,
+                    codigo: Some("pide-duplicado".to_string()),
+                    mensaje: format!(
+                        "Capacidad duplicada '{}': ya fue declarada anteriormente.",
+                        directiva
+                    ),
+                });
+            } else if let Some(cap_nombre) = resto.split_whitespace().next() {
+                capacidades_declaradas.push((
+                    idx,
+                    sangria,
+                    len_t,
+                    cap_nombre.to_string(),
+                    directiva,
+                ));
+            }
+        } else {
+            for id in extraer_identificadores_texto(limpia) {
+                ids_cuerpo.insert(id.clone());
+                *conteo_ids.entry(id).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // 2) Capacidades `pide` sin uso (cuando no hay `importar` y existe diccionario)
+    #[cfg(feature = "diccionario")]
+    if !tiene_importar && cfg.diccionario {
+        for (idx, col, len_t, cap_nombre, directiva) in &capacidades_declaradas {
+            let mut conocidas_de_cap: Vec<&str> = crate::diccionario::entradas()
+                .iter()
+                .filter(|e| e.requiere_pide == Some(cap_nombre.as_str()))
+                .map(|e| e.nombre)
+                .collect();
+            if conocidas_de_cap.is_empty() {
+                continue;
+            }
+            if cap_nombre == "consola" && !conocidas_de_cap.contains(&"muestra") {
+                conocidas_de_cap.push("muestra");
+            }
+            let usada = conocidas_de_cap.iter().any(|n| ids_cuerpo.contains(*n));
+            if !usada {
+                diags.push(Diagnostico {
+                    linea: *idx as u32,
+                    columna: *col,
+                    longitud: *len_t,
+                    severidad: 2,
+                    codigo: Some("pide-sin-uso".to_string()),
+                    mensaje: format!(
+                        "Capacidad '{}' declarada pero sin uso en este archivo (principio de mínimo privilegio).",
+                        directiva
+                    ),
+                });
+            }
+        }
+    }
+    #[cfg(not(feature = "diccionario"))]
+    let _ = (&tiene_importar, &capacidades_declaradas, &ids_cuerpo);
+
+    // 3) Código inalcanzable dentro de un mismo bloque tras retorna/romper/continuar/lanzar
+    let mut bloques_terminados: Vec<bool> = vec![false];
+    let mut reportado_en_bloque: Vec<bool> = vec![false];
+    for (idx, linea_raw) in lineas.iter().enumerate() {
+        let limpia = quitar_comentario_linea(linea_raw.trim_end_matches('\r'));
+        let t = limpia.trim();
+        if t.is_empty() {
+            continue;
+        }
+
+        if t.starts_with('}') {
+            if bloques_terminados.len() > 1 {
+                bloques_terminados.pop();
+                reportado_en_bloque.pop();
+            }
+            if t.ends_with('{') {
+                bloques_terminados.push(false);
+                reportado_en_bloque.push(false);
+            }
+            continue;
+        }
+
+        let ya_termino = bloques_terminados.last().copied().unwrap_or(false);
+        let ya_reportado = reportado_en_bloque.last().copied().unwrap_or(false);
+        if ya_termino && !ya_reportado {
+            let sangria = limpia.chars().take_while(|c| c.is_whitespace()).count() as u32;
+            let len_t = t.chars().count().max(1) as u32;
+            diags.push(Diagnostico {
+                linea: idx as u32,
+                columna: sangria,
+                longitud: len_t,
+                severidad: 2,
+                codigo: Some("codigo-inalcanzable".to_string()),
+                mensaje: "Código inalcanzable: esta sentencia nunca se ejecutará.".to_string(),
+            });
+            if let Some(flag) = reportado_en_bloque.last_mut() {
+                *flag = true;
+            }
+        }
+
+        let abre = t.chars().filter(|&c| c == '{').count();
+        let cierra = t.chars().filter(|&c| c == '}').count();
+        let es_terminal = t == "retorna"
+            || t.starts_with("retorna ")
+            || t == "romper"
+            || t == "continuar"
+            || t.starts_with("lanzar ");
+
+        if es_terminal && abre == 0 && cierra == 0 {
+            if let Some(flag) = bloques_terminados.last_mut() {
+                *flag = true;
+            }
+        } else {
+            for _ in 0..abre {
+                bloques_terminados.push(false);
+                reportado_en_bloque.push(false);
+            }
+            for _ in 0..cierra {
+                if bloques_terminados.len() > 1 {
+                    bloques_terminados.pop();
+                    reportado_en_bloque.pop();
+                }
+            }
+        }
+    }
+
+    // 4) Variables/constantes declaradas (`sea`/`fijo`) que jamás se referencian
+    for (idx, linea_raw) in lineas.iter().enumerate() {
+        let limpia = quitar_comentario_linea(linea_raw.trim_end_matches('\r'));
+        let t = limpia.trim();
+        let prefijo = if t.starts_with("sea ") {
+            Some("sea ")
+        } else if t.starts_with("fijo ") {
+            Some("fijo ")
+        } else {
+            None
+        };
+        let Some(pref) = prefijo else {
+            continue;
+        };
+        let resto = t[pref.len()..].trim_start();
+        let nombre = extraer_identificador(resto);
+        if nombre.is_empty() || nombre.starts_with('_') {
+            continue;
+        }
+        if conteo_ids.get(&nombre).copied().unwrap_or(0) <= 1 {
+            if let Some((col_c, len_c)) = ubicar_token_en_linea(limpia, &nombre) {
+                diags.push(Diagnostico {
+                    linea: idx as u32,
+                    columna: col_c,
+                    longitud: len_c,
+                    severidad: 2,
+                    codigo: Some("variable-sin-uso".to_string()),
+                    mensaje: format!(
+                        "Variable '{}' declarada pero sin uso. Si es intencional, renómbrala a '_{}'.",
+                        nombre, nombre
+                    ),
+                });
+            }
+        }
+    }
+
+    diags
+}
+
+fn analizar_documento_con_config(codigo: &str, cfg: &ConfigLsp) -> Vec<Diagnostico> {
     let total_lineas = codigo.lines().count().max(1);
     let max_linea = total_lineas.saturating_sub(1) as u32;
     let construir = |e: String| {
@@ -388,12 +801,15 @@ fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
         } else {
             extraer_posicion_error(&e, total_lineas)
         };
-        Diagnostico {
+        let base = Diagnostico {
             linea,
             columna,
             longitud: (diag.longitud.max(1) as u32),
+            severidad: 1,
+            codigo: Some("lux-error".to_string()),
             mensaje: e,
-        }
+        };
+        enriquecer_error_con_sugerencia(codigo, base, cfg)
     };
 
     let programa = match cargador::cargar_desde_codigo(codigo, None) {
@@ -403,19 +819,25 @@ fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
     if let Err(e) = verificador::verificar(&programa) {
         return vec![construir(e)];
     }
-    Vec::new()
+    auditar_coherencia(codigo, cfg)
 }
 
-fn publicar_diagnosticos<W: Write>(
+#[allow(dead_code)]
+fn analizar_documento(codigo: &str) -> Vec<Diagnostico> {
+    analizar_documento_con_config(codigo, &ConfigLsp::default())
+}
+
+fn publicar_diagnosticos_con_config<W: Write>(
     escritor: &mut W,
     uri: &str,
     codigo: &str,
     limpiar: bool,
+    cfg: &ConfigLsp,
 ) -> Result<(), String> {
     let diags = if limpiar {
         Vec::new()
     } else {
-        analizar_documento(codigo)
+        analizar_documento_con_config(codigo, cfg)
     };
     let lineas: Vec<&str> = codigo.split('\n').collect();
     let mut items = Vec::with_capacity(diags.len());
@@ -427,12 +849,18 @@ fn publicar_diagnosticos<W: Write>(
             .trim_end_matches('\r');
         let (inicio_u16, fin_u16) =
             rango_char_a_utf16(linea_txt, d.columna as usize, d.longitud.max(1) as usize);
+        let campo_codigo = match &d.codigo {
+            Some(c) => format!(",\"code\":{}", json_escapar(c)),
+            None => String::new(),
+        };
         items.push(format!(
-            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"lux\",\"message\":{}}}",
+            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":{},\"source\":\"lux\"{},\"message\":{}}}",
             d.linea,
             inicio_u16,
             d.linea,
             fin_u16,
+            d.severidad,
+            campo_codigo,
             json_escapar(&d.mensaje)
         ));
     }
@@ -442,6 +870,16 @@ fn publicar_diagnosticos<W: Write>(
         items.join(",")
     );
     escribir_mensaje_lsp(escritor, &notif)
+}
+
+#[allow(dead_code)]
+fn publicar_diagnosticos<W: Write>(
+    escritor: &mut W,
+    uri: &str,
+    codigo: &str,
+    limpiar: bool,
+) -> Result<(), String> {
+    publicar_diagnosticos_con_config(escritor, uri, codigo, limpiar, &ConfigLsp::default())
 }
 
 /// Longitud de un fragmento UTF-8 expresada en unidades de código UTF-16 (protocolo LSP).
@@ -524,73 +962,334 @@ pub fn palabra_en_posicion(texto: &str, linea: u32, caracter: u32) -> Option<Str
     Some(chars[inicio..fin].iter().collect())
 }
 
-fn construir_completaciones(codigo: Option<&str>) -> String {
-    let mut items = Vec::new();
-    #[cfg(feature = "diccionario")]
-    for e in crate::diccionario::entradas() {
-        items.push(format!(
-            "{{\"label\":{},\"kind\":{},\"detail\":{},\"documentation\":{}}}",
-            json_escapar(e.nombre),
-            e.kind_lsp,
-            json_escapar(e.firma),
-            json_escapar(e.doc)
-        ));
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextoCompletado {
+    General,
+    TrasPide,
+    Tipo,
+}
 
-    // Agregar símbolos definidos por el usuario en el documento abierto
-    if let Some(src) = codigo {
-        let mut vistos = std::collections::HashSet::new();
-        for linea in src.lines() {
-            let t = linea.trim();
-            if let Some(resto) = t.strip_prefix("funcion ") {
-                let nombre: String = resto
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
-                    items.push(format!(
-                        "{{\"label\":{},\"kind\":3,\"detail\":\"Función local\"}}",
-                        json_escapar(&nombre)
+fn detectar_contexto_completado(
+    codigo: Option<&str>,
+    linea: u32,
+    caracter_utf16: u32,
+) -> (ContextoCompletado, String) {
+    let Some(src) = codigo else {
+        return (ContextoCompletado::General, String::new());
+    };
+    let Some(linea_raw) = src.lines().nth(linea as usize) else {
+        return (ContextoCompletado::General, String::new());
+    };
+    let linea_txt = linea_raw.trim_end_matches('\r');
+    let byte_pos = utf16_a_byte_idx(linea_txt, caracter_utf16).min(linea_txt.len());
+    let antes = &linea_txt[..byte_pos];
+    let prefijo: String = antes
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let sin_prefijo = antes[..antes.len().saturating_sub(prefijo.len())].trim_end();
+
+    if sin_prefijo == "pide" {
+        return (ContextoCompletado::TrasPide, prefijo);
+    }
+    if sin_prefijo.ends_with("->") || sin_prefijo.ends_with(':') {
+        return (ContextoCompletado::Tipo, prefijo);
+    }
+    (ContextoCompletado::General, prefijo)
+}
+
+fn capacidades_declaradas_en(codigo: Option<&str>) -> std::collections::HashSet<String> {
+    let mut caps = std::collections::HashSet::new();
+    let Some(src) = codigo else {
+        return caps;
+    };
+    for linea in src.lines() {
+        let t = quitar_comentario_linea(linea).trim();
+        if let Some(resto) = t.strip_prefix("pide ") {
+            if let Some(cap) = resto.split_whitespace().next() {
+                caps.insert(cap.to_string());
+            }
+        }
+    }
+    caps
+}
+
+fn construir_completaciones(
+    codigo: Option<&str>,
+    linea: u32,
+    caracter_utf16: u32,
+    cfg: &ConfigLsp,
+) -> String {
+    let (contexto, prefijo) = detectar_contexto_completado(codigo, linea, caracter_utf16);
+    let caps_activas = capacidades_declaradas_en(codigo);
+    let mut items = Vec::new();
+
+    #[cfg(feature = "diccionario")]
+    if cfg.diccionario {
+        use crate::diccionario::CategoriaDiccionario;
+        for e in crate::diccionario::entradas() {
+            let incluir = match contexto {
+                ContextoCompletado::TrasPide => e.categoria == CategoriaDiccionario::Capacidad,
+                ContextoCompletado::Tipo => e.categoria == CategoriaDiccionario::Tipo,
+                ContextoCompletado::General => true,
+            };
+            if !incluir {
+                continue;
+            }
+            if !prefijo.is_empty() && !e.nombre.starts_with(&prefijo) {
+                continue;
+            }
+            let prioridad = match e.requiere_pide {
+                None => "1",
+                Some(cap) if caps_activas.contains(cap) => "0",
+                Some(_) => "2",
+            };
+            let mut extra = format!(",\"sortText\":{}", json_escapar(&format!("{}_{}", prioridad, e.nombre)));
+            if cfg.snippets {
+                if let Some(snip) = e.snippet {
+                    extra.push_str(&format!(
+                        ",\"insertText\":{},\"insertTextFormat\":2",
+                        json_escapar(snip)
                     ));
                 }
-            } else if let Some(resto) = t.strip_prefix("estructura ") {
-                let nombre: String = resto
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
-                    items.push(format!(
-                        "{{\"label\":{},\"kind\":22,\"detail\":\"Estructura local\"}}",
-                        json_escapar(&nombre)
-                    ));
+            }
+            let mut doc = e.doc.to_string();
+            if let Some(cap) = e.requiere_pide {
+                let etiqueta = format!("pide {}", cap);
+                if !doc.contains(&etiqueta) {
+                    doc.push_str(&format!(" (requiere `{}`)", etiqueta));
                 }
-            } else if let Some(resto) = t.strip_prefix("fijo ") {
-                let nombre: String = resto
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
-                    items.push(format!(
-                        "{{\"label\":{},\"kind\":21,\"detail\":\"Constante inmutable\"}}",
-                        json_escapar(&nombre)
-                    ));
+            }
+            items.push(format!(
+                "{{\"label\":{},\"kind\":{},\"detail\":{},\"documentation\":{}{}}}",
+                json_escapar(e.nombre),
+                e.kind_lsp,
+                json_escapar(e.firma),
+                json_escapar(&doc),
+                extra
+            ));
+        }
+    }
+    #[cfg(not(feature = "diccionario"))]
+    let _ = (&caps_activas, cfg.diccionario, cfg.snippets);
+
+    // Símbolos locales del documento (excepto justo tras `pide `)
+    if contexto != ContextoCompletado::TrasPide {
+        if let Some(src) = codigo {
+            let mut vistos = std::collections::HashSet::new();
+            for sim in extraer_simbolos(src) {
+                if sim.kind == 2 {
+                    continue;
                 }
-            } else if let Some(resto) = t.strip_prefix("sea ") {
-                let nombre: String = resto
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !nombre.is_empty() && vistos.insert(nombre.clone()) {
-                    items.push(format!(
-                        "{{\"label\":{},\"kind\":6,\"detail\":\"Variable local\"}}",
-                        json_escapar(&nombre)
-                    ));
+                if contexto == ContextoCompletado::Tipo && sim.kind != 23 {
+                    continue;
                 }
+                if !prefijo.is_empty() && !sim.nombre.starts_with(&prefijo) {
+                    continue;
+                }
+                if !vistos.insert(sim.nombre.clone()) {
+                    continue;
+                }
+                let kind_comp = match sim.kind {
+                    12 => 3,  // Function
+                    23 => 22, // Struct
+                    14 => 21, // Constant
+                    _ => 6,   // Variable
+                };
+                items.push(format!(
+                    "{{\"label\":{},\"kind\":{},\"detail\":{},\"sortText\":\"0_{}\"}}",
+                    json_escapar(&sim.nombre),
+                    kind_comp,
+                    json_escapar(&sim.detalle),
+                    sim.nombre
+                ));
             }
         }
     }
 
     format!("[{}]", items.join(","))
+}
+
+fn dividir_parametros_firma(firma: &str) -> Vec<String> {
+    let Some(ini) = firma.find('(') else {
+        return Vec::new();
+    };
+    let resto = &firma[ini + 1..];
+    let mut prof = 0usize;
+    let mut fin = None;
+    for (idx, c) in resto.char_indices() {
+        match c {
+            '(' => prof += 1,
+            ')' => {
+                if prof == 0 {
+                    fin = Some(idx);
+                    break;
+                }
+                prof -= 1;
+            }
+            _ => {}
+        }
+    }
+    let Some(fin_idx) = fin else {
+        return Vec::new();
+    };
+    let interior = resto[..fin_idx].trim();
+    if interior.is_empty() {
+        return Vec::new();
+    }
+    let mut params = Vec::new();
+    let mut inicio = 0usize;
+    let mut prof_ang = 0usize;
+    let mut prof_par = 0usize;
+    for (idx, c) in interior.char_indices() {
+        match c {
+            '<' => prof_ang += 1,
+            '>' => prof_ang = prof_ang.saturating_sub(1),
+            '(' => prof_par += 1,
+            ')' => prof_par = prof_par.saturating_sub(1),
+            ',' if prof_ang == 0 && prof_par == 0 => {
+                let p = interior[inicio..idx].trim();
+                if !p.is_empty() {
+                    params.push(p.to_string());
+                }
+                inicio = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let ultimo = interior[inicio..].trim();
+    if !ultimo.is_empty() {
+        params.push(ultimo.to_string());
+    }
+    params
+}
+
+fn llamada_activa_en_posicion(
+    codigo: &str,
+    linea: u32,
+    caracter_utf16: u32,
+) -> Option<(String, u32)> {
+    let linea_txt = codigo.lines().nth(linea as usize)?.trim_end_matches('\r');
+    let byte_pos = utf16_a_byte_idx(linea_txt, caracter_utf16).min(linea_txt.len());
+    let antes = &linea_txt[..byte_pos];
+
+    let mut pila: Vec<(usize, u32)> = Vec::new();
+    let mut prof_cor = 0usize;
+    let mut prof_llav = 0usize;
+    let mut en_cadena = false;
+    let mut escape = false;
+
+    for (idx, c) in antes.char_indices() {
+        if en_cadena {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                en_cadena = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => en_cadena = true,
+            '[' => prof_cor += 1,
+            ']' => prof_cor = prof_cor.saturating_sub(1),
+            '{' => prof_llav += 1,
+            '}' => prof_llav = prof_llav.saturating_sub(1),
+            '(' => pila.push((idx, 0)),
+            ')' => {
+                pila.pop();
+            }
+            ',' if prof_cor == 0 && prof_llav == 0 => {
+                if let Some(tope) = pila.last_mut() {
+                    tope.1 = tope.1.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (idx_par, arg_activo) = pila.pop()?;
+    let pref = antes[..idx_par].trim_end();
+    let nombre: String = pref
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if nombre.is_empty() {
+        None
+    } else {
+        Some((nombre, arg_activo))
+    }
+}
+
+fn construir_signature_help(
+    codigo: &str,
+    linea: u32,
+    caracter_utf16: u32,
+    cfg: &ConfigLsp,
+) -> String {
+    let Some((nombre, arg_activo)) = llamada_activa_en_posicion(codigo, linea, caracter_utf16) else {
+        return "null".to_string();
+    };
+
+    let mut firma_doc: Option<(String, String)> = None;
+
+    #[cfg(feature = "diccionario")]
+    if cfg.diccionario {
+        if let Some(e) = crate::diccionario::buscar(&nombre) {
+            if e.firma.contains('(') {
+                let mut doc = e.doc.to_string();
+                if let Some(cap) = e.requiere_pide {
+                    let etiqueta = format!("pide {}", cap);
+                    if !doc.contains(&etiqueta) {
+                        doc.push_str(&format!("\n\nCapacidad requerida: `{}`", etiqueta));
+                    }
+                }
+                firma_doc = Some((e.firma.to_string(), doc));
+            }
+        }
+    }
+    #[cfg(not(feature = "diccionario"))]
+    let _ = cfg.diccionario;
+
+    if firma_doc.is_none() {
+        for sim in extraer_simbolos(codigo) {
+            if sim.kind == 12 && sim.nombre == nombre && sim.firma.contains('(') {
+                firma_doc = Some((sim.firma, format!("Función local definida en línea {}.", sim.linea + 1)));
+                break;
+            }
+        }
+    }
+
+    let Some((firma, doc)) = firma_doc else {
+        return "null".to_string();
+    };
+    let params = dividir_parametros_firma(&firma);
+    let params_json: Vec<String> = params
+        .iter()
+        .map(|p| format!("{{\"label\":{}}}", json_escapar(p)))
+        .collect();
+    let idx_activo = if params.is_empty() {
+        0
+    } else {
+        (arg_activo as usize).min(params.len().saturating_sub(1)) as u32
+    };
+
+    format!(
+        "{{\"signatures\":[{{\"label\":{},\"documentation\":{{\"kind\":\"markdown\",\"value\":{}}},\"parameters\":[{}]}}],\"activeSignature\":0,\"activeParameter\":{}}}",
+        json_escapar(&firma),
+        json_escapar(&doc),
+        params_json.join(","),
+        idx_activo
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -732,12 +1431,23 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
     simbolos
 }
 
+#[allow(dead_code)]
 fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
+    construir_hover_con_config(codigo, linea, caracter, &ConfigLsp::default())
+}
+
+fn construir_hover_con_config(
+    codigo: &str,
+    linea: u32,
+    caracter: u32,
+    cfg: &ConfigLsp,
+) -> String {
     let Some(palabra) = palabra_en_posicion(codigo, linea, caracter) else {
         return "null".to_string();
     };
     #[cfg(feature = "diccionario")]
-    if let Some(e) = crate::diccionario::buscar(&palabra) {
+    if cfg.diccionario {
+        if let Some(e) = crate::diccionario::buscar(&palabra) {
         let mut md = format!("**`{}`** — {}\n\n{}", e.nombre, e.firma, e.doc);
         if let Some(cap) = e.requiere_pide {
             let etiqueta = format!("pide {}", cap);
@@ -745,11 +1455,14 @@ fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
                 md.push_str(&format!("\n\n*Capacidad requerida:* `{}`", etiqueta));
             }
         }
-        return format!(
-            "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
-            json_escapar(&md)
-        );
+            return format!(
+                "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+                json_escapar(&md)
+            );
+        }
     }
+    #[cfg(not(feature = "diccionario"))]
+    let _ = cfg.diccionario;
     for sim in extraer_simbolos(codigo) {
         if sim.nombre == palabra && sim.kind != 2 {
             let md = format!(
@@ -864,27 +1577,53 @@ fn extraer_directiva_pide(mensaje: &str) -> Option<String> {
     None
 }
 
-fn construir_code_actions(uri: &str, codigo: &str, mensajes_cliente: &[String]) -> String {
+fn construir_code_actions(
+    uri: &str,
+    codigo: &str,
+    mensajes_cliente: &[String],
+    cfg: &ConfigLsp,
+) -> String {
+    let diags = analizar_documento_con_config(codigo, cfg);
     let mut mensajes: Vec<String> = mensajes_cliente.to_vec();
-    for d in analizar_documento(codigo) {
+    for d in &diags {
         if !mensajes.contains(&d.mensaje) {
-            mensajes.push(d.mensaje);
+            mensajes.push(d.mensaje.clone());
         }
     }
 
     let linea_ins = linea_insercion_pide(codigo);
+    let lineas: Vec<&str> = codigo.split('\n').collect();
     let mut acciones = Vec::new();
     let mut vistas = std::collections::HashSet::new();
 
-    for msg in mensajes {
-        let Some(directiva) = extraer_directiva_pide(&msg) else {
+    // 1) Quick-Fix: agregar `pide ...` faltante (por texto de error o buscando nativa en diccionario)
+    for msg in &mensajes {
+        #[cfg(feature = "diccionario")]
+        let directiva = extraer_directiva_pide(msg).or_else(|| {
+            if !cfg.diccionario {
+                return None;
+            }
+            let lower = msg.to_ascii_lowercase();
+            if !(lower.contains("permiso")
+                || lower.contains("capacidad")
+                || lower.contains("pide"))
+            {
+                return None;
+            }
+            let tok = extraer_token_citado_en_error(msg)?;
+            let cap = crate::diccionario::buscar(&tok)?.requiere_pide?;
+            Some(format!("pide {}", cap))
+        });
+        #[cfg(not(feature = "diccionario"))]
+        let directiva = extraer_directiva_pide(msg);
+        let Some(dir) = directiva else {
             continue;
         };
-        if codigo.lines().any(|l| l.trim() == directiva) || !vistas.insert(directiva.clone()) {
+        if codigo.lines().any(|l| l.trim() == dir) || !vistas.insert(format!("add:{}", dir)) {
             continue;
         }
-        let titulo = format!("Agregar '{}'", directiva);
-        let nuevo_texto = format!("{}\n", directiva);
+        let titulo = format!("Agregar '{}'", dir);
+        let nuevo_texto = format!("{}\n", dir);
         acciones.push(format!(
             "{{\"title\":{},\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
             json_escapar(&titulo),
@@ -893,6 +1632,91 @@ fn construir_code_actions(uri: &str, codigo: &str, mensajes_cliente: &[String]) 
             linea_ins,
             json_escapar(&nuevo_texto)
         ));
+    }
+
+    // 2) Quick-Fixes sobre diagnósticos del documento (typos, pide sobrante, variable sin uso)
+    for d in &diags {
+        let linea_txt = lineas
+            .get(d.linea as usize)
+            .copied()
+            .unwrap_or("")
+            .trim_end_matches('\r');
+
+        match d.codigo.as_deref() {
+            Some("pide-duplicado") | Some("pide-sin-uso") => {
+                let clave = format!("del-pide:{}", d.linea);
+                if vistas.insert(clave) {
+                    let titulo = format!("Eliminar '{}'", linea_txt.trim());
+                    let (fin_l, fin_c) = if (d.linea as usize) + 1 < lineas.len() {
+                        (d.linea + 1, 0)
+                    } else {
+                        (d.linea, longitud_utf16(linea_txt))
+                    };
+                    acciones.push(format!(
+                        "{{\"title\":{},\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"\"}}]}}}}}}",
+                        json_escapar(&titulo),
+                        json_escapar(uri),
+                        d.linea,
+                        fin_l,
+                        fin_c
+                    ));
+                }
+            }
+            Some("variable-sin-uso") => {
+                if let Some(tok) = extraer_token_citado_en_error(&d.mensaje) {
+                    let (ini_u16, fin_u16) =
+                        rango_char_a_utf16(linea_txt, d.columna as usize, d.longitud as usize);
+                    let clave = format!("pref-var:{}:{}", d.linea, tok);
+                    if vistas.insert(clave) {
+                        let nuevo = format!("_{}", tok);
+                        let titulo = format!("Renombrar '{}' a '{}'", tok, nuevo);
+                        acciones.push(format!(
+                            "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]}}}}}}",
+                            json_escapar(&titulo),
+                            json_escapar(uri),
+                            d.linea,
+                            ini_u16,
+                            d.linea,
+                            fin_u16,
+                            json_escapar(&nuevo)
+                        ));
+                    }
+                }
+            }
+            _ if d.severidad == 1 => {
+                let col_u16 = col_char_a_utf16(linea_txt, d.columna as usize);
+                let token = extraer_token_citado_en_error(&d.mensaje)
+                    .or_else(|| palabra_en_posicion(codigo, d.linea, col_u16));
+                if let Some(tok) = token {
+                    if let Some((col_c, len_c)) = ubicar_token_en_linea(linea_txt, &tok) {
+                        let (ini_u16, fin_u16) =
+                            rango_char_a_utf16(linea_txt, col_c as usize, len_c as usize);
+                        let sugerencias =
+                            sugerir_similares_en_codigo(&tok, codigo, cfg.diccionario);
+                        for (i, sug) in sugerencias.into_iter().enumerate() {
+                            let clave = format!("fix-typo:{}:{}:{}", d.linea, tok, sug);
+                            if !vistas.insert(clave) {
+                                continue;
+                            }
+                            let titulo = format!("Reemplazar '{}' por '{}'", tok, sug);
+                            let pref = if i == 0 { "true" } else { "false" };
+                            acciones.push(format!(
+                                "{{\"title\":{},\"kind\":\"quickfix\",\"isPreferred\":{},\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]}}}}}}",
+                                json_escapar(&titulo),
+                                pref,
+                                json_escapar(uri),
+                                d.linea,
+                                ini_u16,
+                                d.linea,
+                                fin_u16,
+                                json_escapar(&sug)
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     format!("[{}]", acciones.join(","))
@@ -915,9 +1739,18 @@ fn construir_edicion_formateo(codigo: &str, sangria: usize) -> String {
 }
 
 /// Ejecuta el bucle LSP sobre cualquier lector/escritor (stdio real o buffers de prueba).
+#[allow(dead_code)]
 pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
     lector: &mut R,
     escritor: &mut W,
+) -> Result<(), String> {
+    ejecutar_servidor_con_config(lector, escritor, ConfigLsp::default())
+}
+
+pub fn ejecutar_servidor_con_config<R: BufRead, W: Write>(
+    lector: &mut R,
+    escritor: &mut W,
+    mut config: ConfigLsp,
 ) -> Result<(), String> {
     let mut documentos: HashMap<String, String> = HashMap::new();
     let mut apagando = false;
@@ -937,9 +1770,30 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
 
         match metodo {
             "initialize" => {
+                if let Some(init_opts) = params.and_then(|p| p.get("initializationOptions")) {
+                    if let Some(v) = init_opts.get("diccionario").and_then(|b| b.as_bool()) {
+                        config.diccionario = v;
+                    }
+                    if let Some(v) = init_opts.get("snippets").and_then(|b| b.as_bool()) {
+                        config.snippets = v;
+                    }
+                    if let Some(v) = init_opts.get("auditoria").and_then(|b| b.as_bool()) {
+                        config.auditoria = v;
+                    }
+                }
+                if let Some(false) = params
+                    .and_then(|p| p.get("capabilities"))
+                    .and_then(|c| c.get("textDocument"))
+                    .and_then(|t| t.get("completion"))
+                    .and_then(|c| c.get("completionItem"))
+                    .and_then(|ci| ci.get("snippetSupport"))
+                    .and_then(|b| b.as_bool())
+                {
+                    config.snippets = false;
+                }
                 if let Some(id_val) = id {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"codeActionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"_\",\"\\\"\"]}}}},\"serverInfo\":{{\"name\":\"lux-lsp\",\"version\":{}}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"codeActionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"_\",\"\\\"\",\" \"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}}}},\"serverInfo\":{{\"name\":\"lux-lsp\",\"version\":{}}}}}}}",
                         id_val.a_json(),
                         json_escapar(env!("CARGO_PKG_VERSION"))
                     );
@@ -968,7 +1822,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                         td.get("text").and_then(|v| v.as_str()),
                     ) {
                         documentos.insert(uri.to_string(), texto.to_string());
-                        publicar_diagnosticos(escritor, uri, texto, false)?;
+                        publicar_diagnosticos_con_config(escritor, uri, texto, false, &config)?;
                     }
                 }
             }
@@ -985,7 +1839,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                     .and_then(|v| v.as_str());
                 if let (Some(u), Some(t)) = (uri, texto) {
                     documentos.insert(u.to_string(), t.to_string());
-                    publicar_diagnosticos(escritor, u, t, false)?;
+                    publicar_diagnosticos_con_config(escritor, u, t, false, &config)?;
                 }
             }
             "textDocument/didSave" => {
@@ -998,7 +1852,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                         documentos.insert(u.to_string(), t.to_string());
                     }
                     if let Some(actual) = documentos.get(u) {
-                        publicar_diagnosticos(escritor, u, actual, false)?;
+                        publicar_diagnosticos_con_config(escritor, u, actual, false, &config)?;
                     }
                 }
             }
@@ -1009,7 +1863,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                     .and_then(|v| v.as_str())
                 {
                     documentos.remove(u);
-                    publicar_diagnosticos(escritor, u, "", true)?;
+                    publicar_diagnosticos_con_config(escritor, u, "", true, &config)?;
                 }
             }
             "textDocument/formatting" => {
@@ -1041,11 +1895,49 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                         .and_then(|p| p.get("textDocument"))
                         .and_then(|t| t.get("uri"))
                         .and_then(|v| v.as_str());
+                    let linea = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("line"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let caracter = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("character"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
                     let codigo = uri.and_then(|u| documentos.get(u)).map(|s| s.as_str());
                     let resp = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
                         id_val.a_json(),
-                        construir_completaciones(codigo)
+                        construir_completaciones(codigo, linea, caracter, &config)
+                    );
+                    escribir_mensaje_lsp(escritor, &resp)?;
+                }
+            }
+            "textDocument/signatureHelp" => {
+                if let Some(id_val) = id {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get("uri"))
+                        .and_then(|v| v.as_str());
+                    let linea = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("line"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let caracter = params
+                        .and_then(|p| p.get("position"))
+                        .and_then(|pos| pos.get("character"))
+                        .and_then(|v| v.as_u32())
+                        .unwrap_or(0);
+                    let resultado = uri
+                        .and_then(|u| documentos.get(u))
+                        .map(|src| construir_signature_help(src, linea, caracter, &config))
+                        .unwrap_or_else(|| "null".to_string());
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        id_val.a_json(),
+                        resultado
                     );
                     escribir_mensaje_lsp(escritor, &resp)?;
                 }
@@ -1068,7 +1960,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                         .unwrap_or(0);
                     let resultado = uri
                         .and_then(|u| documentos.get(u))
-                        .map(|src| construir_hover(src, linea, caracter))
+                        .map(|src| construir_hover_con_config(src, linea, caracter, &config))
                         .unwrap_or_else(|| "null".to_string());
                     let resp = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
@@ -1149,7 +2041,7 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
                         .and_then(|u| {
                             documentos
                                 .get(u)
-                                .map(|src| construir_code_actions(u, src, &diags_cliente))
+                                .map(|src| construir_code_actions(u, src, &diags_cliente, &config))
                         })
                         .unwrap_or_else(|| "[]".to_string());
                     let resp = format!(
@@ -1176,12 +2068,17 @@ pub fn ejecutar_servidor_con_io<R: BufRead, W: Write>(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn ejecutar_servidor_stdio() -> Result<(), String> {
+    ejecutar_servidor_stdio_con_config(ConfigLsp::default())
+}
+
+pub fn ejecutar_servidor_stdio_con_config(config: ConfigLsp) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut lector = BufReader::new(stdin.lock());
     let mut escritor = stdout.lock();
-    ejecutar_servidor_con_io(&mut lector, &mut escritor)
+    ejecutar_servidor_con_config(&mut lector, &mut escritor, config)
 }
 
 #[cfg(test)]
@@ -1479,5 +2376,86 @@ muestra res
         publicar_diagnosticos(&mut salida, "file:///err.lux", con_error, false).unwrap();
         let texto_salida = String::from_utf8(salida).unwrap();
         assert!(texto_salida.contains("publishDiagnostics"));
+    }
+
+    #[test]
+    fn test_auditoria_coherencia_sugerencias_contextual_y_signature_help() {
+        let cfg = ConfigLsp::default();
+
+        // 1) Error rojo con typo -> sugiere `http_peticion` y genera Quick-Fix de reemplazo
+        let con_typo = "pide red\nsea r = http_petision(\"GET\", \"https://ejemplo.com\", {}, \"\")\n";
+        let diags_typo = analizar_documento_con_config(con_typo, &cfg);
+        assert_eq!(diags_typo.len(), 1);
+        assert_eq!(diags_typo[0].severidad, 1);
+        assert!(
+            diags_typo[0].mensaje.contains("http_peticion"),
+            "debe sugerir http_peticion: {}",
+            diags_typo[0].mensaje
+        );
+        let acciones_typo = construir_code_actions("file:///t.lux", con_typo, &[], &cfg);
+        assert!(
+            acciones_typo.contains("Reemplazar 'http_petision' por 'http_peticion'"),
+            "quickfix esperado: {}",
+            acciones_typo
+        );
+
+        // 2) Auditoría amarilla: pide duplicado, pide sin uso, código inalcanzable y variable sin uso
+        let incoherente = concat!(
+            "pide consola\n",
+            "pide consola\n",
+            "pide cripto\n",
+            "funcion prueba() -> entero {\n",
+            "    sea sin_usar = 42\n",
+            "    retorna 1\n",
+            "    muestra \"nunca\"\n",
+            "}\n",
+            "muestra prueba()\n",
+        );
+        let diags_coh = analizar_documento_con_config(incoherente, &cfg);
+        let codigos: Vec<&str> = diags_coh
+            .iter()
+            .filter_map(|d| d.codigo.as_deref())
+            .collect();
+        assert!(codigos.contains(&"pide-duplicado"), "faltó pide-duplicado: {:?}", codigos);
+        assert!(codigos.contains(&"codigo-inalcanzable"), "faltó codigo-inalcanzable: {:?}", codigos);
+        assert!(codigos.contains(&"variable-sin-uso"), "faltó variable-sin-uso: {:?}", codigos);
+        #[cfg(feature = "diccionario")]
+        assert!(codigos.contains(&"pide-sin-uso"), "faltó pide-sin-uso: {:?}", codigos);
+        assert!(diags_coh.iter().all(|d| d.severidad == 2));
+
+        let acciones_coh = construir_code_actions("file:///c.lux", incoherente, &[], &cfg);
+        assert!(acciones_coh.contains("Eliminar 'pide consola'"));
+        assert!(acciones_coh.contains("Renombrar 'sin_usar' a '_sin_usar'"));
+
+        // 3) Desactivar auditoría y diccionario funciona en runtime (100% opcional)
+        let cfg_off = ConfigLsp {
+            diccionario: false,
+            snippets: false,
+            auditoria: false,
+        };
+        assert!(analizar_documento_con_config(incoherente, &cfg_off).is_empty());
+        let comp_off = construir_completaciones(Some("pide "), 0, 5, &cfg_off);
+        assert_eq!(comp_off, "[]");
+
+        // 4) Autocompletado contextual tras `pide ` solo sugiere capacidades
+        #[cfg(feature = "diccionario")]
+        {
+            let comp_pide = construir_completaciones(Some("pide "), 0, 5, &cfg);
+            assert!(comp_pide.contains("\"consola\""));
+            assert!(comp_pide.contains("\"archivos\""));
+            assert!(!comp_pide.contains("\"http_peticion\""));
+
+            // 5) SignatureHelp sobre el 3er argumento (índice 2) de http_peticion
+            let linea_sig = "sea r = http_peticion(\"GET\", \"https://a\", ";
+            let sig = construir_signature_help(linea_sig, 0, longitud_utf16(linea_sig), &cfg);
+            assert!(sig.contains("cabeceras: mapa<texto>"), "signatureHelp: {}", sig);
+            assert!(sig.contains("\"activeParameter\":2"), "param activo: {}", sig);
+        }
+
+        // 6) SignatureHelp también funciona con funciones locales
+        let local_sig = "funcion sumar(a: entero, b: entero) -> entero { retorna a + b }\nsea z = sumar(1, ";
+        let sig_loc = construir_signature_help(local_sig, 1, 17, &cfg);
+        assert!(sig_loc.contains("funcion sumar(a: entero, b: entero)"), "sig local: {}", sig_loc);
+        assert!(sig_loc.contains("\"activeParameter\":1"), "param local: {}", sig_loc);
     }
 }

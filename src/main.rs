@@ -378,7 +378,18 @@ fn ejecutar_cli() -> Result<(), String> {
                 _ => probar_ruta(&objetivo, en_json, cfg.limites),
             }
         }
-        Some("lsp") => lsp::ejecutar_servidor_stdio(),
+        Some("lsp") => {
+            let mut cfg_lsp = lsp::ConfigLsp::default();
+            for arg in args.iter().skip(2) {
+                match arg.as_str() {
+                    "--sin-diccionario" => cfg_lsp.diccionario = false,
+                    "--sin-auditoria" => cfg_lsp.auditoria = false,
+                    "--sin-snippets" => cfg_lsp.snippets = false,
+                    _ => {}
+                }
+            }
+            lsp::ejecutar_servidor_stdio_con_config(cfg_lsp)
+        }
         Some("formatear") => {
             let mut verificar = false;
             let mut stdout = false;

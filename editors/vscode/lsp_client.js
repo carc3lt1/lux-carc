@@ -48,22 +48,29 @@ class LuxLspClient {
       this.onSalida(code, signal);
     });
 
+    const { snippetSupport = true, initializationOptions, ...restoParams } = paramsInit;
     const resultado = await Promise.race([
       this.solicitar("initialize", {
         processId: process.pid,
         rootUri: paramsInit.rootUri || null,
+        initializationOptions,
         capabilities: {
           textDocument: {
             synchronization: { didSave: true },
             hover: { contentFormat: ["markdown", "plaintext"] },
-            completion: { completionItem: { snippetSupport: false } },
+            completion: { completionItem: { snippetSupport: Boolean(snippetSupport) } },
+            signatureHelp: {
+              signatureInformation: {
+                documentationFormat: ["markdown", "plaintext"]
+              }
+            },
             definition: {},
             documentSymbol: {},
             formatting: {},
             codeAction: {}
           }
         },
-        ...paramsInit
+        ...restoParams
       }),
       errorInicio
     ]);

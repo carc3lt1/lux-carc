@@ -119,6 +119,21 @@
           "type": "boolean",
           "default": false,
           "description": "Registra los mensajes JSON-RPC en el canal de salida 'Lux LSP' para depuración."
+        },
+        "lux.diccionario.habilitado": {
+          "type": "boolean",
+          "default": true,
+          "description": "Activa recomendaciones, autocompletado y firmas basados en el diccionario interno de Lux."
+        },
+        "lux.diccionario.snippets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Inserta plantillas interactivas de parámetros al autocompletar funciones y palabras clave."
+        },
+        "lux.auditoria.habilitada": {
+          "type": "boolean",
+          "default": true,
+          "description": "Audita en vivo la coherencia del código (capacidades pide duplicadas o sin uso, código inalcanzable y variables sin uso) con sugerencias rápidas."
         }
       }
     }
