@@ -6,7 +6,7 @@ on:
       tag:
         description: "Tag del release (ej. v5.0.3)"
         required: true
-        default: "v5.0.3"
+        default: "v5.0.4"
   push:
     tags:
       - "v*"
@@ -63,8 +63,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Agregar targets Rust
         shell: bash
