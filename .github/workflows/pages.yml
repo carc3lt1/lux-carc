@@ -81,22 +81,28 @@ jobs:
           })();
           JS
 
-      - name: Construir repositorio APT firmado (_site/apt)
+      - name: Construir repositorios APT firmados (_site/apt y _site/termux)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/lux-debs
+          mkdir -p /tmp/lux-debs-debian /tmp/lux-debs-termux
           TAG=$(gh release list --repo "$GH_REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
           if [ -n "$TAG" ]; then
-            gh release download "$TAG" --repo "$GH_REPO" --pattern '*.deb' --dir /tmp/lux-debs || true
+            gh release download "$TAG" --repo "$GH_REPO" --pattern 'lux_*_amd64.deb' --pattern 'lux_*_arm64.deb' --dir /tmp/lux-debs-debian || true
+            gh release download "$TAG" --repo "$GH_REPO" --pattern 'lux-termux_*_aarch64.deb' --dir /tmp/lux-debs-termux || true
           fi
-          if ls /tmp/lux-debs/*.deb >/dev/null 2>&1; then
-            python3 packaging/deb/armar_repo_apt.py /tmp/lux-debs _site/apt packaging/deb/lux-archive-keyring.gpg
+          if ls /tmp/lux-debs-debian/*.deb >/dev/null 2>&1; then
+            python3 packaging/deb/armar_repo_apt.py /tmp/lux-debs-debian _site/apt packaging/deb/lux-archive-keyring.gpg
           else
-            echo "Aviso: el release '${TAG:-ninguno}' aún no contiene paquetes .deb; se omite _site/apt."
+            echo "Aviso: el release '${TAG:-ninguno}' aún no contiene .deb de Debian; se omite _site/apt."
+          fi
+          if ls /tmp/lux-debs-termux/*.deb >/dev/null 2>&1; then
+            python3 packaging/deb/armar_repo_apt.py /tmp/lux-debs-termux _site/termux packaging/deb/lux-archive-keyring.gpg
+          else
+            echo "Aviso: el release '${TAG:-ninguno}' aún no contiene .deb de Termux; se omite _site/termux."
           fi
 
       - name: Configurar GitHub Pages

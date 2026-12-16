@@ -39,6 +39,15 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/lux-a
 sudo apt update && sudo apt install -y lux
 ```
 
+### Termux en Android (`pkg`)
+
+```bash
+mkdir -p "$PREFIX/share/keyrings" "$PREFIX/etc/apt/sources.list.d"
+curl -fsSL https://carc3lt1.github.io/lux-carc/termux/lux-archive-keyring.gpg -o "$PREFIX/share/keyrings/lux-archive-keyring.gpg"
+echo "deb [arch=$(dpkg --print-architecture) signed-by=$PREFIX/share/keyrings/lux-archive-keyring.gpg] https://carc3lt1.github.io/lux-carc/termux stable main" > "$PREFIX/etc/apt/sources.list.d/lux.list"
+pkg update && pkg install -y lux
+```
+
 ### Binarios precompilados
 
 Descarga el binario para tu plataforma desde [Releases en GitHub](https://github.com/carc3lt1/lux-carc/releases).
