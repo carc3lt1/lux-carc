@@ -1,3 +1,17 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoliticaSymlinks {
+    Bloquear,
+    SoloInternos,
+}
+
+pub fn analizar_regla_archivo(regla: &str) -> (PoliticaSymlinks, &str) {
+    if let Some(ruta) = regla.trim().strip_prefix("enlaces:") {
+        (PoliticaSymlinks::SoloInternos, ruta.trim())
+    } else {
+        (PoliticaSymlinks::Bloquear, regla)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capacidades {
     pub consola: bool,
@@ -110,14 +124,14 @@ impl Capacidades {
                         t.strip_prefix("./").unwrap_or(t).to_string()
                     };
                     for r in &self.rutas_archivos {
-                        let (pol_hijo, ruta_hijo) = crate::sandbox_fs::analizar_regla_archivo(r);
+                        let (pol_hijo, ruta_hijo) = analizar_regla_archivo(r);
                         let rn = norm_ruta(ruta_hijo);
                         let autorizado = limite.rutas_archivos.iter().any(|o| {
                             let (pol_padre, ruta_padre) =
-                                crate::sandbox_fs::analizar_regla_archivo(o);
+                                analizar_regla_archivo(o);
                             let pol_ok = pol_padre
-                                == crate::sandbox_fs::PoliticaSymlinks::SoloInternos
-                                || pol_hijo == crate::sandbox_fs::PoliticaSymlinks::Bloquear;
+                                == PoliticaSymlinks::SoloInternos
+                                || pol_hijo == PoliticaSymlinks::Bloquear;
                             pol_ok && norm_ruta(ruta_padre) == rn
                         });
                         if !autorizado {

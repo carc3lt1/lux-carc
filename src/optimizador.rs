@@ -668,7 +668,7 @@ fn optimizar_expr(expr: Expr, cambio: &mut bool) -> Expr {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli", not(feature = "playground")))]
 mod tests {
     use super::*;
     use crate::cargador;

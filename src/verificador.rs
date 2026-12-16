@@ -853,7 +853,7 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
                 }
                 "archivos" => {
                     if let Some(r) = recurso {
-                        let (_, ruta_limpia) = crate::sandbox_fs::analizar_regla_archivo(r);
+                        let (_, ruta_limpia) = crate::ast::analizar_regla_archivo(r);
                         if ruta_limpia.trim().is_empty() || r.contains(',') || r.contains(')') {
                             return Err(format!(
                                 "Línea {}: ruta inválida en 'pide archivos \"{}\"'",

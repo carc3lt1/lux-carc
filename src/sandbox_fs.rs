@@ -16,11 +16,7 @@ pub const MAX_LECTURA_BYTES: u64 = 64 * 1024 * 1024;
 /// Límite máximo de longitud de ruta en bytes antes de normalizar o dividir componentes.
 pub const MAX_RUTA_BYTES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoliticaSymlinks {
-    Bloquear,
-    SoloInternos,
-}
+pub use crate::ast::{analizar_regla_archivo, PoliticaSymlinks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoArchivo {
@@ -40,14 +36,6 @@ impl InfoArchivo {
             modificado_ms: 0,
             solo_lectura: false,
         }
-    }
-}
-
-pub fn analizar_regla_archivo(regla: &str) -> (PoliticaSymlinks, &str) {
-    if let Some(ruta) = regla.trim().strip_prefix("enlaces:") {
-        (PoliticaSymlinks::SoloInternos, ruta.trim())
-    } else {
-        (PoliticaSymlinks::Bloquear, regla)
     }
 }
 

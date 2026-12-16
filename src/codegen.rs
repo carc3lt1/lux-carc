@@ -674,7 +674,7 @@ pub fn compilar_con_target(
     compilar_con_target_interno(&programa_opt, caps, target)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli", not(feature = "playground")))]
 pub(crate) fn compilar_sin_optimizar(
     programa: &Programa,
     caps: &Capacidades,
@@ -2943,7 +2943,7 @@ fn valtype(t: &Tipo) -> ValType {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli", not(feature = "playground")))]
 mod tests {
     use crate::ejecutor;
     use crate::runtime::STATIC_START;
