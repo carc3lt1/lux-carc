@@ -138,7 +138,7 @@ mod bloqueo_paginas {
         })
     }
 
-    fn tamano_pagina() -> usize {
+    pub fn tamano_pagina() -> usize {
         static TAM: OnceLock<usize> = OnceLock::new();
         *TAM.get_or_init(|| {
             // SAFETY: consulta de solo lectura al tamaño de página del sistema.
@@ -232,8 +232,14 @@ mod bloqueo_paginas {
     }
 
     #[cfg(test)]
-    pub fn paginas_rastreadas() -> usize {
-        registro().lock().unwrap_or_else(|e| e.into_inner()).conteos.len()
+    pub fn conteo_pagina(pag: usize) -> usize {
+        registro()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .conteos
+            .get(&pag)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -246,7 +252,12 @@ mod bloqueo_paginas {
     pub fn desbloquear(_ptr: usize, _len: usize) {}
 
     #[cfg(test)]
-    pub fn paginas_rastreadas() -> usize {
+    pub fn tamano_pagina() -> usize {
+        4096
+    }
+
+    #[cfg(test)]
+    pub fn conteo_pagina(_pag: usize) -> usize {
         0
     }
 }
@@ -2086,28 +2097,60 @@ mod tests {
 
     #[test]
     fn buffer_secreto_bloqueo_paginas_compartidas_sin_fugas() {
-        let antes = bloqueo_paginas::paginas_rastreadas();
+        let tam = bloqueo_paginas::tamano_pagina();
+        // 3 páginas garantizan una página estrictamente interior imposible de compartir con otros hilos.
+        let respaldo = vec![0xAAu8; tam * 3];
+        let pag_exclusiva = ((respaldo.as_ptr() as usize) & !(tam - 1)) + tam;
+
+        assert_eq!(bloqueo_paginas::conteo_pagina(pag_exclusiva), 0);
+
+        let r1 = bloqueo_paginas::bloquear(pag_exclusiva, 64);
+        let r2 = bloqueo_paginas::bloquear(pag_exclusiva + 128, 64);
+
+        #[cfg(unix)]
         {
-            let b1 = BufferSecreto::desde_vec(vec![0xAA; 64]);
-            let b2 = BufferSecreto::desde_vec(vec![0xBB; 64]);
-            #[cfg(unix)]
-            assert!(
-                bloqueo_paginas::paginas_rastreadas() >= 1,
-                "Las páginas de los secretos deben quedar rastreadas"
-            );
-            drop(b1);
-            assert_eq!(b2.como_slice(), &[0xBB; 64]);
-            #[cfg(unix)]
-            assert!(
-                bloqueo_paginas::paginas_rastreadas() >= 1,
-                "Soltar el primer secreto no debe desproteger la página del segundo"
+            assert!(r1.is_some() && r2.is_some());
+            assert_eq!(
+                bloqueo_paginas::conteo_pagina(pag_exclusiva),
+                2,
+                "Dos secretos en la misma página deben llevar el conteo a 2"
             );
         }
+
+        if let Some((ptr, len)) = r1 {
+            bloqueo_paginas::desbloquear(ptr, len);
+        }
+
+        #[cfg(unix)]
         assert_eq!(
-            bloqueo_paginas::paginas_rastreadas(),
-            antes,
-            "Al soltar todos los BufferSecreto no deben quedar páginas retenidas"
+            bloqueo_paginas::conteo_pagina(pag_exclusiva),
+            1,
+            "Soltar el primer secreto no debe desproteger la página del segundo"
         );
+
+        if let Some((ptr, len)) = r2 {
+            bloqueo_paginas::desbloquear(ptr, len);
+        }
+
+        assert_eq!(
+            bloqueo_paginas::conteo_pagina(pag_exclusiva),
+            0,
+            "Al liberar ambos secretos no debe quedar retenida la página"
+        );
+        drop(respaldo);
+
+        let b = BufferSecreto::desde_vec(vec![0xBBu8; tam * 3]);
+        assert_eq!(b.como_slice()[0], 0xBB);
+        #[cfg(unix)]
+        {
+            let pag_b = ((b.as_ptr() as usize) & !(tam - 1)) + tam;
+            assert_eq!(
+                bloqueo_paginas::conteo_pagina(pag_b),
+                1,
+                "BufferSecreto::desde_vec debe registrar su página exclusiva"
+            );
+        }
+        drop(b);
     }
 
 }
