@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag del release (ej. v5.0.0)"
+        description: "Tag del release (ej. v5.0.3)"
         required: true
-        default: "v5.0.0"
+        default: "v5.0.3"
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -56,17 +56,20 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
       - name: Instalar musl-tools (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
       - name: Agregar targets Rust
         shell: bash
         run: |
+          set -euo pipefail
           rustup target add ${{ matrix.target }}
           if [ -n "${{ matrix.extra_target }}" ]; then
             rustup target add ${{ matrix.extra_target }}
@@ -79,14 +82,16 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          set -euo pipefail
+          cargo build --release --locked --target ${{ matrix.target }}
           if [ -n "${{ matrix.extra_target }}" ]; then
-            cargo build --release --target ${{ matrix.extra_target }}
+            cargo build --release --locked --target ${{ matrix.extra_target }}
           fi
 
       - name: Empaquetar artefacto(s)
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/lux${{ matrix.ext }}" "dist/${{ matrix.asset }}"
           if [ -n "${{ matrix.extra_target }}" ]; then
@@ -103,12 +108,17 @@ jobs:
     name: Publicar GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout código (historial para notas de release)
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Descargar binarios compilados
         uses: actions/download-artifact@v4
@@ -116,12 +126,18 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generar notas y publicar GitHub Release
+      - name: Generar atestación de procedencia SLSA
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/lux-*'
+
+      - name: Generar notas, SHA256SUMS y publicar GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
           TAG_MSG=$(git tag -l --format='%(contents)' "$TAG" | sed '/^[[:space:]]*$/d')
 
@@ -146,6 +162,13 @@ jobs:
 
           cd dist
           sha256sum lux-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "### Checksums publicados (${TAG})"
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GH_REPO" --notes-file /tmp/release_notes.md
