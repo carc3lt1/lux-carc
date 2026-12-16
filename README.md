@@ -620,7 +620,7 @@ Instalación desde el `.vsix` incluido en cada GitHub Release o empaquetado loca
 
 ```bash
 python3 editors/vscode/empaquetar_vsix.py
-code --install-extension editors/vscode/lux-vscode-5.0.3.vsix
+code --install-extension editors/vscode/lux-vscode-5.0.4.vsix
 ```
 
 ## Hardening anti-dump (bóveda `.luxb` y secretos en RAM)
