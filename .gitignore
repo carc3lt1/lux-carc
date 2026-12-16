@@ -3,3 +3,6 @@
 index.html
 *.bak
 playground/wasm/target/
+playground/web/lux_playground.wasm
+
+!playground/web/index.html

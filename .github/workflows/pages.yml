@@ -1,0 +1,96 @@
+name: Deploy Lux Playground (GitHub Pages)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "playground/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust + target wasm32
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Verificar núcleo puro y puente WASM
+        run: |
+          cargo test --lib --no-default-features --features playground
+          cargo test --manifest-path playground/wasm/Cargo.toml -- --test-threads=1
+          cargo clippy --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Compilar lux_playground.wasm (release)
+        run: |
+          cargo build --release --locked \
+            --manifest-path playground/wasm/Cargo.toml \
+            --target wasm32-unknown-unknown
+
+      - name: Preparar sitio estático y validar ejemplos
+        run: |
+          mkdir -p _site
+          cp playground/web/index.html playground/web/styles.css playground/web/app.js playground/web/worker.js playground/web/ejemplos.js _site/
+          cp playground/wasm/target/wasm32-unknown-unknown/release/lux_playground.wasm _site/lux_playground.wasm
+          touch _site/.nojekyll
+          ls -lh _site/lux_playground.wasm
+
+          node - << 'JS'
+          const fs = require("fs");
+          const ejemplos = require("./_site/ejemplos.js");
+          (async () => {
+            const bytes = fs.readFileSync("./_site/lux_playground.wasm");
+            const { instance } = await WebAssembly.instantiate(bytes, {});
+            const ex = instance.exports;
+            for (const ej of ejemplos) {
+              const src = new TextEncoder().encode(ej.codigo);
+              const ptr = ex.lux_alloc(src.length);
+              new Uint8Array(ex.memory.buffer, ptr, src.length).set(src);
+              const rc = ex.lux_compilar(ptr, src.length);
+              ex.lux_free(ptr, src.length);
+              const ok = ej.esperaCompilar ? rc === 0 : rc !== 0;
+              if (!ok) {
+                console.error(`FALLO ejemplo ${ej.id}: rc=${rc}`);
+                process.exit(1);
+              }
+            }
+            console.log(`Validados ${ejemplos.length} ejemplos del Playground.`);
+          })();
+          JS
+
+      - name: Configurar GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Subir artefacto de Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Desplegar a GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

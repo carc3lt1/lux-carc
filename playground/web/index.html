@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lux Playground · WebAssembly en Español</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">LUX</span>
+      <div>
+        <h1>Lux Playground</h1>
+        <div class="brand-sub" id="subtitulo">Compilador 100 % WebAssembly · Sandbox por capacidades</div>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <select id="ejemplo-select" aria-label="Seleccionar ejemplo"></select>
+      <label class="toggle" title="Controla si el host del navegador otorga wasi_snapshot_preview1.fd_write">
+        <input type="checkbox" id="perm-consola" checked />
+        Host: consola
+      </label>
+      <button id="btn-ejecutar" class="btn-primary">▶ Ejecutar</button>
+      <button id="btn-descargar" disabled>Descargar .wasm</button>
+      <button id="btn-compartir">Copiar enlace</button>
+      <a class="repo-link" href="https://github.com/carc3lt1/lux-carc" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="pane">
+      <div class="pane-header">
+        <span>programa.lux</span>
+        <span>Ctrl+Enter para ejecutar</span>
+      </div>
+      <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      <div class="status-bar">
+        <span id="estado">Listo</span>
+        <span id="tiempos"></span>
+      </div>
+    </section>
+
+    <div class="right-col">
+      <section class="pane">
+        <div class="pane-header">
+          <span>Salida y diagnósticos</span>
+          <span id="estado-ejecucion"></span>
+        </div>
+        <pre id="salida" class="output ok">Cargando compilador Lux en WebAssembly...</pre>
+      </section>
+
+      <section class="pane">
+        <div class="pane-header">
+          <span>Auditoría WASM en vivo</span>
+          <span id="tamano-wasm"></span>
+        </div>
+        <div id="auditoria" class="audit-body">
+          <span class="meta-key">Ejecuta un programa para inspeccionar lux.permisos, imports y exports reales del binario.</span>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="ejemplos.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
