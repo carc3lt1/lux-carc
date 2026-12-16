@@ -1,0 +1,21 @@
+[package]
+name = "lux-playground-wasm"
+version = "5.0.3"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+name = "lux_playground"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lux-compiler = { path = "../..", default-features = false, features = ["playground"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
