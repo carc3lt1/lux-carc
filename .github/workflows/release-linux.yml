@@ -137,13 +137,39 @@ jobs:
         run: |
           set -euo pipefail
           VER=$(python3 -c 'import json; print(json.load(open("editors/vscode/package.json"))["version"])')
-          bash packaging/deb/empaquetar_deb.sh "$VER" amd64 "dist/lux-linux-x86_64" "dist/lux_${VER}_amd64.deb"
-          bash packaging/deb/empaquetar_deb.sh "$VER" arm64 "dist/lux-linux-aarch64" "dist/lux_${VER}_arm64.deb"
+          empaquetar() {
+            local arch="$1" bin="$2" out="$3"
+            local stg; stg=$(mktemp -d)
+            mkdir -p "$stg/DEBIAN" "$stg/usr/bin"
+            install -m 0755 "$bin" "$stg/usr/bin/lux"
+            local kb; kb=$(du -sk "$stg/usr" | awk '{print $1}')
+            cat <<EOF > "$stg/DEBIAN/control"
+          Package: lux
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: ${arch}
+          Installed-Size: ${kb}
+          Maintainer: carc3lt1 <carc3lt1@users.noreply.github.com>
+          Homepage: https://github.com/carc3lt1/lux-carc
+          Description: Lenguaje en español compilado a WebAssembly con capacidades explícitas
+           Lux compila directamente a WebAssembly (WASM) nativo con seguridad basada en
+           capacidades explícitas (pide), runtime embebido, servidor LSP y bóveda .luxb.
+          EOF
+            sed -i 's/^          //' "$stg/DEBIAN/control"
+            chmod 0644 "$stg/DEBIAN/control"
+            dpkg-deb --build --root-owner-group "$stg" "$out"
+            rm -rf "$stg"
+          }
+          empaquetar amd64 "dist/lux-linux-x86_64" "dist/lux_${VER}_amd64.deb"
+          empaquetar arm64 "dist/lux-linux-aarch64" "dist/lux_${VER}_arm64.deb"
 
       - name: Generar atestación de procedencia SLSA
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'dist/lux-*'
+          subject-path: |
+            dist/lux-*
+            dist/lux_*.deb
 
       - name: Generar notas, SHA256SUMS y publicar GitHub Release
         env:
@@ -175,7 +201,7 @@ jobs:
           } > /tmp/release_notes.md
 
           cd dist
-          sha256sum lux-* > SHA256SUMS.txt
+          sha256sum lux-* lux_*.deb > SHA256SUMS.txt
           cat SHA256SUMS.txt
           {
             echo "### Checksums publicados (${TAG})"
@@ -190,4 +216,4 @@ jobs:
             gh release create "$TAG" --repo "$GH_REPO" --title "Lux $TAG" --notes-file /tmp/release_notes.md
           fi
 
-          gh release upload "$TAG" --repo "$GH_REPO" lux-* SHA256SUMS.txt --clobber
+          gh release upload "$TAG" --repo "$GH_REPO" lux-* lux_*.deb SHA256SUMS.txt --clobber

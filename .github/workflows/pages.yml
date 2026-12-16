@@ -8,7 +8,11 @@ on:
       - "Cargo.lock"
       - "src/**"
       - "playground/**"
+      - "packaging/deb/**"
       - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["Release Multiplataforma"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -22,6 +26,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -75,6 +80,24 @@ jobs:
             console.log(`Validados ${ejemplos.length} ejemplos del Playground.`);
           })();
           JS
+
+      - name: Construir repositorio APT firmado (_site/apt)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lux-debs
+          TAG=$(gh release list --repo "$GH_REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" --repo "$GH_REPO" --pattern '*.deb' --dir /tmp/lux-debs || true
+          fi
+          if ls /tmp/lux-debs/*.deb >/dev/null 2>&1; then
+            python3 packaging/deb/armar_repo_apt.py /tmp/lux-debs _site/apt packaging/deb/lux-archive-keyring.gpg
+          else
+            echo "Aviso: el release '${TAG:-ninguno}' aún no contiene paquetes .deb; se omite _site/apt."
+          fi
 
       - name: Configurar GitHub Pages
         uses: actions/configure-pages@v5

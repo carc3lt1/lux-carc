@@ -31,6 +31,14 @@ Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un pr
 cargo install lux-compiler
 ```
 
+### Debian, Ubuntu y Raspberry Pi OS (`apt`)
+
+```bash
+curl -fsSL https://carc3lt1.github.io/lux-carc/apt/lux-archive-keyring.gpg | sudo tee /usr/share/keyrings/lux-archive-keyring.gpg >/dev/null
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/lux-archive-keyring.gpg] https://carc3lt1.github.io/lux-carc/apt stable main" | sudo tee /etc/apt/sources.list.d/lux.list >/dev/null
+sudo apt update && sudo apt install -y lux
+```
+
 ### Binarios precompilados
 
 Descarga el binario para tu plataforma desde [Releases en GitHub](https://github.com/carc3lt1/lux-carc/releases).
