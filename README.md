@@ -608,6 +608,50 @@ cargo test -- --test-threads=4
 * **Plataforma Edge Autónoma (`v2.6 – v3.0`):** Firewall WASM (`src/firewall.rs`), pool de workers multi-núcleo (`src/workers.rs`), Edge Router L7/SNI con Circuit Breaker (`src/enrutador.rs`), Edge KV atómico y caché HTTP Zero-WASM (`src/cache.rs`), colas asíncronas con DLQ y tareas Cron (`src/colas.rs`) y observabilidad Prometheus/OTLP (`src/observabilidad.rs`).
 * **Herramientas de desarrollo:** formateador canónico, generador de proyectos, servidor LSP JSON-RPC y ejecutor de pruebas aislado y utilidades CLI `lux buscar`/`lux parchar` (`src/formateador.rs`, `src/plantillas.rs`, `src/lsp.rs`, `src/probador.rs`, `src/herramientas.rs`).
 
+## Extensión oficial para VS Code
+
+El repositorio incluye una extensión oficial autocontenida en `editors/vscode/` (cero `node_modules`) que conecta directamente con `lux lsp` vía JSON-RPC sobre `stdio`:
+
+* **Sintaxis y snippets:** gramática TextMate alineada al 100 % con `src/lux.pest` (32 palabras clave, 14 capacidades de `pide`, interpolación `${...}`) y plantillas rápidas (`luxmain`, `pide`, `fn`, `est`, `si`, `coincidir`, `para`, `intentar`).
+* **LSP nativo:** diagnósticos en vivo, quick-fixes (`Agregar 'pide ...'`), hover, autocompletado, ir a definición, símbolos y formateo automático.
+* **Comandos integrados:** `Lux: Ejecutar`, `Lux: Compilar`, `Lux: Auditar permisos WASM` y `Lux: Reiniciar LSP`.
+
+Instalación desde el `.vsix` incluido en cada GitHub Release o empaquetado localmente:
+
+```bash
+python3 editors/vscode/empaquetar_vsix.py
+code --install-extension editors/vscode/lux-vscode-5.0.3.vsix
+```
+
+## Hardening anti-dump (bóveda `.luxb` y secretos en RAM)
+
+Al operar con llaves o bóvedas cifradas `.luxb`, el compilador y el runtime activan protecciones a nivel de proceso y de memoria virtual:
+
+* **Proceso no dumpeable:** `RLIMIT_CORE = 0` en Unix y `PR_SET_DUMPABLE = 0` en Linux/Android (evita volcados de núcleo y adjunción `ptrace` no privilegiada).
+* **Páginas protegidas (`BufferSecreto`):** bloqueo en RAM con `mlock` y exclusión de volcados con `MADV_DONTDUMP` usando conteo de referencias por página, evitando que dos secretos en la misma página se desprotejan entre sí.
+* **Limpieza garantizada en `Drop`:** sobrescritura volátil (`write_volatile`) + barrera `compiler_fence(SeqCst)` antes de liberar con `munlock`.
+
+## Benchmarks reproducibles
+
+Mediciones reales tomadas en **Android (aarch64)** (mediana de 7 corridas tras calentamiento, usando medidor nativo en C (fork + execvp + wait4) para aislar el RSS de cada proceso):
+
+* **Binario `lux` (`release`, `opt-level = "z"`, `lto = "thin"`, `strip = true`):** `6.17 MiB` (6465992 bytes) con `wasmi`, `rustls`, `ring` y `rusqlite` empotrados.
+* **Tamaño de artefactos `.wasm` generados:** `hola.wasm` = **293 B** (10.39 ms) · `fib.wasm` = **663 B** (11.73 ms) · `suma.wasm` = **642 B** (11.11 ms).
+
+| Runtime | Arranque frío (`hola`) | RAM pico (`hola`) | `fib(25)` | Bucle 1M (`suma`) | RAM pico (cómputo) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lux (`.wasm` precompilado) | 10.87 ms | 6.92 MiB | 34.92 ms | 35.91 ms | 7.04 MiB |
+| Lux (compilar + ejecutar `.lux`) | 11.46 ms | 7.41 MiB | 36.76 ms | 36.98 ms | 7.54 MiB |
+| Python 3.14.10 | 40.97 ms | 11.29 MiB | 52.89 ms | 351.61 ms | 11.29 MiB |
+| Node.js v24.23.0 | 247.56 ms | 45.54 MiB | 227.54 ms | 261.39 ms | 51.03 MiB |
+
+Para reproducir estas métricas en tu propia máquina:
+
+```bash
+cargo build --release --locked
+python3 benchmarks/correr_benchmarks.py
+```
+
 ## Licencia
 
 MIT — creado por **CARC3LT**.

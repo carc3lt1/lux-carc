@@ -15,6 +15,45 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REPETICIONES = 7
 
+MEDIDOR_C = r"""
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pid_t pid = fork();
+    if (pid < 0) return 3;
+    if (pid == 0) {
+        int fd = open("/dev/null", O_WRONLY);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            if (fd > 2) close(fd);
+        }
+        execvp(argv[1], &argv[1]);
+        _exit(127);
+    }
+    int status = 0;
+    struct rusage ru;
+    if (wait4(pid, &status, 0, &ru) < 0) return 4;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 5;
+    double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    printf("%.3f %ld\n", ms, (long)ru.ru_maxrss);
+    return 0;
+}
+"""
+
 
 def localizar_lux() -> Path:
     candidatos = [
@@ -28,38 +67,54 @@ def localizar_lux() -> Path:
     raise FileNotFoundError("No se encontró el binario release de lux (ejecuta 'cargo build --release').")
 
 
+def compilar_medidor(tmp_dir: Path) -> Path | None:
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not cc:
+        return None
+    src = tmp_dir / "medidor.c"
+    exe = tmp_dir / "medidor"
+    src.write_text(MEDIDOR_C, encoding="utf-8")
+    r = subprocess.run([cc, "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
+    return exe if r.returncode == 0 else None
+
+
 def rss_a_mib(ru_maxrss: int) -> float:
     if sys.platform == "darwin":
         return ru_maxrss / (1024.0 * 1024.0)
     return ru_maxrss / 1024.0
 
 
-def medir_comando(cmd: list[str], cwd: Path, esperado: str | None = None, runs: int = REPETICIONES) -> dict:
+def medir_comando(
+    cmd: list[str],
+    cwd: Path,
+    medidor: Path | None,
+    esperado: str | None = None,
+    runs: int = REPETICIONES,
+) -> dict:
     tiempos_ms = []
     rss_mib = []
 
-    # 1 corrida de calentamiento para estabilizar caché de disco
     cal = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
     if esperado is not None:
         salida = cal.stdout.strip()
         if salida != esperado:
             raise AssertionError(f"Salida inesperada para {cmd}: '{salida}' != '{esperado}'")
 
-    file_actions = [
-        (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
-        (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
-    ]
     for _ in range(runs):
-        t0 = time.perf_counter()
-        pid = os.posix_spawn(cmd[0], cmd, os.environ, file_actions=file_actions)
-        _, status, rusage = os.wait4(pid, 0)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-            raise RuntimeError(f"Falló {cmd} (status={status})")
-
-        tiempos_ms.append(elapsed_ms)
-        rss_mib.append(rss_a_mib(rusage.ru_maxrss))
+        if medidor is not None:
+            r = subprocess.run([str(medidor), *cmd], cwd=cwd, capture_output=True, text=True, check=True)
+            ms_str, rss_str = r.stdout.strip().split()
+            tiempos_ms.append(float(ms_str))
+            rss_mib.append(rss_a_mib(int(rss_str)))
+        else:
+            t0 = time.perf_counter()
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _, status, rusage = os.wait4(proc.pid, 0)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                raise RuntimeError(f"Falló {cmd} (status={status})")
+            tiempos_ms.append(elapsed_ms)
+            rss_mib.append(rss_a_mib(rusage.ru_maxrss))
 
     return {
         "tiempo_ms_mediana": round(statistics.median(tiempos_ms), 2),
@@ -81,18 +136,16 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="lux-bench-") as tmp:
         tmp_dir = Path(tmp)
+        medidor = compilar_medidor(tmp_dir)
+        metodo_rss = "medidor nativo en C (fork + execvp + wait4)" if medidor else "Python Popen + wait4"
 
-        # 1) Hola mundo (arranque en frío + RAM base)
         hola_lux = tmp_dir / "hola.lux"
         hola_lux.write_text('pide consola\nmuestra "hola"\n', encoding="utf-8")
-
         hola_py = tmp_dir / "hola.py"
         hola_py.write_text('print("hola")\n', encoding="utf-8")
-
         hola_js = tmp_dir / "hola.js"
         hola_js.write_text('console.log("hola");\n', encoding="utf-8")
 
-        # 2) Fibonacci recursivo fib(25) = 75025
         fib_lux = tmp_dir / "fib.lux"
         fib_lux.write_text(
             "pide consola\n"
@@ -117,7 +170,6 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        # 3) Bucle iterativo 1,000,000 = 499999500000
         suma_lux = tmp_dir / "suma.lux"
         suma_lux.write_text(
             "pide consola\n"
@@ -148,30 +200,23 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        # Compilar .lux -> salida.wasm, renombrar y medir tiempos/tamaños
         hola_wasm = tmp_dir / "hola.wasm"
         fib_wasm = tmp_dir / "fib.wasm"
         suma_wasm = tmp_dir / "suma.wasm"
 
-        cwd_orig = os.getcwd()
-        os.chdir(tmp_dir)
-        try:
-            comp_hola = medir_comando([str(lux_bin), "compilar", str(hola_lux)], tmp_dir)
-            (tmp_dir / "salida.wasm").rename(hola_wasm)
-            comp_fib = medir_comando([str(lux_bin), "compilar", str(fib_lux)], tmp_dir)
-            (tmp_dir / "salida.wasm").rename(fib_wasm)
-            comp_suma = medir_comando([str(lux_bin), "compilar", str(suma_suma := suma_lux)], tmp_dir)
-            (tmp_dir / "salida.wasm").rename(suma_wasm)
-        finally:
-            os.chdir(cwd_orig)
+        comp_hola = medir_comando([str(lux_bin), "compilar", str(hola_lux)], tmp_dir, medidor)
+        (tmp_dir / "salida.wasm").rename(hola_wasm)
+        comp_fib = medir_comando([str(lux_bin), "compilar", str(fib_lux)], tmp_dir, medidor)
+        (tmp_dir / "salida.wasm").rename(fib_wasm)
+        comp_suma = medir_comando([str(lux_bin), "compilar", str(suma_lux)], tmp_dir, medidor)
+        (tmp_dir / "salida.wasm").rename(suma_wasm)
 
-        # Medir ejecuciones
         filas = []
 
         def registrar(nombre: str, cmd_hola, cmd_fib, cmd_suma):
-            r_hola = medir_comando(cmd_hola, tmp_dir, esperado="hola")
-            r_fib = medir_comando(cmd_fib, tmp_dir, esperado="75025")
-            r_suma = medir_comando(cmd_suma, tmp_dir, esperado="499999500000")
+            r_hola = medir_comando(cmd_hola, tmp_dir, medidor, esperado="hola")
+            r_fib = medir_comando(cmd_fib, tmp_dir, medidor, esperado="75025")
+            r_suma = medir_comando(cmd_suma, tmp_dir, medidor, esperado="499999500000")
             filas.append({
                 "runtime": nombre,
                 "hola": r_hola,
@@ -210,6 +255,7 @@ def main() -> int:
             "entorno": {
                 "arquitectura": platform.machine(),
                 "sistema": platform.system(),
+                "metodo_rss": metodo_rss,
                 "repeticiones": REPETICIONES,
                 "lux_bin_bytes": lux_bin.stat().st_size,
                 "lux_bin_mib": round(lux_bin.stat().st_size / (1024.0 * 1024.0), 2),
@@ -226,7 +272,7 @@ def main() -> int:
         out_json = ROOT / "benchmarks/resultados.json"
         out_json.write_text(json.dumps(resumen, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-        print(f"Entorno: {resumen['entorno']['sistema']} ({resumen['entorno']['arquitectura']}) — mediana de {REPETICIONES} corridas")
+        print(f"Entorno: {resumen['entorno']['sistema']} ({resumen['entorno']['arquitectura']}) — {metodo_rss} — mediana de {REPETICIONES} corridas")
         print(f"Binario lux (release strip+lto): {resumen['entorno']['lux_bin_mib']} MiB ({resumen['entorno']['lux_bin_bytes']} bytes)")
         print(
             f"Artefactos WASM: hola.wasm={resumen['entorno']['hola_wasm_bytes']} B "
@@ -236,7 +282,6 @@ def main() -> int:
             f"suma.wasm={resumen['entorno']['suma_wasm_bytes']} B "
             f"({resumen['entorno']['compilar_suma_ms']} ms)\n"
         )
-
         print("| Runtime | Arranque frío (`hola`) | RAM pico (`hola`) | `fib(25)` | Bucle 1M (`suma`) | RAM pico (cómputo) |")
         print("| --- | ---: | ---: | ---: | ---: | ---: |")
         for f in filas:
