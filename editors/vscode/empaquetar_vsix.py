@@ -2,6 +2,7 @@
 """Empaquetador reproducible de extensión .vsix para Lux sin dependencias externas."""
 
 import json
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -19,6 +20,8 @@ ARCHIVOS_EXTENSION = [
     "syntaxes/lux.tmLanguage.json",
     "snippets/lux.json",
     "README.md",
+    "CHANGELOG.md",
+    "icon.png",
 ]
 
 CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
@@ -27,6 +30,7 @@ CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
   <Default Extension=".txt" ContentType="text/plain"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 """
@@ -43,6 +47,10 @@ def construir_manifest(pkg: dict) -> str:
     engine = quoteattr(pkg["engines"]["vscode"])
     repo_url = quoteattr(pkg.get("repository", {}).get("url", ""))
     homepage = quoteattr(pkg.get("homepage", ""))
+    bugs_url = quoteattr(pkg.get("bugs", {}).get("url", pkg.get("repository", {}).get("url", "")))
+    banner = pkg.get("galleryBanner", {})
+    banner_color = quoteattr(banner.get("color", "#0B132B"))
+    banner_theme = quoteattr(banner.get("theme", "dark"))
 
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
@@ -60,7 +68,16 @@ def construir_manifest(pkg: dict) -> str:
       <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace"/>
       <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value={repo_url}/>
       <Property Id="Microsoft.VisualStudio.Services.Links.Getstarted" Value={homepage}/>
+      <Property Id="Microsoft.VisualStudio.Services.Links.Git" Value={repo_url}/>
+      <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value={bugs_url}/>
+      <Property Id="Microsoft.VisualStudio.Services.Links.Learn" Value={homepage}/>
+      <Property Id="Microsoft.VisualStudio.Services.Branding.Color" Value={banner_color}/>
+      <Property Id="Microsoft.VisualStudio.Services.Branding.Theme" Value={banner_theme}/>
+      <Property Id="Microsoft.VisualStudio.Services.GitHubFlavoredMarkdown" Value="true"/>
+      <Property Id="Microsoft.VisualStudio.Services.Content.Pricing" Value="Free"/>
     </Properties>
+    <License>extension/LICENSE.txt</License>
+    <Icon>extension/icon.png</Icon>
   </Metadata>
   <Installation>
     <InstallationTarget Id="Microsoft.VisualStudio.Code"/>
@@ -69,7 +86,9 @@ def construir_manifest(pkg: dict) -> str:
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="extension/CHANGELOG.md" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true"/>
   </Assets>
 </PackageManifest>
 """
@@ -89,13 +108,27 @@ def validar_vsix(ruta_vsix: Path) -> None:
             raise RuntimeError(f"Entrada corrupta en VSIX: {bad}")
 
         nombres = set(zf.namelist())
-        for req in ("[Content_Types].xml", "extension.vsixmanifest", "extension/package.json"):
+        for req in (
+            "[Content_Types].xml",
+            "extension.vsixmanifest",
+            "extension/package.json",
+            "extension/icon.png",
+            "extension/CHANGELOG.md",
+            "extension/LICENSE.txt",
+        ):
             if req not in nombres:
                 raise RuntimeError(f"Falta archivo obligatorio en VSIX: {req}")
 
         for n in nombres:
-            if "test_" in n or n.endswith(".py"):
+            if "test_" in n or n.endswith(".py") or n.endswith(".vsix"):
                 raise RuntimeError(f"Archivo de desarrollo filtrado dentro del VSIX: {n}")
+
+        png = zf.read("extension/icon.png")
+        if png[:8] != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("extension/icon.png no es un PNG válido")
+        w, h = struct.unpack(">II", png[16:24])
+        if w < 128 or h < 128:
+            raise RuntimeError(f"El ícono debe medir al menos 128x128 px (actual: {w}x{h})")
 
         ET.fromstring(zf.read("[Content_Types].xml"))
         manifest = ET.fromstring(zf.read("extension.vsixmanifest"))

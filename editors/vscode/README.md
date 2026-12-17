@@ -27,7 +27,7 @@ cargo install lux-compiler
 ## Instalación desde `.vsix`
 
 ```bash
-code --install-extension lux-vscode-5.0.5.vsix
+code --install-extension CARC3LT.lux-wasm
 ```
 
 O en VS Code: **Extensiones (`Ctrl+Shift+X`) → menú `...` → Install from VSIX...**.

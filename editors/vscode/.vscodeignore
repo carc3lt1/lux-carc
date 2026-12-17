@@ -1,0 +1,4 @@
+test_*.js
+empaquetar_vsix.py
+*.vsix
+.DS_Store
