@@ -7,7 +7,8 @@
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.0.5-informational.svg" alt="Lux v5.0.5" /></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/visual-studio-marketplace/v/CARC3LT.lux-wasm?label=VS%20Code&color=007ACC" alt="VS Code Marketplace" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/badge/VS%20Code-v5.0.5-007ACC?logo=visual-studio-code&logoColor=white" alt="VS Code Marketplace" /></a>
+  <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.0.5-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-396%20en%20verde-brightgreen.svg" alt="396 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="https://carc3lt1.github.io/lux-carc/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
