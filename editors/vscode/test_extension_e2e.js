@@ -38,6 +38,10 @@ class MarkdownString { constructor(value) { this.value = value; } }
 class Hover { constructor(contents, range) { this.contents = contents; this.range = range; } }
 class Diagnostic { constructor(range, message, severity) { this.range = range; this.message = message; this.severity = severity; } }
 class CompletionItem { constructor(label, kind) { this.label = label; this.kind = kind; } }
+class SnippetString { constructor(value) { this.value = value; } }
+class ParameterInformation { constructor(label) { this.label = label; } }
+class SignatureInformation { constructor(label, documentation) { this.label = label; this.documentation = documentation; this.parameters = []; } }
+class SignatureHelp { constructor() { this.signatures = []; this.activeSignature = 0; this.activeParameter = 0; } }
 class DocumentSymbol { constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, detail, kind, range, selectionRange, children: [] }); } }
 class CodeAction { constructor(title, kind) { this.title = title; this.kind = kind; } }
 class WorkspaceEdit {
@@ -58,6 +62,10 @@ const vscodeMock = {
   Hover,
   Diagnostic,
   CompletionItem,
+  SnippetString,
+  ParameterInformation,
+  SignatureInformation,
+  SignatureHelp,
   DocumentSymbol,
   CodeAction,
   WorkspaceEdit,
@@ -77,6 +85,7 @@ const vscodeMock = {
     }),
     registerHoverProvider: (_sel, p) => { hooks.providers.hover = p; return { dispose() {} }; },
     registerCompletionItemProvider: (_sel, p) => { hooks.providers.completion = p; return { dispose() {} }; },
+    registerSignatureHelpProvider: (_sel, p) => { hooks.providers.signatureHelp = p; return { dispose() {} }; },
     registerDefinitionProvider: (_sel, p) => { hooks.providers.definition = p; return { dispose() {} }; },
     registerDocumentSymbolProvider: (_sel, p) => { hooks.providers.symbols = p; return { dispose() {} }; },
     registerDocumentFormattingEditProvider: (_sel, p) => { hooks.providers.formatting = p; return { dispose() {} }; },
@@ -184,7 +193,22 @@ function esperarDiag() {
 
     const edits = await hooks.providers.formatting.provideDocumentFormattingEdits(doc, { tabSize: 4, insertSpaces: true });
     assert(edits.length > 0);
-    console.log("OK extension Providers (hover/completion/symbols/definition/formatting)");
+
+    const sig = await hooks.providers.signatureHelp.provideSignatureHelp(doc, new Position(4, 22));
+    assert(sig && sig.signatures.length >= 1 && sig.signatures[0].label.includes("doble"), "signatureHelp debe resolver 'doble'");
+
+    // 2b) Autocompletado contextual tras `pide ` y auditoría amarilla de coherencia
+    doc.version = 3;
+    doc._texto = "pide consola\npide cripto\nsea sin_usar = 1\nmuestra \"ok\"\n";
+    const p3 = esperarDiag();
+    hooks.events.change({ document: doc });
+    const d3 = await p3;
+    assert(d3.some((d) => d.severity === 1 && d.code === "pide-sin-uso"), "Debe advertir 'pide-sin-uso'");
+    assert(d3.some((d) => d.severity === 1 && d.code === "variable-sin-uso"), "Debe advertir 'variable-sin-uso'");
+
+    const compPide = await hooks.providers.completion.provideCompletionItems(doc, new Position(0, 5));
+    assert(compPide.some((c) => c.label === "consola") && !compPide.some((c) => c.label === "http_peticion"), "Tras 'pide ' solo debe sugerir capacidades");
+    console.log("OK extension Providers (hover/completion/signatureHelp/auditoria/symbols/definition/formatting)");
 
     // 3) Comando lux.auditar real sobre archivo .lux
     vscodeMock.window.activeTextEditor = { document: doc };
