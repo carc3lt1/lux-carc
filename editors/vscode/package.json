@@ -2,7 +2,7 @@
   "name": "lux-vscode",
   "displayName": "Lux — WebAssembly en Español",
   "description": "Soporte oficial para el lenguaje Lux: resaltado de sintaxis, snippets, auditoría de capacidades y servidor LSP nativo.",
-  "version": "5.0.4",
+  "version": "5.0.5",
   "publisher": "carc3lt",
   "license": "MIT",
   "repository": {

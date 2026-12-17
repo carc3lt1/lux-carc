@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.0.4-informational.svg" alt="Lux v5.0.4" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.0.5-informational.svg" alt="Lux v5.0.5" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-390%20en%20verde-brightgreen.svg" alt="390 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="https://carc3lt1.github.io/lux-carc/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
@@ -68,8 +68,9 @@ cargo build --release
 
 ---
 
-## Características principales (v5.0.4)
+## Características principales (v5.0.5)
 
+* **Diccionario LSP, Auditoría en vivo y Hardening (`v5.0.5`):** módulo opcional `diccionario` (230 entradas) con autocompletado contextual, snippets y `signatureHelp`, conversión exacta UTF-8/UTF-16, auditoría en vivo con sugerencias Levenshtein y Quick-Fixes en VS Code, 0 `unwrap()` en el frontend, idempotencia verificada en 37 ejemplos e instalador automático `instalar.sh`.
 * **Producción, IDE y Hardening (`v5.0.4`, 0 dependencias nuevas):**
   * **Extensión oficial de VS Code (`editors/vscode/`, `.vsix` en Releases):** cliente LSP JSON-RPC nativo sin `node_modules`, gramática TextMate alineada al 100 % con `src/lux.pest`, snippets y comandos integrados.
   * **Hardening anti-dump (`src/boveda.rs`):** `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0` en Linux/Android, `mlock` + `MADV_DONTDUMP` con conteo por página en `BufferSecreto` y limpieza volátil antes de `munlock`.
@@ -647,7 +648,7 @@ Instalación desde el `.vsix` incluido en cada GitHub Release o empaquetado loca
 
 ```bash
 python3 editors/vscode/empaquetar_vsix.py
-code --install-extension editors/vscode/lux-vscode-5.0.4.vsix
+code --install-extension editors/vscode/lux-vscode-5.0.5.vsix
 ```
 
 ## Hardening anti-dump (bóveda `.luxb` y secretos en RAM)
