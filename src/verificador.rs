@@ -1216,7 +1216,7 @@ impl Verificador {
                 inmutable,
                 linea,
             } => {
-                if self.inmutables.last().unwrap().contains(nombre) {
+                if self.inmutables.last().is_some_and(|ambito| ambito.contains(nombre)) {
                     return Err(format!(
                         "Línea {}: no se puede redeclarar '{}' porque ya fue declarada con 'fijo' en este ámbito",
                         linea, nombre
@@ -1240,14 +1240,23 @@ impl Verificador {
                         ));
                     }
                 }
-                self.ambitos
-                    .last_mut()
-                    .unwrap()
-                    .insert(nombre.clone(), tipo_val);
+                let ambito_actual = self.ambitos.last_mut().ok_or_else(|| {
+                    format!(
+                        "Línea {}: error interno del verificador (pila de ámbitos vacía)",
+                        linea
+                    )
+                })?;
+                ambito_actual.insert(nombre.clone(), tipo_val);
+                let inm_actual = self.inmutables.last_mut().ok_or_else(|| {
+                    format!(
+                        "Línea {}: error interno del verificador (pila de inmutabilidad vacía)",
+                        linea
+                    )
+                })?;
                 if *inmutable {
-                    self.inmutables.last_mut().unwrap().insert(nombre.clone());
+                    inm_actual.insert(nombre.clone());
                 } else {
-                    self.inmutables.last_mut().unwrap().remove(nombre);
+                    inm_actual.remove(nombre);
                 }
                 Ok(())
             }

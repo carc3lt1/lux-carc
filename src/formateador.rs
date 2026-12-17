@@ -493,4 +493,84 @@ mod tests {
         let render2 = formatear_expr(&ast2);
         assert_eq!(render1, render2, "round-trip AST debe ser idempotente");
     }
+
+    #[test]
+    fn test_idempotencia_y_integridad_sobre_todos_los_ejemplos() {
+        fn recolectar_lux(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let mut entradas: Vec<_> = std::fs::read_dir(dir)
+                .expect("leer carpeta ejemplos")
+                .filter_map(|e| e.ok())
+                .collect();
+            entradas.sort_by_key(|e| e.path());
+            for entrada in entradas {
+                let ruta = entrada.path();
+                if ruta.is_dir() {
+                    recolectar_lux(&ruta, out);
+                } else if ruta.extension().and_then(|e| e.to_str()) == Some("lux") {
+                    out.push(ruta);
+                }
+            }
+        }
+
+        let raiz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ejemplos");
+        let mut archivos = Vec::new();
+        recolectar_lux(&raiz, &mut archivos);
+        assert!(
+            archivos.len() >= 30,
+            "Se esperaban al menos 30 ejemplos .lux, encontrados {}",
+            archivos.len()
+        );
+
+        let mut verificados_ast = 0usize;
+        for ruta in &archivos {
+            let src = std::fs::read_to_string(ruta)
+                .unwrap_or_else(|e| panic!("No se pudo leer {:?}: {}", ruta, e));
+
+            for sangria in [4usize, 2usize] {
+                let f1 = formatear_codigo(&src, sangria);
+                let f2 = formatear_codigo(&f1, sangria);
+                assert_eq!(
+                    f1, f2,
+                    "Formateador no idempotente (sangría {}) en {:?}",
+                    sangria, ruta
+                );
+            }
+
+            let f1 = formatear_codigo(&src, 4);
+
+            // Todos los comentarios de línea completa deben conservarse intactos
+            for linea in src.lines() {
+                let t = linea.trim();
+                if t.starts_with("//") {
+                    assert!(
+                        f1.lines().any(|l| l.trim() == t),
+                        "Comentario perdido tras formatear {:?}: {}",
+                        ruta,
+                        t
+                    );
+                }
+            }
+
+            // Si el original compila y verifica sin imports relativos externos, el formateado también
+            if let Ok(prog1) = crate::cargador::cargar_desde_codigo(&src, None) {
+                let prog2 = crate::cargador::cargar_desde_codigo(&f1, None).unwrap_or_else(|e| {
+                    panic!("El código formateado dejó de parsear en {:?}: {}", ruta, e)
+                });
+                if crate::verificador::verificar(&prog1).is_ok() {
+                    crate::verificador::verificar(&prog2).unwrap_or_else(|e| {
+                        panic!(
+                            "El código formateado rompió la verificación en {:?}: {}",
+                            ruta, e
+                        )
+                    });
+                }
+                verificados_ast += 1;
+            }
+        }
+
+        assert!(
+            verificados_ast > 0,
+            "Ningún ejemplo pudo verificarse en el round-trip AST"
+        );
+    }
 }
