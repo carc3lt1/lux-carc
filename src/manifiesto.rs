@@ -2341,6 +2341,9 @@ pub fn capacidades_solicitadas(caps: &Capacidades) -> Vec<&'static str> {
     if caps.tiempo {
         out.push("tiempo");
     }
+    if caps.cronos {
+        out.push("cronos");
+    }
     if caps.cripto {
         out.push("cripto");
     }

@@ -26,6 +26,7 @@ pub struct Capacidades {
     pub entorno_libre: bool,
     pub vars_entorno: Vec<String>,
     pub tiempo: bool,
+    pub cronos: bool,
     pub cripto: bool,
     pub red: bool,
     pub red_libre: bool,
@@ -61,6 +62,7 @@ impl Capacidades {
         check_bool("consola", self.consola, limite.consola, &mut violaciones);
         check_bool("teclado", self.teclado, limite.teclado, &mut violaciones);
         check_bool("tiempo", self.tiempo, limite.tiempo, &mut violaciones);
+        check_bool("cronos", self.cronos, limite.cronos, &mut violaciones);
         check_bool("cripto", self.cripto, limite.cripto, &mut violaciones);
         check_bool("estado", self.estado, limite.estado, &mut violaciones);
 
@@ -321,6 +323,7 @@ impl Capacidades {
             || self.sistema
             || self.entorno
             || self.tiempo
+            || self.cronos
             || self.cripto
             || self.red
             || self.base_datos
@@ -566,6 +569,9 @@ impl Capacidades {
         if self.tiempo {
             lista.push("tiempo".to_string());
         }
+        if self.cronos {
+            lista.push("cronos".to_string());
+        }
         if self.cripto {
             lista.push("cripto".to_string());
         }
@@ -617,6 +623,8 @@ impl Capacidades {
                     c.agregar_entorno(Some(var));
                 } else if it == "tiempo" {
                     c.tiempo = true;
+                } else if it == "cronos" {
+                    c.cronos = true;
                 } else if it == "cripto" {
                     c.cripto = true;
                 } else if it == "red" {

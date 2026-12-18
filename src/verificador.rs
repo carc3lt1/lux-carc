@@ -18,6 +18,7 @@ const CAPACIDADES_DISPONIBLES: &[&str] = &[
     "entorno",
     "cripto",
     "tiempo",
+    "cronos",
     "red",
 ];
 
@@ -692,6 +693,11 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         // tiempo
         ("ahora_ms", vec![], Tipo::Entero),
         ("dormir", vec![Tipo::Entero], Tipo::Vacio),
+        // cronos (multiversos / backtracking determinista)
+        ("cronos_elegir", vec![Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        ("cronos_exigir", vec![Tipo::Booleano], Tipo::Vacio),
+        ("cronos_puntuar", vec![Tipo::Entero], Tipo::Vacio),
+        ("cronos_universo", vec![], Tipo::Entero),
         // cripto (ring)
         ("sha256", vec![Tipo::Texto], Tipo::Texto),
         ("sha256_bytes", vec![Tipo::Bytes], Tipo::Texto),
@@ -912,6 +918,15 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
                         ));
                     }
                     v.capacidades.tiempo = true;
+                }
+                "cronos" => {
+                    if recurso.is_some() {
+                        return Err(format!(
+                            "Línea {}: 'pide cronos' no acepta un recurso específico",
+                            linea
+                        ));
+                    }
+                    v.capacidades.cronos = true;
                 }
                 "red" => {
                     if let Some(dest) = recurso {
@@ -2697,6 +2712,14 @@ impl Verificador {
                     "ahora_ms" | "dormir" | "tarea_detener" if !self.capacidades.tiempo => {
                         return Err(format!(
                             "Línea {}: '{}()' requiere permiso de tiempo (agrega 'pide tiempo' al inicio)",
+                            linea, nombre
+                        ));
+                    }
+                    "cronos_elegir" | "cronos_exigir" | "cronos_puntuar" | "cronos_universo"
+                        if !self.capacidades.cronos =>
+                    {
+                        return Err(format!(
+                            "Línea {}: '{}()' requiere permiso de cronos (agrega 'pide cronos' al inicio)",
                             linea, nombre
                         ));
                     }

@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v5.1.1
+# Diccionario de Sintaxis — Lux v5.2.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -248,6 +248,7 @@ Sin declaraciones `pide`, el binario `.wasm` compila como **caja cerrada pura (0
 | `pide consola` | Consola estándar | Sentencia `muestra` |
 | `pide teclado` | Entrada estándar | `leer()` |
 | `pide tiempo` | Reloj y pausas | `ahora_ms()`, `dormir()`, `tarea_cada()`, `tarea_detener()` |
+| `pide cronos` | Multiversos y backtracking determinista (`v5.2.0`) | `cronos_elegir()`, `cronos_exigir()`, `cronos_puntuar()`, `cronos_universo()` |
 | `pide cripto` | Criptografía (`ring`) | `sha256*`, `hmac_sha256*`, `hex_*`, `base64*`, `aleatorio_bytes`, `uuid_v4`, `comparar_constante` |
 | `pide estado` | Estado persistente en host | `estado_*`, `kv_*`, `cola_*`, `metricas_prometheus`, `recarga_pendiente` (y `enjambre_migrar` junto con `pide red`) |
 | `pide kernel` | Microkernel completo (`v3.5.0`) | Todas las 15 primitivas `kernel_*` sobre cualquier dirección `lux://` o `@pid` |
@@ -1110,3 +1111,30 @@ lux firmar agente.wasm --clave mi_llave.key --autor "CARC3LT" --salida agente_fi
 lux espectro emitir agente_firmado.wasm --perfil ultra-turbo --red 1.8 --stdout \
   | lux espectro escuchar-vivo --rate 48000 --perfil auto --exigir-firma --clave-publica @<hex_ed25519> --ejecutar
 ```
+
+---
+
+## 23. Lux Cronos — Multiversos y Backtracking Determinista (`v5.2.0`)
+
+**Lux Cronos** añade ejecución no determinista controlada sobre WebAssembly mediante una **cinta de decisiones determinista** (DFS lexicográfico con poda inmediata por *trap* WASM). Requiere declarar `pide cronos` y mantiene aislamiento estricto: `lux cronos` rechaza capacidades con efectos secundarios (`archivos`, `sistema`, `red`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `teclado`) para garantizar que las líneas temporales colapsadas nunca alteren el exterior.
+
+### Funciones nativas (`pide cronos`)
+
+| Función | Firma | Comportamiento |
+| :--- | :--- | :--- |
+| `cronos_elegir` | `cronos_elegir(min: entero, max: entero) -> entero` | Bifurca el universo actual en una rama por cada entero en `[min, max]` |
+| `cronos_exigir` | `cronos_exigir(condicion: booleano)` | Colapsa la línea temporal al instante si `condicion` es falsa y retrocede al siguiente universo |
+| `cronos_puntuar` | `cronos_puntuar(puntos: entero)` | Asigna puntuación al universo actual para optimización en `--modo mejor` |
+| `cronos_universo` | `cronos_universo() -> entero` | Devuelve el ID numérico de la línea temporal en ejecución |
+
+### Subcomando CLI `lux cronos`
+
+```bash
+# Primera solución válida (defecto)
+lux cronos problema.lux
+
+# Explorar todo el espacio y conservar la mejor puntuación
+lux cronos mochila.lux --modo mejor --json
+
+# Recolectar todas las soluciones con límites de seguridad explícitos
+lux cronos reinas.wasm --modo todos --max-universos 10000 --max-profundidad 64 --max-pasos 5000000

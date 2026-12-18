@@ -738,6 +738,12 @@ fn compilar_con_target_interno(
         add_host("tarea_cada", 40, Tipo::Entero);
         add_host("tarea_detener", 7, Tipo::Vacio);
     }
+    if caps.cronos {
+        add_host("cronos_elegir", 47, Tipo::Entero);
+        add_host("cronos_exigir", 4, Tipo::Vacio);
+        add_host("cronos_puntuar", 7, Tipo::Vacio);
+        add_host("cronos_universo", 16, Tipo::Entero);
+    }
     if caps.estado {
         add_host("estado_guardar", 31, Tipo::Vacio);
         add_host("estado_leer", 32, Tipo::Texto);

@@ -177,6 +177,7 @@ pub(crate) struct EstadoHost {
     luxnet: std::sync::Arc<crate::lxp::GestorLuxNet>,
     puente: std::sync::Arc<crate::puente::GestorPuente>,
     hotswap_arranque: Option<std::sync::Arc<SenalArranqueHotswap>>,
+    cronos: Option<crate::cronos::EstadoCintaCronos>,
 }
 
 fn exigir_permiso_archivos(caller: &Caller<'_, EstadoHost>) -> Result<Vec<String>, String> {
@@ -216,6 +217,7 @@ fn tiene_capacidad_por_nombre(caps: &Capacidades, nombre: &str) -> bool {
         "consola" => caps.consola,
         "teclado" => caps.teclado,
         "tiempo" => caps.tiempo,
+        "cronos" => caps.cronos,
         "cripto" => caps.cripto,
         "archivos" => caps.archivos,
         "base_datos" => caps.base_datos,
@@ -248,6 +250,10 @@ pub(crate) fn capacidades_requeridas_import(
         ("lux", "ejecutar_comando" | "ejecutar_shell" | "argumentos") => Ok(&["sistema"]),
         ("lux", "var_entorno") => Ok(&["entorno"]),
         ("lux", "tarea_cada" | "tarea_detener" | "ahora_ms" | "dormir") => Ok(&["tiempo"]),
+        (
+            "lux",
+            "cronos_elegir" | "cronos_exigir" | "cronos_puntuar" | "cronos_universo",
+        ) => Ok(&["cronos"]),
         (
             "lux",
             "estado_guardar"
@@ -543,6 +549,7 @@ pub(crate) fn crear_estado_worker(
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
+        cronos: None,
     }
 }
 
@@ -618,6 +625,7 @@ fn construir_estado_host_ejecucion(
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
+        cronos: None,
     };
     (estado, limites)
 }
@@ -631,6 +639,158 @@ pub fn ejecutar_wasm_con_config(
     let (estado, limites) = construir_estado_host_ejecucion(caps, args, None, config);
     let _ = ejecutar_interno(wasm_bytes, caps, estado, limites)?;
     Ok(())
+}
+
+/// Ejecuta un módulo WASM bajo el motor de multiversos determinista de Lux Cronos.
+/// Compila el módulo y enlaza las funciones host una sola vez y aísla efectos secundarios.
+pub fn ejecutar_wasm_cronos(
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    args: Vec<String>,
+    config_ejec: ConfigEjecucion,
+    config_cronos: &crate::cronos::ConfigCronos,
+) -> Result<crate::cronos::ReporteCronos, String> {
+    config_cronos.validar()?;
+
+    // Aislamiento transaccional: las ramas colapsadas no pueden mutar disco, red, BD ni procesos.
+    let mut prohibidas = Vec::new();
+    if caps.archivos {
+        prohibidas.push("archivos");
+    }
+    if caps.sistema {
+        prohibidas.push("sistema");
+    }
+    if caps.red {
+        prohibidas.push("red");
+    }
+    if caps.base_datos {
+        prohibidas.push("base_datos");
+    }
+    if caps.estado {
+        prohibidas.push("estado");
+    }
+    if caps.kernel {
+        prohibidas.push("kernel");
+    }
+    if caps.luxnet {
+        prohibidas.push("luxnet");
+    }
+    if caps.puente {
+        prohibidas.push("puente");
+    }
+    if caps.docker {
+        prohibidas.push("docker");
+    }
+    if caps.teclado {
+        prohibidas.push("teclado");
+    }
+    if !prohibidas.is_empty() {
+        return Err(format!(
+            "Lux Cronos exige ejecución pura para aislar universos colapsados; retira las capacidades con efectos secundarios: {}",
+            prohibidas.join(", ")
+        ));
+    }
+
+    let mut cfg_wasmi = Config::default();
+    cfg_wasmi.consume_fuel(true);
+    let engine = Engine::new(&cfg_wasmi);
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|e| format!("Error al cargar módulo WASM en Cronos: {}", e))?;
+    validar_imports_modulo_wasm(&module, caps)?;
+    let linker = construir_linker(&engine, caps)?;
+
+    let limites_rama = LimitesEjecucion {
+        max_memoria_bytes: config_cronos.memoria_max_mb.saturating_mul(1024 * 1024),
+        max_combustible: config_cronos.max_pasos_por_universo,
+    };
+
+    crate::cronos::explorar_multiverso(config_cronos, |cinta| {
+        let mut cfg_rama = config_ejec.clone();
+        cfg_rama.limites = limites_rama;
+        let (mut estado, _) =
+            construir_estado_host_ejecucion(caps, args.clone(), Some(""), cfg_rama);
+        estado.permisos_actuales = caps.serializar_permisos();
+
+        let cinta_dummy = crate::cronos::EstadoCintaCronos::nuevo(
+            0,
+            Vec::new(),
+            config_cronos.max_profundidad,
+            config_cronos.max_ramas_por_eleccion,
+        );
+        estado.cronos = Some(std::mem::replace(cinta, cinta_dummy));
+
+        let mut store = Store::new(&engine, estado);
+        store.limiter(|st| &mut st.limites);
+        store
+            .set_fuel(config_cronos.max_pasos_por_universo)
+            .map_err(|e| format!("Error configurando fuel en Cronos: {}", e))?;
+
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| format!("Error al instanciar WASM en Cronos: {}", e))?;
+        let start = instance
+            .get_typed_func::<(), ()>(&store, "_start")
+            .map_err(|e| format!("El módulo WASM no exporta '_start': {}", e))?;
+
+        let llamada = start.call(&mut store, ());
+        let pasos_consumidos = config_cronos
+            .max_pasos_por_universo
+            .saturating_sub(store.get_fuel().unwrap_or(0));
+
+        let err_lux_no_capturado = if llamada.is_err() {
+            leer_error_no_capturado(&store, &instance)
+        } else {
+            None
+        };
+
+        let mut estado_final = store.into_data();
+        if let Some(cinta_act) = estado_final.cronos.take() {
+            *cinta = cinta_act;
+        }
+
+        if let Some(fatal) = cinta.error_fatal() {
+            return Err(fatal.to_string());
+        }
+
+        match llamada {
+            Ok(()) => {
+                if let Some(motivo) = cinta.motivo_colapso().cloned() {
+                    Ok(crate::cronos::ResultadoRama::Colapsada {
+                        motivo,
+                        pasos_consumidos,
+                    })
+                } else {
+                    let salida = estado_final
+                        .salida_capturada
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
+                    Ok(crate::cronos::ResultadoRama::Sobrevivio {
+                        salida,
+                        pasos_consumidos,
+                    })
+                }
+            }
+            Err(e) => {
+                if let Some(motivo) = cinta.motivo_colapso().cloned() {
+                    return Ok(crate::cronos::ResultadoRama::Colapsada {
+                        motivo,
+                        pasos_consumidos,
+                    });
+                }
+                let detalle = e.to_string();
+                if detalle.to_ascii_lowercase().contains("fuel") {
+                    return Ok(crate::cronos::ResultadoRama::Colapsada {
+                        motivo: crate::cronos::MotivoColapso::CombustibleAgotado,
+                        pasos_consumidos,
+                    });
+                }
+                if let Some(msg) = err_lux_no_capturado {
+                    return Err(format!("Error no capturado en Cronos: {}", msg));
+                }
+                Err(crate::diagnostico::formatear_trap_wasm(&detalle))
+            }
+        }
+    })
 }
 
 pub fn ejecutar_wasm_boveda_con_config(
@@ -791,6 +951,7 @@ impl SesionHotSwap {
             luxnet: crate::lxp::GestorLuxNet::por_defecto(),
             puente: crate::puente::GestorPuente::nuevo(),
             hotswap_arranque: None,
+        cronos: None,
         };
         Self {
             estado: Some(estado),
@@ -953,6 +1114,7 @@ pub fn ejecutar_wasm_desde_paquete(
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
+        cronos: None,
     };
     let out = ejecutar_interno(&paquete.wasm_bytes, &caps, estado, limites)?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -1011,6 +1173,7 @@ pub fn ejecutar_wasm_grabando(
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
+        cronos: None,
     };
     let (estado_final, _res) = ejecutar_interno_con_estado(wasm_bytes, caps, estado, limites)?;
     match estado_final.caja_negra {
@@ -1071,6 +1234,7 @@ pub fn rebobinar_wasm(
         luxnet: crate::lxp::GestorLuxNet::por_defecto(),
         puente: crate::puente::GestorPuente::nuevo(),
         hotswap_arranque: None,
+        cronos: None,
     };
     let (estado_final, res) =
         ejecutar_interno_con_estado(&grabacion.wasm_bytes, &grabacion.caps, estado, limites)?;
@@ -1928,6 +2092,79 @@ pub(crate) fn construir_linker(
                 },
             )
             .map_err(|e| format!("Error enlazando dormir: {}", e))?;
+    }
+
+    // ---- LUX HOST: cronos (Multiversos / backtracking determinista) ----
+    if caps.cronos {
+        linker
+            .func_wrap(
+                "lux",
+                "cronos_elegir",
+                |mut caller: Caller<'_, EstadoHost>, min: i64, max: i64| -> Result<i64, wasmi::Error> {
+                    if let Some(cinta) = caller.data_mut().cronos.as_mut() {
+                        match cinta.elegir(min, max) {
+                            Ok(valor) => Ok(valor),
+                            Err(_) => Err(wasmi::Error::new("cronos:colapso")),
+                        }
+                    } else if min > max {
+                        Err(wasmi::Error::new(format!(
+                            "cronos_elegir({}, {}): dominio vacío",
+                            min, max
+                        )))
+                    } else {
+                        Ok(min)
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando cronos_elegir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cronos_exigir",
+                |mut caller: Caller<'_, EstadoHost>, condicion: i32| -> Result<(), wasmi::Error> {
+                    if let Some(cinta) = caller.data_mut().cronos.as_mut() {
+                        match cinta.exigir(condicion != 0) {
+                            Ok(()) => Ok(()),
+                            Err(_) => Err(wasmi::Error::new("cronos:colapso")),
+                        }
+                    } else if condicion != 0 {
+                        Ok(())
+                    } else {
+                        Err(wasmi::Error::new(
+                            "cronos_exigir falló en ejecución lineal (usa 'lux cronos' para explorar multiversos)",
+                        ))
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando cronos_exigir: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cronos_puntuar",
+                |mut caller: Caller<'_, EstadoHost>, puntos: i64| {
+                    if let Some(cinta) = caller.data_mut().cronos.as_mut() {
+                        cinta.puntuar(puntos);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando cronos_puntuar: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "cronos_universo",
+                |caller: Caller<'_, EstadoHost>| -> i64 {
+                    caller
+                        .data()
+                        .cronos
+                        .as_ref()
+                        .map(|c| c.id_universo() as i64)
+                        .unwrap_or(1)
+                },
+            )
+            .map_err(|e| format!("Error enlazando cronos_universo: {}", e))?;
     }
 
     // ---- LUX HOST: estado (Hot-Swapping / Enjambre) ----

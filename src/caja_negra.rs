@@ -430,6 +430,7 @@ fn w_caps(out: &mut Vec<u8>, c: &Capacidades) {
     w_bool(out, c.entorno_libre);
     w_vec_str(out, &c.vars_entorno);
     w_bool(out, c.tiempo);
+    w_bool(out, c.cronos);
     w_bool(out, c.cripto);
     w_bool(out, c.red);
     w_bool(out, c.red_libre);
@@ -541,6 +542,7 @@ impl<'a> CursorBytes<'a> {
             entorno_libre: self.r_bool()?,
             vars_entorno: self.r_vec_str()?,
             tiempo: self.r_bool()?,
+            cronos: self.r_bool()?,
             cripto: self.r_bool()?,
             red: self.r_bool()?,
             red_libre: self.r_bool()?,

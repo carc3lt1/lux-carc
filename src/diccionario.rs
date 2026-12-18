@@ -115,13 +115,14 @@ const ENTRADAS: &[EntradaDiccionario] = &[
     tipo!("lista", "Tipo colección lista<T>", "Lista dinámica homogénea indexada desde 0."),
     tipo!("mapa", "Tipo colección mapa<T>", "Diccionario clave-valor con claves `texto`."),
 
-    // --- Las 14 capacidades `pide` ---
+    // --- Las 15 capacidades `pide` ---
     cap!("consola", "Capacidad `pide consola`", "Habilita `muestra` para escribir en salida estándar.", Some("consola")),
     cap!("teclado", "Capacidad `pide teclado`", "Habilita `leer()` y `leer_todo()` sobre entrada estándar WASI (`fd_read`).", Some("teclado")),
     cap!("archivos", "Capacidad `pide archivos`", "Habilita lectura y escritura de archivos blindada por sandbox Zero-TOCTOU (`openat2`/`openat`, anti-symlink y anti-FIFO). Usa `pide archivos \"enlaces:<ruta>\"` para permitir enlaces simbólicos relativos internos únicamente en lectura e inspección (`leer_archivo`, `leer_bytes`, `listar_carpeta`, `existe_archivo`, `info_archivo`).", Some("archivos \"${1:./datos}\"")),
     cap!("sistema", "Capacidad `pide sistema`", "Capacidad privilegiada para ejecutar comandos del sistema operativo (soporta lista blanca granular `pide sistema \"comando\"`).", Some("sistema \"${1:echo}\"")),
     cap!("entorno", "Capacidad `pide entorno`", "Habilita lectura controlada de variables de entorno con lista blanca opcional.", Some("entorno \"${1:MI_VAR}\"")),
     cap!("tiempo", "Capacidad `pide tiempo`", "Habilita reloj del sistema (`ahora_ms`) y pausas (`dormir`).", Some("tiempo")),
+    cap!("cronos", "Capacidad `pide cronos`", "Habilita ejecución no determinista y exploración de multiversos (`cronos_elegir`, `cronos_exigir`, `cronos_puntuar`, `cronos_universo`).", Some("cronos")),
     cap!("cripto", "Capacidad `pide cripto`", "Habilita `uuid_v4`, `sha256`, `hmac_sha256`, `aleatorio_bytes` y primitivas `ring`.", Some("cripto")),
     cap!("red", "Capacidad `pide red`", "Habilita cliente/servidor HTTP, HTTPS, WebSockets, MQTT, TCP y TLS con control granular de destinos.", Some("red \"${1:127.0.0.1:8080}\"")),
     cap!("base_datos", "Capacidad `pide base_datos`", "Habilita SQLite embebido (soporta ruta granular o `\":memory:\"`).", Some("base_datos \"${1::memory:}\"")),
@@ -160,6 +161,12 @@ const ENTRADAS: &[EntradaDiccionario] = &[
     // --- Tiempo ---
     nat!("ahora_ms", "ahora_ms() -> entero", "Devuelve la marca de tiempo Unix actual en milisegundos (requiere `pide tiempo`).", Some("tiempo"), Some("ahora_ms()")),
     nat!("dormir", "dormir(ms: entero)", "Pausa la ejecución durante `ms` milisegundos (requiere `pide tiempo`).", Some("tiempo"), Some("dormir(${1:1000})")),
+
+    // --- Lux Cronos (Multiversos / backtracking determinista) ---
+    nat!("cronos_elegir", "cronos_elegir(min: entero, max: entero) -> entero", "Bifurca la línea temporal actual en una rama por cada entero en `[min, max]` (requiere `pide cronos`).", Some("cronos"), Some("cronos_elegir(${1:0}, ${2:9})")),
+    nat!("cronos_exigir", "cronos_exigir(condicion: booleano)", "Colapsa inmediatamente la línea temporal actual si `condicion` es falsa y retrocede al siguiente universo (requiere `pide cronos`).", Some("cronos"), Some("cronos_exigir(${1:condicion})")),
+    nat!("cronos_puntuar", "cronos_puntuar(puntos: entero)", "Asigna puntuación a la línea temporal actual para optimización con `--modo mejor` (requiere `pide cronos`).", Some("cronos"), Some("cronos_puntuar(${1:puntos})")),
+    nat!("cronos_universo", "cronos_universo() -> entero", "Devuelve el identificador numérico de la línea temporal actual (requiere `pide cronos`).", Some("cronos"), Some("cronos_universo()")),
 
     // --- Criptografía ---
     nat!("uuid_v4", "uuid_v4() -> texto", "Genera un UUID v4 criptográficamente seguro (registrado en Caja Negra; requiere `pide cripto`).", Some("cripto"), Some("uuid_v4()")),
@@ -530,7 +537,7 @@ mod tests {
             "red_filtro_estadisticas", "sacar", "sha256", "sha256_bytes", "sistema",
             "tarea_cada", "tcp_aceptar", "tcp_cerrar", "tcp_conectar", "tcp_escribir",
             "tcp_escuchar", "tcp_leer", "tcp_puente", "tcp_puerto", "tcp_timeout",
-            "teclado", "tiempo", "tls_aceptar", "tls_conectar", "tls_escuchar",
+            "cronos", "cronos_elegir", "cronos_exigir", "cronos_puntuar", "cronos_universo", "teclado", "tiempo", "tls_aceptar", "tls_conectar", "tls_escuchar",
             "traza_otlp_enviar", "uuid_v4", "ws_aceptar", "ws_cerrar", "ws_conectar",
             "ws_enviar", "ws_enviar_bytes", "ws_escuchar", "ws_puente_tcp", "ws_puerto",
             "ws_recibir", "ws_recibir_bytes",
@@ -545,7 +552,7 @@ mod tests {
             "Faltan entradas del verificador en src/diccionario.rs: {:?}",
             faltantes
         );
-        assert_eq!(capacidades().count(), 14);
+        assert_eq!(capacidades().count(), 15);
     }
 
     #[test]
