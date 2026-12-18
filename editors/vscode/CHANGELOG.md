@@ -1,5 +1,9 @@
 # Registro de cambios — Lux para VS Code
 
+## 5.1.0
+
+- Soporte de ecosistema para **Lux v5.1.0** con **Lux Espectro v4.1** (`lux espectro emitir|pulso|escuchar|escuchar-vivo`), capa física acústica OFDM/M-FSK + RLNC GF(256) y verificación Ed25519 en recepción.
+
 ## 5.0.5
 - Publicación oficial en Visual Studio Code Marketplace (`CARC3LT.lux-wasm`).
 - Soporte para el diccionario interno de Lux (`lux.diccionario.habilitado` y `lux.diccionario.snippets`) con 230 entradas y snippets interactivos.

@@ -44,6 +44,7 @@ mod runtime_mapa;
 mod runtime_texto;
 mod sanar;
 mod sandbox_fs;
+mod espectro;
 mod sello;
 mod servicio;
 mod sidecar;
@@ -1043,6 +1044,7 @@ fn ejecutar_cli() -> Result<(), String> {
             mostrar_ayuda();
             Ok(())
         }
+        Some("espectro") => espectro::ejecutar_cli_espectro(&args[2..]),
         Some("firmar") => ejecutar_cli_firmar(&args[2..]),
         Some("verificar") => ejecutar_cli_verificar(&args[2..]),
         Some("boveda") => ejecutar_cli_boveda(&args[2..]),
@@ -1188,6 +1190,12 @@ fn mostrar_ayuda() {
     println!("  lux relay [--escuchar host:puerto]                      Inicia un relay ciego E2E (LUXRLY01)");
     println!("  lux publicar <ruta> [--escuchar|--relay] [--nombre ...] Publica sitio y cápsulas WASM por LXP/1");
     println!("  lux navegar <lux://...> [--solo-auditar|--confiar]      Audita y abre sitios/cápsulas LuxNet");
+    println!();
+    println!("Lux Espectro v4.1 (capa física acústica OFDM/M-FSK + RLNC GF(256) + Ed25519):");
+    println!("  lux espectro emitir <archivo> [--perfil ...] (-o f.wav|--stdout)   Modula .wasm o datos a audio");
+    println!("  lux espectro pulso [--lat --lon --bpm --sos] (-o f.wav|--stdout)   Emite telemetría compacta");
+    println!("  lux espectro escuchar <f.wav> [--exigir-firma] [--ejecutar]        Decodifica y ejecuta desde WAV");
+    println!("  lux espectro escuchar-vivo [--rate Hz] [--exigir-firma] [--ejecutar] Escucha PCM en vivo por stdin");
     println!();
     println!("Ecosistema Políglota y OCI v4.0.0:");
     println!("  lux vnc <destino>                                       Visor gráfico LVNC/1 (celdas + RGBA 24-bit)");

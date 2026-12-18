@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "lux-compiler"
-version = "5.0.5"
+version = "5.1.0"
 dependencies = [
  "libc",
  "pest",

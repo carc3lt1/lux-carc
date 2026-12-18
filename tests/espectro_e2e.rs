@@ -1,0 +1,278 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn lux_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_lux")
+}
+
+fn dir_temp(nombre: &str) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let p = std::env::temp_dir().join(format!(
+        "lux_espectro_e2e_{}_{}_{}",
+        nombre,
+        std::process::id(),
+        ts
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn crear_identidad(ruta: &Path) -> String {
+    let out = Command::new(lux_bin())
+        .args(["identidad", "crear", "--archivo", &ruta.to_string_lossy()])
+        .output()
+        .expect("lux identidad crear");
+    assert!(
+        out.status.success(),
+        "fallo identidad crear: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find(|l| l.contains("ID completo"))
+        .and_then(|l| l.split_whitespace().last())
+        .expect("ID completo en salida")
+        .to_string()
+}
+
+fn compilar_capsula_prueba(dir: &Path) -> PathBuf {
+    let src = dir.join("hola_espectro.lux");
+    let wasm = dir.join("hola_espectro.wasm");
+    fs::write(&src, "pide consola\nmuestra \"OK_ESPECTRO_E2E\"\n").unwrap();
+
+    let out = Command::new(lux_bin())
+        .args([
+            "compilar",
+            &src.to_string_lossy(),
+            "-o",
+            &wasm.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux compilar");
+    assert!(
+        out.status.success(),
+        "fallo lux compilar: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wasm
+}
+
+#[test]
+fn e2e_espectro_pulso_wav_roundtrip() {
+    let dir = dir_temp("pulso");
+    let wav = dir.join("pulso.wav");
+
+    let emit = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "pulso",
+            "--lat",
+            "14.533300",
+            "--lon",
+            "-91.566700",
+            "--bpm",
+            "82",
+            "--temp",
+            "36.7",
+            "--bat",
+            "88",
+            "--sos",
+            "--perfil",
+            "ultra-turbo",
+            "--red",
+            "2.0",
+            "-o",
+            &wav.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux espectro pulso");
+    assert!(
+        emit.status.success(),
+        "fallo emitir pulso: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+
+    let rx = Command::new(lux_bin())
+        .args(["espectro", "escuchar", &wav.to_string_lossy()])
+        .output()
+        .expect("lux espectro escuchar");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        rx.status.success(),
+        "fallo escuchar pulso: {}",
+        String::from_utf8_lossy(&rx.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&rx.stdout);
+    assert!(stdout.contains("PULSO TELEMETRIA"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("82 BPM"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("ACTIVO"), "stdout:\n{}", stdout);
+}
+
+#[test]
+fn e2e_espectro_wasm_ed25519_y_streaming_vivo() {
+    let dir = dir_temp("ed25519");
+    let wasm = compilar_capsula_prueba(&dir);
+    let id_ok = dir.join("id_ok.key");
+    let id_otra = dir.join("id_otra.key");
+    let pub_ok = crear_identidad(&id_ok);
+    let pub_otra = crear_identidad(&id_otra);
+
+    // 1. Cápsula sin firma debe bloquearse con --exigir-firma
+    let wav_sin_firma = dir.join("sin_firma.wav");
+    let emit_sf = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "emitir",
+            &wasm.to_string_lossy(),
+            "--perfil",
+            "ultra-turbo",
+            "--red",
+            "1.5",
+            "-o",
+            &wav_sin_firma.to_string_lossy(),
+        ])
+        .output()
+        .expect("emitir sin firma");
+    assert!(emit_sf.status.success());
+
+    let rx_bloqueo_sf = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "escuchar",
+            &wav_sin_firma.to_string_lossy(),
+            "--exigir-firma",
+            "--ejecutar",
+        ])
+        .output()
+        .expect("escuchar sin firma");
+    assert!(
+        !rx_bloqueo_sf.status.success(),
+        "debió bloquear cápsula sin firma"
+    );
+
+    // 2. Firmar con Ed25519 y emitir por stdout (PCM s16le 48kHz)
+    let wasm_firmado = dir.join("firmado.wasm");
+    let firmar = Command::new(lux_bin())
+        .args([
+            "firmar",
+            &wasm.to_string_lossy(),
+            "--clave",
+            &id_ok.to_string_lossy(),
+            "--autor",
+            "CARC3LT",
+            "--salida",
+            &wasm_firmado.to_string_lossy(),
+        ])
+        .output()
+        .expect("lux firmar");
+    assert!(
+        firmar.status.success(),
+        "fallo firmar: {}",
+        String::from_utf8_lossy(&firmar.stderr)
+    );
+
+    let emit_pcm = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "emitir",
+            &wasm_firmado.to_string_lossy(),
+            "--perfil",
+            "ultra-turbo",
+            "--red",
+            "2.0",
+            "--stdout",
+        ])
+        .output()
+        .expect("emitir stdout");
+    assert!(emit_pcm.status.success());
+    assert!(!emit_pcm.stdout.is_empty());
+
+    // 3. Clave ajena debe ser rechazada en streaming en vivo
+    let mut rx_ajena = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "escuchar-vivo",
+            "--rate",
+            "48000",
+            "--perfil",
+            "auto",
+            "--exigir-firma",
+            "--clave-publica",
+            &pub_otra,
+            "--ejecutar",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn escuchar-vivo ajena");
+    if let Some(mut stdin) = rx_ajena.stdin.take() {
+        for chunk in emit_pcm.stdout.chunks(8192) {
+            if stdin.write_all(chunk).is_err() {
+                break;
+            }
+        }
+    }
+    let out_ajena = rx_ajena.wait_with_output().unwrap();
+    assert!(
+        !out_ajena.status.success(),
+        "debió rechazar clave pública ajena"
+    );
+
+    // 4. Clave confiable en vivo debe reconstruir, verificar Ed25519 y ejecutar
+    let rec_vivo = dir.join("vivo_ok.wasm");
+    let mut rx_ok = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "escuchar-vivo",
+            "--rate",
+            "48000",
+            "--perfil",
+            "auto",
+            "--exigir-firma",
+            "--clave-publica",
+            &pub_ok,
+            "--guardar",
+            &rec_vivo.to_string_lossy(),
+            "--ejecutar",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn escuchar-vivo ok");
+    if let Some(mut stdin) = rx_ok.stdin.take() {
+        for chunk in emit_pcm.stdout.chunks(8192) {
+            if stdin.write_all(chunk).is_err() {
+                break;
+            }
+        }
+    }
+    let out_ok = rx_ok.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    let stderr_ok = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(
+        out_ok.status.success(),
+        "fallo escuchar-vivo confiable:\nstdout:\n{}\nstderr:\n{}",
+        stdout_ok,
+        stderr_ok
+    );
+    assert!(stdout_ok.contains("RECIBIDO EN VIVO"), "stdout:\n{}", stdout_ok);
+    assert!(
+        stdout_ok.contains("Sello Ed25519: VALIDO (autor: CARC3LT)"),
+        "stdout:\n{}",
+        stdout_ok
+    );
+    assert!(stdout_ok.contains("OK_ESPECTRO_E2E"), "stdout:\n{}", stdout_ok);
+}
