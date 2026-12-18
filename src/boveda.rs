@@ -569,6 +569,7 @@ pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), St
         let c_ruta = ruta_a_cstring_llave(ruta)?;
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: c_ruta es un CString válido terminado en NUL y vivo durante open().
         let raw = unsafe { libc::open(c_ruta.as_ptr(), flags, 0o600 as libc::c_uint) };
         if raw < 0 {
             let err = std::io::Error::last_os_error();
@@ -588,8 +589,11 @@ pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), St
                 ),
             });
         }
+        // SAFETY: raw >= 0 recién devuelto por libc::open con propiedad exclusiva.
         let mut archivo = unsafe { File::from_raw_fd(raw) };
+        // SAFETY: libc::stat es una estructura C POD; todo ceros es un patrón de bits válido.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: archivo posee un fd abierto válido y &mut st es un puntero alineado en stack.
         if unsafe { libc::fstat(archivo.as_raw_fd(), &mut st) } != 0 {
             return Err(format!(
                 "No se pudo verificar fstat en '{}': {}",
@@ -603,6 +607,7 @@ pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), St
                 ruta.display()
             ));
         }
+        // SAFETY: archivo posee un descriptor abierto válido sobre un archivo regular verificado.
         if unsafe { libc::fchmod(archivo.as_raw_fd(), 0o600 as libc::mode_t) } != 0 {
             return Err(format!(
                 "No se pudieron fijar permisos 0600 en '{}': {}",
@@ -610,6 +615,7 @@ pub fn escribir_archivo_llave_seguro(ruta: &Path, llave: &[u8]) -> Result<(), St
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: archivo posee un descriptor abierto en modo escritura (O_WRONLY) válido.
         if unsafe { libc::ftruncate(archivo.as_raw_fd(), 0) } != 0 {
             return Err(format!(
                 "No se pudo truncar archivo llave '{}': {}",
@@ -684,6 +690,7 @@ pub fn leer_archivo_llave_seguro(
     let mut archivo = {
         let c_ruta = ruta_a_cstring_llave(ruta)?;
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: c_ruta es un CString válido terminado en NUL y vivo durante open().
         let raw = unsafe { libc::open(c_ruta.as_ptr(), flags, 0) };
         if raw < 0 {
             let err = std::io::Error::last_os_error();
@@ -703,8 +710,11 @@ pub fn leer_archivo_llave_seguro(
                 ),
             });
         }
+        // SAFETY: raw >= 0 recién devuelto por libc::open con propiedad exclusiva.
         let archivo = unsafe { File::from_raw_fd(raw) };
+        // SAFETY: libc::stat es una estructura C POD; todo ceros es un patrón de bits válido.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: archivo posee un fd abierto válido y &mut st es un puntero alineado en stack.
         if unsafe { libc::fstat(archivo.as_raw_fd(), &mut st) } != 0 {
             return Err(format!(
                 "No se pudo verificar fstat en '{}': {}",
@@ -2014,6 +2024,7 @@ mod tests {
         let fifo = dir.join("trampa.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString válido terminado en NUL y vivo durante mkfifo().
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );
@@ -2082,6 +2093,7 @@ mod tests {
                 rlim_cur: 1,
                 rlim_max: 1,
             };
+            // SAFETY: &mut lim apunta a un libc::rlimit válido y alineado en stack.
             let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
             assert_eq!(rc, 0);
             assert_eq!(lim.rlim_cur, 0);
@@ -2090,6 +2102,7 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             assert!(estado.no_dumpeable, "PR_SET_DUMPABLE debe aplicarse en Linux/Android");
+            // SAFETY: PR_GET_DUMPABLE consulta un flag entero del proceso actual sin punteros.
             let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
             assert_eq!(dumpable, 0, "El proceso no debe ser dumpeable");
         }

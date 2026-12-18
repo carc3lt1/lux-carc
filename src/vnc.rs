@@ -386,10 +386,12 @@ impl ModoRawTerminal {
     fn activar() -> Result<Self, String> {
         let fd = libc::STDIN_FILENO;
         let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: original es un MaybeUninit<libc::termios> alineado y válido para escritura por tcgetattr.
         let rc = unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) };
         if rc != 0 {
             return Err("No se pudo activar modo raw (¿stdin no es una terminal TTY?)".to_string());
         }
+        // SAFETY: tcgetattr devolvió 0, garantizando que toda la estructura termios fue inicializada.
         let original = unsafe { original.assume_init() };
         let mut raw = original;
         raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN);
@@ -398,6 +400,7 @@ impl ModoRawTerminal {
         raw.c_cc[libc::VMIN] = 0;
         raw.c_cc[libc::VTIME] = 1; // 100ms timeout para permitir salida limpia
 
+        // SAFETY: &raw apunta a un libc::termios completamente inicializado y válido para STDIN_FILENO.
         if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) } != 0 {
             return Err("Error aplicando configuración termios raw".to_string());
         }
@@ -416,6 +419,7 @@ impl Drop for ModoRawTerminal {
         let mut stdout = io::stdout();
         let _ = stdout.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
         let _ = stdout.flush();
+        // SAFETY: self.original fue inicializado en activar() y self.fd es STDIN_FILENO.
         unsafe {
             let _ = libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
         }

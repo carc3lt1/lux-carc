@@ -5660,6 +5660,7 @@ mod tests {
         let fifo = caja.join("trampa.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString válido terminado en NUL y vivo durante la llamada.
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );
@@ -10226,6 +10227,7 @@ sea _r = http_enviar("GET", "http://127.0.0.1:80/", h, "", "mil")
         let fifo = sub.join("trampa.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString válido terminado en NUL y vivo durante la llamada.
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );

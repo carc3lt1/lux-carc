@@ -146,6 +146,7 @@ impl ProcesoVigilado {
     fn terminar_limpio(&mut self, timeout: Duration) -> ExitStatus {
         let mut child = self.child.take().expect("proceso ya terminado");
         #[cfg(unix)]
+        // SAFETY: child.id() corresponde al subproceso vivo de lux vigilar antes de wait().
         unsafe {
             let pid = child.id() as libc::pid_t;
             libc::kill(pid, libc::SIGTERM);
@@ -189,6 +190,7 @@ impl Drop for ProcesoVigilado {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
             #[cfg(unix)]
+            // SAFETY: c es un subproceso vivo propiedad del guard Drop del test.
             unsafe {
                 libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
             }

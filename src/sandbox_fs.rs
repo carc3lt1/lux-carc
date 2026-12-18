@@ -244,6 +244,7 @@ mod imp {
     impl Drop for Fd {
         fn drop(&mut self) {
             if self.0 >= 0 {
+                // SAFETY: Fd posee en exclusiva el descriptor abierto (self.0 >= 0) y se cierra una sola vez en Drop.
                 unsafe {
                     libc::close(self.0);
                 }
@@ -256,6 +257,7 @@ mod imp {
     impl Drop for DirStream {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: DirStream posee en exclusiva el DIR* no nulo devuelto por fdopendir() y se cierra en Drop.
                 unsafe {
                     libc::closedir(self.0);
                 }
@@ -339,6 +341,8 @@ mod imp {
             mode,
             resolve,
         };
+        // SAFETY: dirfd es un directorio abierto válido, rel_c es CString NUL-terminated,
+        // &how apunta a un OpenHow #[repr(C)] válido y size_of::<OpenHow>() coincide con la ABI Linux.
         let res = unsafe {
             libc::syscall(
                 SYS_OPENAT2,
@@ -376,6 +380,7 @@ mod imp {
         {
             if let Ok(cwd) = std::env::current_dir() {
                 if let Ok(c_cwd) = os_a_cstring(cwd.as_os_str()) {
+                    // SAFETY: c_cwd es un CString terminado en NUL vivo durante open(); sin O_CREAT la forma de 2 args es válida.
                     let dfd = unsafe {
                         libc::open(
                             c_cwd.as_ptr(),
@@ -410,7 +415,9 @@ mod imp {
 
     fn mapear_error_dir(dirfd: libc::c_int, c_name: &CStr, err: io::Error) -> ErrorSandbox {
         if err.raw_os_error() == Some(libc::ENOTDIR) {
+            // SAFETY: libc::stat es POD; todo ceros es válido.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: dirfd es un directorio válido (o AT_FDCWD), c_name es CStr NUL-terminated y &mut st está alineado.
             if unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
                 == 0
                 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
@@ -430,6 +437,7 @@ mod imp {
         if rechazar_symlink_final {
             flags |= libc::O_NOFOLLOW;
         }
+        // SAFETY: c es un CString terminado en NUL vivo durante open(); flags no incluye O_CREAT.
         let fd = unsafe { libc::open(c.as_ptr(), flags) };
         if fd < 0 {
             let err = io::Error::last_os_error();
@@ -443,6 +451,7 @@ mod imp {
     }
 
     fn caminar_directorios(base: &Fd, comps: &[OsString], crear: bool) -> Result<Fd, ErrorSandbox> {
+        // SAFETY: base es un Fd abierto válido; F_DUPFD_CLOEXEC solo requiere el fd mínimo entero (0).
         let dup = unsafe { libc::fcntl(base.raw(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(ErrorSandbox::Io(io::Error::last_os_error()));
@@ -451,6 +460,7 @@ mod imp {
         for seg in comps {
             let c_seg = os_a_cstring(seg.as_os_str())?;
             if crear {
+                // SAFETY: cur es un Fd de directorio válido y c_seg es un CString terminado en NUL.
                 let rc = unsafe { libc::mkdirat(cur.raw(), c_seg.as_ptr(), 0o755 as libc::mode_t) };
                 if rc < 0 {
                     let e = io::Error::last_os_error();
@@ -459,6 +469,7 @@ mod imp {
                     }
                 }
             }
+            // SAFETY: cur es un Fd de directorio válido y c_seg es un CString terminado en NUL; sin O_CREAT.
             let next = unsafe {
                 libc::openat(
                     cur.raw(),
@@ -531,6 +542,7 @@ mod imp {
     }
 
     fn dup_fd_cloexec(fd: &Fd) -> Result<Fd, ErrorSandbox> {
+        // SAFETY: fd es un Fd abierto válido; F_DUPFD_CLOEXEC duplica con close-on-exec.
         let dup = unsafe { libc::fcntl(fd.raw(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(ErrorSandbox::Io(io::Error::last_os_error()));
@@ -542,6 +554,8 @@ mod imp {
         let mut cap = 256usize;
         loop {
             let mut buf = vec![0u8; cap];
+            // SAFETY: dirfd es un directorio válido, c_name es CStr NUL-terminated y buf tiene
+            // capacidad exactamente buf.len() bytes escribibles por readlinkat().
             let n = unsafe {
                 libc::readlinkat(
                     dirfd.raw(),
@@ -631,6 +645,7 @@ mod imp {
             let es_ultimo = cola.is_empty();
 
             if !es_ultimo || objetivo == ObjetivoManual::Directorio {
+                // SAFETY: cur es un Fd de directorio válido y c_seg es un CString terminado en NUL; sin O_CREAT.
                 let next = unsafe {
                     libc::openat(
                         cur.raw(),
@@ -644,7 +659,9 @@ mod imp {
                 }
                 let err = io::Error::last_os_error();
                 if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                    // SAFETY: libc::stat es POD; todo ceros es válido.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: cur es un Fd de directorio válido, c_seg es NUL-terminated y &mut st está alineado.
                     if unsafe {
                         libc::fstatat(
                             cur.raw(),
@@ -681,6 +698,7 @@ mod imp {
 
             match objetivo {
                 ObjetivoManual::ArchivoLectura => {
+                    // SAFETY: cur es un Fd de directorio válido y c_seg es un CString terminado en NUL; sin O_CREAT.
                     let raw = unsafe {
                         libc::openat(
                             cur.raw(),
@@ -709,7 +727,9 @@ mod imp {
                     return Err(mapear_error_apertura(err, false));
                 }
                 ObjetivoManual::Existe => {
+                    // SAFETY: libc::stat es POD; todo ceros es válido.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: cur es un Fd de directorio válido, c_seg es NUL-terminated y &mut st está alineado.
                     if unsafe {
                         libc::fstatat(
                             cur.raw(),
@@ -740,7 +760,9 @@ mod imp {
                     return Ok(ResultadoManual::Existe(true));
                 }
                 ObjetivoManual::InfoArchivo => {
+                    // SAFETY: libc::stat es POD; todo ceros es válido.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: cur es un Fd de directorio válido, c_seg es NUL-terminated y &mut st está alineado.
                     if unsafe {
                         libc::fstatat(
                             cur.raw(),
@@ -886,7 +908,9 @@ mod imp {
     }
 
     fn fstat_a_info(fd: &Fd) -> Result<InfoArchivo, ErrorSandbox> {
+        // SAFETY: libc::stat es POD; todo ceros es válido.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fd es un descriptor abierto válido y &mut st está alineado en stack.
         if unsafe { libc::fstat(fd.raw(), &mut st) } < 0 {
             return Err(mapear_error_apertura(io::Error::last_os_error(), false));
         }
@@ -942,6 +966,7 @@ mod imp {
                     let (dirs, ultimo) = rel_comps.split_at(rel_comps.len() - 1);
                     let padre = caminar_directorios(base_fd, dirs, false)?;
                     let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
+                    // SAFETY: padre es un Fd de directorio válido y c_ultimo es un CString terminado en NUL.
                     let raw = unsafe {
                         libc::openat(padre.raw(), c_ultimo.as_ptr(), flags, 0o666 as libc::c_uint)
                     };
@@ -962,7 +987,9 @@ mod imp {
 
     /// Comprueba vía `fstat(fd)` sobre el descriptor ya abierto que se trate de un archivo regular (`S_IFREG`).
     fn verificar_archivo_regular(fd: &Fd) -> Result<libc::stat, ErrorSandbox> {
+        // SAFETY: libc::stat es POD; todo ceros es válido.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fd es un descriptor abierto válido y &mut st está alineado en stack.
         if unsafe { libc::fstat(fd.raw(), &mut st) } < 0 {
             return Err(ErrorSandbox::Io(io::Error::last_os_error()));
         }
@@ -982,6 +1009,7 @@ mod imp {
                 MAX_LECTURA_BYTES
             )));
         }
+        // SAFETY: fd.into_raw() transfiere la propiedad exclusiva del descriptor abierto válido a File.
         let file = unsafe { std::fs::File::from_raw_fd(fd.into_raw()) };
         let mut buf = Vec::new();
         file.take(MAX_LECTURA_BYTES + 1).read_to_end(&mut buf)?;
@@ -995,12 +1023,15 @@ mod imp {
     }
 
     pub(super) fn listar_en_dirfd(dir_fd: &Fd) -> Result<Vec<String>, ErrorSandbox> {
+        // SAFETY: dir_fd es un Fd de directorio abierto válido; F_DUPFD_CLOEXEC duplica con close-on-exec.
         let dup = unsafe { libc::fcntl(dir_fd.raw(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(ErrorSandbox::Io(io::Error::last_os_error()));
         }
+        // SAFETY: dup >= 0 es un fd duplicado exclusivo; si fdopendir tiene éxito toma propiedad (cerrado en DirStream::drop).
         let dirp = unsafe { libc::fdopendir(dup) };
         if dirp.is_null() {
+            // SAFETY: fdopendir devolvió NULL, por lo que no tomó propiedad de dup y debemos cerrarlo aquí.
             unsafe {
                 libc::close(dup);
             }
@@ -1009,10 +1040,12 @@ mod imp {
         let stream = DirStream(dirp);
         let mut nombres = Vec::new();
         loop {
+            // SAFETY: stream.0 es un DIR* válido propiedad exclusiva de esta función (sin acceso concurrente).
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
                 break;
             }
+            // SAFETY: entry != NULL y d_name es una cadena C terminada en NUL válida hasta el siguiente readdir/closedir.
             let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
             let bytes = c_name.to_bytes();
             if bytes == b"." || bytes == b".." {
@@ -1025,12 +1058,15 @@ mod imp {
     }
 
     fn listar_cstrings_en_dirfd(dir_fd: &Fd) -> Result<Vec<CString>, ErrorSandbox> {
+        // SAFETY: dir_fd es un Fd de directorio abierto válido; F_DUPFD_CLOEXEC duplica con close-on-exec.
         let dup = unsafe { libc::fcntl(dir_fd.raw(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(ErrorSandbox::Io(io::Error::last_os_error()));
         }
+        // SAFETY: dup >= 0 es un fd duplicado exclusivo; si fdopendir tiene éxito toma propiedad (cerrado en DirStream::drop).
         let dirp = unsafe { libc::fdopendir(dup) };
         if dirp.is_null() {
+            // SAFETY: fdopendir devolvió NULL, por lo que no tomó propiedad de dup y debemos cerrarlo aquí.
             unsafe {
                 libc::close(dup);
             }
@@ -1039,10 +1075,12 @@ mod imp {
         let stream = DirStream(dirp);
         let mut nombres = Vec::new();
         loop {
+            // SAFETY: stream.0 es un DIR* válido propiedad exclusiva de esta función (sin acceso concurrente).
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
                 break;
             }
+            // SAFETY: entry != NULL y d_name es una cadena C terminada en NUL válida hasta el siguiente readdir/closedir.
             let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
             let bytes = c_name.to_bytes();
             if bytes == b"." || bytes == b".." {
@@ -1055,7 +1093,9 @@ mod imp {
 
     /// Borra un archivo o carpeta recursivamente relativo a `padre_fd` SIN seguir enlaces simbólicos jamás.
     fn borrar_en_dirfd(padre_fd: &Fd, nombre: &CStr) -> Result<(), ErrorSandbox> {
+        // SAFETY: libc::stat es POD; todo ceros es válido.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: padre_fd es un directorio válido, nombre es CStr NUL-terminated y &mut st está alineado.
         if unsafe {
             libc::fstatat(
                 padre_fd.raw(),
@@ -1069,6 +1109,7 @@ mod imp {
         }
 
         if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            // SAFETY: padre_fd es un directorio válido y nombre es CStr NUL-terminated; sin O_CREAT.
             let hijo_raw = unsafe {
                 libc::openat(
                     padre_fd.raw(),
@@ -1089,11 +1130,13 @@ mod imp {
                 borrar_en_dirfd(&hijo_fd, &ent)?;
             }
             drop(hijo_fd);
+            // SAFETY: padre_fd es un directorio válido y nombre es CStr NUL-terminated.
             if unsafe { libc::unlinkat(padre_fd.raw(), nombre.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
                 return Err(ErrorSandbox::Io(io::Error::last_os_error()));
             }
         } else {
             // Archivo regular, enlace simbólico, FIFO, etc.: borra solo la entrada sin seguir destino.
+            // SAFETY: padre_fd es un directorio válido y nombre es CStr NUL-terminated.
             if unsafe { libc::unlinkat(padre_fd.raw(), nombre.as_ptr(), 0) } < 0 {
                 return Err(ErrorSandbox::Io(io::Error::last_os_error()));
             }
@@ -1105,6 +1148,7 @@ mod imp {
         match resolver_objetivo(ruta, permitidas)? {
             RutaObjetivo::SinRestriccion(p) => {
                 let c = os_a_cstring(p.as_os_str())?;
+                // SAFETY: c es un CString terminado en NUL vivo durante open(); sin O_CREAT.
                 let raw = unsafe {
                     libc::open(
                         c.as_ptr(),
@@ -1151,6 +1195,7 @@ mod imp {
         let fd = match resolver_objetivo(ruta, permitidas)? {
             RutaObjetivo::SinRestriccion(p) => {
                 let c = os_a_cstring(p.as_os_str())?;
+                // SAFETY: c es un CString terminado en NUL vivo durante open() con modo 0o666.
                 let raw = unsafe {
                     libc::open(
                         c.as_ptr(),
@@ -1188,6 +1233,7 @@ mod imp {
             }
         };
 
+        // SAFETY: fd.into_raw() transfiere la propiedad exclusiva del descriptor abierto válido a File.
         let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw()) };
         file.write_all(datos)?;
         Ok(())
@@ -1197,7 +1243,9 @@ mod imp {
         match resolver_objetivo(ruta, permitidas)? {
             RutaObjetivo::SinRestriccion(p) => {
                 let c = os_a_cstring(p.as_os_str())?;
+                // SAFETY: libc::stat es POD; todo ceros es válido.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: AT_FDCWD es válido, c es CString NUL-terminated y &mut st está alineado.
                 if unsafe {
                     libc::fstatat(
                         libc::AT_FDCWD,
@@ -1286,7 +1334,9 @@ mod imp {
                 };
 
                 let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
+                // SAFETY: libc::stat es POD; todo ceros es válido.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: padre es un Fd de directorio válido, c_ultimo es NUL-terminated y &mut st está alineado.
                 if unsafe {
                     libc::fstatat(
                         padre.raw(),
@@ -1316,7 +1366,9 @@ mod imp {
         match resolver_objetivo(ruta, permitidas)? {
             RutaObjetivo::SinRestriccion(p) => {
                 let c = os_a_cstring(p.as_os_str())?;
+                // SAFETY: libc::stat es POD; todo ceros es válido.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: AT_FDCWD es válido, c es CString NUL-terminated y &mut st está alineado.
                 if unsafe {
                     libc::fstatat(
                         libc::AT_FDCWD,
@@ -1400,7 +1452,9 @@ mod imp {
                 };
 
                 let c_ultimo = os_a_cstring(ultimo[0].as_os_str())?;
+                // SAFETY: libc::stat es POD; todo ceros es válido.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: padre es un Fd de directorio válido, c_ultimo es NUL-terminated y &mut st está alineado.
                 if unsafe {
                     libc::fstatat(
                         padre.raw(),
@@ -1577,7 +1631,9 @@ mod imp {
                     };
                     let c_hoja = os_a_cstring(hoja)?;
                     // Verificar que el propio directorio raíz no fue reemplazado por un symlink
+                    // SAFETY: libc::stat es POD; todo ceros es válido.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: padre_fd es un directorio válido, c_hoja es NUL-terminated y &mut st está alineado.
                     if unsafe {
                         libc::fstatat(
                             padre_fd.raw(),
@@ -1981,6 +2037,7 @@ mod tests {
         let raiz = dir_prueba("fifo");
         let fifo = raiz.join("trampa.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_fifo es un CString terminado en NUL y vivo durante mkfifo().
         let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) };
         assert_eq!(rc, 0, "mkfifo debería crear la tubería de prueba");
 
@@ -2160,6 +2217,7 @@ mod tests {
         let fifo = sub.join("tubo.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString terminado en NUL y vivo durante mkfifo().
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );
@@ -2371,6 +2429,7 @@ mod tests {
         let fifo = sub.join("pipe.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString terminado en NUL y vivo durante mkfifo().
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );
@@ -2585,6 +2644,7 @@ mod tests {
         let fifo = sub.join("tubo.pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString terminado en NUL y vivo durante mkfifo().
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );
@@ -2686,6 +2746,7 @@ mod tests {
         let fifo = sub.join("pipe.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: c_fifo es un CString terminado en NUL y vivo durante mkfifo().
             unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600 as libc::mode_t) },
             0
         );

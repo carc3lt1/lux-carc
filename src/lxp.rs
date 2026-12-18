@@ -394,6 +394,7 @@ fn esperar_socket_legible(stream: &TcpStream, timeout_ms: u64) -> Result<bool, S
         };
         let espera = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
         loop {
+            // SAFETY: pfd es un libc::pollfd válido en el stack (nfds=1) y el fd pertenece a stream vivo.
             let rc = unsafe { libc::poll(&mut pfd, 1, espera) };
             if rc == 0 {
                 return Ok(false);

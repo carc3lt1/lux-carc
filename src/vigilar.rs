@@ -34,6 +34,8 @@ struct GuardiaSenales {
 impl GuardiaSenales {
     fn instalar() -> Result<Self, String> {
         SENAL_TERMINAR.store(false, Ordering::SeqCst);
+        // SAFETY: libc::sigaction es POD (zeroed seguro), manejador_terminar es async-signal-safe
+        // y prev_int/prev_term son punteros válidos en stack restaurados en Drop.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = manejador_terminar as *const () as usize;
@@ -67,6 +69,8 @@ impl GuardiaSenales {
 #[cfg(unix)]
 impl Drop for GuardiaSenales {
     fn drop(&mut self) {
+        // SAFETY: prev_int y prev_term fueron inicializados por sigaction() en instalar();
+        // null_mut() es válido para oldact según POSIX.
         unsafe {
             let _ = libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
             let _ = libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
@@ -112,6 +116,7 @@ fn aislar_grupo_proceso(_cmd: &mut Command) {}
 fn enviar_senal_proceso(pid: u32, sig: libc::c_int, grupo: bool) {
     if let Ok(pid_t) = libc::pid_t::try_from(pid) {
         if pid_t > 0 {
+            // SAFETY: pid_t > 0 evita kill(0) y kill(-1); POSIX define kill(-pid_t, sig) para el grupo.
             unsafe {
                 if grupo {
                     let rc = libc::kill(-pid_t, sig);

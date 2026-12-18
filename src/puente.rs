@@ -299,7 +299,8 @@ fn aplicar_aislamiento_unix(cmd: &mut Command, aislamiento: &ConfigAislamientoPu
     let aislar_red = aislamiento.aislar_red;
     let aislar_ipc = aislamiento.aislar_ipc;
 
-    // Solo operaciones async-signal-safe de libc dentro de pre_exec (sin heap ni mutex).
+    // SAFETY: el closure de pre_exec captura solo primitivos Copy y ejecuta únicamente
+    // syscalls async-signal-safe (setpgid, prctl, unshare, getrlimit/setrlimit) sin heap ni mutex.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
@@ -400,6 +401,7 @@ fn leer_con_limite<R: Read>(mut reader: R, limite: usize) -> Vec<u8> {
 fn terminar_grupo_pid(raw_pid: u32) {
     if let Ok(pid) = libc::pid_t::try_from(raw_pid) {
         if pid > 0 {
+            // SAFETY: pid > 0 validado; el hijo creó su propio grupo con setpgid(0, 0).
             unsafe {
                 let _ = libc::kill(-pid, libc::SIGKILL);
             }
@@ -1676,6 +1678,7 @@ mod tests {
         let pid = pid_raw as libc::pid_t;
         let limite = Instant::now() + Duration::from_millis(800);
         loop {
+            // SAFETY: señal 0 solo consulta la existencia del PID capturado en el test sin enviar señal.
             let rc = unsafe { libc::kill(pid, 0) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 return;

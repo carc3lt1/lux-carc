@@ -63,6 +63,8 @@ impl GuardiaSenales {
         SENAL_TERMINAR.store(false, Ordering::SeqCst);
         SENAL_RECARGAR.store(false, Ordering::SeqCst);
 
+        // SAFETY: libc::sigaction es POD (zeroed seguro), manejador_terminar/manejador_recargar solo
+        // escriben AtomicBool (async-signal-safe) y prev_* son punteros en stack restaurados en Drop.
         unsafe {
             let mut sa_term: libc::sigaction = std::mem::zeroed();
             sa_term.sa_sigaction = manejador_terminar as *const () as usize;
@@ -125,6 +127,7 @@ impl GuardiaSenales {
 #[cfg(unix)]
 impl Drop for GuardiaSenales {
     fn drop(&mut self) {
+        // SAFETY: prev_int, prev_term y prev_hup fueron inicializados por sigaction() en instalar_interno().
         unsafe {
             let _ = libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
             let _ = libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
@@ -993,6 +996,7 @@ impl<'a> GuardiaFlock<'a> {
     fn adquirir(fd: &'a OwnedFd) -> Result<Self, String> {
         let bfd = fd.as_fd();
         loop {
+            // SAFETY: bfd es un BorrowedFd válido derivado de un OwnedFd abierto.
             let rc = unsafe { libc::flock(bfd.as_raw_fd(), libc::LOCK_EX) };
             if rc == 0 {
                 return Ok(Self { fd: bfd });
@@ -1012,6 +1016,7 @@ impl<'a> GuardiaFlock<'a> {
 #[cfg(unix)]
 impl Drop for GuardiaFlock<'_> {
     fn drop(&mut self) {
+        // SAFETY: self.fd sigue abierto durante toda la vida de GuardiaFlock.
         unsafe {
             let _ = libc::flock(self.fd.as_raw_fd(), libc::LOCK_UN);
         }
@@ -1021,6 +1026,7 @@ impl Drop for GuardiaFlock<'_> {
 #[cfg(unix)]
 fn abrir_dir_contenedor(dir: &Path) -> Result<OwnedFd, String> {
     let c_dir = os_str_a_cstring(dir.as_os_str(), dir)?;
+    // SAFETY: c_dir es un CString terminado en NUL vivo durante open(); sin O_CREAT la forma de 2 args es válida.
     let raw = unsafe {
         libc::open(
             c_dir.as_ptr(),
@@ -1034,12 +1040,15 @@ fn abrir_dir_contenedor(dir: &Path) -> Result<OwnedFd, String> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: raw >= 0 recién devuelto por libc::open con propiedad exclusiva.
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 #[cfg(unix)]
 fn verificar_archivo_regular_fd(file: &File, ruta: &Path) -> Result<u64, String> {
+    // SAFETY: libc::stat es POD; inicializar a ceros es válido.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: file posee un fd abierto válido y &mut st es un puntero alineado en stack.
     if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
         return Err(format!(
             "No se pudo inspeccionar log '{}': {}",
@@ -1070,6 +1079,7 @@ fn abrir_archivo_log_en_dir(
         | libc::O_CREAT
         | libc::O_APPEND
         | libc::O_WRONLY;
+    // SAFETY: dir_fd es un OwnedFd de directorio válido y c_nombre es un CString terminado en NUL.
     let raw = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
@@ -1092,6 +1102,7 @@ fn abrir_archivo_log_en_dir(
             _ => format!("No se pudo abrir log '{}': {}", ruta_display.display(), err),
         });
     }
+    // SAFETY: raw >= 0 recién devuelto por libc::openat con propiedad exclusiva.
     let file = unsafe { File::from_raw_fd(raw) };
     let tamano = verificar_archivo_regular_fd(&file, ruta_display)?;
     Ok((file, tamano))
@@ -1104,7 +1115,9 @@ fn validar_entrada_regular_en_dir(
     ruta_display: &Path,
 ) -> Result<bool, String> {
     let c_nombre = os_str_a_cstring(nombre, ruta_display)?;
+    // SAFETY: libc::stat es POD; inicializar a ceros es válido.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: dir_fd es un directorio abierto válido, c_nombre es NUL-terminated y &mut st está alineado.
     let rc = unsafe {
         libc::fstatat(
             dir_fd.as_raw_fd(),
@@ -1157,6 +1170,7 @@ fn nombre_respaldo_os(base: &OsStr, indice: usize) -> OsString {
 #[cfg(unix)]
 fn unlink_en_dir(dir_fd: &OwnedFd, nombre: &OsStr, ruta_display: &Path) -> Result<(), String> {
     let c_nombre = os_str_a_cstring(nombre, ruta_display)?;
+    // SAFETY: dir_fd es un directorio abierto válido y c_nombre es un CString terminado en NUL.
     let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_nombre.as_ptr(), 0) };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
@@ -1181,6 +1195,7 @@ fn rename_en_dir(
 ) -> Result<(), String> {
     let c_origen = os_str_a_cstring(origen, ruta_display)?;
     let c_destino = os_str_a_cstring(destino, ruta_display)?;
+    // SAFETY: dir_fd es válido y c_origen/c_destino son CString terminados en NUL vivos durante renameat().
     let rc = unsafe {
         libc::renameat(
             dir_fd.as_raw_fd(),
@@ -1954,6 +1969,7 @@ pub fn proceso_vivo(pid: u32) -> bool {
     if pid_t <= 0 {
         return false;
     }
+    // SAFETY: pid_t > 0 validado; la señal 0 solo consulta existencia del proceso sin entregar señal.
     let rc = unsafe { libc::kill(pid_t, 0) };
     if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
         return false;
@@ -1978,6 +1994,7 @@ pub fn proceso_vivo(pid: u32) -> bool {
 fn enviar_sigterm_proceso(pid: u32, grupo: bool) {
     if let Ok(pid_t) = libc::pid_t::try_from(pid) {
         if pid_t > 0 {
+            // SAFETY: pid_t > 0 evita kill(0) y kill(-1); POSIX define kill(-pid_t, SIGTERM) para el grupo.
             unsafe {
                 if grupo {
                     let rc = libc::kill(-pid_t, libc::SIGTERM);
@@ -1996,6 +2013,7 @@ fn enviar_sigterm_proceso(pid: u32, grupo: bool) {
 fn enviar_sigkill_proceso(pid: u32, grupo: bool) {
     if let Ok(pid_t) = libc::pid_t::try_from(pid) {
         if pid_t > 0 {
+            // SAFETY: pid_t > 0 evita kill(0) y kill(-1); POSIX define kill(-pid_t, SIGKILL) para el grupo.
             unsafe {
                 if grupo {
                     let _ = libc::kill(-pid_t, libc::SIGKILL);
@@ -3594,6 +3612,7 @@ pub fn iniciar_segundo_plano(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // SAFETY: el closure no captura estado y solo invoca libc::setsid() y last_os_error() (async-signal-safe).
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -4852,6 +4871,7 @@ entrada = "crudo.wasm"
         // 2. Pre-existente FIFO en .log -> rechazado sin bloquearse
         let log_fifo = dir.join("pre_fifo.log");
         let c_fifo = CString::new(log_fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_fifo es un CString terminado en NUL y vivo durante mkfifo().
         let rc_fifo = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
         assert_eq!(
             rc_fifo,

@@ -43,3 +43,6 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

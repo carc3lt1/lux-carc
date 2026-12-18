@@ -1168,6 +1168,7 @@ fn e2e_servicio_logs_seguir_rotacion_y_sigterm() {
 
     // Terminar limpio con SIGTERM
     let pid = child.id() as libc::pid_t;
+    // SAFETY: pid proviene de un Child vivo propiedad del test; SIGTERM solicita apagado ordenado.
     let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
     assert_eq!(rc, 0);
 
