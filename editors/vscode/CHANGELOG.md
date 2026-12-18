@@ -1,5 +1,9 @@
 # Registro de cambios — Lux para VS Code
 
+## 5.1.1
+
+- Sugerencias Levenshtein integradas en el CLI principal y en `lux espectro` (subcomandos, perfiles acústicos y banderas) y sincronización de `SINTAXIS.md` / `README.md`.
+
 ## 5.1.0
 
 - Soporte de ecosistema para **Lux v5.1.0** con **Lux Espectro v4.1** (`lux espectro emitir|pulso|escuchar|escuchar-vivo`), capa física acústica OFDM/M-FSK + RLNC GF(256) y verificación Ed25519 en recepción.

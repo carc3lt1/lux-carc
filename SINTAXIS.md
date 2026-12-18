@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v5.1.0
+# Diccionario de Sintaxis — Lux v5.1.1
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -1062,12 +1062,12 @@ lux compilar programa.lux --target edge
 
 ---
 
-## 21. Diccionario LSP, Auditoría en Vivo y Corrector Levenshtein (`v5.0.5 – v5.1.0`)
+## 21. Diccionario LSP, Auditoría en Vivo y Corrector Levenshtein (`v5.0.5 – v5.1.1`)
 
 El compilador, el servidor `lux lsp` y el CLI incorporan detección de errores tipográficos basada en distancia de Levenshtein (`diagnostico::sugerir_cercano` y `diccionario::sugerir_similares`):
 
 * **Código `.lux` y LSP (`v5.0.5`):** autocompletado contextual, `signatureHelp`, auditoría en vivo (capacidades `pide` sin usar, identificadores/funciones mal escritas) y *Quick-Fixes* automáticos en VS Code.
-* **CLI y subcomandos (`v5.1.0`):** sugerencias automáticas `¿Quisiste decir '...'?` ante errores de escritura en subcomandos principales (`lux espector` → `lux espectro`), subcomandos de `lux espectro`, perfiles acústicos y banderas (`--exigir-fimra` → `--exigir-firma`).
+* **CLI y subcomandos (`v5.1.1`):** sugerencias automáticas `¿Quisiste decir '...'?` ante errores de escritura en subcomandos principales (`lux espector` → `lux espectro`), subcomandos de `lux espectro`, perfiles acústicos y banderas (`--exigir-fimra` → `--exigir-firma`).
 
 ---
 
