@@ -528,7 +528,7 @@ fn cmd_escuchar_vivo(args: &[String]) -> Result<(), String> {
             for c in 0..canales {
                 let off = base + c * bytes_por_muestra;
                 let s = if es_f32 {
-                    f32::from_le_bytes(resto[off..off + 4].try_into().unwrap())
+                    f32::from_le_bytes([resto[off], resto[off + 1], resto[off + 2], resto[off + 3]])
                 } else {
                     (i16::from_le_bytes([resto[off], resto[off + 1]]) as f32) / 32768.0
                 };

@@ -8,8 +8,8 @@ Este documento describe de forma directa qué fronteras de seguridad impone **Lu
 
 | Serie | Soporte de seguridad | Notas |
 | --- | --- | --- |
-| `5.0.x` | Activo | Rama actual: Edge sin JS, Hot-Swap atómico, binarios autónomos, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
-| `< 5.0.0` | Sin soporte | Se recomienda actualizar a `5.0.x` |
+| `5.2.x` | Activo | Rama actual: Lux Cronos (`pide cronos`), Lux Espectro v4.1 con límites endurecidos y fuzzing, Edge sin JS, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
+| `< 5.2.0` | Sin soporte | Se recomienda actualizar a `5.2.x` |
 
 ---
 
@@ -44,6 +44,21 @@ Cuando ejecutas código WASM no confiable o parcialmente confiable sobre `lux`:
 6. **Resistencia anti-HashDoS en mapas WASM (`src/runtime_mapa.rs`)**
    - Los mapas nativos en WASM puro utilizan semilla por tabla, mezcla no lineal por byte con rotación y finalizador de avalancha (`fmix32`), factor de carga del 50 % y re-semillado adaptativo ante sondeos largos sin introducir imports del host.
    - En el host, las estructuras de cabeceras HTTP usan `BTreeMap` (`O(log n)`) o `std::collections::HashMap` con `RandomState` (SipHash) y límites explícitos de tamaño.
+
+7. **Lux Espectro — Capa física acústica y parsers no confiables (`src/espectro/`, `src/fuzz_parsers.rs`)**
+   - Todo audio y flujo demodulado se trata como entrada hostil: el descompresor LZSS impone un tope estricto de **2 MiB**, rechaza cabeceras con relación de expansión imposible (`> 9x`) y evita pre-asignaciones grandes antes de decodificar; el lector WAV acota el tamaño de entrada (**64 MiB**), frecuencias (`8 000–192 000 Hz`), canales (`1–8`), aritmética de *chunks* con `checked_add` y duración remuestreada.
+   - Cada gota RLNC lleva CRC32 y los parsers (`comp`, `wav`, `fountain`, `pulso`, `stream`) están cubiertos por la suite de *fuzzing* determinista (`fuzz_determinista_espectro`).
+   - La recepción con `--ejecutar` nunca concede confianza implícita: en escenarios no confiables exige firma Ed25519 con `--exigir-firma --clave-publica <@hex|ruta>`.
+
+8. **Lux Cronos — Multiversos deterministas puros (`src/cronos.rs`, `src/ejecutor.rs`)**
+   - `lux cronos` exige ejecución pura y rechaza módulos con capacidades de efectos secundarios (`archivos`, `sistema`, `red`, `base_datos`, `estado`, `kernel`, `luxnet`, `puente`, `docker`, `teclado`) para garantizar que las ramas colapsadas nunca muten el exterior.
+   - Cada universo corre con límites independientes de combustible, memoria, profundidad, cardinalidad y total de universos, con poda inmediata por *trap* WASM en `cronos_exigir(falso)`.
+
+9. **Distribución y verificación fuera de banda (APT / Termux / Releases)**
+   - Los binarios de release publican `SHA256SUMS.txt` y atestación SLSA (`actions/attest-build-provenance` fijado por SHA de commit).
+   - Verificación fuera de banda de `lux-archive-keyring.gpg`:
+     - **Huella GPG (`Lux APT Repository`):** `572D B35F C0EF 34FC E6EF 81C2 A081 4A59 0D9F 4B0E`
+     - **SHA-256 (`lux-archive-keyring.gpg`):** `bb201cdb74ead22fcf7f6722174944205c2474bf9aa752547b814d5e171e0a30`
 
 ---
 

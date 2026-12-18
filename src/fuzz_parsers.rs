@@ -326,3 +326,91 @@ fn fuzz_determinista_http_websocket_y_toml() {
         let _ = parsear_dotenv(&txt);
     }
 }
+
+#[test]
+fn fuzz_determinista_espectro() {
+    use crate::espectro::comp::{comprimir_lzss, descomprimir_lzss, MAX_SALIDA_LZSS};
+    use crate::espectro::fountain::{DecodificadorLT, Gota, GOTA_BYTES};
+    use crate::espectro::pulso::PulsoTelemetria;
+    use crate::espectro::stream::RemuestreadorLanczos;
+    use crate::espectro::wav::parsear_wav_bytes;
+
+    let mut rng = Xorshift64::nuevo(SEMILLA_FUZZ_FIJA ^ 0xE59E_C7A0_5201);
+
+    // 1. Bombas de descompresión LZSS (cabecera > MAX_SALIDA_LZSS y relación imposible > 9x)
+    let mut bomba_max = Vec::from(((MAX_SALIDA_LZSS as u32) + 1).to_le_bytes());
+    bomba_max.extend_from_slice(&[0x00, 0x41]);
+    assert!(descomprimir_lzss(&bomba_max).is_none());
+
+    let mut bomba_ratio = Vec::from((1_000_000u32).to_le_bytes());
+    bomba_ratio.extend_from_slice(&[0xFF, 0x00, 0x0F]);
+    assert!(descomprimir_lzss(&bomba_ratio).is_none());
+
+    let lzss_ok = comprimir_lzss(b"hola mundo hola mundo hola mundo lux espectro v5.2.1");
+    let lzss_seeds: [&[u8]; 3] = [&lzss_ok, &bomba_max, &bomba_ratio];
+
+    // 2. WAV malformados: sample_rate=0, canales=0, chunk_size=u32::MAX
+    let mut wav_sr0 = vec![0u8; 48];
+    wav_sr0[0..4].copy_from_slice(b"RIFF");
+    wav_sr0[8..12].copy_from_slice(b"WAVE");
+    wav_sr0[12..16].copy_from_slice(b"fmt ");
+    wav_sr0[16..20].copy_from_slice(&16u32.to_le_bytes());
+    wav_sr0[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    wav_sr0[22..24].copy_from_slice(&1u16.to_le_bytes()); // 1 canal
+    wav_sr0[24..28].copy_from_slice(&0u32.to_le_bytes()); // sample_rate = 0
+    wav_sr0[34..36].copy_from_slice(&16u16.to_le_bytes());
+    wav_sr0[36..40].copy_from_slice(b"data");
+    wav_sr0[40..44].copy_from_slice(&4u32.to_le_bytes());
+    assert!(parsear_wav_bytes(&wav_sr0).is_err());
+
+    let mut wav_chunk_max = wav_sr0.clone();
+    wav_chunk_max[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    wav_chunk_max[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parsear_wav_bytes(&wav_chunk_max).is_err());
+
+    let mut wav_can0 = wav_sr0.clone();
+    wav_can0[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    wav_can0[22..24].copy_from_slice(&0u16.to_le_bytes());
+    assert!(parsear_wav_bytes(&wav_can0).is_err());
+
+    let wav_seeds: [&[u8]; 3] = [&wav_sr0, &wav_chunk_max, &wav_can0];
+
+    // 3. Remuestreador con sr_in=0 no debe entrar en bucle infinito
+    let mut rem = RemuestreadorLanczos::nuevo(0);
+    let mut out_pcm = Vec::new();
+    rem.alimentar(&[0.1, -0.2, 0.3, 0.0], &mut out_pcm);
+    assert_eq!(out_pcm.len(), 4);
+
+    // 4. Mutación determinista sobre LZSS, WAV, Gota/RLNC y Pulso
+    let pulso_ok = PulsoTelemetria {
+        latitud: 14.53,
+        longitud: -91.57,
+        bpm: 72,
+        temp_decimas_c: 365,
+        bateria_pct: 90,
+        sos: false,
+    }
+    .codificar();
+
+    let mut dec = DecodificadorLT::nuevo();
+    for _ in 0..ITERACIONES_POR_PARSER {
+        let lz = mutar_bytes(&mut rng, &lzss_seeds, 512);
+        let _ = descomprimir_lzss(&lz);
+
+        let wv = mutar_bytes(&mut rng, &wav_seeds, 512);
+        let _ = parsear_wav_bytes(&wv);
+
+        let pu = mutar_bytes(&mut rng, &[&pulso_ok], 32);
+        let _ = PulsoTelemetria::decodificar(&pu);
+
+        let raw = mutar_bytes(&mut rng, &[&[0u8; GOTA_BYTES]], GOTA_BYTES);
+        if raw.len() == GOTA_BYTES {
+            let mut arr = [0u8; GOTA_BYTES];
+            arr.copy_from_slice(&raw);
+            if let Some(g) = Gota::desde_bytes(&arr) {
+                let _ = dec.insertar_gota(g);
+                let _ = dec.extraer_payload();
+            }
+        }
+    }
+}

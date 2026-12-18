@@ -1,6 +1,11 @@
 # Registro de cambios — Lux para VS Code
 
+## 5.2.1
+
+- Endurecimiento de cadena de suministro en CI (`@vscode/vsce@4.1.1`, `ovsx@1.5.0`, `actions/checkout@v7`) y sincronización con `lux 5.2.1`.
+
 ## 5.2.0
+
 
 - Soporte completo para **Lux Cronos** (`pide cronos`): resaltado TextMate para la capacidad `cronos` y las 4 funciones nativas (`cronos_elegir`, `cronos_exigir`, `cronos_puntuar`, `cronos_universo`).
 - Nuevos snippets interactivos (`cronos`, `cronos_elegir`, `cronos_exigir`, `cronos_puntuar`, `cronos_universo`) y lista actualizada de 15 capacidades en el snippet `pide`.

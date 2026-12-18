@@ -6,7 +6,7 @@ on:
       tag:
         description: "Tag del release (ej. v5.0.3)"
         required: true
-        default: "v5.2.0"
+        default: "v5.2.1"
   push:
     tags:
       - "v*"
@@ -249,6 +249,10 @@ jobs:
               echo ""
               echo "**Full Changelog**: https://github.com/${GH_REPO}/compare/${PREV_TAG}...${TAG}"
             fi
+            echo ""
+            echo "### Verificación del repositorio APT / Termux (GPG)"
+            echo "- Huella GPG (\`Lux APT Repository\`): \`572D B35F C0EF 34FC E6EF 81C2 A081 4A59 0D9F 4B0E\`"
+            echo "- SHA-256 de \`lux-archive-keyring.gpg\`: \`bb201cdb74ead22fcf7f6722174944205c2474bf9aa752547b814d5e171e0a30\`"
           } > /tmp/release_notes.md
 
           cd dist

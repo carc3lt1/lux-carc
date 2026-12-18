@@ -240,8 +240,7 @@ jobs:
   auditoria-dependencias:
     name: Auditoría de dependencias (cargo audit)
     runs-on: ubuntu-latest
-    # Informativo: un aviso nuevo en RustSec no debe tumbar el CI principal.
-    continue-on-error: true
+    # Gate bloqueante contra RustSec (desde v5.2.1).
 
     steps:
       - name: Descargar repositorio

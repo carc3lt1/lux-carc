@@ -33,6 +33,7 @@ pub struct RemuestreadorLanczos {
 
 impl RemuestreadorLanczos {
     pub fn nuevo(sr_in: u32) -> Self {
+        let sr_in = if sr_in == 0 { SAMPLE_RATE } else { sr_in };
         let mut buf = Vec::new();
         let pos = if sr_in != SAMPLE_RATE {
             buf.resize(6, 0.0);
