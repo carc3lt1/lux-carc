@@ -12,7 +12,7 @@ categories = ["compilers", "wasm"]
 
 [features]
 default = ["cli", "diccionario"]
-cli = ["dep:wasmi", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:rusqlite"]
+cli = ["dep:wasmi", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:rusqlite", "dep:libc"]
 diccionario = []
 playground = []
 
@@ -34,9 +34,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1.0.12", optional = true }
 ring = { version = "0.17", optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [profile.release]
 opt-level = "z"
