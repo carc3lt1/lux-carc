@@ -1059,3 +1059,54 @@ lux compilar programa.lux --target edge
 - Eliminación de ramas muertas.
 - Dead Code Elimination (DCE).
 - Simplificación de expresiones constantes.
+
+---
+
+## 21. Diccionario LSP, Auditoría en Vivo y Corrector Levenshtein (`v5.0.5 – v5.1.0`)
+
+El compilador, el servidor `lux lsp` y el CLI incorporan detección de errores tipográficos basada en distancia de Levenshtein (`diagnostico::sugerir_cercano` y `diccionario::sugerir_similares`):
+
+* **Código `.lux` y LSP (`v5.0.5`):** autocompletado contextual, `signatureHelp`, auditoría en vivo (capacidades `pide` sin usar, identificadores/funciones mal escritas) y *Quick-Fixes* automáticos en VS Code.
+* **CLI y subcomandos (`v5.1.0`):** sugerencias automáticas `¿Quisiste decir '...'?` ante errores de escritura en subcomandos principales (`lux espector` → `lux espectro`), subcomandos de `lux espectro`, perfiles acústicos y banderas (`--exigir-fimra` → `--exigir-firma`).
+
+---
+
+## 22. Lux Espectro v4.1 — Capa Física Acústica (`v5.1.0`)
+
+Transmite y ejecuta cápsulas `.wasm` o pulsos de telemetría por sonido (aire/cable) sin red ni Bluetooth, combinando **OFDM / Ping-Pong M-FSK**, codificación sin tasa **RLNC GF(256)** (sobrecarga 0 %), compresión **LZSS** y verificación de firma **Ed25519** previa al sandbox.
+
+### Perfiles acústicos (`--perfil`)
+
+| Perfil | Modulación y banda | Uso recomendado |
+| :--- | :--- | :--- |
+| `ultra-turbo` | OFDM π/4-DQPSK ultrasónico | Máxima velocidad en entorno limpio |
+| `ultra` | OFDM DBPSK ultrasónico *(defecto)* | Balance velocidad/robustez inaudible |
+| `ultra-largo` | Ultrasónico de largo alcance | Mayor alcance y resistencia a ruido |
+| `audible` | M-FSK banda audible | Altavoces/micrófonos con recorte en altas frecuencias |
+| `piezo` | Ping-Pong M-FSK | Bocinas piezoeléctricas, eco largo y ruido extremo |
+| `auto` | Detección automática *(solo recepción)* | Prueba perfiles en orden al escuchar WAV o `stdin` |
+
+### Subcomandos de `lux espectro`
+
+```bash
+# 1. Modular cápsula .wasm (o datos binarios) a WAV o flujo PCM s16le 48kHz en stdout
+lux espectro emitir <archivo.wasm|datos> [--tipo wasm|datos] [--perfil <banda>] [--red <factor>] (-o <salida.wav> | --stdout)
+
+# 2. Emitir pulso compacto de telemetría (GPS, BPM, temperatura, batería, bandera SOS)
+lux espectro pulso [--lat <deg>] [--lon <deg>] [--bpm <N>] [--temp <C>] [--bat <0-100>] [--sos] [--perfil <banda>] [--red <factor>] (-o <salida.wav> | --stdout)
+
+# 3. Decodificar desde archivo WAV con verificación Ed25519 opcional y ejecución en sandbox
+lux espectro escuchar <entrada.wav> [--perfil auto|<banda>] [--guardar <ruta>] [--exigir-firma] [--clave-publica <@hex|ruta>] [--ejecutar]
+
+# 4. Recepción en streaming en vivo por stdin (corte temprano al completar K/K bloques)
+lux espectro escuchar-vivo [--rate <Hz>] [--canales <1|2>] [--formato s16le|f32le] [--perfil auto|<banda>] [--guardar <ruta>] [--exigir-firma] [--clave-publica <@hex|ruta>] [--ejecutar]
+```
+
+### Ejemplo de flujo firmado de extremo a extremo (pipe en vivo)
+
+```bash
+lux compilar agente.lux -o agente.wasm
+lux firmar agente.wasm --clave mi_llave.key --autor "CARC3LT" --salida agente_firmado.wasm
+lux espectro emitir agente_firmado.wasm --perfil ultra-turbo --red 1.8 --stdout \
+  | lux espectro escuchar-vivo --rate 48000 --perfil auto --exigir-firma --clave-publica @<hex_ed25519> --ejecutar
+```

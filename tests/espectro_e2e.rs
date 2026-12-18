@@ -276,3 +276,54 @@ fn e2e_espectro_wasm_ed25519_y_streaming_vivo() {
     );
     assert!(stdout_ok.contains("OK_ESPECTRO_E2E"), "stdout:\n{}", stdout_ok);
 }
+
+#[test]
+fn e2e_cli_y_espectro_sugerencias_levenshtein() {
+    let out_cli = Command::new(lux_bin())
+        .arg("espector")
+        .output()
+        .expect("lux espector");
+    assert!(!out_cli.status.success());
+    let err_cli = String::from_utf8_lossy(&out_cli.stderr);
+    assert!(
+        err_cli.contains("lux espectro"),
+        "debió sugerir 'lux espectro':\n{}",
+        err_cli
+    );
+
+    let out_sub = Command::new(lux_bin())
+        .args(["espectro", "emtir"])
+        .output()
+        .expect("lux espectro emtir");
+    assert!(!out_sub.status.success());
+    let err_sub = String::from_utf8_lossy(&out_sub.stderr);
+    assert!(
+        err_sub.contains("emitir"),
+        "debió sugerir 'emitir':\n{}",
+        err_sub
+    );
+
+    let out_perf = Command::new(lux_bin())
+        .args(["espectro", "pulso", "--perfil", "ultra-tubro"])
+        .output()
+        .expect("lux espectro pulso perfil");
+    assert!(!out_perf.status.success());
+    let err_perf = String::from_utf8_lossy(&out_perf.stderr);
+    assert!(
+        err_perf.contains("ultra-turbo"),
+        "debió sugerir 'ultra-turbo':\n{}",
+        err_perf
+    );
+
+    let out_flag = Command::new(lux_bin())
+        .args(["espectro", "escuchar-vivo", "--exigir-fimra"])
+        .output()
+        .expect("lux espectro escuchar-vivo flag");
+    assert!(!out_flag.status.success());
+    let err_flag = String::from_utf8_lossy(&out_flag.stderr);
+    assert!(
+        err_flag.contains("--exigir-firma"),
+        "debió sugerir '--exigir-firma':\n{}",
+        err_flag
+    );
+}

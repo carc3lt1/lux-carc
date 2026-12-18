@@ -1115,7 +1115,61 @@ fn ejecutar_cli() -> Result<(), String> {
             compilar_archivo(&entrada, "salida.wasm", true)
         }
         Some("compilar") => ejecutar_cli_compilar(&args[2..]),
-        Some(archivo) => compilar_archivo(archivo, "salida.wasm", false),
+        Some(archivo) => {
+            if !archivo.ends_with(".lux")
+                && !archivo.contains('/')
+                && !archivo.contains('\\')
+                && !std::path::Path::new(archivo).exists()
+            {
+                const SUBCOMANDOS_CLI: &[&str] = &[
+                    "probar",
+                    "lsp",
+                    "formatear",
+                    "nuevo",
+                    "sanar",
+                    "nodo",
+                    "migrar",
+                    "vigilar",
+                    "grabar",
+                    "rebobinar",
+                    "identidad",
+                    "libreta",
+                    "relay",
+                    "publicar",
+                    "vnc",
+                    "empaquetar",
+                    "puente",
+                    "navegar",
+                    "ayuda",
+                    "espectro",
+                    "firmar",
+                    "verificar",
+                    "boveda",
+                    "construir",
+                    "repl",
+                    "servicio",
+                    "buscar",
+                    "parchar",
+                    "ejecutar",
+                    "correr",
+                    "auditar",
+                    "inspeccionar",
+                    "web",
+                    "compilar",
+                    "--help",
+                    "--version",
+                ];
+                if let Some(sug) =
+                    diagnostico::sugerir_cercano(archivo, SUBCOMANDOS_CLI.iter().copied())
+                {
+                    return Err(format!(
+                        "Subcomando desconocido '{}'. ¿Quisiste decir 'lux {}'? (usa 'lux ayuda' para ver todos los comandos)",
+                        archivo, sug
+                    ));
+                }
+            }
+            compilar_archivo(archivo, "salida.wasm", false)
+        }
         None => compilar_archivo("programa.lux", "salida.wasm", false),
     }
 }

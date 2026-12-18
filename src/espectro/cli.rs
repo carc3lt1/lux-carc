@@ -224,15 +224,16 @@ fn cmd_emitir(args: &[String]) -> Result<(), String> {
                 tipo = match t.as_str() {
                     "wasm" => TipoCarga::CapsulaWasm,
                     "datos" => TipoCarga::DatosCrudos,
-                    _ => return Err(format!("Tipo inválido '{}', usa wasm|datos", t)),
+                    _ => return Err(format!("Tipo inválido '{}', usa wasm|datos.{}", t, sufijo_sugerencia(&t, &["wasm", "datos"]))),
                 };
             }
             "--perfil" => {
                 let p = tomar_valor(args, &mut i, "--perfil")?;
                 perfil = PerfilBanda::desde_str(&p).ok_or_else(|| {
                     format!(
-                        "Perfil inválido '{}'. Usa: ultra-turbo | ultra | ultra-largo | audible | piezo",
-                        p
+                        "Perfil inválido '{}'. Usa: ultra-turbo | ultra | ultra-largo | audible | piezo.{}",
+                        p,
+                        sufijo_sugerencia(&p, PERFILES_EMISION)
                     )
                 })?;
             }
@@ -243,7 +244,7 @@ fn cmd_emitir(args: &[String]) -> Result<(), String> {
             }
             "-o" | "--salida" => salida = tomar_valor(args, &mut i, "-o")?,
             "--stdout" => a_stdout = true,
-            otro => return Err(format!("Opción desconocida en 'lux espectro emitir': '{}'", otro)),
+            otro => return Err(format!("Opción desconocida en 'lux espectro emitir': '{}'.{}", otro, sufijo_sugerencia(otro, &["--tipo", "--perfil", "--red", "-o", "--salida", "--stdout"]))),
         }
         i += 1;
     }
@@ -300,12 +301,12 @@ fn cmd_pulso(args: &[String]) -> Result<(), String> {
             "--perfil" => {
                 let p = tomar_valor(args, &mut i, "--perfil")?;
                 perfil = PerfilBanda::desde_str(&p)
-                    .ok_or_else(|| format!("Perfil inválido '{}'", p))?;
+                    .ok_or_else(|| format!("Perfil inválido '{}'. Usa: ultra-turbo | ultra | ultra-largo | audible | piezo.{}", p, sufijo_sugerencia(&p, PERFILES_EMISION)))?;
             }
             "--red" => red = tomar_valor(args, &mut i, "--red")?.parse().map_err(|_| "red inválida")?,
             "-o" | "--salida" => salida = tomar_valor(args, &mut i, "-o")?,
             "--stdout" => a_stdout = true,
-            otro => return Err(format!("Opción desconocida en 'lux espectro pulso': '{}'", otro)),
+            otro => return Err(format!("Opción desconocida en 'lux espectro pulso': '{}'.{}", otro, sufijo_sugerencia(otro, &["--lat", "--lon", "--bpm", "--temp", "--bat", "--sos", "--perfil", "--red", "-o", "--salida", "--stdout"]))),
         }
         i += 1;
     }
@@ -367,17 +368,20 @@ fn cmd_escuchar(args: &[String]) -> Result<(), String> {
             "--perfil" => {
                 let p = tomar_valor(args, &mut i, "--perfil")?;
                 if p != "auto" {
-                    perfil_elegido = Some(
-                        PerfilBanda::desde_str(&p)
-                            .ok_or_else(|| format!("Perfil inválido '{}'", p))?,
-                    );
+                    perfil_elegido = Some(PerfilBanda::desde_str(&p).ok_or_else(|| {
+                        format!(
+                            "Perfil inválido '{}'. Usa: auto | ultra-turbo | ultra | ultra-largo | audible | piezo.{}",
+                            p,
+                            sufijo_sugerencia(&p, PERFILES_RECEPCION)
+                        )
+                    })?);
                 }
             }
             "--guardar" => opc.guardar = Some(tomar_valor(args, &mut i, "--guardar")?),
             "--exigir-firma" => opc.exigir_firma = true,
             "--clave-publica" => opc.clave_publica = Some(tomar_valor(args, &mut i, "--clave-publica")?),
             "--ejecutar" => opc.ejecutar = true,
-            otro => return Err(format!("Opción desconocida en 'lux espectro escuchar': '{}'", otro)),
+            otro => return Err(format!("Opción desconocida en 'lux espectro escuchar': '{}'.{}", otro, sufijo_sugerencia(otro, &["--perfil", "--guardar", "--exigir-firma", "--clave-publica", "--ejecutar"]))),
         }
         i += 1;
     }
@@ -445,23 +449,26 @@ fn cmd_escuchar_vivo(args: &[String]) -> Result<(), String> {
                 es_f32 = match fmt.as_str() {
                     "s16le" | "i16" => false,
                     "f32le" | "f32" => true,
-                    _ => return Err("Formato inválido (usa s16le|f32le)".into()),
+                    _ => return Err(format!("Formato inválido '{}' (usa s16le|f32le).{}", fmt, sufijo_sugerencia(&fmt, &["s16le", "f32le", "i16", "f32"]))),
                 };
             }
             "--perfil" => {
                 let p = tomar_valor(args, &mut i, "--perfil")?;
                 if p != "auto" {
-                    perfil_elegido = Some(
-                        PerfilBanda::desde_str(&p)
-                            .ok_or_else(|| format!("Perfil inválido '{}'", p))?,
-                    );
+                    perfil_elegido = Some(PerfilBanda::desde_str(&p).ok_or_else(|| {
+                        format!(
+                            "Perfil inválido '{}'. Usa: auto | ultra-turbo | ultra | ultra-largo | audible | piezo.{}",
+                            p,
+                            sufijo_sugerencia(&p, PERFILES_RECEPCION)
+                        )
+                    })?);
                 }
             }
             "--guardar" => opc.guardar = Some(tomar_valor(args, &mut i, "--guardar")?),
             "--exigir-firma" => opc.exigir_firma = true,
             "--clave-publica" => opc.clave_publica = Some(tomar_valor(args, &mut i, "--clave-publica")?),
             "--ejecutar" => opc.ejecutar = true,
-            otro => return Err(format!("Opción desconocida en 'lux espectro escuchar-vivo': '{}'", otro)),
+            otro => return Err(format!("Opción desconocida en 'lux espectro escuchar-vivo': '{}'.{}", otro, sufijo_sugerencia(otro, &["--rate", "--canales", "--formato", "--perfil", "--guardar", "--exigir-firma", "--clave-publica", "--ejecutar"]))),
         }
         i += 1;
     }
@@ -556,6 +563,23 @@ fn cmd_escuchar_vivo(args: &[String]) -> Result<(), String> {
     }
 }
 
+const PERFILES_EMISION: &[&str] = &["ultra-turbo", "ultra", "ultra-largo", "audible", "piezo"];
+const PERFILES_RECEPCION: &[&str] = &[
+    "auto",
+    "ultra-turbo",
+    "ultra",
+    "ultra-largo",
+    "audible",
+    "piezo",
+];
+
+fn sufijo_sugerencia(buscado: &str, candidatos: &[&str]) -> String {
+    match crate::diagnostico::sugerir_cercano(buscado, candidatos.iter().copied()) {
+        Some(s) => format!(" ¿Quisiste decir '{}'?", s),
+        None => String::new(),
+    }
+}
+
 pub fn ejecutar_cli_espectro(args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("emitir") => cmd_emitir(&args[1..]),
@@ -567,8 +591,9 @@ pub fn ejecutar_cli_espectro(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some(otro) => Err(format!(
-            "Subcomando desconocido 'lux espectro {}'. Usa: emitir | pulso | escuchar | escuchar-vivo",
-            otro
+            "Subcomando desconocido 'lux espectro {}'. Usa: emitir | pulso | escuchar | escuchar-vivo.{}",
+            otro,
+            sufijo_sugerencia(otro, &["emitir", "pulso", "escuchar", "escuchar-vivo", "ayuda"])
         )),
     }
 }
