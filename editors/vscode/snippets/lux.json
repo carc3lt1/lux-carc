@@ -11,7 +11,7 @@
   "Declarar capacidad (pide)": {
     "prefix": "pide",
     "body": [
-      "pide ${1|consola,teclado,archivos,red,tiempo,cripto,entorno,sistema,base_datos,estado,kernel,luxnet,puente,docker|}${2}"
+      "pide ${1|consola,teclado,archivos,red,tiempo,cronos,cripto,entorno,sistema,base_datos,estado,kernel,luxnet,puente,docker|}${2}"
     ],
     "description": "Declara una capacidad auditable al inicio del archivo"
   },
@@ -82,5 +82,46 @@
       "}"
     ],
     "description": "Manejo de errores con intentar / capturar"
+  },
+  "Plantilla Lux Cronos (multiversos)": {
+    "prefix": "cronos",
+    "body": [
+      "pide cronos",
+      "pide consola",
+      "",
+      "sea ${1:x} = cronos_elegir(${2:0}, ${3:9})",
+      "cronos_exigir(${4:x > 0})",
+      "cronos_puntuar(${5:x})",
+      "muestra(\"universo=${cronos_universo()} x=${${1:x}}\")"
+    ],
+    "description": "Plantilla base de exploración de multiversos con Lux Cronos"
+  },
+  "Cronos: elegir rama": {
+    "prefix": "cronos_elegir",
+    "body": [
+      "sea ${1:x} = cronos_elegir(${2:0}, ${3:9})"
+    ],
+    "description": "Bifurca la línea temporal actual en un entero dentro de [min, max]"
+  },
+  "Cronos: exigir restricción": {
+    "prefix": "cronos_exigir",
+    "body": [
+      "cronos_exigir(${1:condicion})"
+    ],
+    "description": "Colapsa la línea temporal al instante si la condición es falsa"
+  },
+  "Cronos: puntuar universo": {
+    "prefix": "cronos_puntuar",
+    "body": [
+      "cronos_puntuar(${1:puntos})"
+    ],
+    "description": "Asigna puntuación al universo actual para --modo mejor"
+  },
+  "Cronos: ID de universo": {
+    "prefix": "cronos_universo",
+    "body": [
+      "cronos_universo()"
+    ],
+    "description": "Devuelve el identificador numérico de la línea temporal actual"
   }
 }

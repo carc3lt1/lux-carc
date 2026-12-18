@@ -2,7 +2,7 @@
   "name": "lux-wasm",
   "displayName": "Lux — WebAssembly en Español",
   "description": "Soporte oficial para el lenguaje Lux: resaltado de sintaxis, snippets, auditoría de capacidades y servidor LSP nativo.",
-  "version": "5.1.1",
+  "version": "5.2.0",
   "publisher": "CARC3LT",
   "license": "MIT",
   "repository": {

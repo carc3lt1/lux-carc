@@ -26,7 +26,7 @@
     "directivas": {
       "patterns": [
         {
-          "match": "\\b(pide)\\s+(consola|teclado|estado|kernel|luxnet|puente|docker|base_datos|archivos|sistema|entorno|cripto|tiempo|red)\\b",
+          "match": "\\b(pide)\\s+(consola|teclado|estado|kernel|luxnet|puente|docker|base_datos|archivos|sistema|entorno|cripto|tiempo|cronos|red)\\b",
           "captures": {
             "1": { "name": "keyword.control.directive.lux" },
             "2": { "name": "support.type.capability.lux" }
@@ -129,7 +129,7 @@
         },
         {
           "name": "support.function.builtin.lux",
-          "match": "\\bmuestra\\b"
+          "match": "\\b(muestra|cronos_elegir|cronos_exigir|cronos_puntuar|cronos_universo)\\b"
         }
       ]
     },

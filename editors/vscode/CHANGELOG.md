@@ -1,5 +1,11 @@
 # Registro de cambios — Lux para VS Code
 
+## 5.2.0
+
+- Soporte completo para **Lux Cronos** (`pide cronos`): resaltado TextMate para la capacidad `cronos` y las 4 funciones nativas (`cronos_elegir`, `cronos_exigir`, `cronos_puntuar`, `cronos_universo`).
+- Nuevos snippets interactivos (`cronos`, `cronos_elegir`, `cronos_exigir`, `cronos_puntuar`, `cronos_universo`) y lista actualizada de 15 capacidades en el snippet `pide`.
+- Integración LSP y diccionario sincronizados con `lux 5.2.0`.
+
 ## 5.1.1
 
 - Sugerencias Levenshtein integradas en el CLI principal y en `lux espectro` (subcomandos, perfiles acústicos y banderas) y sincronización de `SINTAXIS.md` / `README.md`.

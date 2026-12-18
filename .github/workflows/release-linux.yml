@@ -6,7 +6,7 @@ on:
       tag:
         description: "Tag del release (ej. v5.0.3)"
         required: true
-        default: "v5.1.1"
+        default: "v5.2.0"
   push:
     tags:
       - "v*"

@@ -4,8 +4,8 @@ Extensión oficial del lenguaje **Lux** (WebAssembly en español con sandbox por
 
 ## Características
 
-* **Resaltado de sintaxis TextMate** completo para archivos `.lux` (incluyendo interpolación `${...}`, `coincidir`, rangos `..` y las 14 capacidades de `pide`).
-* **Snippets** listos para usar (`luxmain`, `pide`, `fn`, `est`, `si`, `coincidir`, `para`, `mientras`, `intentar`).
+* **Resaltado de sintaxis TextMate** completo para archivos `.lux` (incluyendo interpolación `${...}`, `coincidir`, rangos `..` y las 15 capacidades de `pide`).
+* **Snippets** listos para usar (`luxmain`, `pide`, `fn`, `est`, `si`, `coincidir`, `para`, `mientras`, `intentar`, `cronos`).
 * **Servidor LSP nativo (`lux lsp`)** sin dependencias externas:
   * Diagnósticos de sintaxis, tipos y permisos en tiempo real.
   * Quick-fixes (`Agregar 'pide ...'`).
