@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.2.1-informational.svg" alt="Lux v5.2.1" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.3.0-informational.svg" alt="Lux v5.3.0" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/badge/VS%20Code-v5.2.1-007ACC?logo=visual-studio-code&logoColor=white" alt="VS Code Marketplace" /></a>
   <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.2.1-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-421%20en%20verde-brightgreen.svg" alt="421 pruebas en verde" /></a>
@@ -77,7 +77,7 @@ cargo build --release
 
 ---
 
-## Características principales (v5.2.1)
+## Características principales (v5.3.0)
 
 * **Lux Cronos — Motor de Multiversos y Backtracking Determinista (`v5.2.0`):** nueva capacidad `pide cronos` (`cronos_elegir`, `cronos_exigir`, `cronos_puntuar`, `cronos_universo`) y subcomando `lux cronos` (modos `primero`, `mejor`, `todos`, `--json`, poda instantánea por *trap* WASM y aislamiento puro sin efectos secundarios).
 * **Corrector Levenshtein en CLI (`v5.1.1`):** sugerencias automáticas `¿Quisiste decir '...'?` ante errores de escritura en subcomandos principales, subcomandos de `lux espectro`, perfiles acústicos y banderas, junto a `SINTAXIS.md` sincronizado.

@@ -237,6 +237,25 @@ jobs:
           echo "$AUD" | grep -q '"modo": "Llave256"'
           LUX_HOME="$TMP_V47/home" ./target/release/lux correr "$TMP_V47/app.luxb" --llave-archivo "$TMP_V47/app.key" | grep -qx "boveda_v47_ok:42"
 
+      - name: Smoke test v5.3.0 (Espectro-NFC anti-replay)
+        run: |
+          set -euo pipefail
+          TMP_V53=$(mktemp -d)
+          trap 'rm -rf "$TMP_V53"' EXIT
+          LUX_HOME="$TMP_V53/emisor" ./target/release/lux boveda generar-llave -o "$TMP_V53/puerta.key"
+          LUX_HOME="$TMP_V53/emisor" ./target/release/lux espectro nfc emitir-rapido \
+            --llave "$TMP_V53/puerta.key" --dest "puerta-ci" --accion 1 --param 9 -o "$TMP_V53/toque.wav"
+          RES=$(LUX_HOME="$TMP_V53/receptor" ./target/release/lux espectro nfc leer "$TMP_V53/toque.wav" \
+            --dest "puerta-ci" --llave "$TMP_V53/puerta.key" --estado "$TMP_V53/nfc.state" --json)
+          echo "$RES" | grep -q '"ok":true'
+          echo "$RES" | grep -q '"seq":1'
+          if LUX_HOME="$TMP_V53/receptor" ./target/release/lux espectro nfc leer "$TMP_V53/toque.wav" \
+            --dest "puerta-ci" --llave "$TMP_V53/puerta.key" --estado "$TMP_V53/nfc.state" 2>"$TMP_V53/replay.err"; then
+            echo "ERROR: replay aceptado" >&2
+            exit 1
+          fi
+          grep -q "REPLAY_DETECTADO" "$TMP_V53/replay.err"
+
       - name: Validar empaquetado para crates.io
         run: cargo package --no-verify --allow-dirty
 
