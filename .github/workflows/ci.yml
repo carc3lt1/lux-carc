@@ -205,7 +205,7 @@ jobs:
           set -euo pipefail
           VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           ./target/release/lux --version | grep -qx "lux ${VER}"
-          ./target/release/lux buscar "http_peticion" src/ --ext rs --contar | grep -q 'src/ejecutor.rs'
+          ./target/release/lux buscar "http_peticion" src/ --ext rs --contar | grep -q 'src/ejecutor/host_red.rs'
           ./target/release/lux buscar --lineas 1:5 Cargo.toml | grep -q 'lux-compiler'
           TMP_V45=$(mktemp -d)
           trap 'rm -rf "$TMP_V45"' EXIT
