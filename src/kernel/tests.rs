@@ -3,6 +3,12 @@
     use super::direccion::*;
     #[allow(unused_imports)]
     use super::memoria::*;
+    #[allow(unused_imports)]
+    use super::ipc::*;
+    #[allow(unused_imports)]
+    use super::procesos::*;
+    #[allow(unused_imports)]
+    use std::time::Duration;
     use std::thread;
 
     #[test]
