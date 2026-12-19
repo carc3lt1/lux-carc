@@ -433,8 +433,8 @@ pub unsafe extern "C" fn lux_espectro_decodificar_pcm(
     }
     let bytes = std::slice::from_raw_parts(pcm_ptr, num_muestras.saturating_mul(4));
     let mut pcm = Vec::with_capacity(num_muestras);
-    for chunk in bytes.chunks_exact(4) {
-        pcm.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in bytes.as_chunks::<4>().0 {
+        pcm.push(f32::from_le_bytes(chunk));
     }
     let pcm_48k = remuestrear_a_48k(&pcm, sample_rate);
     decodificar_pcm_a_estado(&pcm_48k, perfil_id)
