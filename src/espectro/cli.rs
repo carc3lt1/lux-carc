@@ -42,17 +42,20 @@ Uso:
       --guardar <ruta>             Ruta de salida
       --exigir-firma               Bloquea si falta sello Ed25519 válido
       --clave-publica <@hex|ruta>  Valida firma contra clave pública confiable
-      --ejecutar                   Ejecuta al instante al completar el bloque K/K"
+      --ejecutar                   Ejecuta al instante al completar el bloque K/K
+
+  lux espectro nfc <emitir-rapido|emitir-pago|leer|leer-vivo> [opciones]
+      Pases acústicos anti-replay (~0.64s HMAC puertas / ~1.75s Ed25519 pagos)"
 }
 
-fn tomar_valor(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+pub(super) fn tomar_valor(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
     args.get(*i)
         .cloned()
         .ok_or_else(|| format!("Falta valor para '{}'", flag))
 }
 
-fn escribir_pcm_stdout(pcm: &[f32]) -> Result<(), String> {
+pub(super) fn escribir_pcm_stdout(pcm: &[f32]) -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut buf = Vec::with_capacity(pcm.len() * 2);
@@ -681,8 +684,9 @@ fn cmd_escuchar_vivo(args: &[String]) -> Result<(), String> {
     }
 }
 
-const PERFILES_EMISION: &[&str] = &["ultra-turbo", "ultra", "ultra-largo", "audible", "piezo"];
-const PERFILES_RECEPCION: &[&str] = &[
+pub(super) const PERFILES_EMISION: &[&str] =
+    &["ultra-turbo", "ultra", "ultra-largo", "audible", "piezo"];
+pub(super) const PERFILES_RECEPCION: &[&str] = &[
     "auto",
     "ultra-turbo",
     "ultra",
@@ -691,7 +695,7 @@ const PERFILES_RECEPCION: &[&str] = &[
     "piezo",
 ];
 
-fn sufijo_sugerencia(buscado: &str, candidatos: &[&str]) -> String {
+pub(super) fn sufijo_sugerencia(buscado: &str, candidatos: &[&str]) -> String {
     match crate::diagnostico::sugerir_cercano(buscado, candidatos.iter().copied()) {
         Some(s) => format!(" ¿Quisiste decir '{}'?", s),
         None => String::new(),
@@ -704,14 +708,15 @@ pub fn ejecutar_cli_espectro(args: &[String]) -> Result<(), String> {
         Some("pulso") => cmd_pulso(&args[1..]),
         Some("escuchar") => cmd_escuchar(&args[1..]),
         Some("escuchar-vivo") => cmd_escuchar_vivo(&args[1..]),
+        Some("nfc") => crate::espectro::cli_nfc::cmd_nfc(&args[1..]),
         Some("-h" | "--help" | "ayuda") | None => {
             println!("{}", uso_espectro());
             Ok(())
         }
         Some(otro) => Err(format!(
-            "Subcomando desconocido 'lux espectro {}'. Usa: emitir | pulso | escuchar | escuchar-vivo.{}",
+            "Subcomando desconocido 'lux espectro {}'. Usa: emitir | pulso | escuchar | escuchar-vivo | nfc.{}",
             otro,
-            sufijo_sugerencia(otro, &["emitir", "pulso", "escuchar", "escuchar-vivo", "ayuda"])
+            sufijo_sugerencia(otro, &["emitir", "pulso", "escuchar", "escuchar-vivo", "nfc", "ayuda"])
         )),
     }
 }

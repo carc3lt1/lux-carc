@@ -335,3 +335,274 @@ fn e2e_cli_y_espectro_sugerencias_levenshtein() {
         err_flag
     );
 }
+
+#[test]
+fn e2e_espectro_nfc_rapido_pago_y_continuo() {
+    let dir = dir_temp("nfc_completo");
+    let home_emisor = dir.join("home_emisor");
+    let home_receptor = dir.join("home_receptor");
+    fs::create_dir_all(&home_emisor).unwrap();
+    fs::create_dir_all(&home_receptor).unwrap();
+
+    // 1. Generar llave simétrica 256-bit (0600) con `lux boveda generar-llave`
+    let ruta_llave = dir.join("puerta.key");
+    let gen = Command::new(lux_bin())
+        .env("LUX_HOME", &home_emisor)
+        .args(["boveda", "generar-llave", "-o"])
+        .arg(&ruta_llave)
+        .output()
+        .expect("boveda generar-llave");
+    assert!(
+        gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    // 2. Emitir pase rápido (seq=1 automático persistente) -> WAV
+    let wav_seq1 = dir.join("toque1.wav");
+    let em1 = Command::new(lux_bin())
+        .env("LUX_HOME", &home_emisor)
+        .args([
+            "espectro",
+            "nfc",
+            "emitir-rapido",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--dest",
+            "puerta-laboratorio",
+            "--accion",
+            "1",
+            "--param",
+            "7",
+            "-o",
+            wav_seq1.to_str().unwrap(),
+        ])
+        .output()
+        .expect("emitir-rapido 1");
+    assert!(
+        em1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&em1.stderr)
+    );
+
+    // 3. Otra puerta (dest distinto) rechaza sin quemar el estado de puerta-laboratorio
+    let estado = dir.join("receptor.state");
+    let otro_dest = Command::new(lux_bin())
+        .env("LUX_HOME", &home_receptor)
+        .args([
+            "espectro",
+            "nfc",
+            "leer",
+            wav_seq1.to_str().unwrap(),
+            "--dest",
+            "otra-puerta",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--estado",
+            estado.to_str().unwrap(),
+        ])
+        .output()
+        .expect("leer otro dest");
+    assert!(!otro_dest.status.success());
+
+    // 4. Puerta correcta acepta seq=1 con salida JSON
+    let ok1 = Command::new(lux_bin())
+        .env("LUX_HOME", &home_receptor)
+        .args([
+            "espectro",
+            "nfc",
+            "leer",
+            wav_seq1.to_str().unwrap(),
+            "--dest",
+            "puerta-laboratorio",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--estado",
+            estado.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("leer puerta ok");
+    assert!(
+        ok1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok1.stderr)
+    );
+    let out1 = String::from_utf8_lossy(&ok1.stdout);
+    assert!(out1.contains(r#""ok":true"#), "{}", out1);
+    assert!(out1.contains(r#""seq":1"#), "{}", out1);
+    assert!(out1.contains(r#""param":7"#), "{}", out1);
+
+    // 5. Reproducir el mismo WAV -> REPLAY_DETECTADO
+    let replay1 = Command::new(lux_bin())
+        .env("LUX_HOME", &home_receptor)
+        .args([
+            "espectro",
+            "nfc",
+            "leer",
+            wav_seq1.to_str().unwrap(),
+            "--dest",
+            "puerta-laboratorio",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--estado",
+            estado.to_str().unwrap(),
+        ])
+        .output()
+        .expect("leer replay");
+    assert!(!replay1.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay1.stderr).contains("REPLAY_DETECTADO"),
+        "{}",
+        String::from_utf8_lossy(&replay1.stderr)
+    );
+
+    // 6. Emitir dos toques consecutivos por stdout (seq=2 y seq=3) y leer en modo vivo --continuo
+    let pcm_seq2 = Command::new(lux_bin())
+        .env("LUX_HOME", &home_emisor)
+        .args([
+            "espectro",
+            "nfc",
+            "emitir-rapido",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--dest",
+            "puerta-laboratorio",
+            "--stdout",
+        ])
+        .output()
+        .expect("emitir seq 2");
+    assert!(pcm_seq2.status.success());
+
+    let pcm_seq3 = Command::new(lux_bin())
+        .env("LUX_HOME", &home_emisor)
+        .args([
+            "espectro",
+            "nfc",
+            "emitir-rapido",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--dest",
+            "puerta-laboratorio",
+            "--stdout",
+        ])
+        .output()
+        .expect("emitir seq 3");
+    assert!(pcm_seq3.status.success());
+
+    let mut flujo_vivo = Vec::new();
+    flujo_vivo.extend_from_slice(&pcm_seq2.stdout);
+    flujo_vivo.extend(std::iter::repeat_n(0u8, 48_000)); // 0.5s silencio s16le
+    flujo_vivo.extend_from_slice(&pcm_seq3.stdout);
+
+    let mut hijo = Command::new(lux_bin())
+        .env("LUX_HOME", &home_receptor)
+        .args([
+            "espectro",
+            "nfc",
+            "leer-vivo",
+            "--dest",
+            "puerta-laboratorio",
+            "--llave",
+            ruta_llave.to_str().unwrap(),
+            "--estado",
+            estado.to_str().unwrap(),
+            "--continuo",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn leer-vivo");
+    {
+        let mut sin = hijo.stdin.take().unwrap();
+        sin.write_all(&flujo_vivo).unwrap();
+    }
+    let res_vivo = hijo.wait_with_output().expect("wait leer-vivo");
+    assert!(
+        res_vivo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res_vivo.stderr)
+    );
+    let lineas: Vec<&str> = std::str::from_utf8(&res_vivo.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lineas.len(), 2, "Esperaba 2 eventos JSON: {:?}", lineas);
+    assert!(lineas[0].contains(r#""seq":2"#), "{}", lineas[0]);
+    assert!(lineas[1].contains(r#""seq":3"#), "{}", lineas[1]);
+
+    // 7. Pago Ed25519 con tx_hash y bloqueo de replay
+    let id_path = dir.join("cliente.key");
+    let pub_id = crear_identidad(&id_path);
+    let wav_pago = dir.join("pago.wav");
+    let em_pago = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "nfc",
+            "emitir-pago",
+            "--dest",
+            "caja-01",
+            "--tx",
+            "ORDEN-530|GTQ|85.00",
+            "--identidad",
+            id_path.to_str().unwrap(),
+            "-o",
+            wav_pago.to_str().unwrap(),
+        ])
+        .output()
+        .expect("emitir-pago");
+    assert!(
+        em_pago.status.success(),
+        "{}",
+        String::from_utf8_lossy(&em_pago.stderr)
+    );
+
+    let leer_pago = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "nfc",
+            "leer",
+            wav_pago.to_str().unwrap(),
+            "--dest",
+            "caja-01",
+            "--clave-publica",
+            &pub_id,
+            "--tx",
+            "ORDEN-530|GTQ|85.00",
+            "--estado",
+            estado.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("leer pago");
+    assert!(
+        leer_pago.status.success(),
+        "{}",
+        String::from_utf8_lossy(&leer_pago.stderr)
+    );
+    assert!(String::from_utf8_lossy(&leer_pago.stdout).contains(r#""modo":"pago""#));
+
+    let replay_pago = Command::new(lux_bin())
+        .args([
+            "espectro",
+            "nfc",
+            "leer",
+            wav_pago.to_str().unwrap(),
+            "--dest",
+            "caja-01",
+            "--clave-publica",
+            &pub_id,
+            "--tx",
+            "ORDEN-530|GTQ|85.00",
+            "--estado",
+            estado.to_str().unwrap(),
+        ])
+        .output()
+        .expect("replay pago");
+    assert!(!replay_pago.status.success());
+    assert!(String::from_utf8_lossy(&replay_pago.stderr).contains("REPLAY_DETECTADO"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

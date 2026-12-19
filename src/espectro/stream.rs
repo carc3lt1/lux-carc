@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use ring::digest;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
 use crate::espectro::comp::descomprimir_lzss;
@@ -271,5 +272,203 @@ impl ReceptorStreaming {
             self.procesar_ventana(&mut al_progreso);
         }
         self.resultado.clone()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EventoNfcStreaming {
+    pub perfil: PerfilBanda,
+    pub datos: Vec<u8>,
+    pub nivel_pico: f32,
+    pub segundos_audio: f32,
+}
+
+type DecMultiNfc = (DecodificadorLT, usize);
+
+/// Receptor acústico continuo de baja latencia para `TipoCarga::PaseNfc`.
+/// - Stride corto (~180 ms en `ultra-turbo`/`ultra`) para sensación tipo NFC.
+/// - Procesamiento atómico de pases de 1 gota (32 B) sin estado en `DecodificadorLT`.
+/// - Caducidad automática de sesiones multi-gota incompletas y deduplicación por hash con TTL corto.
+pub struct ReceptorNfcStreaming {
+    remuestreador: RemuestreadorLanczos,
+    perfil: PerfilBanda,
+    ventana: Vec<f32>,
+    muestras_nuevas: usize,
+    total_muestras_48k: usize,
+    decs_multi: BTreeMap<u32, DecMultiNfc>,
+    vistas: VecDeque<([u8; 32], usize)>,
+}
+
+impl ReceptorNfcStreaming {
+    pub fn nuevo(sr_in: u32, perfil: PerfilBanda) -> Self {
+        Self {
+            remuestreador: RemuestreadorLanczos::nuevo(sr_in),
+            perfil,
+            ventana: Vec::new(),
+            muestras_nuevas: 0,
+            total_muestras_48k: 0,
+            decs_multi: BTreeMap::new(),
+            vistas: VecDeque::new(),
+        }
+    }
+
+    pub fn segundos_procesados(&self) -> f32 {
+        (self.total_muestras_48k as f32) / (SAMPLE_RATE as f32)
+    }
+
+    fn parametros(&self) -> (usize, usize, usize, usize) {
+        // (stride, max_ventana, ttl_multi_incompleto, ttl_dedup_eco) en muestras a 48 kHz
+        match self.perfil {
+            PerfilBanda::UltraDqpsk | PerfilBanda::UltraDbpsk => (8_640, 120_000, 120_000, 120_000),
+            _ => (16_000, 240_000, 480_000, 360_000),
+        }
+    }
+
+    fn hash_payload(datos: &[u8]) -> [u8; 32] {
+        let dig = digest::digest(&digest::SHA256, datos);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(dig.as_ref());
+        out
+    }
+
+    fn ya_visto_reciente(&mut self, datos: &[u8], ttl_dedup: usize) -> bool {
+        let ahora = self.total_muestras_48k;
+        while let Some(&(_, ts)) = self.vistas.front() {
+            if ahora.saturating_sub(ts) > ttl_dedup {
+                self.vistas.pop_front();
+            } else {
+                break;
+            }
+        }
+        let h = Self::hash_payload(datos);
+        if self.vistas.iter().any(|(prev, _)| prev == &h) {
+            return true;
+        }
+        self.vistas.push_back((h, ahora));
+        false
+    }
+
+    fn procesar_ventana<F>(&mut self, al_evento: &mut F)
+    where
+        F: FnMut(EventoNfcStreaming),
+    {
+        if self.ventana.is_empty() {
+            return;
+        }
+
+        let (_, max_ventana, ttl_multi, ttl_dedup) = self.parametros();
+        let ahora = self.total_muestras_48k;
+        self.decs_multi
+            .retain(|_, (_, ult)| ahora.saturating_sub(*ult) <= ttl_multi);
+
+        let res = demodular_gotas_con_stats(&self.ventana, self.perfil);
+        let pico = res.nivel_pico;
+        let seg = self.segundos_procesados();
+
+        for g in res.gotas {
+            if g.tipo != TipoCarga::PaseNfc {
+                continue;
+            }
+            if g.total_bloques == 1 {
+                let mut dec_uno = DecodificadorLT::nuevo();
+                if dec_uno.insertar_gota(g) {
+                    if let Some((TipoCarga::PaseNfc, false, datos)) = dec_uno.extraer_payload() {
+                        if !self.ya_visto_reciente(&datos, ttl_dedup) {
+                            al_evento(EventoNfcStreaming {
+                                perfil: self.perfil,
+                                datos,
+                                nivel_pico: pico,
+                                segundos_audio: seg,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let tam = g.tam_payload;
+                let entrada = self
+                    .decs_multi
+                    .entry(tam)
+                    .or_insert_with(|| (DecodificadorLT::nuevo(), ahora));
+                entrada.1 = ahora;
+                if entrada.0.insertar_gota(g) {
+                    if let Some((TipoCarga::PaseNfc, false, datos)) = entrada.0.extraer_payload() {
+                        self.decs_multi.remove(&tam);
+                        if !self.ya_visto_reciente(&datos, ttl_dedup) {
+                            al_evento(EventoNfcStreaming {
+                                perfil: self.perfil,
+                                datos,
+                                nivel_pico: pico,
+                                segundos_audio: seg,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.ventana.len() > max_ventana {
+            let exceso = self.ventana.len() - max_ventana;
+            self.ventana.drain(0..exceso);
+        }
+    }
+
+    pub fn alimentar<F>(&mut self, pcm_in: &[f32], mut al_evento: F)
+    where
+        F: FnMut(EventoNfcStreaming),
+    {
+        let antes = self.ventana.len();
+        self.remuestreador.alimentar(pcm_in, &mut self.ventana);
+        let agregadas = self.ventana.len() - antes;
+        self.muestras_nuevas += agregadas;
+        self.total_muestras_48k += agregadas;
+
+        let (paso, _, _, _) = self.parametros();
+        if self.muestras_nuevas >= paso {
+            self.muestras_nuevas = 0;
+            self.procesar_ventana(&mut al_evento);
+        }
+    }
+
+    pub fn finalizar<F>(&mut self, mut al_evento: F)
+    where
+        F: FnMut(EventoNfcStreaming),
+    {
+        let antes = self.ventana.len();
+        self.remuestreador.vaciar(&mut self.ventana);
+        self.total_muestras_48k += self.ventana.len() - antes;
+        self.procesar_ventana(&mut al_evento);
+    }
+}
+
+#[cfg(test)]
+mod tests_nfc_stream {
+    use super::*;
+    use crate::espectro::nfc::{calcular_dest_id, construir_pase_rapido, emitir_pase_pcm};
+
+    #[test]
+    fn streaming_nfc_continuo_multi_toque_sin_bloqueo_de_semilla() {
+        let clave = [0x33u8; 32];
+        let puerta = calcular_dest_id("puerta-sur");
+        let p1 = construir_pase_rapido(&clave, puerta, 1, 1, 10).unwrap();
+        let p2 = construir_pase_rapido(&clave, puerta, 2, 1, 20).unwrap();
+
+        let mut flujo = emitir_pase_pcm(&p1, PerfilBanda::UltraDqpsk, 0, 1.0);
+        flujo.extend(std::iter::repeat_n(0.0f32, 12_000)); // 250 ms entre toques
+        flujo.extend_from_slice(&emitir_pase_pcm(&p2, PerfilBanda::UltraDqpsk, 0, 1.0));
+
+        let mut rx = ReceptorNfcStreaming::nuevo(SAMPLE_RATE, PerfilBanda::UltraDqpsk);
+        let mut recibidos: Vec<Vec<u8>> = Vec::new();
+        for chunk in flujo.chunks(2_400) {
+            rx.alimentar(chunk, |ev| recibidos.push(ev.datos));
+        }
+        rx.finalizar(|ev| recibidos.push(ev.datos));
+
+        assert_eq!(
+            recibidos.len(),
+            2,
+            "Debe decodificar ambos toques consecutivos"
+        );
+        assert_eq!(recibidos[0], p1);
+        assert_eq!(recibidos[1], p2);
     }
 }

@@ -1,5 +1,6 @@
 #![allow(dead_code, clippy::needless_range_loop)]
 mod cli;
+mod cli_nfc;
 pub use cli::ejecutar_cli_espectro;
 
 pub mod comp;
