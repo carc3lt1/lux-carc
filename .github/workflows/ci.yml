@@ -32,7 +32,10 @@ jobs:
       - name: Configurar toolchain Rust estable
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Verificar formato (cargo fmt)
+        run: cargo fmt --all -- --check
 
       - name: Caché de compilación Cargo
         uses: Swatinem/rust-cache@v2
