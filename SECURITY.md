@@ -8,8 +8,8 @@ Este documento describe de forma directa qué fronteras de seguridad impone **Lu
 
 | Serie | Soporte de seguridad | Notas |
 | --- | --- | --- |
-| `5.2.x` | Activo | Rama actual: Lux Cronos (`pide cronos`), Lux Espectro v4.1 con límites endurecidos y fuzzing, Edge sin JS, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
-| `< 5.2.0` | Sin soporte | Se recomienda actualizar a `5.2.x` |
+| `5.3.x` | Activo | Rama actual: Lux Cronos (`pide cronos`), Lux Espectro v4.1 con límites endurecidos y fuzzing, Edge sin JS, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
+| `< 5.3.0` | Sin soporte | Se recomienda actualizar a `5.3.x` |
 
 ---
 
