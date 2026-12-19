@@ -183,20 +183,19 @@ mod tests {
             wasm.push(i);
         }
 
-        let em = emitir_detallado(&wasm, TipoCarga::CapsulaWasm, PerfilBanda::UltraDbpsk, 0, 1.8);
+        let em = emitir_detallado(
+            &wasm,
+            TipoCarga::CapsulaWasm,
+            PerfilBanda::UltraDbpsk,
+            0,
+            1.8,
+        );
         assert!(em.comprimido);
         assert!(em.bytes_transmitidos < em.bytes_originales / 2);
 
         // Atenuado 15x (-23 dB), con ruido blanco, voz fuerte (0.35), eco de 4 ms y un corte del 25%.
-        let hostil = canal_hostil_larga_distancia(
-            &em.pcm,
-            0.065,
-            0.045,
-            0.35,
-            4,
-            0.30,
-            &[(0.20, 0.45)],
-        );
+        let hostil =
+            canal_hostil_larga_distancia(&em.pcm, 0.065, 0.045, 0.35, 4, 0.30, &[(0.20, 0.45)]);
 
         let diag = decodificar_con_diagnostico(&hostil, PerfilBanda::UltraDbpsk);
         let (tipo, datos, gotas) = diag
@@ -231,15 +230,8 @@ mod tests {
             3.0,
         );
         // Atenuado 50x (-34 dB) simulando varios metros de distancia + ruido fuerte + eco de 8 ms.
-        let lejano = canal_hostil_larga_distancia(
-            &em.pcm,
-            0.020,
-            0.030,
-            0.40,
-            8,
-            0.35,
-            &[(0.0, 0.25)],
-        );
+        let lejano =
+            canal_hostil_larga_distancia(&em.pcm, 0.020, 0.030, 0.40, 8, 0.35, &[(0.0, 0.25)]);
 
         let (tipo, datos, _) = decodificar_desde_pcm(&lejano, PerfilBanda::UltraLargo)
             .expect("debe reconstruir pulso a -34 dB en ultra-largo");
@@ -286,7 +278,8 @@ mod tests {
 
     #[test]
     fn prueba_piezo_mfsk_eco_largo_y_ruido_extremo() {
-        let payload = b"\0asm\x01\x00\x00\x00Lux Espectro Piezo Ping-Pong 16-FSK multiplataforma!".repeat(4);
+        let payload =
+            b"\0asm\x01\x00\x00\x00Lux Espectro Piezo Ping-Pong 16-FSK multiplataforma!".repeat(4);
         let em = emitir_detallado(
             &payload,
             TipoCarga::CapsulaWasm,
@@ -295,15 +288,8 @@ mod tests {
             1.6,
         );
         // Atenuacion -28 dB + eco fuerte de 15 ms (40%) + voz grave + ruido blanco + corte 20%.
-        let hostil = canal_hostil_larga_distancia(
-            &em.pcm,
-            0.040,
-            0.035,
-            0.35,
-            15,
-            0.40,
-            &[(0.30, 0.50)],
-        );
+        let hostil =
+            canal_hostil_larga_distancia(&em.pcm, 0.040, 0.035, 0.35, 15, 0.40, &[(0.30, 0.50)]);
         let (tipo, datos, _) = decodificar_desde_pcm(&hostil, PerfilBanda::PiezoMfsk)
             .expect("Piezo Ping-Pong 16-FSK debe sobrevivir eco de 15ms y ruido extremo");
         assert_eq!(tipo, TipoCarga::CapsulaWasm);
@@ -324,8 +310,15 @@ mod tests {
             wasm.extend_from_slice(bloque);
             wasm.push(i);
         }
-        let em = emitir_detallado(&wasm, TipoCarga::CapsulaWasm, PerfilBanda::UltraDqpsk, 0, 1.8);
-        let hostil = canal_hostil_larga_distancia(&em.pcm, 0.08, 0.030, 0.35, 3, 0.25, &[(0.3, 0.5)]);
+        let em = emitir_detallado(
+            &wasm,
+            TipoCarga::CapsulaWasm,
+            PerfilBanda::UltraDqpsk,
+            0,
+            1.8,
+        );
+        let hostil =
+            canal_hostil_larga_distancia(&em.pcm, 0.08, 0.030, 0.35, 3, 0.25, &[(0.3, 0.5)]);
         let (tipo, datos, gotas) = decodificar_desde_pcm(&hostil, PerfilBanda::UltraDqpsk)
             .expect("UltraDqpsk debe reconstruir WASM el doble de rapido");
         assert_eq!(tipo, TipoCarga::CapsulaWasm);
@@ -360,12 +353,17 @@ mod tests {
                 exitos += 1;
             }
         }
-        assert!(exitos >= 18, "solo {} de 20 reconstrucciones con 13 gotas", exitos);
+        assert!(
+            exitos >= 18,
+            "solo {} de 20 reconstrucciones con 13 gotas",
+            exitos
+        );
     }
 
     #[test]
     fn prueba_streaming_corte_temprano() {
-        let payload = b"\0asm\x01\x00\x00\x00Lux Espectro streaming corte temprano en vivo!".repeat(10);
+        let payload =
+            b"\0asm\x01\x00\x00\x00Lux Espectro streaming corte temprano en vivo!".repeat(10);
         let em = emitir_detallado(
             &payload,
             TipoCarga::CapsulaWasm,
@@ -385,8 +383,13 @@ mod tests {
                 break;
             }
         }
-        let res = rx.finalizar(|_| {}).expect("streaming debe reconstruir el payload");
-        assert!(corto_antes, "debio cortar antes de terminar el audio completo");
+        let res = rx
+            .finalizar(|_| {})
+            .expect("streaming debe reconstruir el payload");
+        assert!(
+            corto_antes,
+            "debio cortar antes de terminar el audio completo"
+        );
         assert_eq!(res.perfil, PerfilBanda::UltraDqpsk);
         assert_eq!(res.datos, payload);
         assert!(

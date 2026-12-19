@@ -257,10 +257,9 @@ pub(crate) fn capacidades_requeridas_import(
         ("lux", "ejecutar_comando" | "ejecutar_shell" | "argumentos") => Ok(&["sistema"]),
         ("lux", "var_entorno") => Ok(&["entorno"]),
         ("lux", "tarea_cada" | "tarea_detener" | "ahora_ms" | "dormir") => Ok(&["tiempo"]),
-        (
-            "lux",
-            "cronos_elegir" | "cronos_exigir" | "cronos_puntuar" | "cronos_universo",
-        ) => Ok(&["cronos"]),
+        ("lux", "cronos_elegir" | "cronos_exigir" | "cronos_puntuar" | "cronos_universo") => {
+            Ok(&["cronos"])
+        }
         (
             "lux",
             "estado_guardar"
@@ -958,7 +957,7 @@ impl SesionHotSwap {
             luxnet: crate::lxp::GestorLuxNet::por_defecto(),
             puente: crate::puente::GestorPuente::nuevo(),
             hotswap_arranque: None,
-        cronos: None,
+            cronos: None,
         };
         Self {
             estado: Some(estado),

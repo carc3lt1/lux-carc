@@ -643,4 +643,3 @@ pub(crate) fn ejecutar_cli_navegar(args: &[String]) -> Result<(), String> {
 
     Ok(())
 }
-

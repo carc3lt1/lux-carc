@@ -1,9 +1,6 @@
 use super::*;
 
-pub(super) fn registrar(
-    linker: &mut Linker<EstadoHost>,
-    caps: &Capacidades,
-) -> Result<(), String> {
+pub(super) fn registrar(linker: &mut Linker<EstadoHost>, caps: &Capacidades) -> Result<(), String> {
     // ---- LUX HOST: base_datos (SQLite embebido) ----
     if caps.base_datos {
         linker
@@ -613,7 +610,6 @@ pub(super) fn registrar(
             )
             .map_err(|e| format!("Error enlazando comparar_constante: {}", e))?;
     }
-
 
     Ok(())
 }

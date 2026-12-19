@@ -2,8 +2,8 @@ use crate::cli::luxnet::{
     cargar_o_crear_identidad_cli, env_autor_firma, env_firmar_activo, firmar_wasm_automatico,
 };
 use crate::{
-    boveda, boveda_remota, codegen, compilar_archivo_con_opciones, compilar_desde_archivo,
-    luxnet, manifiesto, sello,
+    boveda, boveda_remota, codegen, compilar_archivo_con_opciones, compilar_desde_archivo, luxnet,
+    manifiesto, sello,
 };
 use std::fs;
 
@@ -57,7 +57,10 @@ pub(crate) fn consumir_valor_unico(
     Ok(())
 }
 
-pub(crate) fn parsear_spec_pub_cli(spec: &str, dir_actual: &std::path::Path) -> Result<[u8; 32], String> {
+pub(crate) fn parsear_spec_pub_cli(
+    spec: &str,
+    dir_actual: &std::path::Path,
+) -> Result<[u8; 32], String> {
     let trimmed = spec.trim();
     let sin_arroba = trimmed.strip_prefix('@').unwrap_or(trimmed);
     if trimmed.starts_with('@')
@@ -77,7 +80,11 @@ impl SelectorCredencialCli {
             || self.relay_boveda.is_some()
     }
 
-    pub(crate) fn intentar_consumir(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+    pub(crate) fn intentar_consumir(
+        &mut self,
+        args: &[String],
+        i: &mut usize,
+    ) -> Result<bool, String> {
         let flag = args[*i].as_str();
         let slot = match flag {
             "--llave-archivo" => &mut self.llave_archivo,
@@ -716,7 +723,10 @@ pub(crate) fn validar_sello_antes_de_cargar_wasm(
     }
 }
 
-pub(crate) fn escribir_archivo_atomico(destino: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn escribir_archivo_atomico(
+    destino: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), String> {
     let padre = destino
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -913,4 +923,3 @@ pub(crate) fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
         }
     }
 }
-

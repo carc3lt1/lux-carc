@@ -7,7 +7,9 @@ mod supervisor;
 pub use cli::ejecutar_cli_servicio;
 use salud::parsear_url_http;
 
-use crate::manifiesto::{self, LimitesManifiesto, ManifiestoLux, PoliticaReinicioServicio, ServicioManifiesto};
+use crate::manifiesto::{
+    self, LimitesManifiesto, ManifiestoLux, PoliticaReinicioServicio, ServicioManifiesto,
+};
 use ring::digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};

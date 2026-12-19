@@ -1,7 +1,7 @@
 use super::*;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::fs;
 use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -224,7 +224,10 @@ pub fn verificar_salud_latido(ruta: &Path, ttl_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn ejecutar_chequeo_salud(chequeo: &ChequeoSalud, timeout: Duration) -> Result<(), String> {
+pub(super) fn ejecutar_chequeo_salud(
+    chequeo: &ChequeoSalud,
+    timeout: Duration,
+) -> Result<(), String> {
     match chequeo {
         ChequeoSalud::Http(url) => verificar_salud_http(url, timeout).map(|_| ()),
         ChequeoSalud::Tcp(dir) => verificar_salud_tcp(dir, timeout),
@@ -304,4 +307,3 @@ pub(super) fn aislar_grupo_proceso(cmd: &mut Command) {
 
 #[cfg(not(unix))]
 pub(super) fn aislar_grupo_proceso(_cmd: &mut Command) {}
-

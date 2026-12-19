@@ -299,7 +299,10 @@ fn construir_chirp_analitico(c: ChirpCfg) -> Vec<Complex> {
             let m = n - 1 - i;
             env = 0.5 * (1.0 - (std::f64::consts::PI * (m as f64) / (rampa as f64)).cos());
         }
-        out.push(Complex::new((env * phi.cos()) as f32, (env * phi.sin()) as f32));
+        out.push(Complex::new(
+            (env * phi.cos()) as f32,
+            (env * phi.sin()) as f32,
+        ));
     }
     out
 }
@@ -502,8 +505,16 @@ fn modular_ofdm(gota: &Gota, p: &ParametrosOfdm) -> Vec<f32> {
                         let b0 = bits_tx[bit_cursor];
                         let b1 = bits_tx[bit_cursor + 1];
                         bit_cursor += 2;
-                        let s0 = if b0 == 0 { FRAC_1_SQRT_2 } else { -FRAC_1_SQRT_2 };
-                        let s1 = if b1 == 0 { FRAC_1_SQRT_2 } else { -FRAC_1_SQRT_2 };
+                        let s0 = if b0 == 0 {
+                            FRAC_1_SQRT_2
+                        } else {
+                            -FRAC_1_SQRT_2
+                        };
+                        let s1 = if b1 == 0 {
+                            FRAC_1_SQRT_2
+                        } else {
+                            -FRAC_1_SQRT_2
+                        };
                         let rot = estado_sub[k] * Complex::new(s0, s1);
                         let norm = rot.norm().max(1e-9);
                         estado_sub[k] = Complex::new(rot.re / norm, rot.im / norm);
@@ -518,7 +529,10 @@ fn modular_ofdm(gota: &Gota, p: &ParametrosOfdm) -> Vec<f32> {
         }
     }
 
-    let rms = (ofdm_pcm.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+    let rms = (ofdm_pcm
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
         / (ofdm_pcm.len() as f64))
         .sqrt()
         .max(1e-9) as f32;
@@ -559,11 +573,7 @@ fn extraer_fft_simbolo_ofdm(pcm: &[f32], inicio: usize, p: &ParametrosOfdm) -> V
     p.bins.iter().map(|&b| buf[b]).collect()
 }
 
-fn intentar_decodificar_ofdm(
-    pcm: &[f32],
-    chirp_pos: usize,
-    p: &ParametrosOfdm,
-) -> Option<Gota> {
+fn intentar_decodificar_ofdm(pcm: &[f32], chirp_pos: usize, p: &ParametrosOfdm) -> Option<Gota> {
     let num_sub = p.bins.len();
     let num_datos = num_sub - p.pilotos_idx.len();
     let bits_por_sub = match p.mod_ofdm {
@@ -705,13 +715,21 @@ fn intentar_decodificar_ofdm(
             match p.mod_ofdm {
                 ModulacionOfdm::Dbpsk => {
                     for (i, &c) in corr_vals.iter().enumerate() {
-                        let esc = if usar_mrc { media_global } else { escalas_eq[i % num_datos] };
+                        let esc = if usar_mrc {
+                            media_global
+                        } else {
+                            escalas_eq[i % num_datos]
+                        };
                         llrs.push((c.re / esc).clamp(-3.5, 3.5));
                     }
                 }
                 ModulacionOfdm::Dqpsk => {
                     for (i, &c) in corr_vals.iter().enumerate() {
-                        let base_esc = if usar_mrc { media_global } else { escalas_eq[i % num_datos] };
+                        let base_esc = if usar_mrc {
+                            media_global
+                        } else {
+                            escalas_eq[i % num_datos]
+                        };
                         let esc = base_esc * FRAC_1_SQRT_2;
                         llrs.push((c.re / esc).clamp(-3.5, 3.5));
                         llrs.push((c.im / esc).clamp(-3.5, 3.5));
@@ -749,9 +767,8 @@ fn modular_mfsk(gota: &Gota, p: &ParametrosMfsk) -> Vec<f32> {
     let ramp = p.guard_len / 4;
 
     let chirp = construir_chirp_analitico(p.chirp);
-    let mut trama = Vec::with_capacity(
-        p.chirp.chirp_len + p.gap_len + num_simbolos * sym_len + p.guard_trama,
-    );
+    let mut trama =
+        Vec::with_capacity(p.chirp.chirp_len + p.gap_len + num_simbolos * sym_len + p.guard_trama);
     for c in &chirp {
         trama.push(c.re * p.chirp.amp_chirp);
     }
@@ -953,11 +970,7 @@ fn ecualizar_amps_mfsk(amps: &[Vec<f32>], p: &ParametrosMfsk) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn intentar_decodificar_mfsk(
-    pcm: &[f32],
-    chirp_pos: usize,
-    p: &ParametrosMfsk,
-) -> Option<Gota> {
+fn intentar_decodificar_mfsk(pcm: &[f32], chirp_pos: usize, p: &ParametrosMfsk) -> Option<Gota> {
     let bits_por_sim = p.subbandas * p.bits_por_sub;
     let m = 1usize << p.bits_por_sub;
     let total_tonos = p.subbandas * m;
@@ -974,7 +987,9 @@ fn intentar_decodificar_mfsk(
         return None;
     }
 
-    let deltas: &[isize] = &[0, -32, 32, -64, 64, -96, 96, -128, 128, -160, 160, -192, 192, -240, 240];
+    let deltas: &[isize] = &[
+        0, -32, 32, -64, 64, -96, 96, -128, 128, -160, 160, -192, 192, -240, 240,
+    ];
     let mut fft_buf = vec![Complex::new(0.0, 0.0); p.fft_len];
 
     for &delta in deltas {

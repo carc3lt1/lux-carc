@@ -1,9 +1,6 @@
 use super::*;
 
-pub(super) fn registrar(
-    linker: &mut Linker<EstadoHost>,
-    caps: &Capacidades,
-) -> Result<(), String> {
+pub(super) fn registrar(linker: &mut Linker<EstadoHost>, caps: &Capacidades) -> Result<(), String> {
     // ---- LUX HOST: red (WebSockets RFC 6455) ----
     if caps.red {
         linker

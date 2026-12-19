@@ -1,9 +1,6 @@
 use super::*;
 
-pub(super) fn registrar(
-    linker: &mut Linker<EstadoHost>,
-    caps: &Capacidades,
-) -> Result<(), String> {
+pub(super) fn registrar(linker: &mut Linker<EstadoHost>, caps: &Capacidades) -> Result<(), String> {
     // ---- WASI: consola (fd_write) ----
     if caps.consola {
         linker
@@ -736,7 +733,10 @@ pub(super) fn registrar(
             .func_wrap(
                 "lux",
                 "cronos_elegir",
-                |mut caller: Caller<'_, EstadoHost>, min: i64, max: i64| -> Result<i64, wasmi::Error> {
+                |mut caller: Caller<'_, EstadoHost>,
+                 min: i64,
+                 max: i64|
+                 -> Result<i64, wasmi::Error> {
                     if let Some(cinta) = caller.data_mut().cronos.as_mut() {
                         match cinta.elegir(min, max) {
                             Ok(valor) => Ok(valor),
@@ -802,7 +802,6 @@ pub(super) fn registrar(
             )
             .map_err(|e| format!("Error enlazando cronos_universo: {}", e))?;
     }
-
 
     Ok(())
 }

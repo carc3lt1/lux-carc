@@ -23,10 +23,16 @@ pub struct AudioWav {
 pub fn escribir_wav(ruta: &Path, pcm: &[f32]) -> io::Result<()> {
     let mut archivo = File::create(ruta)?;
     let num_muestras = u32::try_from(pcm.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Audio WAV excede límite RIFF de 32 bits")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Audio WAV excede límite RIFF de 32 bits",
+        )
     })?;
     let tam_datos = num_muestras.checked_mul(2).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Tamaño de datos WAV excede 4 GiB")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Tamaño de datos WAV excede 4 GiB",
+        )
     })?;
     let tam_riff = 36u32.checked_add(tam_datos).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "Tamaño RIFF WAV excede 4 GiB")
@@ -123,7 +129,10 @@ pub fn parsear_wav_bytes(bytes: &[u8]) -> io::Result<AudioWav> {
     if bytes.len() > MAX_WAV_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Archivo WAV excede el límite máximo de {} MiB", MAX_WAV_BYTES / (1024 * 1024)),
+            format!(
+                "Archivo WAV excede el límite máximo de {} MiB",
+                MAX_WAV_BYTES / (1024 * 1024)
+            ),
         ));
     }
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -142,7 +151,8 @@ pub fn parsear_wav_bytes(bytes: &[u8]) -> io::Result<AudioWav> {
     let mut i = 12usize;
     while i.checked_add(8).is_some_and(|fin| fin <= bytes.len()) {
         let id = &bytes[i..i + 4];
-        let tam = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+        let tam =
+            u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
         let inicio_cuerpo = i + 8;
         let fin_cuerpo = inicio_cuerpo.saturating_add(tam).min(bytes.len());
 
@@ -155,34 +165,39 @@ pub fn parsear_wav_bytes(bytes: &[u8]) -> io::Result<AudioWav> {
                 bytes[inicio_cuerpo + 6],
                 bytes[inicio_cuerpo + 7],
             ]);
-            bits_por_muestra = u16::from_le_bytes([
-                bytes[inicio_cuerpo + 14],
-                bytes[inicio_cuerpo + 15],
-            ]);
+            bits_por_muestra =
+                u16::from_le_bytes([bytes[inicio_cuerpo + 14], bytes[inicio_cuerpo + 15]]);
             if formato == 0xFFFE && fin_cuerpo >= inicio_cuerpo.saturating_add(26) {
-                formato = u16::from_le_bytes([
-                    bytes[inicio_cuerpo + 24],
-                    bytes[inicio_cuerpo + 25],
-                ]);
+                formato =
+                    u16::from_le_bytes([bytes[inicio_cuerpo + 24], bytes[inicio_cuerpo + 25]]);
             }
         } else if id == b"data" {
             datos_rango = Some((inicio_cuerpo, fin_cuerpo));
         }
 
         let pad = tam & 1;
-        match inicio_cuerpo.checked_add(tam).and_then(|v| v.checked_add(pad)) {
+        match inicio_cuerpo
+            .checked_add(tam)
+            .and_then(|v| v.checked_add(pad))
+        {
             Some(siguiente) if siguiente > i => i = siguiente,
             _ => break,
         }
     }
 
     let (ini, fin) = datos_rango.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "No se encontro el bloque 'data'")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No se encontro el bloque 'data'",
+        )
     })?;
     if canales == 0 || canales > MAX_CANALES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Número de canales WAV inválido ({}, permitido 1..={})", canales, MAX_CANALES),
+            format!(
+                "Número de canales WAV inválido ({}, permitido 1..={})",
+                canales, MAX_CANALES
+            ),
         ));
     }
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
@@ -233,7 +248,11 @@ pub fn parsear_wav_bytes(bytes: &[u8]) -> io::Result<AudioWav> {
                         frame[off + 2],
                         frame[off + 3],
                     ]);
-                    if v.is_finite() { v } else { 0.0 }
+                    if v.is_finite() {
+                        v
+                    } else {
+                        0.0
+                    }
                 }
                 _ => unreachable!(),
             };

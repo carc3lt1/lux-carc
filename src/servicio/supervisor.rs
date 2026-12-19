@@ -1,9 +1,12 @@
-use super::*;
-use super::estado::{dir_estado_desde_raiz, enviar_comando_control, escribir_estado_atomico, leer_estado, leer_pid_supervisor, recoger_comandos_control};
+use super::estado::{
+    dir_estado_desde_raiz, enviar_comando_control, escribir_estado_atomico, leer_estado,
+    leer_pid_supervisor, recoger_comandos_control,
+};
 use super::logs::EscritorLogRotativo;
 use super::salud::{aislar_grupo_proceso, ejecutar_chequeo_salud, proceso_vivo};
 #[cfg(unix)]
 use super::salud::{enviar_sigkill_proceso, enviar_sigterm_proceso};
+use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
@@ -309,7 +312,6 @@ pub(super) fn lanzar_servicio(
     ));
     Ok(())
 }
-
 
 pub(super) struct EstadoDepSnapshot {
     estado: String,

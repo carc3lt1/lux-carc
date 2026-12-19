@@ -268,13 +268,21 @@ fn e2e_espectro_wasm_ed25519_y_streaming_vivo() {
         stdout_ok,
         stderr_ok
     );
-    assert!(stdout_ok.contains("RECIBIDO EN VIVO"), "stdout:\n{}", stdout_ok);
+    assert!(
+        stdout_ok.contains("RECIBIDO EN VIVO"),
+        "stdout:\n{}",
+        stdout_ok
+    );
     assert!(
         stdout_ok.contains("Sello Ed25519: VALIDO (autor: CARC3LT)"),
         "stdout:\n{}",
         stdout_ok
     );
-    assert!(stdout_ok.contains("OK_ESPECTRO_E2E"), "stdout:\n{}", stdout_ok);
+    assert!(
+        stdout_ok.contains("OK_ESPECTRO_E2E"),
+        "stdout:\n{}",
+        stdout_ok
+    );
 }
 
 #[test]

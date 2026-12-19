@@ -694,7 +694,11 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         ("ahora_ms", vec![], Tipo::Entero),
         ("dormir", vec![Tipo::Entero], Tipo::Vacio),
         // cronos (multiversos / backtracking determinista)
-        ("cronos_elegir", vec![Tipo::Entero, Tipo::Entero], Tipo::Entero),
+        (
+            "cronos_elegir",
+            vec![Tipo::Entero, Tipo::Entero],
+            Tipo::Entero,
+        ),
         ("cronos_exigir", vec![Tipo::Booleano], Tipo::Vacio),
         ("cronos_puntuar", vec![Tipo::Entero], Tipo::Vacio),
         ("cronos_universo", vec![], Tipo::Entero),
@@ -1231,7 +1235,11 @@ impl Verificador {
                 inmutable,
                 linea,
             } => {
-                if self.inmutables.last().is_some_and(|ambito| ambito.contains(nombre)) {
+                if self
+                    .inmutables
+                    .last()
+                    .is_some_and(|ambito| ambito.contains(nombre))
+                {
                     return Err(format!(
                         "Línea {}: no se puede redeclarar '{}' porque ya fue declarada con 'fijo' en este ámbito",
                         linea, nombre

@@ -1,12 +1,12 @@
 use super::*;
 #[cfg(unix)]
 use std::ffi::{CString, OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -204,7 +204,11 @@ pub(super) fn nombre_respaldo_os(base: &OsStr, indice: usize) -> OsString {
 }
 
 #[cfg(unix)]
-pub(super) fn unlink_en_dir(dir_fd: &OwnedFd, nombre: &OsStr, ruta_display: &Path) -> Result<(), String> {
+pub(super) fn unlink_en_dir(
+    dir_fd: &OwnedFd,
+    nombre: &OsStr,
+    ruta_display: &Path,
+) -> Result<(), String> {
     let c_nombre = os_str_a_cstring(nombre, ruta_display)?;
     // SAFETY: dir_fd es un directorio abierto válido y c_nombre es un CString terminado en NUL.
     let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_nombre.as_ptr(), 0) };
@@ -769,4 +773,3 @@ pub fn seguir_logs(
     let _ = emitir_pendiente_parcial(&mut pendiente, salida);
     Ok(())
 }
-

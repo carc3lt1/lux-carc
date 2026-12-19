@@ -129,10 +129,8 @@ impl Capacidades {
                         let (pol_hijo, ruta_hijo) = analizar_regla_archivo(r);
                         let rn = norm_ruta(ruta_hijo);
                         let autorizado = limite.rutas_archivos.iter().any(|o| {
-                            let (pol_padre, ruta_padre) =
-                                analizar_regla_archivo(o);
-                            let pol_ok = pol_padre
-                                == PoliticaSymlinks::SoloInternos
+                            let (pol_padre, ruta_padre) = analizar_regla_archivo(o);
+                            let pol_ok = pol_padre == PoliticaSymlinks::SoloInternos
                                 || pol_hijo == PoliticaSymlinks::Bloquear;
                             pol_ok && norm_ruta(ruta_padre) == rn
                         });

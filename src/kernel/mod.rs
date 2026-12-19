@@ -3,12 +3,12 @@ mod ipc;
 mod memoria;
 mod procesos;
 
-pub use direccion::{DireccionKernel, EspacioKernel, direccion_autorizada};
+pub use direccion::{direccion_autorizada, DireccionKernel, EspacioKernel};
 use direccion::{parsear_prefijo_montaje, resolver_un_salto};
-pub use memoria::{PermisoMem, aplicar_delta_memoria};
-use memoria::{SegmentoMemoria, SenalSegmento};
-pub use ipc::{ErrorRpc, MotivoFalloRpc};
 use ipc::{BuzonIpc, EstadoCircuitBreaker, EstadoRpc};
+pub use ipc::{ErrorRpc, MotivoFalloRpc};
+pub use memoria::{aplicar_delta_memoria, PermisoMem};
+use memoria::{SegmentoMemoria, SenalSegmento};
 
 use crate::ast::Capacidades;
 use std::collections::{HashMap, HashSet, VecDeque};

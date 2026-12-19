@@ -303,4 +303,3 @@ pub(crate) fn iniciar_nodo_enjambre(
     }
     Ok(())
 }
-

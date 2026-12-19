@@ -430,7 +430,11 @@ impl NucleoLux {
         Duration::from_millis(self.config.circuit_breaker_enfriamiento_ms.max(1))
     }
 
-    pub(super) fn adquirir_permiso_cb(&self, destino_pid: u64, destino_uri: &str) -> Result<bool, ErrorRpc> {
+    pub(super) fn adquirir_permiso_cb(
+        &self,
+        destino_pid: u64,
+        destino_uri: &str,
+    ) -> Result<bool, ErrorRpc> {
         let ahora = Instant::now();
         let mut cbs = lock_seguro(&self.circuit_breakers);
         match cbs.get_mut(&destino_pid) {

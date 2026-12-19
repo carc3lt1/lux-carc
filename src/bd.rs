@@ -92,10 +92,7 @@ impl GestorBd {
         let mut stmt = conn
             .prepare(sql)
             .map_err(|e| format!("error preparando consulta SQL: {}", e))?;
-        let columnas: Vec<String> = stmt
-            .column_names()
-            .map(|c| c.to_string())
-            .collect();
+        let columnas: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
 
         let mut filas = stmt
             .query(params_from_iter(params.iter()))
@@ -167,10 +164,7 @@ impl GestorBd {
         let mut stmt = conn
             .prepare(sql)
             .map_err(|e| format!("error preparando consulta SQL: {}", e))?;
-        let columnas: Vec<String> = stmt
-            .column_names()
-            .map(|c| c.to_string())
-            .collect();
+        let columnas: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
 
         let mut filas = stmt
             .query(params_from_iter(params.iter()))

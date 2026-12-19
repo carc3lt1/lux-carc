@@ -80,10 +80,7 @@ impl SenalSegmento {
     ) -> u64 {
         let mut est = lock_seguro(&self.estado);
         let sigue_activo = || activo.map(|a| a.load(Ordering::Acquire)).unwrap_or(true);
-        if est.frame_version > version_conocida
-            || est.cerrado
-            || timeout_ms == 0
-            || !sigue_activo()
+        if est.frame_version > version_conocida || est.cerrado || timeout_ms == 0 || !sigue_activo()
         {
             return est.frame_version;
         }

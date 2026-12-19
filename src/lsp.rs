@@ -419,9 +419,7 @@ fn distancia_edicion(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=n {
             let costo = usize::from(va[i - 1] != vb[j - 1]);
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + costo);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + costo);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -475,11 +473,7 @@ fn extraer_identificadores_texto(texto: &str) -> Vec<String> {
     out
 }
 
-fn sugerir_similares_en_codigo(
-    palabra: &str,
-    codigo: &str,
-    usar_diccionario: bool,
-) -> Vec<String> {
+fn sugerir_similares_en_codigo(palabra: &str, codigo: &str, usar_diccionario: bool) -> Vec<String> {
     if palabra.chars().count() < 2 {
         return Vec::new();
     }
@@ -524,9 +518,7 @@ fn extraer_token_citado_en_error(mensaje: &str) -> Option<String> {
             let cand = despues[..fin].trim();
             if !cand.is_empty()
                 && !cand.starts_with("pide ")
-                && cand
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_')
+                && cand.chars().all(|c| c.is_alphanumeric() || c == '_')
             {
                 return Some(cand.to_string());
             }
@@ -597,9 +589,11 @@ fn auditar_coherencia(codigo: &str, cfg: &ConfigLsp) -> Vec<Diagnostico> {
     }
     let mut diags = Vec::new();
     let lineas: Vec<&str> = codigo.lines().collect();
-    let tiene_importar = lineas
-        .iter()
-        .any(|l| quitar_comentario_linea(l).trim_start().starts_with("importar "));
+    let tiene_importar = lineas.iter().any(|l| {
+        quitar_comentario_linea(l)
+            .trim_start()
+            .starts_with("importar ")
+    });
 
     // 1) Capacidades `pide` duplicadas y mapa de uso en el cuerpo
     let mut pider_vistos = std::collections::HashSet::new();
@@ -1048,7 +1042,10 @@ fn construir_completaciones(
                 Some(cap) if caps_activas.contains(cap) => "0",
                 Some(_) => "2",
             };
-            let mut extra = format!(",\"sortText\":{}", json_escapar(&format!("{}_{}", prioridad, e.nombre)));
+            let mut extra = format!(
+                ",\"sortText\":{}",
+                json_escapar(&format!("{}_{}", prioridad, e.nombre))
+            );
             if cfg.snippets {
                 if let Some(snip) = e.snippet {
                     extra.push_str(&format!(
@@ -1236,7 +1233,8 @@ fn construir_signature_help(
     caracter_utf16: u32,
     cfg: &ConfigLsp,
 ) -> String {
-    let Some((nombre, arg_activo)) = llamada_activa_en_posicion(codigo, linea, caracter_utf16) else {
+    let Some((nombre, arg_activo)) = llamada_activa_en_posicion(codigo, linea, caracter_utf16)
+    else {
         return "null".to_string();
     };
 
@@ -1263,7 +1261,10 @@ fn construir_signature_help(
     if firma_doc.is_none() {
         for sim in extraer_simbolos(codigo) {
             if sim.kind == 12 && sim.nombre == nombre && sim.firma.contains('(') {
-                firma_doc = Some((sim.firma, format!("Función local definida en línea {}.", sim.linea + 1)));
+                firma_doc = Some((
+                    sim.firma,
+                    format!("Función local definida en línea {}.", sim.linea + 1),
+                ));
                 break;
             }
         }
@@ -1326,8 +1327,9 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
             let cap = resto.trim();
             if !cap.is_empty() {
                 let espacios_bytes = resto.len() - resto.trim_start().len();
-                let col_inicio =
-                    sangria_u16 + longitud_utf16("pide ") + longitud_utf16(&resto[..espacios_bytes]);
+                let col_inicio = sangria_u16
+                    + longitud_utf16("pide ")
+                    + longitud_utf16(&resto[..espacios_bytes]);
                 let col_fin = col_inicio + longitud_utf16(cap);
                 simbolos.push(SimboloLocal {
                     nombre: format!("pide {}", cap),
@@ -1436,25 +1438,20 @@ fn construir_hover(codigo: &str, linea: u32, caracter: u32) -> String {
     construir_hover_con_config(codigo, linea, caracter, &ConfigLsp::default())
 }
 
-fn construir_hover_con_config(
-    codigo: &str,
-    linea: u32,
-    caracter: u32,
-    cfg: &ConfigLsp,
-) -> String {
+fn construir_hover_con_config(codigo: &str, linea: u32, caracter: u32, cfg: &ConfigLsp) -> String {
     let Some(palabra) = palabra_en_posicion(codigo, linea, caracter) else {
         return "null".to_string();
     };
     #[cfg(feature = "diccionario")]
     if cfg.diccionario {
         if let Some(e) = crate::diccionario::buscar(&palabra) {
-        let mut md = format!("**`{}`** — {}\n\n{}", e.nombre, e.firma, e.doc);
-        if let Some(cap) = e.requiere_pide {
-            let etiqueta = format!("pide {}", cap);
-            if !e.doc.contains(&etiqueta) {
-                md.push_str(&format!("\n\n*Capacidad requerida:* `{}`", etiqueta));
+            let mut md = format!("**`{}`** — {}\n\n{}", e.nombre, e.firma, e.doc);
+            if let Some(cap) = e.requiere_pide {
+                let etiqueta = format!("pide {}", cap);
+                if !e.doc.contains(&etiqueta) {
+                    md.push_str(&format!("\n\n*Capacidad requerida:* `{}`", etiqueta));
+                }
             }
-        }
             return format!(
                 "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
                 json_escapar(&md)
@@ -1604,9 +1601,7 @@ fn construir_code_actions(
                 return None;
             }
             let lower = msg.to_ascii_lowercase();
-            if !(lower.contains("permiso")
-                || lower.contains("capacidad")
-                || lower.contains("pide"))
+            if !(lower.contains("permiso") || lower.contains("capacidad") || lower.contains("pide"))
             {
                 return None;
             }
@@ -1729,7 +1724,10 @@ fn construir_edicion_formateo(codigo: &str, sangria: usize) -> String {
     }
     let lineas: Vec<&str> = codigo.split('\n').collect();
     let ultima_linea = lineas.len().saturating_sub(1);
-    let ultima_col = lineas.last().map(|l| longitud_utf16(l.trim_end_matches('\r'))).unwrap_or(0);
+    let ultima_col = lineas
+        .last()
+        .map(|l| longitud_utf16(l.trim_end_matches('\r')))
+        .unwrap_or(0);
     format!(
         "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}]",
         ultima_linea,
@@ -2353,9 +2351,21 @@ muestra res
 
         let codigo = "pide consola\nsea señal = \"🚀\"\nmuestra señal\n";
         let def = construir_definicion("file:///u.lux", codigo, 2, 10);
-        assert!(def.contains("\"line\":1"), "definición esperada en L1: {}", def);
-        assert!(def.contains("\"character\":4"), "inicio UTF-16 de 'señal': {}", def);
-        assert!(def.contains("\"character\":9"), "fin UTF-16 de 'señal': {}", def);
+        assert!(
+            def.contains("\"line\":1"),
+            "definición esperada en L1: {}",
+            def
+        );
+        assert!(
+            def.contains("\"character\":4"),
+            "inicio UTF-16 de 'señal': {}",
+            def
+        );
+        assert!(
+            def.contains("\"character\":9"),
+            "fin UTF-16 de 'señal': {}",
+            def
+        );
 
         // El rango del formateo debe contar '🚀' como 2 unidades UTF-16
         let sin_fmt = "pide consola\nmuestra \"🚀\"";
@@ -2383,7 +2393,8 @@ muestra res
         let cfg = ConfigLsp::default();
 
         // 1) Error rojo con typo -> sugiere `http_peticion` y genera Quick-Fix de reemplazo
-        let con_typo = "pide red\nsea r = http_petision(\"GET\", \"https://ejemplo.com\", {}, \"\")\n";
+        let con_typo =
+            "pide red\nsea r = http_petision(\"GET\", \"https://ejemplo.com\", {}, \"\")\n";
         let diags_typo = analizar_documento_con_config(con_typo, &cfg);
         assert_eq!(diags_typo.len(), 1);
         assert_eq!(diags_typo[0].severidad, 1);
@@ -2416,11 +2427,27 @@ muestra res
             .iter()
             .filter_map(|d| d.codigo.as_deref())
             .collect();
-        assert!(codigos.contains(&"pide-duplicado"), "faltó pide-duplicado: {:?}", codigos);
-        assert!(codigos.contains(&"codigo-inalcanzable"), "faltó codigo-inalcanzable: {:?}", codigos);
-        assert!(codigos.contains(&"variable-sin-uso"), "faltó variable-sin-uso: {:?}", codigos);
+        assert!(
+            codigos.contains(&"pide-duplicado"),
+            "faltó pide-duplicado: {:?}",
+            codigos
+        );
+        assert!(
+            codigos.contains(&"codigo-inalcanzable"),
+            "faltó codigo-inalcanzable: {:?}",
+            codigos
+        );
+        assert!(
+            codigos.contains(&"variable-sin-uso"),
+            "faltó variable-sin-uso: {:?}",
+            codigos
+        );
         #[cfg(feature = "diccionario")]
-        assert!(codigos.contains(&"pide-sin-uso"), "faltó pide-sin-uso: {:?}", codigos);
+        assert!(
+            codigos.contains(&"pide-sin-uso"),
+            "faltó pide-sin-uso: {:?}",
+            codigos
+        );
         assert!(diags_coh.iter().all(|d| d.severidad == 2));
 
         let acciones_coh = construir_code_actions("file:///c.lux", incoherente, &[], &cfg);
@@ -2448,14 +2475,31 @@ muestra res
             // 5) SignatureHelp sobre el 3er argumento (índice 2) de http_peticion
             let linea_sig = "sea r = http_peticion(\"GET\", \"https://a\", ";
             let sig = construir_signature_help(linea_sig, 0, longitud_utf16(linea_sig), &cfg);
-            assert!(sig.contains("cabeceras: mapa<texto>"), "signatureHelp: {}", sig);
-            assert!(sig.contains("\"activeParameter\":2"), "param activo: {}", sig);
+            assert!(
+                sig.contains("cabeceras: mapa<texto>"),
+                "signatureHelp: {}",
+                sig
+            );
+            assert!(
+                sig.contains("\"activeParameter\":2"),
+                "param activo: {}",
+                sig
+            );
         }
 
         // 6) SignatureHelp también funciona con funciones locales
-        let local_sig = "funcion sumar(a: entero, b: entero) -> entero { retorna a + b }\nsea z = sumar(1, ";
+        let local_sig =
+            "funcion sumar(a: entero, b: entero) -> entero { retorna a + b }\nsea z = sumar(1, ";
         let sig_loc = construir_signature_help(local_sig, 1, 17, &cfg);
-        assert!(sig_loc.contains("funcion sumar(a: entero, b: entero)"), "sig local: {}", sig_loc);
-        assert!(sig_loc.contains("\"activeParameter\":1"), "param local: {}", sig_loc);
+        assert!(
+            sig_loc.contains("funcion sumar(a: entero, b: entero)"),
+            "sig local: {}",
+            sig_loc
+        );
+        assert!(
+            sig_loc.contains("\"activeParameter\":1"),
+            "param local: {}",
+            sig_loc
+        );
     }
 }

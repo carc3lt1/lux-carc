@@ -823,10 +823,8 @@ si longitud(e) > 0 {
         let mjs = generar_puente_esm(&prog, &caps, "edge_audit.wasm");
         assert!(mjs.contains("_limpiarErrorLux"));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "lux_v500_audit_edge_node_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("lux_v500_audit_edge_node_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("edge_audit.wasm"), &wasm).unwrap();

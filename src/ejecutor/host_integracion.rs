@@ -1,9 +1,6 @@
 use super::*;
 
-pub(super) fn registrar(
-    linker: &mut Linker<EstadoHost>,
-    caps: &Capacidades,
-) -> Result<(), String> {
+pub(super) fn registrar(linker: &mut Linker<EstadoHost>, caps: &Capacidades) -> Result<(), String> {
     // ---- LUX HOST: luxnet (LXP/1 full-duplex cifrado + relay NAT) ----
     if caps.luxnet {
         linker

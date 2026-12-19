@@ -886,14 +886,20 @@ sea div_min = (-9223372036854775807 - 1) / -1
         assert!(matches!(
             &opt_lit.sentencias[1],
             Sentencia::Declaracion {
-                valor: Expr::Binaria { op: OpBinario::Div, .. },
+                valor: Expr::Binaria {
+                    op: OpBinario::Div,
+                    ..
+                },
                 ..
             }
         ));
         assert!(matches!(
             &opt_lit.sentencias[2],
             Sentencia::Declaracion {
-                valor: Expr::Binaria { op: OpBinario::Mod, .. },
+                valor: Expr::Binaria {
+                    op: OpBinario::Mod,
+                    ..
+                },
                 ..
             }
         ));
@@ -955,14 +961,15 @@ si falso {
         assert!(stdout.contains("ELIF_OK\n"), "{}", stdout);
 
         // 3. Verificar que i64::MIN / -1 sigue disparando trap en wasmi
-        let prog_trap = cargador::cargar_desde_codigo(
-            "sea x = (-9223372036854775807 - 1) / -1\n",
-            None,
-        )
-        .unwrap();
+        let prog_trap =
+            cargador::cargar_desde_codigo("sea x = (-9223372036854775807 - 1) / -1\n", None)
+                .unwrap();
         let caps_trap = verificador::verificar(&prog_trap).unwrap();
         let wasm_trap = codegen::compilar(&prog_trap, &caps_trap).unwrap();
         let res_trap = ejecutor::ejecutar_wasm_capturado(&wasm_trap, &caps_trap, vec![], "");
-        assert!(res_trap.is_err(), "i64::MIN / -1 debe mantener trap runtime");
+        assert!(
+            res_trap.is_err(),
+            "i64::MIN / -1 debe mantener trap runtime"
+        );
     }
 }

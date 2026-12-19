@@ -11,12 +11,16 @@ pub(crate) fn mostrar_ayuda_cronos() {
     println!("  --modo <primero|mejor|todos>  Estrategia de exploración (defecto: primero)");
     println!("  --max-universos <N>           Límite máximo de líneas temporales a explorar (defecto: 10000)");
     println!("  --max-profundidad <N>         Máximo de bifurcaciones anidadas (defecto: 64)");
-    println!("  --max-ramas <N>               Rango máximo permitido por cronos_elegir (defecto: 1024)");
+    println!(
+        "  --max-ramas <N>               Rango máximo permitido por cronos_elegir (defecto: 1024)"
+    );
     println!("  --max-soluciones <N>          Máximo de soluciones en --modo todos (defecto: 128)");
     println!("  --max-pasos <N>               Límite de pasos WASM (fuel) por universo (defecto: 5000000)");
     println!("  --memoria-max <MB>            Límite de RAM por universo en MB (defecto: 16)");
     println!("  --json                        Imprime el reporte estructurado en JSON");
-    println!("  --solo-salida                 Imprime únicamente la salida de consola de las soluciones");
+    println!(
+        "  --solo-salida                 Imprime únicamente la salida de consola de las soluciones"
+    );
     println!("  --ayuda, -h                   Muestra esta ayuda");
 }
 
@@ -121,9 +125,9 @@ pub(crate) fn ejecutar_cli_cronos(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--modo" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta el valor después de '--modo' (primero|mejor|todos)".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta el valor después de '--modo' (primero|mejor|todos)".to_string()
+                })?;
                 cfg.modo = cronos::ModoCronos::desde_str(val).ok_or_else(|| {
                     if let Some(sug) =
                         diagnostico::sugerir_cercano(val, MODOS_CRONOS.iter().copied())
@@ -142,62 +146,61 @@ pub(crate) fn ejecutar_cli_cronos(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--max-universos" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta un entero positivo después de '--max-universos'".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta un entero positivo después de '--max-universos'".to_string()
+                })?;
                 cfg.max_universos = val
                     .parse::<usize>()
                     .map_err(|_| format!("Valor inválido para '--max-universos': '{}'", val))?;
                 i += 2;
             }
             "--max-profundidad" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta un entero positivo después de '--max-profundidad'".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta un entero positivo después de '--max-profundidad'".to_string()
+                })?;
                 cfg.max_profundidad = val
                     .parse::<usize>()
                     .map_err(|_| format!("Valor inválido para '--max-profundidad': '{}'", val))?;
                 i += 2;
             }
             "--max-ramas" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta un entero positivo después de '--max-ramas'".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta un entero positivo después de '--max-ramas'".to_string()
+                })?;
                 cfg.max_ramas_por_eleccion = val
                     .parse::<usize>()
                     .map_err(|_| format!("Valor inválido para '--max-ramas': '{}'", val))?;
                 i += 2;
             }
             "--max-soluciones" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta un entero positivo después de '--max-soluciones'".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta un entero positivo después de '--max-soluciones'".to_string()
+                })?;
                 cfg.max_soluciones = val
                     .parse::<usize>()
                     .map_err(|_| format!("Valor inválido para '--max-soluciones': '{}'", val))?;
                 i += 2;
             }
             "--max-pasos" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta un entero positivo después de '--max-pasos'".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta un entero positivo después de '--max-pasos'".to_string()
+                })?;
                 cfg.max_pasos_por_universo = val
                     .parse::<u64>()
                     .map_err(|_| format!("Valor inválido para '--max-pasos': '{}'", val))?;
                 i += 2;
             }
             "--memoria-max" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Falta un entero positivo en MB después de '--memoria-max'".to_string())?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "Falta un entero positivo en MB después de '--memoria-max'".to_string()
+                })?;
                 cfg.memoria_max_mb = val
                     .parse::<usize>()
                     .map_err(|_| format!("Valor inválido para '--memoria-max': '{}'", val))?;
                 i += 2;
             }
             otro if otro.starts_with('-') => {
-                if let Some(sug) =
-                    diagnostico::sugerir_cercano(otro, FLAGS_CRONOS.iter().copied())
+                if let Some(sug) = diagnostico::sugerir_cercano(otro, FLAGS_CRONOS.iter().copied())
                 {
                     return Err(format!(
                         "Bandera desconocida '{}' en 'lux cronos'. ¿Quisiste decir '{}'?",
@@ -308,4 +311,3 @@ pub(crate) fn ejecutar_cli_cronos(args: &[String]) -> Result<(), String> {
 
     Ok(())
 }
-

@@ -191,7 +191,10 @@ cronos_exigir(x == 2)
         .args(["cronos", &fuente.to_string_lossy()])
         .output()
         .expect("lux cronos impuro");
-    assert!(!out.status.success(), "debió rechazar pide archivos en Cronos");
+    assert!(
+        !out.status.success(),
+        "debió rechazar pide archivos en Cronos"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("archivos"), "{}", stderr);
 

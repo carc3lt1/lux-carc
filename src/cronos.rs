@@ -108,11 +108,7 @@ pub enum MotivoColapso {
     /// `cronos_elegir(min, max)` recibió `min > max`.
     DominioVacio { min: i64, max: i64 },
     /// `cronos_elegir(min, max)` superó `max_ramas_por_eleccion`.
-    RangoExcedido {
-        min: i64,
-        max: i64,
-        limite: usize,
-    },
+    RangoExcedido { min: i64, max: i64, limite: usize },
     /// Se superó `max_profundidad` de bifurcaciones anidadas.
     ProfundidadExcedida { limite: usize },
     /// La rama agotó su presupuesto de pasos (`fuel`).
@@ -259,7 +255,11 @@ impl EstadoCintaCronos {
     }
 
     pub fn decisiones(&self) -> Vec<i64> {
-        self.ruta.iter().take(self.cursor).map(|p| p.valor).collect()
+        self.ruta
+            .iter()
+            .take(self.cursor)
+            .map(|p| p.valor)
+            .collect()
     }
 
     pub fn motivo_colapso(&self) -> Option<&MotivoColapso> {

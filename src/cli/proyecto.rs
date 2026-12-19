@@ -1,13 +1,13 @@
 use crate::cli::boveda::{
-    escribir_archivo_atomico, fuente_credencial_manifiesto, modo_boveda_str,
-    resolver_ruta_cli_en, sellar_wasm_a_boveda_cli, validar_sello_antes_de_cargar_wasm,
-    PoliticaFirmaWasm, SelectorCredencialCli,
+    escribir_archivo_atomico, fuente_credencial_manifiesto, modo_boveda_str, resolver_ruta_cli_en,
+    sellar_wasm_a_boveda_cli, validar_sello_antes_de_cargar_wasm, PoliticaFirmaWasm,
+    SelectorCredencialCli,
 };
 use crate::cli::inspeccion::{inspeccionar_wasm, permisos_a_capacidades};
 use crate::cli::luxnet::{env_firmar_activo, firmar_wasm_automatico};
 use crate::{
-    boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_dependencias,
-    ejecutor, emitir_puente_edge_si_aplica, manifiesto, sello,
+    boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_dependencias, ejecutor,
+    emitir_puente_edge_si_aplica, manifiesto, sello,
 };
 use std::fs;
 
@@ -140,7 +140,10 @@ pub(crate) fn ejecutar_cli_construir(args: &[String]) -> Result<(), String> {
     ejecutar_cli_construir_en(args, std::path::Path::new("."))
 }
 
-pub(crate) fn ejecutar_cli_construir_en(args: &[String], dir_actual: &std::path::Path) -> Result<(), String> {
+pub(crate) fn ejecutar_cli_construir_en(
+    args: &[String],
+    dir_actual: &std::path::Path,
+) -> Result<(), String> {
     let mut manifiesto_ruta: Option<String> = None;
     let mut perfil: Option<String> = None;
     let mut salida_cli: Option<String> = None;
@@ -456,7 +459,10 @@ pub(crate) fn necesita_recompilar_manifiesto(
     mas_reciente(entrada) || mas_reciente(ruta_manifiesto)
 }
 
-pub(crate) fn ejecutar_cli_ejecutar_en(args: &[String], dir_actual: &std::path::Path) -> Result<(), String> {
+pub(crate) fn ejecutar_cli_ejecutar_en(
+    args: &[String],
+    dir_actual: &std::path::Path,
+) -> Result<(), String> {
     let _ = ejecutar_cli_ejecutar_capturado_en(args, dir_actual, false)?;
     Ok(())
 }
@@ -780,4 +786,3 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
         Ok(String::new())
     }
 }
-

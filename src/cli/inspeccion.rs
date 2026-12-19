@@ -1,8 +1,8 @@
 use crate::cli::boveda::{imprimir_reporte_boveda_texto, modo_boveda_str};
 use crate::cli::luxnet::{firmar_wasm_automatico, generar_html};
 use crate::{
-    ast, boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_target,
-    ejecutor, emitir_puente_edge_si_aplica, luxnet, sello,
+    ast, boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_target, ejecutor,
+    emitir_puente_edge_si_aplica, luxnet, sello,
 };
 use std::fs;
 
@@ -234,7 +234,11 @@ pub(crate) fn formatear_auditoria_json_con_reporte(
 }
 
 #[cfg(test)]
-pub(crate) fn formatear_auditoria_json(ruta: &str, caps: &ast::Capacidades, bytes_wasm: usize) -> String {
+pub(crate) fn formatear_auditoria_json(
+    ruta: &str,
+    caps: &ast::Capacidades,
+    bytes_wasm: usize,
+) -> String {
     formatear_auditoria_json_con_reporte(ruta, caps, bytes_wasm, None)
 }
 
@@ -892,4 +896,3 @@ pub(crate) fn saltar_limites(bytes: &[u8], pos: &mut usize) -> Result<(), String
     }
     Ok(())
 }
-

@@ -143,7 +143,11 @@ mod bloqueo_paginas {
         *TAM.get_or_init(|| {
             // SAFETY: consulta de solo lectura al tamaño de página del sistema.
             let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if p > 0 { p as usize } else { 4096 }
+            if p > 0 {
+                p as usize
+            } else {
+                4096
+            }
         })
     }
 
@@ -2088,7 +2092,10 @@ mod tests {
         let estado = activar_proteccion_antidump_proceso();
         #[cfg(unix)]
         {
-            assert!(estado.core_desactivado, "RLIMIT_CORE debe poder fijarse en 0");
+            assert!(
+                estado.core_desactivado,
+                "RLIMIT_CORE debe poder fijarse en 0"
+            );
             let mut lim = libc::rlimit {
                 rlim_cur: 1,
                 rlim_max: 1,
@@ -2101,7 +2108,10 @@ mod tests {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            assert!(estado.no_dumpeable, "PR_SET_DUMPABLE debe aplicarse en Linux/Android");
+            assert!(
+                estado.no_dumpeable,
+                "PR_SET_DUMPABLE debe aplicarse en Linux/Android"
+            );
             // SAFETY: PR_GET_DUMPABLE consulta un flag entero del proceso actual sin punteros.
             let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
             assert_eq!(dumpable, 0, "El proceso no debe ser dumpeable");
@@ -2165,5 +2175,4 @@ mod tests {
         }
         drop(b);
     }
-
 }

@@ -87,7 +87,8 @@ pub fn inspeccionar_wasm_puro(bytes: &[u8]) -> Result<AuditoriaWasmPura, String>
             0 => {
                 let nombre = leer_cadena_wasm(bytes, &mut sec_pos)?;
                 if nombre == "lux.permisos" {
-                    permisos_lux = Some(String::from_utf8_lossy(&bytes[sec_pos..sec_fin]).to_string());
+                    permisos_lux =
+                        Some(String::from_utf8_lossy(&bytes[sec_pos..sec_fin]).to_string());
                 } else if nombre == "lux.firma" {
                     firma_lux = Some(String::from_utf8_lossy(&bytes[sec_pos..sec_fin]).to_string());
                 }
@@ -204,6 +205,10 @@ mod tests_playground {
             .unwrap_or("")
             .contains("consola"));
         assert_eq!(res.auditoria.firma_lux.as_deref(), Some("CARC3LT"));
-        assert!(res.auditoria.imports.iter().any(|i| i == "wasi_snapshot_preview1.fd_write"));
+        assert!(res
+            .auditoria
+            .imports
+            .iter()
+            .any(|i| i == "wasi_snapshot_preview1.fd_write"));
     }
 }
