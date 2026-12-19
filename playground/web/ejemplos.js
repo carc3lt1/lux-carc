@@ -9,7 +9,7 @@ funcion saludar(nombre: texto) -> texto {
     retorna "Hola, " + nombre + " desde WebAssembly nativo"
 }
 
-sea version = "v5.0.3"
+sea version = "v5.3.0"
 muestra saludar("Lux " + version)
 muestra "21 * 2 = " + a_texto(21 * 2)
 `
@@ -64,6 +64,21 @@ pide archivos "/datos"
 
 sea contenido = leer_archivo("/datos/config.txt")
 muestra contenido
+`
+  },
+  {
+    id: "interpolacion",
+    titulo: "6. Interpolación y constantes fijo",
+    esperaCompilar: true,
+    codigo: `pide consola
+
+fijo PROYECTO = "Lux"
+fijo VERSION = "v5.3.0"
+sea gotas = 1
+sea latencia_ms = 640
+
+muestra "${PROYECTO} ${VERSION} en WebAssembly"
+muestra "Espectro-NFC rápido: ${gotas} gota (~${latencia_ms} ms)"
 `
   }
 ];
