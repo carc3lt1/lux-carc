@@ -11,7 +11,7 @@
   <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.3.0-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-428%20en%20verde-brightgreen.svg" alt="428 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
-  <a href="https://carc3lt1.github.io/lux-carc/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
+  <a href="https://lux.carc3lt.com/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
@@ -21,7 +21,7 @@ Cada binario `.wasm` generado por Lux es auditable antes de ejecutarse: si un pr
 
 ---
 
-⚡ **Pruébalo en el navegador:** [Lux Playground (100 % WebAssembly)](https://carc3lt1.github.io/lux-carc/) — compila código `.lux`, ejecuta en sandbox y audita `lux.permisos` e imports reales sin instalar nada.
+⚡ **Pruébalo en el navegador:** [Lux Playground (100 % WebAssembly)](https://lux.carc3lt.com/) — compila código `.lux`, ejecuta en sandbox y audita `lux.permisos` e imports reales sin instalar nada.
 
 📖 **Referencia del lenguaje:** consulta el [Diccionario completo de sintaxis y funciones nativas (`SINTAXIS.md`)](https://github.com/carc3lt1/lux-carc/blob/main/SINTAXIS.md).
 
@@ -36,14 +36,14 @@ cargo install lux-compiler
 ### Instalador automático (Debian, Ubuntu, Raspberry Pi OS y Termux)
 
 ```bash
-curl -fsSL https://carc3lt1.github.io/lux-carc/instalar.sh | bash
+curl -fsSL https://lux.carc3lt.com/instalar.sh | bash
 ```
 
 ### Debian, Ubuntu y Raspberry Pi OS (`apt`)
 
 ```bash
-curl -fsSL https://carc3lt1.github.io/lux-carc/apt/lux-archive-keyring.gpg | sudo tee /usr/share/keyrings/lux-archive-keyring.gpg >/dev/null
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/lux-archive-keyring.gpg] https://carc3lt1.github.io/lux-carc/apt stable main" | sudo tee /etc/apt/sources.list.d/lux.list >/dev/null
+curl -fsSL https://lux.carc3lt.com/apt/lux-archive-keyring.gpg | sudo tee /usr/share/keyrings/lux-archive-keyring.gpg >/dev/null
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/lux-archive-keyring.gpg] https://lux.carc3lt.com/apt stable main" | sudo tee /etc/apt/sources.list.d/lux.list >/dev/null
 sudo apt update && sudo apt install -y lux
 ```
 
@@ -51,8 +51,8 @@ sudo apt update && sudo apt install -y lux
 
 ```bash
 mkdir -p "$PREFIX/share/keyrings" "$PREFIX/etc/apt/sources.list.d"
-curl -fsSL https://carc3lt1.github.io/lux-carc/termux/lux-archive-keyring.gpg -o "$PREFIX/share/keyrings/lux-archive-keyring.gpg"
-echo "deb [arch=$(dpkg --print-architecture) signed-by=$PREFIX/share/keyrings/lux-archive-keyring.gpg] https://carc3lt1.github.io/lux-carc/termux stable main" > "$PREFIX/etc/apt/sources.list.d/lux.list"
+curl -fsSL https://lux.carc3lt.com/termux/lux-archive-keyring.gpg -o "$PREFIX/share/keyrings/lux-archive-keyring.gpg"
+echo "deb [arch=$(dpkg --print-architecture) signed-by=$PREFIX/share/keyrings/lux-archive-keyring.gpg] https://lux.carc3lt.com/termux stable main" > "$PREFIX/etc/apt/sources.list.d/lux.list"
 pkg update && pkg install -y lux-carc
 ```
 

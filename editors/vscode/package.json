@@ -9,7 +9,7 @@
     "type": "git",
     "url": "https://github.com/carc3lt1/lux-carc"
   },
-  "homepage": "https://carc3lt1.github.io/lux-carc/",
+  "homepage": "https://lux.carc3lt.com/",
   "engines": {
     "vscode": "^1.80.0"
   },
