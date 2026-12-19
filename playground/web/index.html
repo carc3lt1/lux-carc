@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lux Playground · WebAssembly en Español</title>
-  <link rel="stylesheet" href="styles.css?v=5.3.1" />
+  <link rel="stylesheet" href="styles.css?v=5.3.2" />
 </head>
 <body>
   <header class="topbar">
@@ -70,6 +70,7 @@
           <input type="file" id="esp-wav-input" accept=".wav,audio/wav" hidden />
         </label>
         <button id="btn-esp-emitir" type="button" title="Modula el código del editor y lo reproduce por la bocina">🔊 Emitir editor</button>
+        <button id="btn-esp-wav-out" type="button" title="Modula el código del editor y lo guarda como archivo .wav a 48 kHz">💾 .wav</button>
       </div>
     </div>
 
@@ -79,6 +80,7 @@
       <label class="toggle">
         <input type="checkbox" id="esp-autoload" checked /> Auto-cargar .lux al editor
       </label>
+      <button id="btn-esp-reset-stream" type="button" class="btn-small" title="Reinicia el acumulador de gotas del micrófono">↺ Gotas</button>
     </div>
 
     <div class="espectro-nfc-grid">
@@ -173,7 +175,7 @@
     </div>
   </main>
 
-  <script src="ejemplos.js?v=5.3.1"></script>
-  <script src="app.js?v=5.3.1"></script>
+  <script src="ejemplos.js?v=5.3.2"></script>
+  <script src="app.js?v=5.3.2"></script>
 </body>
 </html>

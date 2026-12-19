@@ -38,9 +38,12 @@ pub mod espectro {
     pub mod pulso;
     pub mod wav;
 
+    use std::collections::HashSet;
+    use std::f64::consts::PI;
+
     use comp::{comprimir_lzss, descomprimir_lzss};
     use fountain::{CodificadorLT, DecodificadorLT, TipoCarga};
-    use modem::{demodular_gotas_con_stats, modular_gota, PerfilBanda};
+    use modem::{demodular_gotas_con_stats, modular_gota, PerfilBanda, SAMPLE_RATE};
 
     #[derive(Debug, Clone)]
     pub struct DiagnosticoEscucha {
@@ -52,6 +55,300 @@ pub mod espectro {
         pub bloques_resueltos: usize,
         pub total_bloques: Option<usize>,
         pub resultado: Option<(TipoCarga, Vec<u8>, usize)>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ResultadoStreaming {
+        pub perfil: PerfilBanda,
+        pub tipo: TipoCarga,
+        pub datos: Vec<u8>,
+        pub gotas_usadas: usize,
+        pub bloques_resueltos: usize,
+        pub total_bloques: Option<usize>,
+        pub nivel_pico: f32,
+        pub segundos_audio: f32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct EstadoStreaming {
+        pub perfil: Option<PerfilBanda>,
+        pub bloques_resueltos: usize,
+        pub total_bloques: Option<usize>,
+        pub gotas_unicas: usize,
+        pub nivel_pico: f32,
+        pub chirps: usize,
+        pub preambulos_ok: usize,
+        pub segundos_audio: f32,
+    }
+
+    pub struct RemuestreadorLanczos {
+        sr_in: u32,
+        ratio: f64,
+        cola: Vec<f32>,
+        pos: f64,
+    }
+
+    impl RemuestreadorLanczos {
+        pub fn nuevo(sr_in: u32) -> Self {
+            let sr = if sr_in == 0 { SAMPLE_RATE } else { sr_in };
+            Self {
+                sr_in: sr,
+                ratio: f64::from(sr) / f64::from(SAMPLE_RATE),
+                cola: Vec::new(),
+                pos: 0.0,
+            }
+        }
+
+        pub fn alimentar(&mut self, entrada: &[f32], salida: &mut Vec<f32>) {
+            if entrada.is_empty() {
+                return;
+            }
+            if self.sr_in == SAMPLE_RATE {
+                salida.extend_from_slice(entrada);
+                return;
+            }
+            self.cola.extend_from_slice(entrada);
+            const A: isize = 6;
+            let len_i = self.cola.len() as isize;
+            while (self.pos.floor() as isize) + A < len_i {
+                let centro = self.pos.floor() as isize;
+                let ini = (centro - (A - 1)).max(0) as usize;
+                let fin = (centro + A).min(len_i - 1) as usize;
+                let mut sum = 0.0_f64;
+                let mut wsum = 0.0_f64;
+                for (offset, &muestra) in self.cola[ini..=fin].iter().enumerate() {
+                    let k = (ini + offset) as f64;
+                    let x = self.pos - k;
+                    let ax = x.abs();
+                    let w = if ax < 1e-9 {
+                        1.0
+                    } else if ax >= A as f64 {
+                        0.0
+                    } else {
+                        let px = PI * x;
+                        let pa = px / (A as f64);
+                        (px.sin() / px) * (pa.sin() / pa)
+                    };
+                    sum += f64::from(muestra) * w;
+                    wsum += w;
+                }
+                salida.push(if wsum.abs() > 1e-9 {
+                    (sum / wsum) as f32
+                } else {
+                    0.0
+                });
+                self.pos += self.ratio;
+            }
+            let seguro = (self.pos.floor() as isize - A).max(0) as usize;
+            if seguro > 0 && seguro <= self.cola.len() {
+                self.cola.drain(0..seguro);
+                self.pos -= seguro as f64;
+            }
+        }
+    }
+
+    pub struct ReceptorStreaming {
+        sr_in: u32,
+        remuestreador: RemuestreadorLanczos,
+        perfil_fijo: Option<PerfilBanda>,
+        perfil_bloqueado: Option<PerfilBanda>,
+        ventana: Vec<f32>,
+        muestras_nuevas: usize,
+        total_muestras_48k: usize,
+        muestras_sin_avance: usize,
+        semillas_vistas: HashSet<(u8, u32, u16)>,
+        dec: DecodificadorLT,
+        nivel_pico: f32,
+        chirps: usize,
+        preambulos_ok: usize,
+        resultado: Option<ResultadoStreaming>,
+    }
+
+    impl ReceptorStreaming {
+        pub fn nuevo(sr_in: u32, perfil: Option<PerfilBanda>) -> Self {
+            Self {
+                sr_in,
+                remuestreador: RemuestreadorLanczos::nuevo(sr_in),
+                perfil_fijo: perfil,
+                perfil_bloqueado: perfil,
+                ventana: Vec::with_capacity(224_000),
+                muestras_nuevas: 0,
+                total_muestras_48k: 0,
+                muestras_sin_avance: 0,
+                semillas_vistas: HashSet::new(),
+                dec: DecodificadorLT::nuevo(),
+                nivel_pico: 0.0,
+                chirps: 0,
+                preambulos_ok: 0,
+                resultado: None,
+            }
+        }
+
+        pub fn reiniciar(&mut self) {
+            *self = Self::nuevo(self.sr_in, self.perfil_fijo);
+        }
+
+        pub fn perfil_activo(&self) -> Option<PerfilBanda> {
+            self.perfil_fijo.or(self.perfil_bloqueado)
+        }
+
+        pub fn segundos_procesados(&self) -> f32 {
+            (self.total_muestras_48k as f32) / (SAMPLE_RATE as f32)
+        }
+
+        pub fn estado(&self) -> EstadoStreaming {
+            EstadoStreaming {
+                perfil: self.perfil_activo(),
+                bloques_resueltos: self.dec.rango(),
+                total_bloques: self.dec.total_bloques(),
+                gotas_unicas: self.semillas_vistas.len(),
+                nivel_pico: self.nivel_pico,
+                chirps: self.chirps,
+                preambulos_ok: self.preambulos_ok,
+                segundos_audio: self.segundos_procesados(),
+            }
+        }
+
+        pub fn tomar_resultado(&mut self) -> Option<ResultadoStreaming> {
+            self.resultado.take()
+        }
+
+        fn parametros_ventana(&self) -> (usize, usize) {
+            match self.perfil_activo() {
+                Some(PerfilBanda::UltraDqpsk) | Some(PerfilBanda::UltraDbpsk) => (24_000, 96_000),
+                _ => (32_000, 192_000),
+            }
+        }
+
+        fn procesar_ventana(&mut self) {
+            if self.resultado.is_some() || self.ventana.is_empty() {
+                return;
+            }
+
+            let mut pico = 0.0_f32;
+            for &s in &self.ventana {
+                let a = s.abs();
+                if a > pico {
+                    pico = a;
+                }
+            }
+            self.nivel_pico = pico;
+
+            // Si una transferencia parcial queda estancada > 8 s sin nuevas gotas, reinicia el acumulador
+            let limite_estancado = (SAMPLE_RATE as usize) * 8;
+            if self.dec.rango() > 0 && self.muestras_sin_avance >= limite_estancado {
+                self.dec = DecodificadorLT::nuevo();
+                self.semillas_vistas.clear();
+                self.perfil_bloqueado = self.perfil_fijo;
+                self.muestras_sin_avance = 0;
+            }
+
+            // Ahorrar CPU en silencio cuando aún no hay bloques parciales
+            if pico < 0.008 && self.dec.rango() == 0 {
+                self.chirps = 0;
+                self.preambulos_ok = 0;
+                let (_, max_ventana) = self.parametros_ventana();
+                if self.ventana.len() > max_ventana {
+                    let exceso = self.ventana.len() - max_ventana;
+                    self.ventana.drain(0..exceso);
+                }
+                return;
+            }
+
+            let perfiles: &[PerfilBanda] = match self.perfil_activo() {
+                Some(PerfilBanda::UltraDqpsk) => &[PerfilBanda::UltraDqpsk],
+                Some(PerfilBanda::UltraDbpsk) => &[PerfilBanda::UltraDbpsk],
+                Some(PerfilBanda::AudibleMfsk) => &[PerfilBanda::AudibleMfsk],
+                Some(PerfilBanda::UltraLargo) => &[PerfilBanda::UltraLargo],
+                Some(PerfilBanda::PiezoMfsk) => &[PerfilBanda::PiezoMfsk],
+                None => &[
+                    PerfilBanda::UltraDqpsk,
+                    PerfilBanda::UltraDbpsk,
+                    PerfilBanda::AudibleMfsk,
+                    PerfilBanda::UltraLargo,
+                    PerfilBanda::PiezoMfsk,
+                ],
+            };
+
+            let mut mejor_chirps = 0usize;
+            let mut mejor_preambulos = 0usize;
+
+            for &p in perfiles {
+                let res = demodular_gotas_con_stats(&self.ventana, p);
+                if (res.preambulos_ok, res.chirps_detectados) > (mejor_preambulos, mejor_chirps) {
+                    mejor_preambulos = res.preambulos_ok;
+                    mejor_chirps = res.chirps_detectados;
+                }
+                if res.gotas.is_empty() {
+                    continue;
+                }
+                self.perfil_bloqueado = Some(p);
+                self.chirps = res.chirps_detectados;
+                self.preambulos_ok = res.preambulos_ok;
+
+                for g in res.gotas {
+                    let clave = (g.tipo as u8, g.tam_payload, g.semilla);
+                    if !self.semillas_vistas.insert(clave) {
+                        continue;
+                    }
+                    self.muestras_sin_avance = 0;
+                    if self.dec.insertar_gota(g) {
+                        if let Some((tipo, comprimido, crudo)) = self.dec.extraer_payload() {
+                            let final_datos = if comprimido {
+                                match descomprimir_lzss(&crudo) {
+                                    Some(d) => d,
+                                    None => continue,
+                                }
+                            } else {
+                                crudo
+                            };
+                            self.resultado = Some(ResultadoStreaming {
+                                perfil: p,
+                                tipo,
+                                datos: final_datos,
+                                gotas_usadas: self.dec.gotas_aceptadas,
+                                bloques_resueltos: self.dec.rango(),
+                                total_bloques: self.dec.total_bloques(),
+                                nivel_pico: res.nivel_pico,
+                                segundos_audio: self.segundos_procesados(),
+                            });
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if self.dec.rango() == 0 {
+                self.chirps = mejor_chirps;
+                self.preambulos_ok = mejor_preambulos;
+            }
+
+            let (_, max_ventana) = self.parametros_ventana();
+            if self.ventana.len() > max_ventana {
+                let exceso = self.ventana.len() - max_ventana;
+                self.ventana.drain(0..exceso);
+            }
+        }
+
+        pub fn alimentar(&mut self, pcm_in: &[f32]) -> bool {
+            if self.resultado.is_some() {
+                return true;
+            }
+            let antes = self.ventana.len();
+            self.remuestreador.alimentar(pcm_in, &mut self.ventana);
+            let agregadas = self.ventana.len() - antes;
+            self.muestras_nuevas += agregadas;
+            self.total_muestras_48k += agregadas;
+            self.muestras_sin_avance += agregadas;
+
+            let (paso, _) = self.parametros_ventana();
+            if self.muestras_nuevas >= paso {
+                self.muestras_nuevas = 0;
+                self.procesar_ventana();
+            }
+            self.resultado.is_some()
+        }
     }
 
     pub fn emitir_a_pcm(

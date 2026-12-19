@@ -277,7 +277,7 @@ function inferirCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.3.1");
+  worker = new Worker("worker.js?v=5.3.2");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -617,7 +617,7 @@ ejecutar();
 
 
 // =========================================================================
-// Lux Espectro & Espectro-NFC en el navegador (Web Audio + WASM + WebCrypto)
+// Lux Espectro & Espectro-NFC en el navegador (AudioWorklet + ReceptorStreaming WASM)
 // =========================================================================
 const btnEspectro = document.getElementById("btn-espectro");
 const panelEspectro = document.getElementById("panel-espectro");
@@ -625,6 +625,8 @@ const espPerfilEl = document.getElementById("esp-perfil");
 const btnEspMic = document.getElementById("btn-esp-mic");
 const espWavInput = document.getElementById("esp-wav-input");
 const btnEspEmitir = document.getElementById("btn-esp-emitir");
+const btnEspWavOut = document.getElementById("btn-esp-wav-out");
+const btnEspResetStream = document.getElementById("btn-esp-reset-stream");
 const espMeterBar = document.getElementById("esp-meter-bar");
 const espStatusEl = document.getElementById("esp-status");
 const espAutoloadEl = document.getElementById("esp-autoload");
@@ -635,17 +637,48 @@ const espNfcTxEl = document.getElementById("esp-nfc-tx");
 const btnEspResetReplay = document.getElementById("btn-esp-reset-replay");
 const espLogEl = document.getElementById("esp-log");
 
+const WORKLET_CAPTURA_SRC = `
+class LuxCapturaProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buf = new Float32Array(4096);
+    this.pos = 0;
+    this.pico = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const s = ch[i];
+      this.buf[this.pos++] = s;
+      const a = s < 0 ? -s : s;
+      if (a > this.pico) this.pico = a;
+      if (this.pos >= this.buf.length) {
+        const out = this.buf;
+        this.port.postMessage({ pcm: out, pico: this.pico }, [out.buffer]);
+        this.buf = new Float32Array(4096);
+        this.pos = 0;
+        this.pico = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("lux-captura", LuxCapturaProcessor);
+`;
+
 let espWorker = null;
 let espReqId = 0;
 let espDecodificando = false;
 let espMicActivo = false;
 let espStream = null;
 let espAudioCtx = null;
-let espProcessor = null;
-let espChunks = [];
-let espMuestrasAcum = 0;
+let espCaptureNode = null;
+let espSilentGain = null;
+let espModoCaptura = "AudioWorklet";
+let espPendientes = [];
+let espPendientesMuestras = 0;
 let espSampleRate = 48000;
-let espPollTimer = null;
 let espUltimoPico = 0;
 let espUltimoHash = "";
 let espUltimoTiempo = 0;
@@ -656,7 +689,7 @@ const nfcNoncesVistos = new Set();
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.3.1");
+    espWorker = new Worker("worker.js?v=5.3.2");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);
@@ -698,6 +731,37 @@ function concatBytes(...arrs) {
 async function sha256Bytes(bytes) {
   const buf = await crypto.subtle.digest("SHA-256", bytes);
   return new Uint8Array(buf);
+}
+
+function generarWavDesdePcm(pcmF32, sampleRate = 48000) {
+  const numSamples = pcmF32.length;
+  const dataBytes = numSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const escribirStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  escribirStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  escribirStr(8, "WAVE");
+  escribirStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  escribirStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+
+  let off = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, pcmF32[i]));
+    view.setInt16(off, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+    off += 2;
+  }
+  return new Blob([buf], { type: "audio/wav" });
 }
 
 async function verificarNfcWeb(nfc) {
@@ -864,6 +928,57 @@ function agregarTarjetaEspectro({ clase, titulo, meta, cuerpo, botones }) {
   espLogEl.prepend(card);
 }
 
+function reiniciarStreamWasm() {
+  espPendientes = [];
+  espPendientesMuestras = 0;
+  espReqId += 1;
+  obtenerEspWorker().postMessage({
+    accion: "espectro-stream-iniciar",
+    id: espReqId,
+    sampleRate: espSampleRate,
+    perfilId: Number(espPerfilEl.value) || 0
+  });
+}
+
+function encolarChunkPcm(pcm, pico) {
+  espUltimoPico = pico;
+  espMeterBar.style.width = `${Math.min(100, Math.round(pico * 160))}%`;
+  espPendientes.push(pcm);
+  espPendientesMuestras += pcm.length;
+
+  const maxPendientes = Math.round(espSampleRate * 10);
+  while (espPendientesMuestras > maxPendientes && espPendientes.length > 1) {
+    espPendientesMuestras -= espPendientes.shift().length;
+  }
+  drenarStreamPendiente();
+}
+
+function drenarStreamPendiente() {
+  if (!espMicActivo || espDecodificando) return;
+  const minPaso = Math.round(espSampleRate * 0.25);
+  if (espPendientesMuestras < minPaso) return;
+
+  const out = new Float32Array(espPendientesMuestras);
+  let off = 0;
+  for (const ch of espPendientes) {
+    out.set(ch, off);
+    off += ch.length;
+  }
+  espPendientes = [];
+  espPendientesMuestras = 0;
+
+  espDecodificando = true;
+  espReqId += 1;
+  obtenerEspWorker().postMessage(
+    {
+      accion: "espectro-stream-alimentar",
+      id: espReqId,
+      pcm: out
+    },
+    [out.buffer]
+  );
+}
+
 async function manejarResultadoEspectro(res) {
   espDecodificando = false;
   if (res.error) {
@@ -873,29 +988,33 @@ async function manejarResultadoEspectro(res) {
   const info = res.info || {};
   if (!info.decodificado) {
     const prog = info.total_bloques
-      ? `bloques ${info.bloques_resueltos}/${info.total_bloques}`
+      ? `bloques ${info.bloques_resueltos}/${info.total_bloques} (gotas=${info.gotas_unicas || 0})`
       : `chirps=${info.chirps || 0}, preámbulos=${info.preambulos_ok || 0}`;
     if (espMicActivo) {
-      espStatusEl.textContent = `Escuchando (${espSampleRate} Hz) · pico=${(info.nivel_pico || espUltimoPico).toFixed(2)} · ${prog}`;
+      const pico = Math.max(info.nivel_pico || 0, espUltimoPico);
+      espStatusEl.textContent = `Escuchando [${espModoCaptura} · ${espSampleRate} Hz · ${info.perfil || "auto"}] · pico=${pico.toFixed(2)} · ${prog}`;
+      drenarStreamPendiente();
     } else {
       espStatusEl.textContent = `Sin trama decodificada en el audio (perfil=${info.perfil || "auto"}, ${prog})`;
     }
     return;
   }
 
-  // Deduplicar trama idéntica dentro de una ventana corta en micrófono en vivo
+  // Deduplicar trama idéntica si llega en ventana inmediata
   const firmaTrama = `${info.tipo}:${info.tamano}:${info.texto || (info.nfc ? info.nfc.cabecera_hex + info.nfc.mac_hex + info.nfc.firma_hex : "")}`;
   const ahora = Date.now();
-  if (espMicActivo && firmaTrama === espUltimoHash && ahora - espUltimoTiempo < 2200) {
+  if (espMicActivo && firmaTrama === espUltimoHash && ahora - espUltimoTiempo < 1800) {
+    espPendientes = [];
+    espPendientesMuestras = 0;
+    drenarStreamPendiente();
     return;
   }
   espUltimoHash = firmaTrama;
   espUltimoTiempo = ahora;
 
-  // Limpiar búfer deslizante para quedar listo para el siguiente toque inmediatamente
   if (espMicActivo) {
-    espChunks = [];
-    espMuestrasAcum = 0;
+    espPendientes = [];
+    espPendientesMuestras = 0;
   }
 
   const hora = new Date().toLocaleTimeString();
@@ -917,10 +1036,7 @@ async function manejarResultadoEspectro(res) {
       meta,
       cuerpo: detalles
     });
-    return;
-  }
-
-  if (info.tipo === "pulso" && info.pulso) {
+  } else if (info.tipo === "pulso" && info.pulso) {
     const p = info.pulso;
     agregarTarjetaEspectro({
       clase: p.sos ? "err" : "ok",
@@ -928,10 +1044,7 @@ async function manejarResultadoEspectro(res) {
       meta,
       cuerpo: `GPS: ${p.latitud}, ${p.longitud} | BPM: ${p.bpm} | Temp: ${p.temp_c} °C | Batería: ${p.bateria_pct}%`
     });
-    return;
-  }
-
-  if (info.tipo === "datos" && typeof info.texto === "string") {
+  } else if (info.tipo === "datos" && typeof info.texto === "string") {
     const texto = info.texto;
     const cargarEnEditor = (correr) => {
       editor.value = texto;
@@ -951,23 +1064,41 @@ async function manejarResultadoEspectro(res) {
     if (espAutoloadEl.checked) {
       cargarEnEditor(true);
     }
-    return;
+  } else {
+    agregarTarjetaEspectro({
+      clase: "ok",
+      titulo: `📦 Carga binaria recibida (${info.tipo})`,
+      meta,
+      cuerpo: `${info.tamano} bytes decodificados.`
+    });
   }
 
-  agregarTarjetaEspectro({
-    clase: "ok",
-    titulo: `📦 Carga binaria recibida (${info.tipo})`,
-    meta,
-    cuerpo: `${info.tamano} bytes decodificados.`
-  });
+  if (espMicActivo) {
+    drenarStreamPendiente();
+  }
 }
 
 function manejarAudioEmitido(res) {
   btnEspEmitir.disabled = false;
+  if (btnEspWavOut) btnEspWavOut.disabled = false;
   if (!res.ok || !res.pcm) {
     espStatusEl.textContent = `Error al emitir: ${res.error || "desconocido"}`;
     return;
   }
+
+  if (res.descargar) {
+    const blob = generarWavDesdePcm(res.pcm, 48000);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "programa_lux.wav";
+    a.click();
+    URL.revokeObjectURL(url);
+    const dur = (res.pcm.length / 48000).toFixed(2);
+    espStatusEl.textContent = `💾 Archivo programa_lux.wav generado (${dur} s, 48 kHz PCM).`;
+    return;
+  }
+
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx({ sampleRate: 48000 });
@@ -988,25 +1119,19 @@ function manejarAudioEmitido(res) {
   }
 }
 
-function concatenarVentanaPcm() {
-  const out = new Float32Array(espMuestrasAcum);
-  let off = 0;
-  for (const ch of espChunks) {
-    out.set(ch, off);
-    off += ch.length;
-  }
-  return out;
-}
-
 function detenerMicrofono() {
   espMicActivo = false;
-  if (espPollTimer !== null) {
-    clearInterval(espPollTimer);
-    espPollTimer = null;
+  espDecodificando = false;
+  if (espCaptureNode) {
+    try {
+      if (espCaptureNode.port) espCaptureNode.port.onmessage = null;
+      espCaptureNode.disconnect();
+    } catch {}
+    espCaptureNode = null;
   }
-  if (espProcessor) {
-    try { espProcessor.disconnect(); } catch {}
-    espProcessor = null;
+  if (espSilentGain) {
+    try { espSilentGain.disconnect(); } catch {}
+    espSilentGain = null;
   }
   if (espAudioCtx) {
     espAudioCtx.close().catch(() => {});
@@ -1016,8 +1141,8 @@ function detenerMicrofono() {
     for (const t of espStream.getTracks()) t.stop();
     espStream = null;
   }
-  espChunks = [];
-  espMuestrasAcum = 0;
+  espPendientes = [];
+  espPendientesMuestras = 0;
   espMeterBar.style.width = "0%";
   btnEspMic.textContent = "🎙️ Escuchar micrófono";
   btnEspMic.classList.remove("btn-recording");
@@ -1041,71 +1166,99 @@ async function iniciarMicrofono() {
     });
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     espAudioCtx = new AudioCtx({ sampleRate: 48000 });
+    if (espAudioCtx.state === "suspended") {
+      await espAudioCtx.resume();
+    }
     espSampleRate = espAudioCtx.sampleRate;
     const src = espAudioCtx.createMediaStreamSource(espStream);
-    espProcessor = espAudioCtx.createScriptProcessor(4096, 1, 1);
+    espSilentGain = espAudioCtx.createGain();
+    espSilentGain.gain.value = 0;
 
-    const maxVentana = Math.round(espSampleRate * 5.5);
-    espChunks = [];
-    espMuestrasAcum = 0;
+    espPendientes = [];
+    espPendientesMuestras = 0;
     espUltimoPico = 0;
+    espDecodificando = false;
+    reiniciarStreamWasm();
 
-    espProcessor.onaudioprocess = (ev) => {
-      if (!espMicActivo) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      const copia = new Float32Array(input.length);
-      let pico = 0;
-      for (let i = 0; i < input.length; i++) {
-        const s = input[i];
-        copia[i] = s;
-        const a = Math.abs(s);
-        if (a > pico) pico = a;
+    if (espAudioCtx.audioWorklet && typeof AudioWorkletNode === "function") {
+      try {
+        const blob = new Blob([WORKLET_CAPTURA_SRC], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        try {
+          await espAudioCtx.audioWorklet.addModule(url);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+        const workletNode = new AudioWorkletNode(espAudioCtx, "lux-captura", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1
+        });
+        workletNode.port.onmessage = (ev) => {
+          if (!espMicActivo || !ev.data || !ev.data.pcm) return;
+          encolarChunkPcm(ev.data.pcm, ev.data.pico || 0);
+        };
+        src.connect(workletNode);
+        workletNode.connect(espSilentGain);
+        espSilentGain.connect(espAudioCtx.destination);
+        espCaptureNode = workletNode;
+        espModoCaptura = "AudioWorklet";
+      } catch {
+        espCaptureNode = null;
       }
-      espUltimoPico = pico;
-      espMeterBar.style.width = `${Math.min(100, Math.round(pico * 160))}%`;
+    }
 
-      espChunks.push(copia);
-      espMuestrasAcum += copia.length;
-      while (espMuestrasAcum > maxVentana && espChunks.length > 1) {
-        espMuestrasAcum -= espChunks.shift().length;
-      }
-    };
-
-    src.connect(espProcessor);
-    espProcessor.connect(espAudioCtx.destination);
+    if (!espCaptureNode) {
+      const proc = espAudioCtx.createScriptProcessor(4096, 1, 1);
+      proc.onaudioprocess = (ev) => {
+        if (!espMicActivo) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const copia = new Float32Array(input.length);
+        let pico = 0;
+        for (let i = 0; i < input.length; i++) {
+          const s = input[i];
+          copia[i] = s;
+          const a = s < 0 ? -s : s;
+          if (a > pico) pico = a;
+        }
+        encolarChunkPcm(copia, pico);
+      };
+      src.connect(proc);
+      proc.connect(espSilentGain);
+      espSilentGain.connect(espAudioCtx.destination);
+      espCaptureNode = proc;
+      espModoCaptura = "ScriptProcessor";
+    }
 
     espMicActivo = true;
     btnEspMic.textContent = "⏹ Detener micrófono";
     btnEspMic.classList.add("btn-recording");
-    espStatusEl.textContent = `Escuchando en vivo (${espSampleRate} Hz crudo)...`;
-
-    const w = obtenerEspWorker();
-    espPollTimer = setInterval(() => {
-      if (!espMicActivo || espDecodificando || espMuestrasAcum < Math.round(espSampleRate * 0.7)) return;
-      const pcm = concatenarVentanaPcm();
-      let picoVentana = 0;
-      for (let i = 0; i < pcm.length; i += 8) {
-        const a = Math.abs(pcm[i]);
-        if (a > picoVentana) picoVentana = a;
-      }
-      if (picoVentana < 0.012) return;
-      espDecodificando = true;
-      espReqId += 1;
-      w.postMessage(
-        {
-          accion: "espectro-pcm",
-          id: espReqId,
-          pcm,
-          sampleRate: espSampleRate,
-          perfilId: Number(espPerfilEl.value) || 0
-        },
-        [pcm.buffer]
-      );
-    }, 650);
+    espStatusEl.textContent = `Escuchando [${espModoCaptura} · ${espSampleRate} Hz · streaming continuo]...`;
   } catch (err) {
     detenerMicrofono();
     espStatusEl.textContent = `No se pudo abrir el micrófono: ${err.message}`;
   }
+}
+
+function solicitarEmision(descargar) {
+  const codigo = editor.value;
+  if (!codigo.trim()) return;
+  if (espMicActivo && !descargar) detenerMicrofono();
+  btnEspEmitir.disabled = true;
+  if (btnEspWavOut) btnEspWavOut.disabled = true;
+  const perfilSel = Number(espPerfilEl.value) || 1;
+  espStatusEl.textContent = descargar
+    ? "Generando programa_lux.wav (48 kHz) en WASM..."
+    : "Modulando código del editor a audio 48 kHz en WASM...";
+  espReqId += 1;
+  obtenerEspWorker().postMessage({
+    accion: "espectro-emitir",
+    id: espReqId,
+    texto: codigo,
+    tipoId: 3,
+    perfilId: perfilSel === 0 ? 1 : perfilSel,
+    descargar
+  });
 }
 
 btnEspectro.addEventListener("click", () => {
@@ -1119,6 +1272,20 @@ btnEspMic.addEventListener("click", () => {
   if (espMicActivo) detenerMicrofono();
   else iniciarMicrofono();
 });
+
+espPerfilEl.addEventListener("change", () => {
+  if (espMicActivo) {
+    reiniciarStreamWasm();
+    espStatusEl.textContent = `Perfil actualizado · escuchando [${espModoCaptura} · ${espSampleRate} Hz]...`;
+  }
+});
+
+if (btnEspResetStream) {
+  btnEspResetStream.addEventListener("click", () => {
+    reiniciarStreamWasm();
+    espStatusEl.textContent = "Acumulador de gotas reiniciado.";
+  });
+}
 
 espWavInput.addEventListener("change", async () => {
   const archivo = espWavInput.files && espWavInput.files[0];
@@ -1139,22 +1306,10 @@ espWavInput.addEventListener("change", async () => {
   );
 });
 
-btnEspEmitir.addEventListener("click", () => {
-  const codigo = editor.value;
-  if (!codigo.trim()) return;
-  if (espMicActivo) detenerMicrofono();
-  btnEspEmitir.disabled = true;
-  const perfilSel = Number(espPerfilEl.value) || 1;
-  espStatusEl.textContent = "Modulando código del editor a audio 48 kHz en WASM...";
-  espReqId += 1;
-  obtenerEspWorker().postMessage({
-    accion: "espectro-emitir",
-    id: espReqId,
-    texto: codigo,
-    tipoId: 3,
-    perfilId: perfilSel === 0 ? 1 : perfilSel
-  });
-});
+btnEspEmitir.addEventListener("click", () => solicitarEmision(false));
+if (btnEspWavOut) {
+  btnEspWavOut.addEventListener("click", () => solicitarEmision(true));
+}
 
 btnEspResetReplay.addEventListener("click", () => {
   nfcUltimoSeq.clear();

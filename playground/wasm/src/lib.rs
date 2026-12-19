@@ -8,7 +8,9 @@ use lux_compiler::espectro::fountain::TipoCarga;
 use lux_compiler::espectro::modem::{PerfilBanda, SAMPLE_RATE};
 use lux_compiler::espectro::pulso::PulsoTelemetria;
 use lux_compiler::espectro::wav::parsear_wav_bytes;
-use lux_compiler::espectro::{decodificar_con_diagnostico, emitir_a_pcm, DiagnosticoEscucha};
+use lux_compiler::espectro::{
+    decodificar_con_diagnostico, emitir_a_pcm, DiagnosticoEscucha, ReceptorStreaming,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -18,6 +20,7 @@ struct Estado {
     espectro_json: Vec<u8>,
     espectro_datos: Vec<u8>,
     espectro_pcm: Vec<f32>,
+    stream: Option<ReceptorStreaming>,
 }
 
 impl Estado {
@@ -28,6 +31,7 @@ impl Estado {
             espectro_json: Vec::new(),
             espectro_datos: Vec::new(),
             espectro_pcm: Vec::new(),
+            stream: None,
         }
     }
 }
@@ -147,12 +151,12 @@ fn remuestrear_a_48k(pcm: &[f32], sr_in: u32) -> Vec<f32> {
     for i in 0..out_len {
         let pos = (i as f64) * ratio;
         let centro = pos.floor() as isize;
-        let ini = (centro - 3).max(0);
-        let fin = (centro + 4).min(max_idx);
+        let ini = (centro - 3).max(0) as usize;
+        let fin = (centro + 4).min(max_idx) as usize;
         let mut sum = 0.0_f64;
         let mut wsum = 0.0_f64;
-        for k in ini..=fin {
-            let x = pos - (k as f64);
+        for (offset, &muestra) in pcm[ini..=fin].iter().enumerate() {
+            let x = pos - ((ini + offset) as f64);
             let ax = x.abs();
             let w = if ax < 1e-9 {
                 1.0
@@ -162,7 +166,7 @@ fn remuestrear_a_48k(pcm: &[f32], sr_in: u32) -> Vec<f32> {
                 let px = std::f64::consts::PI * x;
                 (px.sin() / px) * ((px / a).sin() / (px / a))
             };
-            sum += f64::from(pcm[k as usize]) * w;
+            sum += f64::from(muestra) * w;
             wsum += w;
         }
         out.push(if wsum.abs() > 1e-9 {
@@ -224,62 +228,94 @@ fn serializar_nfc_json(datos: &[u8]) -> String {
     }
 }
 
-fn serializar_diagnostico_json(diag: &DiagnosticoEscucha) -> (i32, String, Vec<u8>) {
-    let total_bloques_json = match diag.total_bloques {
+#[allow(clippy::too_many_arguments)]
+fn serializar_exito_json(
+    perfil: PerfilBanda,
+    tipo: TipoCarga,
+    datos: &[u8],
+    gotas: usize,
+    nivel_pico: f32,
+    chirps: usize,
+    preambulos_ok: usize,
+    bloques_resueltos: usize,
+    total_bloques: Option<usize>,
+    segundos: f32,
+) -> String {
+    let total_bloques_json = match total_bloques {
         Some(n) => n.to_string(),
         None => "null".to_string(),
     };
+    let texto_opt = std::str::from_utf8(datos).ok();
+    let es_utf8 = texto_opt.is_some();
+    let texto_json = match (tipo, texto_opt) {
+        (TipoCarga::DatosCrudos, Some(s)) => escapar_json(s),
+        _ => "null".to_string(),
+    };
+    let nfc_json = if tipo == TipoCarga::PaseNfc {
+        serializar_nfc_json(datos)
+    } else {
+        "null".to_string()
+    };
+    let pulso_json = if tipo == TipoCarga::PulsoTelemetria {
+        if let Some(p) = PulsoTelemetria::decodificar(datos) {
+            format!(
+                "{{\"latitud\":{:.7},\"longitud\":{:.7},\"bpm\":{},\"temp_c\":{:.1},\"bateria_pct\":{},\"sos\":{}}}",
+                p.latitud,
+                p.longitud,
+                p.bpm,
+                f64::from(p.temp_decimas_c) / 10.0,
+                p.bateria_pct,
+                p.sos
+            )
+        } else {
+            "null".to_string()
+        }
+    } else {
+        "null".to_string()
+    };
 
+    format!(
+        "{{\"ok\":true,\"decodificado\":true,\"perfil\":{},\"tipo\":{},\"gotas\":{},\"tamano\":{},\"nivel_pico\":{:.4},\"chirps\":{},\"preambulos_ok\":{},\"bloques_resueltos\":{},\"total_bloques\":{},\"gotas_unicas\":{},\"segundos\":{:.2},\"es_utf8\":{},\"texto\":{},\"nfc\":{},\"pulso\":{},\"error\":null}}",
+        escapar_json(nombre_perfil(perfil)),
+        escapar_json(nombre_tipo(tipo)),
+        gotas,
+        datos.len(),
+        nivel_pico,
+        chirps,
+        preambulos_ok,
+        bloques_resueltos,
+        total_bloques_json,
+        gotas,
+        segundos,
+        es_utf8,
+        texto_json,
+        nfc_json,
+        pulso_json
+    )
+}
+
+fn serializar_diagnostico_json(diag: &DiagnosticoEscucha) -> (i32, String, Vec<u8>) {
     if let Some((tipo, datos, gotas)) = &diag.resultado {
-        let texto_opt = std::str::from_utf8(datos).ok();
-        let es_utf8 = texto_opt.is_some();
-        let texto_json = match (tipo, texto_opt) {
-            (TipoCarga::DatosCrudos, Some(s)) => escapar_json(s),
-            _ => "null".to_string(),
-        };
-        let nfc_json = if *tipo == TipoCarga::PaseNfc {
-            serializar_nfc_json(datos)
-        } else {
-            "null".to_string()
-        };
-        let pulso_json = if *tipo == TipoCarga::PulsoTelemetria {
-            if let Some(p) = PulsoTelemetria::decodificar(datos) {
-                format!(
-                    "{{\"latitud\":{:.7},\"longitud\":{:.7},\"bpm\":{},\"temp_c\":{:.1},\"bateria_pct\":{},\"sos\":{}}}",
-                    p.latitud,
-                    p.longitud,
-                    p.bpm,
-                    f64::from(p.temp_decimas_c) / 10.0,
-                    p.bateria_pct,
-                    p.sos
-                )
-            } else {
-                "null".to_string()
-            }
-        } else {
-            "null".to_string()
-        };
-
-        let json = format!(
-            "{{\"ok\":true,\"decodificado\":true,\"perfil\":{},\"tipo\":{},\"gotas\":{},\"tamano\":{},\"nivel_pico\":{:.4},\"chirps\":{},\"preambulos_ok\":{},\"bloques_resueltos\":{},\"total_bloques\":{},\"es_utf8\":{},\"texto\":{},\"nfc\":{},\"pulso\":{},\"error\":null}}",
-            escapar_json(nombre_perfil(diag.perfil)),
-            escapar_json(nombre_tipo(*tipo)),
-            gotas,
-            datos.len(),
+        let json = serializar_exito_json(
+            diag.perfil,
+            *tipo,
+            datos,
+            *gotas,
             diag.nivel_pico,
             diag.chirps_detectados,
             diag.preambulos_ok,
             diag.bloques_resueltos,
-            total_bloques_json,
-            es_utf8,
-            texto_json,
-            nfc_json,
-            pulso_json
+            diag.total_bloques,
+            0.0,
         );
         (0, json, datos.clone())
     } else {
+        let total_bloques_json = match diag.total_bloques {
+            Some(n) => n.to_string(),
+            None => "null".to_string(),
+        };
         let json = format!(
-            "{{\"ok\":true,\"decodificado\":false,\"perfil\":{},\"tipo\":null,\"gotas\":0,\"tamano\":0,\"nivel_pico\":{:.4},\"chirps\":{},\"preambulos_ok\":{},\"bloques_resueltos\":{},\"total_bloques\":{},\"es_utf8\":false,\"texto\":null,\"nfc\":null,\"pulso\":null,\"error\":null}}",
+            "{{\"ok\":true,\"decodificado\":false,\"perfil\":{},\"tipo\":null,\"gotas\":0,\"tamano\":0,\"nivel_pico\":{:.4},\"chirps\":{},\"preambulos_ok\":{},\"bloques_resueltos\":{},\"total_bloques\":{},\"gotas_unicas\":0,\"segundos\":0.00,\"es_utf8\":false,\"texto\":null,\"nfc\":null,\"pulso\":null,\"error\":null}}",
             escapar_json(nombre_perfil(diag.perfil)),
             diag.nivel_pico,
             diag.chirps_detectados,
@@ -341,6 +377,59 @@ fn decodificar_pcm_a_estado(pcm: &[f32], perfil_id: u32) -> i32 {
         guardar_espectro_error("Sin muestras PCM para decodificar");
         2
     }
+}
+
+fn alimentar_stream_a_estado(pcm: &[f32]) -> i32 {
+    let Ok(mut estado) = ESTADO.lock() else {
+        return 2;
+    };
+    let stream = estado
+        .stream
+        .get_or_insert_with(|| ReceptorStreaming::nuevo(SAMPLE_RATE, None));
+
+    let listo = stream.alimentar(pcm);
+    if listo {
+        if let Some(res) = stream.tomar_resultado() {
+            let st = stream.estado();
+            let json = serializar_exito_json(
+                res.perfil,
+                res.tipo,
+                &res.datos,
+                res.gotas_usadas,
+                res.nivel_pico,
+                st.chirps,
+                st.preambulos_ok,
+                res.bloques_resueltos,
+                res.total_bloques,
+                res.segundos_audio,
+            );
+            stream.reiniciar();
+            estado.espectro_json = json.into_bytes();
+            estado.espectro_datos = res.datos;
+            return 0;
+        }
+    }
+
+    let st = stream.estado();
+    let perfil_txt = st.perfil.map(nombre_perfil).unwrap_or("auto");
+    let total_bloques_json = match st.total_bloques {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let json = format!(
+        "{{\"ok\":true,\"decodificado\":false,\"perfil\":{},\"tipo\":null,\"gotas\":0,\"tamano\":0,\"nivel_pico\":{:.4},\"chirps\":{},\"preambulos_ok\":{},\"bloques_resueltos\":{},\"total_bloques\":{},\"gotas_unicas\":{},\"segundos\":{:.2},\"es_utf8\":false,\"texto\":null,\"nfc\":null,\"pulso\":null,\"error\":null}}",
+        escapar_json(perfil_txt),
+        st.nivel_pico,
+        st.chirps,
+        st.preambulos_ok,
+        st.bloques_resueltos,
+        total_bloques_json,
+        st.gotas_unicas,
+        st.segundos_audio
+    );
+    estado.espectro_json = json.into_bytes();
+    estado.espectro_datos.clear();
+    1
 }
 
 pub fn compilar_a_estado(codigo: &str) -> i32 {
@@ -413,6 +502,44 @@ pub unsafe extern "C" fn lux_compilar(src_ptr: *const u8, src_len: usize) -> i32
             2
         }
     }
+}
+
+/// Inicializa o reinicia el receptor continuo `ReceptorStreaming` para el micrófono.
+#[no_mangle]
+pub extern "C" fn lux_espectro_stream_iniciar(sample_rate: u32, perfil_id: u32) -> i32 {
+    let sr = if sample_rate == 0 {
+        SAMPLE_RATE
+    } else {
+        sample_rate
+    };
+    if let Ok(mut estado) = ESTADO.lock() {
+        estado.stream = Some(ReceptorStreaming::nuevo(sr, perfil_desde_id(perfil_id)));
+        estado.espectro_datos.clear();
+        return 0;
+    }
+    2
+}
+
+/// Alimenta un bloque continuo de muestras PCM mono `f32` al `ReceptorStreaming`.
+/// Devuelve `0` si completó un paquete, `1` si sigue acumulando gotas, `2` si la entrada es inválida.
+///
+/// # Safety
+/// Si `num_muestras > 0`, `pcm_ptr` debe apuntar a `num_muestras * 4` bytes legibles en memoria.
+#[no_mangle]
+pub unsafe extern "C" fn lux_espectro_stream_alimentar(
+    pcm_ptr: *const u8,
+    num_muestras: usize,
+) -> i32 {
+    if num_muestras == 0 || pcm_ptr.is_null() {
+        guardar_espectro_error("Bloque PCM vacío en stream");
+        return 2;
+    }
+    let bytes = std::slice::from_raw_parts(pcm_ptr, num_muestras.saturating_mul(4));
+    let mut pcm = Vec::with_capacity(num_muestras);
+    for &chunk in bytes.as_chunks::<4>().0 {
+        pcm.push(f32::from_le_bytes(chunk));
+    }
+    alimentar_stream_a_estado(&pcm)
 }
 
 /// Decodifica muestras PCM mono `f32` (remuestreando a 48 kHz si `sample_rate != 48000`).
@@ -590,7 +717,6 @@ mod tests {
             assert_eq!(st.espectro_datos, codigo.as_bytes());
         }
 
-        // Trama NFC rápida sintética de 32 bytes
         let mut pase = [0u8; 32];
         pase[0] = 0x11;
         pase[1..5].copy_from_slice(&[0x73, 0xac, 0x4f, 0x66]);
@@ -606,5 +732,44 @@ mod tests {
         assert!(json.contains("\"tipo\":\"nfc\""), "{}", json);
         assert!(json.contains("\"modo\":\"rapido\""), "{}", json);
         assert!(json.contains("\"seq\":7"), "{}", json);
+    }
+
+    #[test]
+    fn espectro_streaming_acumula_script_largo_en_bloques() {
+        let script_largo = concat!(
+            "pide consola\n",
+            "funcion fib(n: entero) -> entero {\n",
+            "    si n <= 1 { retorna n }\n",
+            "    retorna fib(n - 1) + fib(n - 2)\n",
+            "}\n",
+            "para i en 0..8 {\n",
+            "    muestra \"fib(\" + a_texto(i) + \") = \" + a_texto(fib(i))\n",
+            "}\n",
+            "muestra \"Transmitido completo por ReceptorStreaming WASM\"\n"
+        );
+        let mut pcm = emitir_a_pcm(
+            script_largo.as_bytes(),
+            TipoCarga::DatosCrudos,
+            PerfilBanda::AudibleMfsk,
+            1,
+            2.0,
+        );
+        // Añadir cola de silencio para disparar la última ventana de paso
+        pcm.resize(pcm.len() + 36_000, 0.0);
+
+        assert_eq!(lux_espectro_stream_iniciar(48_000, 1), 0);
+        let mut decodificado = false;
+        for bloque in pcm.chunks(4096) {
+            if alimentar_stream_a_estado(bloque) == 0 {
+                decodificado = true;
+                break;
+            }
+        }
+        assert!(decodificado, "ReceptorStreaming debe acumular múltiples gotas en audible");
+        let st = ESTADO.lock().unwrap();
+        assert_eq!(st.espectro_datos, script_largo.as_bytes());
+        let json = std::str::from_utf8(&st.espectro_json).unwrap();
+        assert!(json.contains("\"decodificado\":true"), "{}", json);
+        assert!(json.contains("\"perfil\":\"audible\""), "{}", json);
     }
 }

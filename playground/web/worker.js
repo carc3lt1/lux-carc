@@ -62,7 +62,7 @@ let compiladorPromesa = null;
 async function cargarCompilador() {
   if (!compiladorPromesa) {
     compiladorPromesa = (async () => {
-      const resp = await fetch("./lux_playground.wasm?v=5.3.1");
+      const resp = await fetch("./lux_playground.wasm?v=5.3.2");
       if (!resp.ok) {
         throw new Error(`No se pudo descargar lux_playground.wasm (HTTP ${resp.status})`);
       }
@@ -560,6 +560,25 @@ function decodificarEspectroWav(ex, wavBytes, perfilId) {
   return { rc, info, datos };
 }
 
+function iniciarStreamEspectro(ex, sampleRate, perfilId) {
+  return ex.lux_espectro_stream_iniciar(sampleRate || 48000, perfilId || 0);
+}
+
+function alimentarStreamEspectro(ex, pcmF32) {
+  const bytes = new Uint8Array(pcmF32.buffer, pcmF32.byteOffset, pcmF32.byteLength);
+  const ptr = ex.lux_alloc(bytes.length);
+  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+  const rc = ex.lux_espectro_stream_alimentar(ptr, pcmF32.length);
+  ex.lux_free(ptr, bytes.length);
+
+  const jsonBytes = new Uint8Array(ex.memory.buffer, ex.lux_espectro_json_ptr(), ex.lux_espectro_json_len());
+  const info = JSON.parse(decoder.decode(jsonBytes));
+  const datos = rc === 0
+    ? new Uint8Array(ex.memory.buffer, ex.lux_espectro_datos_ptr(), ex.lux_espectro_datos_len()).slice()
+    : null;
+  return { rc, info, datos };
+}
+
 function emitirEspectroPcm(ex, payloadBytes, tipoId, perfilId) {
   const ptr = ex.lux_alloc(payloadBytes.length);
   new Uint8Array(ex.memory.buffer, ptr, payloadBytes.length).set(payloadBytes);
@@ -573,6 +592,29 @@ function emitirEspectroPcm(ex, payloadBytes, tipoId, perfilId) {
 
 self.onmessage = async (ev) => {
   const msg = ev.data || {};
+  if (msg.accion === "espectro-stream-iniciar") {
+    try {
+      const ex = await cargarCompilador();
+      const rc = iniciarStreamEspectro(ex, msg.sampleRate || 48000, msg.perfilId || 0);
+      self.postMessage({ accion: "espectro-stream-listo", id: msg.id, ok: rc === 0 });
+    } catch (err) {
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc: 2, streaming: true, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
+  if (msg.accion === "espectro-stream-alimentar") {
+    try {
+      const ex = await cargarCompilador();
+      const { rc, info, datos } = alimentarStreamEspectro(ex, msg.pcm);
+      const transfer = datos ? [datos.buffer] : [];
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc, info, datos, streaming: true }, transfer);
+    } catch (err) {
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc: 2, streaming: true, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
   if (msg.accion === "espectro-pcm") {
     try {
       const ex = await cargarCompilador();
@@ -607,7 +649,7 @@ self.onmessage = async (ev) => {
         self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: false, error: "No se pudo modular el audio" });
         return;
       }
-      self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: true, pcm }, [pcm.buffer]);
+      self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: true, pcm, descargar: Boolean(msg.descargar) }, [pcm.buffer]);
     } catch (err) {
       self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
     }
