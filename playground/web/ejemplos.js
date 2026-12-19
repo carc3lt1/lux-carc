@@ -55,14 +55,15 @@ muestra "Esto jamás llega a compilar"
   },
   {
     id: "sandbox_host",
-    titulo: "5. Sandbox: auditoría y bloqueo del host",
+    titulo: "5. Sandbox: archivos virtuales (/datos)",
     esperaCompilar: true,
-    codigo: `// Declara acceso a archivos: compila y queda grabado en 'lux.permisos'
-// y en la tabla real de imports WASM, pero el host web bloquea su ejecución.
+    codigo: `// Compila con 'pide archivos' pero el host lo bloquea por defecto.
+// Activa 'Host WASM: archivos' (o pulsa el botón rápido) para leer el FS virtual.
 pide consola
 pide archivos "/datos"
 
 sea contenido = leer_archivo("/datos/config.txt")
+muestra "--- /datos/config.txt ---"
 muestra contenido
 `
   },
@@ -79,6 +80,48 @@ sea latencia_ms = 640
 
 muestra "\${PROYECTO} \${VERSION} en WebAssembly"
 muestra "Espectro-NFC rápido: \${gotas} gota (~\${latencia_ms} ms)"
+`
+  },
+  {
+    id: "emulador_caps",
+    titulo: "7. Emulador: tiempo, entorno y KV",
+    esperaCompilar: true,
+    codigo: `// Ejecuta capacidades del host emuladas 100 % en el navegador.
+// Abre '⚙ Estado virtual' para ver cómo se actualiza el KV tras cada ejecución.
+pide consola
+pide tiempo
+pide entorno "MODO"
+pide estado
+
+sea ahora = ahora_ms()
+sea modo = var_entorno("MODO")
+sea visitas = kv_incrementar("visitas", 1, 0)
+estado_guardar("ultimo_modo", modo)
+
+muestra "Modo del host: \${modo}"
+muestra "Reloj virtual (ms): \${ahora}"
+muestra "Ejecuciones en KV: \${visitas}"
+muestra "Estado leído: " + estado_leer("ultimo_modo")
+`
+  },
+  {
+    id: "cronos_multiverso",
+    titulo: "8. Lux Cronos: multiverso en WASM",
+    esperaCompilar: true,
+    codigo: `// Backtracking determinista en WebAssembly:
+// busca dos números entre 1 y 9 cuya suma sea 12 y maximiza su producto.
+pide consola
+pide cronos
+
+sea a = cronos_elegir(1, 9)
+sea b = cronos_elegir(1, 9)
+
+cronos_exigir(a < b)
+cronos_exigir(a + b == 12)
+cronos_puntuar(a * b)
+
+muestra "Universo ganador #\${cronos_universo()}"
+muestra "Solución óptima: a=\${a}, b=\${b} -> producto=\${a * b}"
 `
   }
 ];

@@ -18,10 +18,6 @@
 
     <div class="toolbar">
       <select id="ejemplo-select" aria-label="Seleccionar ejemplo"></select>
-      <label class="toggle" title="Controla si el host del navegador otorga wasi_snapshot_preview1.fd_write">
-        <input type="checkbox" id="perm-consola" checked />
-        Host: consola
-      </label>
       <button id="btn-ejecutar" class="btn-primary">▶ Ejecutar</button>
       <button id="btn-descargar" disabled>Descargar .wasm</button>
       <button id="btn-compartir">Copiar enlace</button>
@@ -29,13 +25,66 @@
     </div>
   </header>
 
+  <section class="caps-bar" aria-label="Emulador de capacidades del Host">
+    <span class="caps-title">Host WASM:</span>
+    <label class="toggle" title="Concede wasi_snapshot_preview1.fd_write">
+      <input type="checkbox" id="perm-consola" checked /> consola
+    </label>
+    <label class="toggle" title="Concede sistema de archivos virtual en RAM (lux.*_archivo)">
+      <input type="checkbox" id="perm-archivos" /> archivos
+    </label>
+    <label class="toggle" title="Concede reloj virtual (lux.ahora_ms / lux.dormir)">
+      <input type="checkbox" id="perm-tiempo" checked /> tiempo
+    </label>
+    <label class="toggle" title="Concede variables de entorno virtuales (lux.var_entorno)">
+      <input type="checkbox" id="perm-entorno" checked /> entorno
+    </label>
+    <label class="toggle" title="Concede almacenamiento estado_* y kv_* en memoria">
+      <input type="checkbox" id="perm-estado" checked /> estado/KV
+    </label>
+    <label class="toggle" title="Concede motor de multiversos determinista (lux.cronos_*)">
+      <input type="checkbox" id="perm-cronos" checked /> cronos
+    </label>
+    <button id="btn-estado-host" type="button" class="btn-small">⚙ Estado virtual</button>
+  </section>
+
+  <section id="panel-host" class="host-drawer hidden" aria-label="Estado virtual del host">
+    <div class="host-grid">
+      <div class="host-box">
+        <div class="host-box-head">
+          <span>Archivos virtuales (JSON ruta → texto)</span>
+        </div>
+        <textarea id="host-archivos" class="host-json" spellcheck="false"></textarea>
+      </div>
+      <div class="host-box">
+        <div class="host-box-head">
+          <span>Variables de entorno (JSON)</span>
+        </div>
+        <textarea id="host-entorno" class="host-json" spellcheck="false"></textarea>
+      </div>
+      <div class="host-box">
+        <div class="host-box-head">
+          <span>Estado / KV en memoria (JSON)</span>
+          <button id="btn-reset-host" type="button" class="btn-small">Reiniciar</button>
+        </div>
+        <textarea id="host-kv" class="host-json" spellcheck="false"></textarea>
+      </div>
+    </div>
+  </section>
+
   <main class="workspace">
     <section class="pane">
       <div class="pane-header">
         <span>programa.lux</span>
-        <span>Ctrl+Enter para ejecutar</span>
+        <span id="cursor-pos">Ln 1, Col 1 · Ctrl+Enter</span>
       </div>
-      <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      <div class="editor-shell">
+        <div id="editor-gutter" class="editor-gutter" aria-hidden="true">1</div>
+        <div class="editor-stage">
+          <pre id="editor-highlight" class="editor-layer editor-highlight" aria-hidden="true"><code id="editor-code"></code></pre>
+          <textarea id="editor" class="editor-layer editor-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off"></textarea>
+        </div>
+      </div>
       <div class="status-bar">
         <span id="estado">Listo</span>
         <span id="tiempos"></span>
@@ -49,6 +98,7 @@
           <span id="estado-ejecucion"></span>
         </div>
         <pre id="salida" class="output ok">Cargando compilador Lux en WebAssembly...</pre>
+        <div id="acciones-rapidas" class="quick-actions hidden"></div>
       </section>
 
       <section class="pane">
