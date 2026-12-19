@@ -1,5 +1,10 @@
 use super::*;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Parsea una URL HTTP ligera `http://host[:puerto][/ruta]`.
 pub fn parsear_url_http(url: &str) -> Result<(String, u16, String), String> {

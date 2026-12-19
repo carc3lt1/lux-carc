@@ -7,6 +7,26 @@
     use super::logs::*;
     #[allow(unused_imports)]
     use super::salud::*;
+    #[allow(unused_imports)]
+    use super::cli::*;
+    #[allow(unused_imports)]
+    use super::estado::*;
+    #[allow(unused_imports)]
+    use super::supervisor::*;
+    #[allow(unused_imports)]
+    use std::fs::{self, OpenOptions};
+    #[allow(unused_imports)]
+    use std::io::{BufRead, Read, Write};
+    #[allow(unused_imports)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[allow(unused_imports)]
+    use std::sync::mpsc::{self, Sender};
+    #[allow(unused_imports)]
+    use std::sync::Arc;
+    #[allow(unused_imports)]
+    use std::thread;
+    #[allow(unused_imports)]
+    use std::time::{Duration, Instant};
     use std::net::TcpListener;
 
     #[test]

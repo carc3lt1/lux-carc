@@ -1,11 +1,16 @@
 use super::*;
 #[cfg(unix)]
 use std::ffi::{CString, OsStr, OsString};
-use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 #[cfg(unix)]
 pub(super) fn os_str_a_cstring(s: &OsStr, contexto: &Path) -> Result<CString, String> {
