@@ -77,8 +77,8 @@ fijo VERSION = "v5.3.0"
 sea gotas = 1
 sea latencia_ms = 640
 
-muestra "${PROYECTO} ${VERSION} en WebAssembly"
-muestra "Espectro-NFC rápido: ${gotas} gota (~${latencia_ms} ms)"
+muestra "\${PROYECTO} \${VERSION} en WebAssembly"
+muestra "Espectro-NFC rápido: \${gotas} gota (~\${latencia_ms} ms)"
 `
   }
 ];
