@@ -181,6 +181,13 @@ fn procesar_recepcion(
             }
             Ok(())
         }
+        TipoCarga::PaseNfc => {
+            println!("Tipo        : PASE ESPECTRO-NFC ({} bytes)", datos.len());
+            println!(
+                "Nota        : Usa 'lux espectro nfc leer' para validar firma/HMAC y anti-replay."
+            );
+            Ok(())
+        }
         TipoCarga::DatosCrudos => {
             if let Some(ref dest) = opc.guardar {
                 fs::write(dest, datos)

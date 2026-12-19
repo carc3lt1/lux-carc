@@ -8,6 +8,7 @@ pub mod fec;
 pub mod fft;
 pub mod fountain;
 pub mod modem;
+pub mod nfc;
 pub mod pulso;
 pub mod stream;
 pub mod wav;

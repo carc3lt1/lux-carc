@@ -11,6 +11,7 @@ pub enum TipoCarga {
     CapsulaWasm = 1,
     PulsoTelemetria = 2,
     DatosCrudos = 3,
+    PaseNfc = 4,
 }
 
 impl TipoCarga {
@@ -19,6 +20,7 @@ impl TipoCarga {
             1 => Some(Self::CapsulaWasm),
             2 => Some(Self::PulsoTelemetria),
             3 => Some(Self::DatosCrudos),
+            4 => Some(Self::PaseNfc),
             _ => None,
         }
     }
