@@ -277,8 +277,17 @@ function inferirCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js");
-  worker.onmessage = (ev) => manejarRespuesta(ev.data);
+  worker = new Worker("worker.js?v=5.3.1");
+  worker.onmessage = (ev) => {
+    const d = ev.data || {};
+    if (d.accion === "espectro-res") {
+      manejarResultadoEspectro(d);
+    } else if (d.accion === "espectro-emitido") {
+      manejarAudioEmitido(d);
+    } else {
+      manejarRespuesta(d);
+    }
+  };
   worker.onerror = (ev) => {
     limpiarTimer();
     btnEjecutar.disabled = false;
@@ -605,3 +614,550 @@ if (matchHash) {
 actualizarEditorVisual();
 crearWorker();
 ejecutar();
+
+
+// =========================================================================
+// Lux Espectro & Espectro-NFC en el navegador (Web Audio + WASM + WebCrypto)
+// =========================================================================
+const btnEspectro = document.getElementById("btn-espectro");
+const panelEspectro = document.getElementById("panel-espectro");
+const espPerfilEl = document.getElementById("esp-perfil");
+const btnEspMic = document.getElementById("btn-esp-mic");
+const espWavInput = document.getElementById("esp-wav-input");
+const btnEspEmitir = document.getElementById("btn-esp-emitir");
+const espMeterBar = document.getElementById("esp-meter-bar");
+const espStatusEl = document.getElementById("esp-status");
+const espAutoloadEl = document.getElementById("esp-autoload");
+const espNfcDestEl = document.getElementById("esp-nfc-dest");
+const espNfcLlaveEl = document.getElementById("esp-nfc-llave");
+const espNfcPubEl = document.getElementById("esp-nfc-pub");
+const espNfcTxEl = document.getElementById("esp-nfc-tx");
+const btnEspResetReplay = document.getElementById("btn-esp-reset-replay");
+const espLogEl = document.getElementById("esp-log");
+
+let espWorker = null;
+let espReqId = 0;
+let espDecodificando = false;
+let espMicActivo = false;
+let espStream = null;
+let espAudioCtx = null;
+let espProcessor = null;
+let espChunks = [];
+let espMuestrasAcum = 0;
+let espSampleRate = 48000;
+let espPollTimer = null;
+let espUltimoPico = 0;
+let espUltimoHash = "";
+let espUltimoTiempo = 0;
+
+// Estado anti-replay en sesión del navegador
+const nfcUltimoSeq = new Map();
+const nfcNoncesVistos = new Set();
+
+function obtenerEspWorker() {
+  if (!espWorker) {
+    espWorker = new Worker("worker.js?v=5.3.1");
+    espWorker.onmessage = (ev) => {
+      const d = ev.data || {};
+      if (d.accion === "espectro-res") manejarResultadoEspectro(d);
+      else if (d.accion === "espectro-emitido") manejarAudioEmitido(d);
+    };
+    espWorker.onerror = (ev) => {
+      espDecodificando = false;
+      espStatusEl.textContent = `Error Worker Espectro: ${ev.message}`;
+    };
+  }
+  return espWorker;
+}
+
+function hexABytes(hex) {
+  const limpio = String(hex || "").trim().replace(/^0x/i, "").replace(/\s+/g, "");
+  if (!limpio || limpio.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(limpio)) return null;
+  const out = new Uint8Array(limpio.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(limpio.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesAHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function concatBytes(...arrs) {
+  const total = arrs.reduce((acc, a) => acc + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of arrs) {
+    out.set(a, off);
+    off += a.length;
+  }
+  return out;
+}
+
+async function sha256Bytes(bytes) {
+  const buf = await crypto.subtle.digest("SHA-256", bytes);
+  return new Uint8Array(buf);
+}
+
+async function verificarNfcWeb(nfc) {
+  const enc = new TextEncoder();
+  const destEsperadoTxt = espNfcDestEl.value.trim();
+  const notas = [];
+
+  if (!crypto || !crypto.subtle) {
+    return { clase: "warn", etiqueta: "ℹ WebCrypto no disponible (abre sobre HTTPS)", notas };
+  }
+
+  if (destEsperadoTxt) {
+    const hashDest = await sha256Bytes(concatBytes(enc.encode("LUX-NFC-DEST-v1\0"), enc.encode(destEsperadoTxt)));
+    const destEsperadoHex = bytesAHex(hashDest.slice(0, 4));
+    if (nfc.dest_id !== destEsperadoHex) {
+      return {
+        clase: "err",
+        etiqueta: `⛔ DESTINO DISTINTO (esperado ${destEsperadoHex}, recibido ${nfc.dest_id})`,
+        notas
+      };
+    }
+    notas.push(`Destino '${destEsperadoTxt}' (${destEsperadoHex}) coincide`);
+  }
+
+  if (nfc.modo === "rapido") {
+    const llaveHex = espNfcLlaveEl.value.trim();
+    if (llaveHex) {
+      const clave = hexABytes(llaveHex);
+      if (!clave || clave.length !== 32) {
+        return { clase: "warn", etiqueta: "⚠ Llave HMAC inválida (debe tener 64 hex = 32 bytes)", notas };
+      }
+      const kidHash = await sha256Bytes(concatBytes(enc.encode("LUX-NFC-KID-HMAC-v1\0"), clave));
+      const kidEsperado = bytesAHex(kidHash.slice(0, 4));
+      if (nfc.kid !== kidEsperado) {
+        return {
+          clase: "err",
+          etiqueta: `⛔ LLAVE DESCONOCIDA (kid esperado ${kidEsperado}, recibido ${nfc.kid})`,
+          notas
+        };
+      }
+      const hmacKey = await crypto.subtle.importKey("raw", clave, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const cab = hexABytes(nfc.cabecera_hex);
+      const sig = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, concatBytes(enc.encode("LUX-NFC-HMAC-v1\0"), cab)));
+      const macEsperado = bytesAHex(sig.slice(0, 16));
+      if (macEsperado !== nfc.mac_hex) {
+        return { clase: "err", etiqueta: "⛔ FIRMA HMAC-SHA256 INVÁLIDA", notas };
+      }
+      notas.push("HMAC-SHA256 verificado OK");
+    } else {
+      notas.push("Sin llave HMAC configurada (trama decodificada sin verificar MAC)");
+    }
+
+    const claveEstado = `${nfc.dest_id}:${nfc.kid}`;
+    const ultimo = nfcUltimoSeq.get(claveEstado) || 0;
+    if (nfc.seq <= ultimo) {
+      return {
+        clase: "err",
+        etiqueta: `⛔ REPLAY DETECTADO (seq=${nfc.seq} <= ultimo=${ultimo})`,
+        notas
+      };
+    }
+    nfcUltimoSeq.set(claveEstado, nfc.seq);
+    return {
+      clase: llaveHex ? "ok" : "warn",
+      etiqueta: llaveHex
+        ? `✅ PASE RÁPIDO VÁLIDO · seq=${nfc.seq} · accion=${nfc.accion} · param=${nfc.param}`
+        : `ℹ PASE RÁPIDO DECODIFICADO · seq=${nfc.seq} · accion=${nfc.accion} · param=${nfc.param}`,
+      notas
+    };
+  }
+
+  if (nfc.modo === "pago") {
+    const txTxt = espNfcTxEl.value.trim();
+    if (txTxt) {
+      const txH = await sha256Bytes(concatBytes(enc.encode("LUX-NFC-TX-v1\0"), enc.encode(txTxt)));
+      const txEsperado = bytesAHex(txH.slice(0, 8));
+      if (nfc.tx_hash !== txEsperado) {
+        return { clase: "err", etiqueta: `⛔ TX DISTINTA (esperada ${txEsperado}, recibida ${nfc.tx_hash})`, notas };
+      }
+      notas.push("tx_hash verificado OK");
+    }
+
+    const ahoraSeg = Math.floor(Date.now() / 1000);
+    if (ahoraSeg > nfc.ts_unix + nfc.ttl_seg + 15) {
+      return { clase: "err", etiqueta: `⛔ PAGO EXPIRADO (ts=${nfc.ts_unix}, ttl=${nfc.ttl_seg}s)`, notas };
+    }
+
+    const pubHex = espNfcPubEl.value.trim();
+    let firmaVerificada = false;
+    if (pubHex) {
+      const pub = hexABytes(pubHex);
+      if (!pub || pub.length !== 32) {
+        return { clase: "warn", etiqueta: "⚠ Clave pública Ed25519 inválida (debe tener 64 hex)", notas };
+      }
+      const kidH = await sha256Bytes(concatBytes(enc.encode("LUX-NFC-KID-ED25519-v1\0"), pub));
+      const kidEsperado = bytesAHex(kidH.slice(0, 4));
+      if (nfc.kid !== kidEsperado) {
+        return { clase: "err", etiqueta: `⛔ CLAVE PÚBLICA NO COINCIDE (kid ${nfc.kid} != ${kidEsperado})`, notas };
+      }
+      try {
+        const key = await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]);
+        const msg = concatBytes(enc.encode("LUX-NFC-ED25519-v1\0"), hexABytes(nfc.cabecera_hex));
+        const ok = await crypto.subtle.verify("Ed25519", key, hexABytes(nfc.firma_hex), msg);
+        if (!ok) {
+          return { clase: "err", etiqueta: "⛔ FIRMA Ed25519 INVÁLIDA", notas };
+        }
+        firmaVerificada = true;
+        notas.push("Firma Ed25519 verificada OK");
+      } catch {
+        notas.push("Este navegador no soporta Ed25519 en WebCrypto (verificación criptográfica omitida)");
+      }
+    }
+
+    const claveNonce = `${nfc.dest_id}:${nfc.kid}:${nfc.nonce}`;
+    if (nfcNoncesVistos.has(claveNonce)) {
+      return { clase: "err", etiqueta: `⛔ REPLAY DE PAGO DETECTADO (nonce ${nfc.nonce})`, notas };
+    }
+    nfcNoncesVistos.add(claveNonce);
+    return {
+      clase: firmaVerificada ? "ok" : "warn",
+      etiqueta: firmaVerificada
+        ? `✅ PAGO Ed25519 VÁLIDO · nonce=${nfc.nonce}`
+        : `ℹ PAGO DECODIFICADO · nonce=${nfc.nonce}`,
+      notas
+    };
+  }
+
+  return { clase: "warn", etiqueta: "ℹ Trama NFC desconocida", notas };
+}
+
+function agregarTarjetaEspectro({ clase, titulo, meta, cuerpo, botones }) {
+  const vacio = espLogEl.querySelector(".esp-empty");
+  if (vacio) vacio.remove();
+
+  const card = document.createElement("div");
+  card.className = `esp-card ${clase}`;
+
+  const top = document.createElement("div");
+  top.className = "esp-card-top";
+  top.innerHTML = `<strong>${escaparHtml(titulo)}</strong><span class="meta-key">${escaparHtml(meta)}</span>`;
+  card.appendChild(top);
+
+  if (cuerpo) {
+    const pre = document.createElement("pre");
+    pre.className = "esp-card-body";
+    pre.textContent = cuerpo;
+    card.appendChild(pre);
+  }
+
+  if (botones && botones.length > 0) {
+    const row = document.createElement("div");
+    row.className = "esp-card-btns";
+    for (const b of botones) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn-small${b.primario ? " btn-primary" : ""}`;
+      btn.textContent = b.texto;
+      btn.addEventListener("click", b.onClick);
+      row.appendChild(btn);
+    }
+    card.appendChild(row);
+  }
+
+  espLogEl.prepend(card);
+}
+
+async function manejarResultadoEspectro(res) {
+  espDecodificando = false;
+  if (res.error) {
+    espStatusEl.textContent = `Error Espectro: ${res.error}`;
+    return;
+  }
+  const info = res.info || {};
+  if (!info.decodificado) {
+    const prog = info.total_bloques
+      ? `bloques ${info.bloques_resueltos}/${info.total_bloques}`
+      : `chirps=${info.chirps || 0}, preámbulos=${info.preambulos_ok || 0}`;
+    if (espMicActivo) {
+      espStatusEl.textContent = `Escuchando (${espSampleRate} Hz) · pico=${(info.nivel_pico || espUltimoPico).toFixed(2)} · ${prog}`;
+    } else {
+      espStatusEl.textContent = `Sin trama decodificada en el audio (perfil=${info.perfil || "auto"}, ${prog})`;
+    }
+    return;
+  }
+
+  // Deduplicar trama idéntica dentro de una ventana corta en micrófono en vivo
+  const firmaTrama = `${info.tipo}:${info.tamano}:${info.texto || (info.nfc ? info.nfc.cabecera_hex + info.nfc.mac_hex + info.nfc.firma_hex : "")}`;
+  const ahora = Date.now();
+  if (espMicActivo && firmaTrama === espUltimoHash && ahora - espUltimoTiempo < 2200) {
+    return;
+  }
+  espUltimoHash = firmaTrama;
+  espUltimoTiempo = ahora;
+
+  // Limpiar búfer deslizante para quedar listo para el siguiente toque inmediatamente
+  if (espMicActivo) {
+    espChunks = [];
+    espMuestrasAcum = 0;
+  }
+
+  const hora = new Date().toLocaleTimeString();
+  const meta = `${hora} · ${info.perfil} · ${info.tamano} B · ${info.gotas} gotas · pico=${info.nivel_pico.toFixed(2)}`;
+  espStatusEl.textContent = `✔ Recibido (${info.tipo}, ${info.perfil}, ${info.tamano} B)`;
+
+  if (info.tipo === "nfc" && info.nfc) {
+    const ver = await verificarNfcWeb(info.nfc);
+    const detalles = [
+      `modo=${info.nfc.modo} | dest_id=${info.nfc.dest_id} | kid=${info.nfc.kid}`,
+      info.nfc.modo === "rapido"
+        ? `seq=${info.nfc.seq} | accion=${info.nfc.accion} | param=${info.nfc.param}`
+        : `ts=${info.nfc.ts_unix} | ttl=${info.nfc.ttl_seg}s | nonce=${info.nfc.nonce} | tx=${info.nfc.tx_hash}`,
+      ...ver.notas
+    ].join("\n");
+    agregarTarjetaEspectro({
+      clase: ver.clase,
+      titulo: ver.etiqueta,
+      meta,
+      cuerpo: detalles
+    });
+    return;
+  }
+
+  if (info.tipo === "pulso" && info.pulso) {
+    const p = info.pulso;
+    agregarTarjetaEspectro({
+      clase: p.sos ? "err" : "ok",
+      titulo: p.sos ? "🚨 PULSO SOS RECIBIDO" : "💓 Pulso de telemetría",
+      meta,
+      cuerpo: `GPS: ${p.latitud}, ${p.longitud} | BPM: ${p.bpm} | Temp: ${p.temp_c} °C | Batería: ${p.bateria_pct}%`
+    });
+    return;
+  }
+
+  if (info.tipo === "datos" && typeof info.texto === "string") {
+    const texto = info.texto;
+    const cargarEnEditor = (correr) => {
+      editor.value = texto;
+      actualizarEditorVisual();
+      if (correr) ejecutar();
+    };
+    agregarTarjetaEspectro({
+      clase: "ok",
+      titulo: "📡 Texto / código .lux recibido por sonido",
+      meta,
+      cuerpo: texto,
+      botones: [
+        { texto: "📋 Cargar en el editor", primario: false, onClick: () => cargarEnEditor(false) },
+        { texto: "▶ Cargar y ejecutar", primario: true, onClick: () => cargarEnEditor(true) }
+      ]
+    });
+    if (espAutoloadEl.checked) {
+      cargarEnEditor(true);
+    }
+    return;
+  }
+
+  agregarTarjetaEspectro({
+    clase: "ok",
+    titulo: `📦 Carga binaria recibida (${info.tipo})`,
+    meta,
+    cuerpo: `${info.tamano} bytes decodificados.`
+  });
+}
+
+function manejarAudioEmitido(res) {
+  btnEspEmitir.disabled = false;
+  if (!res.ok || !res.pcm) {
+    espStatusEl.textContent = `Error al emitir: ${res.error || "desconocido"}`;
+    return;
+  }
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx({ sampleRate: 48000 });
+    const buf = ctx.createBuffer(1, res.pcm.length, 48000);
+    buf.getChannelData(0).set(res.pcm);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.onended = () => {
+      ctx.close().catch(() => {});
+      espStatusEl.textContent = "Emisión por bocina finalizada.";
+    };
+    src.start();
+    const dur = (res.pcm.length / 48000).toFixed(2);
+    espStatusEl.textContent = `🔊 Emitiendo código del editor (${dur} s)...`;
+  } catch (err) {
+    espStatusEl.textContent = `No se pudo reproducir audio: ${err.message}`;
+  }
+}
+
+function concatenarVentanaPcm() {
+  const out = new Float32Array(espMuestrasAcum);
+  let off = 0;
+  for (const ch of espChunks) {
+    out.set(ch, off);
+    off += ch.length;
+  }
+  return out;
+}
+
+function detenerMicrofono() {
+  espMicActivo = false;
+  if (espPollTimer !== null) {
+    clearInterval(espPollTimer);
+    espPollTimer = null;
+  }
+  if (espProcessor) {
+    try { espProcessor.disconnect(); } catch {}
+    espProcessor = null;
+  }
+  if (espAudioCtx) {
+    espAudioCtx.close().catch(() => {});
+    espAudioCtx = null;
+  }
+  if (espStream) {
+    for (const t of espStream.getTracks()) t.stop();
+    espStream = null;
+  }
+  espChunks = [];
+  espMuestrasAcum = 0;
+  espMeterBar.style.width = "0%";
+  btnEspMic.textContent = "🎙️ Escuchar micrófono";
+  btnEspMic.classList.remove("btn-recording");
+  espStatusEl.textContent = "Micrófono detenido.";
+}
+
+async function iniciarMicrofono() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    espStatusEl.textContent = "Tu navegador requiere HTTPS para acceder al micrófono.";
+    return;
+  }
+  try {
+    espStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+        sampleRate: { ideal: 48000 }
+      }
+    });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    espAudioCtx = new AudioCtx({ sampleRate: 48000 });
+    espSampleRate = espAudioCtx.sampleRate;
+    const src = espAudioCtx.createMediaStreamSource(espStream);
+    espProcessor = espAudioCtx.createScriptProcessor(4096, 1, 1);
+
+    const maxVentana = Math.round(espSampleRate * 5.5);
+    espChunks = [];
+    espMuestrasAcum = 0;
+    espUltimoPico = 0;
+
+    espProcessor.onaudioprocess = (ev) => {
+      if (!espMicActivo) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const copia = new Float32Array(input.length);
+      let pico = 0;
+      for (let i = 0; i < input.length; i++) {
+        const s = input[i];
+        copia[i] = s;
+        const a = Math.abs(s);
+        if (a > pico) pico = a;
+      }
+      espUltimoPico = pico;
+      espMeterBar.style.width = `${Math.min(100, Math.round(pico * 160))}%`;
+
+      espChunks.push(copia);
+      espMuestrasAcum += copia.length;
+      while (espMuestrasAcum > maxVentana && espChunks.length > 1) {
+        espMuestrasAcum -= espChunks.shift().length;
+      }
+    };
+
+    src.connect(espProcessor);
+    espProcessor.connect(espAudioCtx.destination);
+
+    espMicActivo = true;
+    btnEspMic.textContent = "⏹ Detener micrófono";
+    btnEspMic.classList.add("btn-recording");
+    espStatusEl.textContent = `Escuchando en vivo (${espSampleRate} Hz crudo)...`;
+
+    const w = obtenerEspWorker();
+    espPollTimer = setInterval(() => {
+      if (!espMicActivo || espDecodificando || espMuestrasAcum < Math.round(espSampleRate * 0.7)) return;
+      const pcm = concatenarVentanaPcm();
+      let picoVentana = 0;
+      for (let i = 0; i < pcm.length; i += 8) {
+        const a = Math.abs(pcm[i]);
+        if (a > picoVentana) picoVentana = a;
+      }
+      if (picoVentana < 0.012) return;
+      espDecodificando = true;
+      espReqId += 1;
+      w.postMessage(
+        {
+          accion: "espectro-pcm",
+          id: espReqId,
+          pcm,
+          sampleRate: espSampleRate,
+          perfilId: Number(espPerfilEl.value) || 0
+        },
+        [pcm.buffer]
+      );
+    }, 650);
+  } catch (err) {
+    detenerMicrofono();
+    espStatusEl.textContent = `No se pudo abrir el micrófono: ${err.message}`;
+  }
+}
+
+btnEspectro.addEventListener("click", () => {
+  panelEspectro.classList.toggle("hidden");
+  if (panelEspectro.classList.contains("hidden") && espMicActivo) {
+    detenerMicrofono();
+  }
+});
+
+btnEspMic.addEventListener("click", () => {
+  if (espMicActivo) detenerMicrofono();
+  else iniciarMicrofono();
+});
+
+espWavInput.addEventListener("change", async () => {
+  const archivo = espWavInput.files && espWavInput.files[0];
+  espWavInput.value = "";
+  if (!archivo) return;
+  espStatusEl.textContent = `Decodificando ${archivo.name} en WASM...`;
+  const buf = await archivo.arrayBuffer();
+  espDecodificando = true;
+  espReqId += 1;
+  obtenerEspWorker().postMessage(
+    {
+      accion: "espectro-wav",
+      id: espReqId,
+      wavBytes: buf,
+      perfilId: Number(espPerfilEl.value) || 0
+    },
+    [buf]
+  );
+});
+
+btnEspEmitir.addEventListener("click", () => {
+  const codigo = editor.value;
+  if (!codigo.trim()) return;
+  if (espMicActivo) detenerMicrofono();
+  btnEspEmitir.disabled = true;
+  const perfilSel = Number(espPerfilEl.value) || 1;
+  espStatusEl.textContent = "Modulando código del editor a audio 48 kHz en WASM...";
+  espReqId += 1;
+  obtenerEspWorker().postMessage({
+    accion: "espectro-emitir",
+    id: espReqId,
+    texto: codigo,
+    tipoId: 3,
+    perfilId: perfilSel === 0 ? 1 : perfilSel
+  });
+});
+
+btnEspResetReplay.addEventListener("click", () => {
+  nfcUltimoSeq.clear();
+  nfcNoncesVistos.clear();
+  espStatusEl.textContent = "Estado anti-replay NFC reiniciado.";
+});

@@ -62,7 +62,7 @@ let compiladorPromesa = null;
 async function cargarCompilador() {
   if (!compiladorPromesa) {
     compiladorPromesa = (async () => {
-      const resp = await fetch("./lux_playground.wasm");
+      const resp = await fetch("./lux_playground.wasm?v=5.3.1");
       if (!resp.ok) {
         throw new Error(`No se pudo descargar lux_playground.wasm (HTTP ${resp.status})`);
       }
@@ -530,7 +530,90 @@ async function ejecutarCronos(wasmOut, baseCtx) {
   };
 }
 
+
+function decodificarEspectroPcm(ex, pcmF32, sampleRate, perfilId) {
+  const bytes = new Uint8Array(pcmF32.buffer, pcmF32.byteOffset, pcmF32.byteLength);
+  const ptr = ex.lux_alloc(bytes.length);
+  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+  const rc = ex.lux_espectro_decodificar_pcm(ptr, pcmF32.length, sampleRate, perfilId);
+  ex.lux_free(ptr, bytes.length);
+
+  const jsonBytes = new Uint8Array(ex.memory.buffer, ex.lux_espectro_json_ptr(), ex.lux_espectro_json_len());
+  const info = JSON.parse(decoder.decode(jsonBytes));
+  const datos = rc === 0
+    ? new Uint8Array(ex.memory.buffer, ex.lux_espectro_datos_ptr(), ex.lux_espectro_datos_len()).slice()
+    : null;
+  return { rc, info, datos };
+}
+
+function decodificarEspectroWav(ex, wavBytes, perfilId) {
+  const ptr = ex.lux_alloc(wavBytes.length);
+  new Uint8Array(ex.memory.buffer, ptr, wavBytes.length).set(wavBytes);
+  const rc = ex.lux_espectro_decodificar_wav(ptr, wavBytes.length, perfilId);
+  ex.lux_free(ptr, wavBytes.length);
+
+  const jsonBytes = new Uint8Array(ex.memory.buffer, ex.lux_espectro_json_ptr(), ex.lux_espectro_json_len());
+  const info = JSON.parse(decoder.decode(jsonBytes));
+  const datos = rc === 0
+    ? new Uint8Array(ex.memory.buffer, ex.lux_espectro_datos_ptr(), ex.lux_espectro_datos_len()).slice()
+    : null;
+  return { rc, info, datos };
+}
+
+function emitirEspectroPcm(ex, payloadBytes, tipoId, perfilId) {
+  const ptr = ex.lux_alloc(payloadBytes.length);
+  new Uint8Array(ex.memory.buffer, ptr, payloadBytes.length).set(payloadBytes);
+  const rc = ex.lux_espectro_emitir_pcm(ptr, payloadBytes.length, tipoId, perfilId);
+  ex.lux_free(ptr, payloadBytes.length);
+  if (rc !== 0) return null;
+  const pcmPtr = ex.lux_espectro_pcm_ptr();
+  const pcmLen = ex.lux_espectro_pcm_len();
+  return new Float32Array(ex.memory.buffer, pcmPtr, pcmLen).slice();
+}
+
 self.onmessage = async (ev) => {
+  const msg = ev.data || {};
+  if (msg.accion === "espectro-pcm") {
+    try {
+      const ex = await cargarCompilador();
+      const { rc, info, datos } = decodificarEspectroPcm(ex, msg.pcm, msg.sampleRate || 48000, msg.perfilId || 0);
+      const transfer = datos ? [datos.buffer] : [];
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc, info, datos }, transfer);
+    } catch (err) {
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc: 2, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
+  if (msg.accion === "espectro-wav") {
+    try {
+      const ex = await cargarCompilador();
+      const wavU8 = new Uint8Array(msg.wavBytes);
+      const { rc, info, datos } = decodificarEspectroWav(ex, wavU8, msg.perfilId || 0);
+      const transfer = datos ? [datos.buffer] : [];
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc, info, datos }, transfer);
+    } catch (err) {
+      self.postMessage({ accion: "espectro-res", id: msg.id, rc: 2, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
+  if (msg.accion === "espectro-emitir") {
+    try {
+      const ex = await cargarCompilador();
+      const bytes = encoder.encode(msg.texto || "");
+      const pcm = emitirEspectroPcm(ex, bytes, msg.tipoId || 3, msg.perfilId || 1);
+      if (!pcm) {
+        self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: false, error: "No se pudo modular el audio" });
+        return;
+      }
+      self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: true, pcm }, [pcm.buffer]);
+    } catch (err) {
+      self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
   const { id, codigo, permisos, estadoHost } = ev.data;
   try {
     const ex = await cargarCompilador();

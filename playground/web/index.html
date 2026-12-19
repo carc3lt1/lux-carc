@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lux Playground · WebAssembly en Español</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=5.3.1" />
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +19,7 @@
     <div class="toolbar">
       <select id="ejemplo-select" aria-label="Seleccionar ejemplo"></select>
       <button id="btn-ejecutar" class="btn-primary">▶ Ejecutar</button>
+      <button id="btn-espectro" type="button">📡 Espectro</button>
       <button id="btn-descargar" disabled>Descargar .wasm</button>
       <button id="btn-compartir">Copiar enlace</button>
       <a class="repo-link" href="https://github.com/carc3lt1/lux-carc" target="_blank" rel="noopener">GitHub ↗</a>
@@ -46,6 +47,65 @@
       <input type="checkbox" id="perm-cronos" checked /> cronos
     </label>
     <button id="btn-estado-host" type="button" class="btn-small">⚙ Estado virtual</button>
+  </section>
+
+  <section id="panel-espectro" class="espectro-drawer hidden" aria-label="Receptor y emisor acústico Lux Espectro">
+    <div class="espectro-head">
+      <div>
+        <strong>📡 Lux Espectro &amp; Espectro-NFC en vivo (WASM + Web Audio 48 kHz)</strong>
+        <div class="espectro-sub">Recibe texto/código <code>.lux</code> o pases NFC (HMAC / Ed25519) directo desde la bocina de Termux sin compresión AAC.</div>
+      </div>
+      <div class="espectro-actions">
+        <select id="esp-perfil" aria-label="Perfil acústico">
+          <option value="0">Perfil: auto (ultra-turbo + audible)</option>
+          <option value="2">ultra-turbo (~16 kHz)</option>
+          <option value="1">audible (3.7–6.0 kHz)</option>
+          <option value="3">ultra (DBPSK)</option>
+          <option value="4">ultra-largo</option>
+          <option value="5">piezo</option>
+        </select>
+        <button id="btn-esp-mic" type="button" class="btn-primary">🎙️ Escuchar micrófono</button>
+        <label class="btn-file">
+          📂 Abrir .wav
+          <input type="file" id="esp-wav-input" accept=".wav,audio/wav" hidden />
+        </label>
+        <button id="btn-esp-emitir" type="button" title="Modula el código del editor y lo reproduce por la bocina">🔊 Emitir editor</button>
+      </div>
+    </div>
+
+    <div class="espectro-meter-row">
+      <div class="meter-track"><div id="esp-meter-bar" class="meter-fill"></div></div>
+      <span id="esp-status" class="esp-status">Inactivo · Listo para escuchar micrófono o cargar un .wav</span>
+      <label class="toggle">
+        <input type="checkbox" id="esp-autoload" checked /> Auto-cargar .lux al editor
+      </label>
+    </div>
+
+    <div class="espectro-nfc-grid">
+      <label class="esp-field">
+        <span>NFC Destino (opcional, ej. puerta-1)</span>
+        <input type="text" id="esp-nfc-dest" value="puerta-1" placeholder="puerta-1" />
+      </label>
+      <label class="esp-field">
+        <span>NFC Llave HMAC hex (64 hex de puerta.key)</span>
+        <input type="text" id="esp-nfc-llave" placeholder="opcional: xxd -p -c 64 puerta.key" spellcheck="false" />
+      </label>
+      <label class="esp-field">
+        <span>NFC Pago: Clave pública Ed25519 hex (64 hex)</span>
+        <input type="text" id="esp-nfc-pub" placeholder="opcional para modo pago 96 B" spellcheck="false" />
+      </label>
+      <label class="esp-field">
+        <span>NFC Pago: TX esperada (ej. ORDEN-1|GTQ|50)</span>
+        <div class="esp-inline">
+          <input type="text" id="esp-nfc-tx" placeholder="opcional" />
+          <button id="btn-esp-reset-replay" type="button" class="btn-small" title="Reinicia el contador anti-replay del navegador">↺ Replay</button>
+        </div>
+      </label>
+    </div>
+
+    <div id="esp-log" class="esp-log">
+      <div class="esp-empty">Prueba desde Termux: <code>lux espectro emitir hola.lux --perfil audible -o msg.wav &amp;&amp; play-audio msg.wav</code> o reproduce un pase <code>ultra_2.wav</code> cerca del micrófono.</div>
+    </div>
   </section>
 
   <section id="panel-host" class="host-drawer hidden" aria-label="Estado virtual del host">
@@ -113,7 +173,7 @@
     </div>
   </main>
 
-  <script src="ejemplos.js"></script>
-  <script src="app.js"></script>
+  <script src="ejemplos.js?v=5.3.1"></script>
+  <script src="app.js?v=5.3.1"></script>
 </body>
 </html>

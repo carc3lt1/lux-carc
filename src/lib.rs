@@ -27,6 +27,93 @@ pub mod runtime_texto;
 pub mod verificador;
 
 #[cfg(feature = "playground")]
+#[allow(dead_code, clippy::needless_range_loop)]
+pub mod espectro {
+    pub mod comp;
+    pub mod crc;
+    pub mod fec;
+    pub mod fft;
+    pub mod fountain;
+    pub mod modem;
+    pub mod pulso;
+    pub mod wav;
+
+    use comp::{comprimir_lzss, descomprimir_lzss};
+    use fountain::{CodificadorLT, DecodificadorLT, TipoCarga};
+    use modem::{demodular_gotas_con_stats, modular_gota, PerfilBanda};
+
+    #[derive(Debug, Clone)]
+    pub struct DiagnosticoEscucha {
+        pub perfil: PerfilBanda,
+        pub nivel_pico: f32,
+        pub chirps_detectados: usize,
+        pub preambulos_ok: usize,
+        pub preambulos_crc_fallido: usize,
+        pub bloques_resueltos: usize,
+        pub total_bloques: Option<usize>,
+        pub resultado: Option<(TipoCarga, Vec<u8>, usize)>,
+    }
+
+    pub fn emitir_a_pcm(
+        payload: &[u8],
+        tipo: TipoCarga,
+        perfil: PerfilBanda,
+        semilla_inicial: u16,
+        factor_redundancia: f32,
+    ) -> Vec<f32> {
+        let comp = comprimir_lzss(payload);
+        let (a_enviar, comprimido) = if comp.len() < payload.len() {
+            (comp, true)
+        } else {
+            (payload.to_vec(), false)
+        };
+        let cod = CodificadorLT::nuevo(&a_enviar, tipo, comprimido);
+        let total_bloques = cod.total_bloques();
+        let num_gotas = ((total_bloques as f32) * factor_redundancia)
+            .ceil()
+            .max(2.0) as usize;
+
+        let mut pcm = vec![0.0_f32; (modem::SAMPLE_RATE as usize) / 10];
+        for offset in 0..num_gotas {
+            let semilla = semilla_inicial.wrapping_add(offset as u16);
+            let gota = cod.generar_gota(semilla);
+            pcm.extend_from_slice(&modular_gota(&gota, perfil));
+        }
+        pcm.resize(pcm.len() + (modem::SAMPLE_RATE as usize) / 10, 0.0);
+        pcm
+    }
+
+    pub fn decodificar_con_diagnostico(pcm: &[f32], perfil: PerfilBanda) -> DiagnosticoEscucha {
+        let demod = demodular_gotas_con_stats(pcm, perfil);
+        let mut dec = DecodificadorLT::nuevo();
+        for g in demod.gotas {
+            if dec.insertar_gota(g) {
+                break;
+            }
+        }
+        let resultado = dec.extraer_payload().and_then(|(tipo, comprimido, crudo)| {
+            let final_datos = if comprimido {
+                descomprimir_lzss(&crudo)?
+            } else {
+                crudo
+            };
+            Some((tipo, final_datos, dec.gotas_aceptadas))
+        });
+
+        DiagnosticoEscucha {
+            perfil,
+            nivel_pico: demod.nivel_pico,
+            chirps_detectados: demod.chirps_detectados,
+            preambulos_ok: demod.preambulos_ok,
+            preambulos_crc_fallido: demod.preambulos_crc_fallido,
+            bloques_resueltos: dec.rango(),
+            total_bloques: dec.total_bloques(),
+            resultado,
+        }
+    }
+}
+
+#[cfg(feature = "playground")]
 #[derive(Debug, Clone)]
 pub struct AuditoriaWasmPura {
     pub tamano: usize,
