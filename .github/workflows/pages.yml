@@ -53,7 +53,7 @@ jobs:
       - name: Preparar sitio estático y validar ejemplos
         run: |
           mkdir -p _site
-          cp playground/web/index.html playground/web/styles.css playground/web/app.js playground/web/worker.js playground/web/ejemplos.js _site/
+          cp playground/web/index.html playground/web/styles.css playground/web/app.js playground/web/worker.js playground/web/ejemplos.js playground/web/manifest.webmanifest playground/web/sw.js playground/web/icon.svg playground/web/icon-192.png playground/web/icon-512.png playground/web/icon-maskable-512.png _site/
           cp playground/wasm/target/wasm32-unknown-unknown/release/lux_playground.wasm _site/lux_playground.wasm
           cp packaging/instalar.sh _site/instalar.sh
           touch _site/.nojekyll

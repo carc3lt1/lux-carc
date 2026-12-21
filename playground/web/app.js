@@ -277,7 +277,7 @@ function inferirCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.3.3");
+  worker = new Worker("worker.js?v=5.3.4");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -718,7 +718,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.3.3");
+    espWorker = new Worker("worker.js?v=5.3.4");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);
@@ -1681,3 +1681,60 @@ btnEspResetReplay.addEventListener("click", () => {
   nfcNoncesVistos.clear();
   espStatusEl.textContent = "Estado anti-replay NFC del receptor reiniciado.";
 });
+
+
+// =========================================================================
+// PWA Offline (Service Worker + botón de instalación en Android/Desktop)
+// =========================================================================
+const btnInstalarPwa = document.getElementById("btn-instalar");
+let pwaPromptDiferido = null;
+
+function actualizarEstadoRedPwa() {
+  const sub = document.getElementById("subtitulo");
+  if (!sub) return;
+  const base = sub.dataset.baseText || sub.textContent;
+  sub.dataset.baseText = base;
+  if (!navigator.onLine) {
+    sub.textContent = `${base} · Modo offline`;
+  } else if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+    sub.textContent = `${base} · Offline listo`;
+  } else {
+    sub.textContent = base;
+  }
+}
+
+window.addEventListener("beforeinstallprompt", (ev) => {
+  ev.preventDefault();
+  pwaPromptDiferido = ev;
+  if (btnInstalarPwa) btnInstalarPwa.classList.remove("hidden");
+});
+
+window.addEventListener("appinstalled", () => {
+  pwaPromptDiferido = null;
+  if (btnInstalarPwa) btnInstalarPwa.classList.add("hidden");
+});
+
+if (btnInstalarPwa) {
+  btnInstalarPwa.addEventListener("click", async () => {
+    if (!pwaPromptDiferido) return;
+    pwaPromptDiferido.prompt();
+    try {
+      await pwaPromptDiferido.userChoice;
+    } catch {}
+    pwaPromptDiferido = null;
+    btnInstalarPwa.classList.add("hidden");
+  });
+}
+
+window.addEventListener("online", actualizarEstadoRedPwa);
+window.addEventListener("offline", actualizarEstadoRedPwa);
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker
+      .register("./sw.js", { scope: "./" })
+      .then(() => navigator.serviceWorker.ready)
+      .then(actualizarEstadoRedPwa)
+      .catch(() => {});
+  });
+}

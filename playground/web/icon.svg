@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#0d1117"/>
+  <rect x="46" y="46" width="420" height="420" rx="92" fill="#f0b429"/>
+  <text x="256" y="308" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="168" font-weight="900" fill="#0d1117">LUX</text>
+</svg>
