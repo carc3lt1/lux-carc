@@ -62,7 +62,7 @@ let compiladorPromesa = null;
 async function cargarCompilador() {
   if (!compiladorPromesa) {
     compiladorPromesa = (async () => {
-      const resp = await fetch("./lux_playground.wasm?v=5.3.2");
+      const resp = await fetch("./lux_playground.wasm?v=5.3.3");
       if (!resp.ok) {
         throw new Error(`No se pudo descargar lux_playground.wasm (HTTP ${resp.status})`);
       }
@@ -643,13 +643,26 @@ self.onmessage = async (ev) => {
   if (msg.accion === "espectro-emitir") {
     try {
       const ex = await cargarCompilador();
-      const bytes = encoder.encode(msg.texto || "");
+      const bytes = msg.bytes
+        ? new Uint8Array(msg.bytes)
+        : encoder.encode(msg.texto || "");
       const pcm = emitirEspectroPcm(ex, bytes, msg.tipoId || 3, msg.perfilId || 1);
       if (!pcm) {
         self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: false, error: "No se pudo modular el audio" });
         return;
       }
-      self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: true, pcm, descargar: Boolean(msg.descargar) }, [pcm.buffer]);
+      self.postMessage(
+        {
+          accion: "espectro-emitido",
+          id: msg.id,
+          ok: true,
+          pcm,
+          descargar: Boolean(msg.descargar),
+          nombreArchivo: msg.nombreArchivo || "programa_lux.wav",
+          etiqueta: msg.etiqueta || "audio"
+        },
+        [pcm.buffer]
+      );
     } catch (err) {
       self.postMessage({ accion: "espectro-emitido", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
     }

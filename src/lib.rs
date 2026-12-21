@@ -359,7 +359,7 @@ pub mod espectro {
         factor_redundancia: f32,
     ) -> Vec<f32> {
         let comp = comprimir_lzss(payload);
-        let (a_enviar, comprimido) = if comp.len() < payload.len() {
+        let (a_enviar, comprimido) = if tipo != TipoCarga::PaseNfc && comp.len() < payload.len() {
             (comp, true)
         } else {
             (payload.to_vec(), false)

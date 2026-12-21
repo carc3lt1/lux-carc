@@ -640,3 +640,128 @@ button:disabled {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ---- Pestañas Espectro, Mensajes Cifrados y Emisor NFC ---- */
+.esp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.esp-tab {
+  font-size: 0.8rem;
+  padding: 6px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.esp-tab.active {
+  background: var(--panel-alt);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.esp-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.esp-row-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.esp-cifrado-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 10px;
+}
+
+.esp-cif-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.esp-textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  outline: none;
+}
+
+.esp-textarea:focus { border-color: var(--accent); }
+
+.esp-hint {
+  font-size: 0.74rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.esp-triple {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.esp-details {
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.esp-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.esp-decrypt-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.esp-decrypt-row input {
+  flex: 1;
+  min-width: 160px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.77rem;
+  outline: none;
+}
+
+.esp-decrypt-row input:focus { border-color: var(--accent); }
+
+.esp-decrypt-err {
+  color: var(--err);
+  font-size: 0.75rem;
+  font-family: var(--mono);
+}
+
+@media (min-width: 961px) {
+  .esp-span-2-md { grid-column: span 2; }
+}
+
+@media (max-width: 820px) {
+  .esp-cifrado-grid { grid-template-columns: 1fr; }
+}

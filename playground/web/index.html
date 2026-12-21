@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lux Playground · WebAssembly en Español</title>
-  <link rel="stylesheet" href="styles.css?v=5.3.2" />
+  <link rel="stylesheet" href="styles.css?v=5.3.3" />
 </head>
 <body>
   <header class="topbar">
@@ -52,8 +52,8 @@
   <section id="panel-espectro" class="espectro-drawer hidden" aria-label="Receptor y emisor acústico Lux Espectro">
     <div class="espectro-head">
       <div>
-        <strong>📡 Lux Espectro &amp; Espectro-NFC en vivo (WASM + Web Audio 48 kHz)</strong>
-        <div class="espectro-sub">Recibe texto/código <code>.lux</code> o pases NFC (HMAC / Ed25519) directo desde la bocina de Termux sin compresión AAC.</div>
+        <strong>📡 Lux Espectro · Mensajes Cifrados &amp; Espectro-NFC (WASM + Web Audio 48 kHz)</strong>
+        <div class="espectro-sub">Crea, emite y lee código <code>.lux</code>, mensajes cifrados <code>AES-256-GCM</code> y pases NFC <code>HMAC-SHA256</code> directo en el navegador.</div>
       </div>
       <div class="espectro-actions">
         <select id="esp-perfil" aria-label="Perfil acústico">
@@ -69,44 +69,99 @@
           📂 Abrir .wav
           <input type="file" id="esp-wav-input" accept=".wav,audio/wav" hidden />
         </label>
-        <button id="btn-esp-emitir" type="button" title="Modula el código del editor y lo reproduce por la bocina">🔊 Emitir editor</button>
-        <button id="btn-esp-wav-out" type="button" title="Modula el código del editor y lo guarda como archivo .wav a 48 kHz">💾 .wav</button>
       </div>
     </div>
 
     <div class="espectro-meter-row">
       <div class="meter-track"><div id="esp-meter-bar" class="meter-fill"></div></div>
-      <span id="esp-status" class="esp-status">Inactivo · Listo para escuchar micrófono o cargar un .wav</span>
-      <label class="toggle">
-        <input type="checkbox" id="esp-autoload" checked /> Auto-cargar .lux al editor
-      </label>
+      <span id="esp-status" class="esp-status">Inactivo · Listo para escuchar micrófono o abrir un .wav</span>
       <button id="btn-esp-reset-stream" type="button" class="btn-small" title="Reinicia el acumulador de gotas del micrófono">↺ Gotas</button>
     </div>
 
-    <div class="espectro-nfc-grid">
-      <label class="esp-field">
-        <span>NFC Destino (opcional, ej. puerta-1)</span>
-        <input type="text" id="esp-nfc-dest" value="puerta-1" placeholder="puerta-1" />
-      </label>
-      <label class="esp-field">
-        <span>NFC Llave HMAC hex (64 hex de puerta.key)</span>
-        <input type="text" id="esp-nfc-llave" placeholder="opcional: xxd -p -c 64 puerta.key" spellcheck="false" />
-      </label>
-      <label class="esp-field">
-        <span>NFC Pago: Clave pública Ed25519 hex (64 hex)</span>
-        <input type="text" id="esp-nfc-pub" placeholder="opcional para modo pago 96 B" spellcheck="false" />
-      </label>
-      <label class="esp-field">
-        <span>NFC Pago: TX esperada (ej. ORDEN-1|GTQ|50)</span>
-        <div class="esp-inline">
-          <input type="text" id="esp-nfc-tx" placeholder="opcional" />
-          <button id="btn-esp-reset-replay" type="button" class="btn-small" title="Reinicia el contador anti-replay del navegador">↺ Replay</button>
+    <div class="esp-tabs" role="tablist">
+      <button type="button" class="esp-tab active" data-esp-tab="editor">🎙️ Código .lux</button>
+      <button type="button" class="esp-tab" data-esp-tab="cifrado">🔐 Mensaje cifrado</button>
+      <button type="button" class="esp-tab" data-esp-tab="nfc">💳 Espectro-NFC</button>
+    </div>
+
+    <div class="esp-pane" data-esp-pane="editor">
+      <div class="esp-row-wrap">
+        <button id="btn-esp-emitir" type="button" title="Modula el código del editor y lo reproduce por la bocina">🔊 Emitir editor</button>
+        <button id="btn-esp-wav-out" type="button" title="Modula el código del editor y lo guarda como archivo .wav a 48 kHz">💾 Guardar .wav</button>
+        <label class="toggle">
+          <input type="checkbox" id="esp-autoload" checked /> Auto-cargar .lux recibido al editor
+        </label>
+      </div>
+    </div>
+
+    <div class="esp-pane hidden" data-esp-pane="cifrado">
+      <div class="esp-cifrado-grid">
+        <label class="esp-field esp-span-2">
+          <span>Mensaje secreto (se cifra localmente con AES-256-GCM antes de convertirse en sonido)</span>
+          <textarea id="esp-cif-texto" class="esp-textarea" rows="3" placeholder="Escribe el texto secreto o código .lux que quieres convertir en audio..."></textarea>
+        </label>
+        <div class="esp-cif-side">
+          <label class="esp-field">
+            <span>Contraseña compartida (para cifrar y auto-descifrar)</span>
+            <div class="esp-inline">
+              <input type="password" id="esp-cif-pass" placeholder="Clave secreta..." autocomplete="off" />
+              <button id="btn-esp-cif-ver" type="button" class="btn-small" title="Mostrar u ocultar contraseña">👁</button>
+            </div>
+          </label>
+          <div class="esp-row-wrap">
+            <button id="btn-esp-cif-emitir" type="button" class="btn-primary">🔊 Emitir cifrado</button>
+            <button id="btn-esp-cif-wav" type="button">💾 .wav cifrado</button>
+          </div>
+          <div class="esp-hint">Si envías el <code>.wav</code> por WhatsApp o Telegram, mándalo como <strong>Documento</strong>. Quien lo abra en <code>lux.carc3lt.com</code> toca <strong>📂 Abrir .wav</strong> y escribe la contraseña.</div>
         </div>
-      </label>
+      </div>
+    </div>
+
+    <div class="esp-pane hidden" data-esp-pane="nfc">
+      <div class="espectro-nfc-grid">
+        <label class="esp-field">
+          <span>Destino (ej. puerta-1)</span>
+          <input type="text" id="esp-nfc-dest" value="puerta-1" placeholder="puerta-1" />
+        </label>
+        <label class="esp-field esp-span-2-md">
+          <span>Llave HMAC hex (64 hex = 32 B · emisión y verificación)</span>
+          <div class="esp-inline">
+            <input type="text" id="esp-nfc-llave" placeholder="64 hex o pulsa 🎲 para generar" spellcheck="false" />
+            <button id="btn-esp-nfc-gen" type="button" class="btn-small" title="Genera llave HMAC aleatoria de 32 bytes">🎲</button>
+            <button id="btn-esp-nfc-copiar" type="button" class="btn-small" title="Copia la llave HMAC">📋</button>
+          </div>
+        </label>
+        <label class="esp-field">
+          <span>Emisión rápida: Seq / Acción / Param</span>
+          <div class="esp-triple">
+            <input type="number" id="esp-nfc-seq" min="1" value="1" title="Secuencia anti-replay (seq)" />
+            <input type="number" id="esp-nfc-accion" min="0" max="255" value="1" title="Acción (0..255)" />
+            <input type="number" id="esp-nfc-param" min="0" max="65535" value="30" title="Parámetro (0..65535)" />
+          </div>
+        </label>
+      </div>
+      <div class="esp-row-wrap">
+        <button id="btn-esp-nfc-emitir" type="button" class="btn-primary">🔊 Emitir pase NFC</button>
+        <button id="btn-esp-nfc-wav" type="button">💾 .wav NFC</button>
+        <button id="btn-esp-reset-replay" type="button" class="btn-small" title="Reinicia el contador anti-replay del receptor">↺ Replay receptor</button>
+      </div>
+      <details class="esp-details">
+        <summary>Verificación avanzada: Modo Pago Ed25519 (96 B)</summary>
+        <div class="espectro-nfc-grid" style="margin-top:8px;">
+          <label class="esp-field esp-span-2-md">
+            <span>Clave pública Ed25519 hex (64 hex)</span>
+            <input type="text" id="esp-nfc-pub" placeholder="opcional para modo pago 96 B" spellcheck="false" />
+          </label>
+          <label class="esp-field esp-span-2-md">
+            <span>TX esperada (ej. ORDEN-1|GTQ|50)</span>
+            <input type="text" id="esp-nfc-tx" placeholder="opcional" />
+          </label>
+        </div>
+      </details>
     </div>
 
     <div id="esp-log" class="esp-log">
-      <div class="esp-empty">Prueba desde Termux: <code>lux espectro emitir hola.lux --perfil audible -o msg.wav &amp;&amp; play-audio msg.wav</code> o reproduce un pase <code>ultra_2.wav</code> cerca del micrófono.</div>
+      <div class="esp-empty">Listo: escucha con el micrófono, abre un <code>.wav</code> o crea un mensaje cifrado / pase NFC en las pestañas de arriba.</div>
     </div>
   </section>
 
@@ -175,7 +230,7 @@
     </div>
   </main>
 
-  <script src="ejemplos.js?v=5.3.2"></script>
-  <script src="app.js?v=5.3.2"></script>
+  <script src="ejemplos.js?v=5.3.3"></script>
+  <script src="app.js?v=5.3.3"></script>
 </body>
 </html>

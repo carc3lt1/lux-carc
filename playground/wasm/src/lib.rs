@@ -610,7 +610,12 @@ pub unsafe extern "C" fn lux_espectro_emitir_pcm(
     let bytes = std::slice::from_raw_parts(data_ptr, data_len);
     let tipo = TipoCarga::desde_u8(tipo_id as u8).unwrap_or(TipoCarga::DatosCrudos);
     let perfil = perfil_desde_id(perfil_id).unwrap_or(PerfilBanda::AudibleMfsk);
-    let pcm = emitir_a_pcm(bytes, tipo, perfil, 1, 1.5);
+    let redundancia = if tipo == TipoCarga::PaseNfc {
+        3.0
+    } else {
+        1.5
+    };
+    let pcm = emitir_a_pcm(bytes, tipo, perfil, 1, redundancia);
     if let Ok(mut estado) = ESTADO.lock() {
         estado.espectro_pcm = pcm;
     }
@@ -772,4 +777,20 @@ mod tests {
         assert!(json.contains("\"decodificado\":true"), "{}", json);
         assert!(json.contains("\"perfil\":\"audible\""), "{}", json);
     }
+    #[test]
+    fn espectro_roundtrip_paquete_cifrado_binario() {
+        let mut paquete = Vec::from(&b"LUXC\x01"[..]);
+        paquete.extend_from_slice(&[0xAB; 16]); // salt
+        paquete.extend_from_slice(&[0xCD; 12]); // iv
+        paquete.extend_from_slice(&[0xEF; 32]); // ciphertext + tag
+        let pcm = emitir_a_pcm(&paquete, TipoCarga::DatosCrudos, PerfilBanda::UltraDqpsk, 1, 1.5);
+        let rc = decodificar_pcm_a_estado(&pcm, 2);
+        assert_eq!(rc, 0);
+        let st = ESTADO.lock().unwrap();
+        assert_eq!(st.espectro_datos, paquete);
+        let json = std::str::from_utf8(&st.espectro_json).unwrap();
+        assert!(json.contains("\"es_utf8\":false"), "{}", json);
+        assert!(json.contains("\"texto\":null"), "{}", json);
+    }
+
 }
