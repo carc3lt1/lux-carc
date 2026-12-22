@@ -1,8 +1,8 @@
 {
   "name": "lux-wasm",
   "displayName": "Lux — WebAssembly en Español",
-  "description": "Soporte oficial para el lenguaje Lux: resaltado de sintaxis, snippets, auditoría de capacidades y servidor LSP nativo.",
-  "version": "5.3.0",
+  "description": "Soporte oficial para el lenguaje Lux: sintaxis, snippets, servidor LSP nativo (descarga automática con SHA-256) y motor WASM offline integrado.",
+  "version": "5.3.1",
   "publisher": "CARC3LT",
   "license": "MIT",
   "repository": {
@@ -74,6 +74,14 @@
       {
         "command": "lux.reiniciarLsp",
         "title": "Lux: Reiniciar servidor de lenguaje (LSP)"
+      },
+      {
+        "command": "lux.instalarBinario",
+        "title": "Lux: Descargar o actualizar binario nativo (lux)"
+      },
+      {
+        "command": "lux.estadoMotor",
+        "title": "Lux: Ver estado del motor (binario nativo / WASM)"
       }
     ],
     "menus": {
@@ -134,6 +142,16 @@
           "type": "boolean",
           "default": true,
           "description": "Audita en vivo la coherencia del código (capacidades pide duplicadas o sin uso, código inalcanzable y variables sin uso) con sugerencias rápidas."
+        },
+        "lux.descargaAutomatica": {
+          "type": "boolean",
+          "default": true,
+          "description": "Descarga automáticamente el binario oficial de Lux (verificado con SHA-256) desde GitHub Releases si no está instalado en el sistema."
+        },
+        "lux.usarWasmRespaldo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Usa el motor WebAssembly integrado (lux_playground.wasm) para ejecutar, compilar y auditar sin conexión cuando el binario nativo no está disponible."
         }
       }
     }

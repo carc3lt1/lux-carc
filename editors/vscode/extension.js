@@ -1,18 +1,48 @@
 "use strict";
 
 const { execFile } = require("child_process");
+const fs = require("fs");
 const path = require("path");
 const vscode = require("vscode");
 const { LuxLspClient } = require("./lsp_client");
+const {
+  resolverNombreAsset,
+  resolverBinarioLocal,
+  descargarBinarioOficial
+} = require("./binario_manager");
+const wasmFallback = require("./wasm_fallback");
 
 const SELECTOR_LUX = { language: "lux", scheme: "file" };
 
+let pkgVersionLocal = "0.0.0";
+try {
+  pkgVersionLocal = require("./package.json").version || "0.0.0";
+} catch {}
+
+let extContext = null;
 let cliente = null;
 let diagnosticos = null;
 let canalLsp = null;
 let canalSalida = null;
 let terminalLux = null;
-let avisoBinarioMostrado = false;
+let rutaBinarioActiva = null;
+let origenBinarioActivo = "ninguno";
+let versionBinarioActiva = "";
+let descargaEnCurso = null;
+let avisoSinBinarioMostrado = false;
+
+function obtenerStorageDir() {
+  return extContext?.globalStorageUri?.fsPath || null;
+}
+
+function obtenerVersionExtension() {
+  return extContext?.extension?.packageJSON?.version || pkgVersionLocal;
+}
+
+function esRutaPersonalizada(ruta) {
+  const cfg = String(ruta || "").trim();
+  return cfg !== "" && cfg !== "lux" && cfg !== "lux.exe";
+}
 
 function obtenerConfig() {
   const cfg = vscode.workspace.getConfiguration("lux");
@@ -22,7 +52,9 @@ function obtenerConfig() {
     trazarLsp: cfg.get("trazarLsp", false),
     diccionarioHabilitado: cfg.get("diccionario.habilitado", true),
     diccionarioSnippets: cfg.get("diccionario.snippets", true),
-    auditoriaHabilitada: cfg.get("auditoria.habilitada", true)
+    auditoriaHabilitada: cfg.get("auditoria.habilitada", true),
+    descargaAutomatica: cfg.get("descargaAutomatica", true),
+    usarWasmRespaldo: cfg.get("usarWasmRespaldo", true)
   };
 }
 
@@ -177,29 +209,172 @@ function sincronizarDocumentoAbierto(doc) {
   });
 }
 
+function logLsp(linea) {
+  if (canalLsp) {
+    canalLsp.appendLine(linea);
+  }
+}
+
+function establecerBinarioResuelto(info) {
+  if (info && info.ruta) {
+    rutaBinarioActiva = info.ruta;
+    origenBinarioActivo = info.origen || "desconocido";
+    versionBinarioActiva = info.version || "";
+  } else {
+    rutaBinarioActiva = null;
+    origenBinarioActivo = "ninguno";
+    versionBinarioActiva = "";
+  }
+}
+
+async function descargarBinarioConProgreso({ silencioso = false } = {}) {
+  if (descargaEnCurso) return descargaEnCurso;
+
+  const storageDir = obtenerStorageDir();
+  if (!storageDir) {
+    throw new Error("Almacenamiento interno de VS Code no disponible.");
+  }
+  const asset = resolverNombreAsset();
+  if (!asset) {
+    throw new Error(`No hay binario precompilado de Lux para ${process.platform}/${process.arch}.`);
+  }
+
+  const ejecutarDescarga = async (reportar) => {
+    let ultimoPct = -1;
+    const res = await descargarBinarioOficial({
+      storageDir,
+      version: obtenerVersionExtension(),
+      onProgreso: (p) => {
+        if (typeof reportar === "function" && p.porcentaje !== null && p.porcentaje !== ultimoPct) {
+          ultimoPct = p.porcentaje;
+          reportar(p.porcentaje);
+        }
+      }
+    });
+    establecerBinarioResuelto(res);
+    logLsp(
+      `[lux-bin] instalado '${res.asset}' en '${res.ruta}' (${res.bytes} B, sha256=${res.sha256.slice(0, 12)}...)`
+    );
+    if (!silencioso) {
+      vscode.window.showInformationMessage(
+        `Binario nativo de Lux instalado (${res.version || res.asset}, SHA-256 verificado).`
+      );
+    }
+    return res;
+  };
+
+  descargaEnCurso = (async () => {
+    if (vscode.window.withProgress) {
+      return vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation?.Notification ?? 15,
+          title: `Descargando compilador Lux (${asset})`,
+          cancellable: false
+        },
+        async (progress) => {
+          let previo = 0;
+          return ejecutarDescarga((pct) => {
+            const inc = Math.max(0, pct - previo);
+            previo = pct;
+            progress.report({ increment: inc, message: `${pct}%` });
+          });
+        }
+      );
+    }
+    return ejecutarDescarga(null);
+  })();
+
+  try {
+    return await descargaEnCurso;
+  } finally {
+    descargaEnCurso = null;
+  }
+}
+
+async function asegurarBinarioNativo({ permitirDescarga = true } = {}) {
+  const cfg = obtenerConfig();
+  const storageDir = obtenerStorageDir();
+  const local = await resolverBinarioLocal({
+    rutaConfigurada: cfg.rutaBinario,
+    storageDir
+  });
+  if (local) {
+    establecerBinarioResuelto(local);
+    return local;
+  }
+
+  establecerBinarioResuelto(null);
+
+  if (
+    permitirDescarga &&
+    cfg.descargaAutomatica &&
+    !esRutaPersonalizada(cfg.rutaBinario) &&
+    storageDir &&
+    resolverNombreAsset()
+  ) {
+    try {
+      return await descargarBinarioConProgreso({ silencioso: true });
+    } catch (err) {
+      logLsp(`[lux-bin] descarga automática falló: ${err.message}`);
+    }
+  }
+
+  return null;
+}
+
+async function notificarSinBinario(cfg, detalle = "") {
+  if (avisoSinBinarioMostrado) return;
+  avisoSinBinarioMostrado = true;
+
+  const tieneWasm = cfg.usarWasmRespaldo && wasmFallback.wasmDisponible();
+  const msgBase = esRutaPersonalizada(cfg.rutaBinario)
+    ? `No se encontró el binario configurado en '${cfg.rutaBinario}'.`
+    : `El binario nativo 'lux' no está disponible${detalle ? ` (${detalle})` : ""}.`;
+  const msgExtra = tieneWasm
+    ? " Ejecutar, Compilar y Auditar seguirán funcionando con el motor WASM offline integrado."
+    : "";
+
+  const elegir = await vscode.window.showWarningMessage(
+    msgBase + msgExtra,
+    "Descargar binario oficial",
+    "Abrir configuración"
+  );
+  if (elegir === "Descargar binario oficial") {
+    vscode.commands.executeCommand("lux.instalarBinario");
+  } else if (elegir === "Abrir configuración") {
+    vscode.commands.executeCommand("workbench.action.openSettings", "lux.rutaBinario");
+  }
+}
+
 async function iniciarLsp() {
   const cfg = obtenerConfig();
-  if (!cfg.habilitarLsp) return;
 
   if (cliente) {
     await cliente.detener();
     cliente = null;
   }
 
+  const binario = await asegurarBinarioNativo({ permitirDescarga: true });
+  if (!binario) {
+    if (cfg.usarWasmRespaldo && wasmFallback.wasmDisponible()) {
+      logLsp("[lux-wasm] motor WASM integrado activo como respaldo offline.");
+    }
+    await notificarSinBinario(cfg);
+    return;
+  }
+
+  if (!cfg.habilitarLsp) return;
+
   const carpeta = vscode.workspace.workspaceFolders?.[0];
   const nuevoCliente = new LuxLspClient({
-    rutaBinario: cfg.rutaBinario,
+    rutaBinario: binario.ruta,
     cwd: carpeta ? carpeta.uri.fsPath : undefined,
     onNotificacion: manejarNotificacion,
     onLog: (linea) => {
-      if (cfg.trazarLsp && canalLsp) {
-        canalLsp.appendLine(linea);
-      }
+      if (cfg.trazarLsp) logLsp(linea);
     },
     onSalida: (code, signal) => {
-      if (canalLsp) {
-        canalLsp.appendLine(`[lux-lsp] proceso finalizado (code=${code}, signal=${signal})`);
-      }
+      logLsp(`[lux-lsp] proceso finalizado (code=${code}, signal=${signal})`);
     }
   });
 
@@ -214,28 +389,15 @@ async function iniciarLsp() {
       }
     });
     cliente = nuevoCliente;
-    avisoBinarioMostrado = false;
-    if (canalLsp) {
-      const v = info?.serverInfo?.version || "?";
-      canalLsp.appendLine(`[lux-lsp] conectado (v${v}) usando '${cfg.rutaBinario}'`);
-    }
+    avisoSinBinarioMostrado = false;
+    const v = info?.serverInfo?.version || "?";
+    logLsp(`[lux-lsp] conectado (v${v}) usando '${binario.ruta}' (${binario.origen})`);
     for (const doc of vscode.workspace.textDocuments) {
       sincronizarDocumentoAbierto(doc);
     }
   } catch (err) {
-    if (canalLsp) {
-      canalLsp.appendLine(`[lux-lsp] error al iniciar '${cfg.rutaBinario}': ${err.message}`);
-    }
-    if (!avisoBinarioMostrado) {
-      avisoBinarioMostrado = true;
-      const elegir = await vscode.window.showWarningMessage(
-        `No se pudo iniciar '${cfg.rutaBinario} lsp'. Verifica que Lux esté instalado o ajusta 'lux.rutaBinario'.`,
-        "Abrir configuración"
-      );
-      if (elegir === "Abrir configuración") {
-        vscode.commands.executeCommand("workbench.action.openSettings", "lux.rutaBinario");
-      }
-    }
+    logLsp(`[lux-lsp] error al iniciar '${binario.ruta}': ${err.message}`);
+    await notificarSinBinario(cfg, err.message);
   }
 }
 
@@ -251,8 +413,7 @@ async function obtenerArchivoLuxActivo() {
   return editor.document.uri.fsPath;
 }
 
-function ejecutarCliEnCanal(subcomando, rutaArchivo, titulo) {
-  const { rutaBinario } = obtenerConfig();
+function ejecutarCliEnCanal(rutaBinario, subcomando, rutaArchivo, titulo) {
   const cwd = path.dirname(rutaArchivo);
   canalSalida.clear();
   canalSalida.appendLine(`$ ${rutaBinario} ${subcomando} ${rutaArchivo}\n`);
@@ -273,7 +434,90 @@ function ejecutarCliEnCanal(subcomando, rutaArchivo, titulo) {
   });
 }
 
+function formatearComandoTerminal(rutaBinario, rutaArchivo) {
+  const shell = String(vscode.env?.shell || "");
+  if (process.platform === "win32" && /powershell|pwsh/i.test(shell)) {
+    return `& "${rutaBinario}" ejecutar "${rutaArchivo}"`;
+  }
+  return `"${rutaBinario}" ejecutar "${rutaArchivo}"`;
+}
+
+async function ofrecerDescargaSiBloqueado(mensaje) {
+  const elegir = await vscode.window.showWarningMessage(mensaje, "Descargar binario oficial");
+  if (elegir === "Descargar binario oficial") {
+    vscode.commands.executeCommand("lux.instalarBinario");
+  }
+}
+
+async function ejecutarConWasmFallback(ruta) {
+  const codigo = fs.readFileSync(ruta, "utf8");
+  canalSalida.clear();
+  canalSalida.appendLine(`[Lux WASM integrado] Ejecutando ${ruta}...\n`);
+  canalSalida.show(true);
+
+  const res = await wasmFallback.ejecutarCodigo(codigo);
+  if (res.stdout) canalSalida.append(res.stdout);
+  if (res.truncado) canalSalida.appendLine("\n[Salida truncada a 64 KiB en sandbox WASM]");
+
+  if (res.bloqueadoPorHost) {
+    canalSalida.appendLine(`\n[Capacidades nativas requeridas] ${res.runtimeError}`);
+    await ofrecerDescargaSiBloqueado(
+      `Este programa usa capacidades del binario nativo (${res.importsBloqueados.join(", ")}).`
+    );
+    return false;
+  }
+
+  if (!res.ok || res.runtimeError) {
+    canalSalida.appendLine(`\n[Error] ${res.runtimeError || res.errorTexto || "Fallo en ejecución WASM"}`);
+    vscode.window.showErrorMessage("Lux (WASM) terminó con errores. Revisa el panel 'Lux'.");
+    return false;
+  }
+
+  canalSalida.appendLine(
+    `\n[Completado en sandbox WASM · compilación ${res.tCompilaMs} ms · ejecución ${res.tEjecutaMs} ms]`
+  );
+  return true;
+}
+
+async function compilarConWasmFallback(ruta) {
+  canalSalida.clear();
+  canalSalida.appendLine(`[Lux WASM integrado] Compilando ${ruta}...\n`);
+  canalSalida.show(true);
+
+  const res = await wasmFallback.compilarArchivo(ruta);
+  if (!res.ok) {
+    canalSalida.appendLine(`[Error de compilación]\n${res.errorTexto}`);
+    vscode.window.showErrorMessage("Lux (WASM) no pudo compilar. Revisa el panel 'Lux'.");
+    return false;
+  }
+
+  const permsTxt = wasmFallback.formatearPermisosLux(res.meta.permisos_lux);
+  const imports = Array.isArray(res.meta.imports) ? res.meta.imports : [];
+  canalSalida.appendLine(`Generado : ${res.rutaSalida}`);
+  canalSalida.appendLine(`Tamaño   : ${res.tamano} bytes (${res.tCompilaMs} ms)`);
+  canalSalida.appendLine(`Permisos : ${permsTxt}`);
+  canalSalida.appendLine(`Imports  : ${imports.length ? imports.join(", ") : "(ninguno)"}`);
+  canalSalida.appendLine("\n[Compilación WASM] Completada.");
+  return true;
+}
+
+async function auditarConWasmFallback(ruta) {
+  const codigo = fs.readFileSync(ruta, "utf8");
+  canalSalida.clear();
+  canalSalida.show(true);
+
+  const res = await wasmFallback.auditarCodigo(codigo, {
+    nombreArchivo: path.basename(ruta)
+  });
+  canalSalida.appendLine(res.informe);
+  if (!res.ok) {
+    vscode.window.showErrorMessage("Lux (WASM) encontró errores al auditar. Revisa el panel 'Lux'.");
+  }
+  return res.ok;
+}
+
 async function activate(context) {
+  extContext = context;
   diagnosticos = vscode.languages.createDiagnosticCollection("lux");
   canalLsp = vscode.window.createOutputChannel("Lux LSP");
   canalSalida = vscode.window.createOutputChannel("Lux");
@@ -317,6 +561,7 @@ async function activate(context) {
 
     vscode.workspace.onDidChangeConfiguration((ev) => {
       if (ev.affectsConfiguration("lux")) {
+        avisoSinBinarioMostrado = false;
         iniciarLsp();
       }
     }),
@@ -454,29 +699,111 @@ async function activate(context) {
     vscode.commands.registerCommand("lux.ejecutar", async () => {
       const ruta = await obtenerArchivoLuxActivo();
       if (!ruta) return;
-      const { rutaBinario } = obtenerConfig();
-      if (!terminalLux || terminalLux.exitStatus !== undefined) {
-        terminalLux = vscode.window.createTerminal("Lux");
+      const cfg = obtenerConfig();
+      const binario = rutaBinarioActiva
+        ? { ruta: rutaBinarioActiva }
+        : await asegurarBinarioNativo({ permitirDescarga: cfg.descargaAutomatica });
+      if (binario) {
+        if (!terminalLux || terminalLux.exitStatus !== undefined) {
+          terminalLux = vscode.window.createTerminal("Lux");
+        }
+        terminalLux.show(true);
+        terminalLux.sendText(formatearComandoTerminal(binario.ruta, ruta));
+        return;
       }
-      terminalLux.show(true);
-      terminalLux.sendText(`"${rutaBinario}" ejecutar "${ruta}"`);
+      if (cfg.usarWasmRespaldo && wasmFallback.wasmDisponible()) {
+        await ejecutarConWasmFallback(ruta);
+        return;
+      }
+      await notificarSinBinario(cfg);
     }),
 
     vscode.commands.registerCommand("lux.compilar", async () => {
       const ruta = await obtenerArchivoLuxActivo();
       if (!ruta) return;
-      await ejecutarCliEnCanal("compilar", ruta, "Compilación");
+      const cfg = obtenerConfig();
+      const binario = rutaBinarioActiva
+        ? { ruta: rutaBinarioActiva }
+        : await asegurarBinarioNativo({ permitirDescarga: cfg.descargaAutomatica });
+      if (binario) {
+        await ejecutarCliEnCanal(binario.ruta, "compilar", ruta, "Compilación");
+        return;
+      }
+      if (cfg.usarWasmRespaldo && wasmFallback.wasmDisponible()) {
+        await compilarConWasmFallback(ruta);
+        return;
+      }
+      await notificarSinBinario(cfg);
     }),
 
     vscode.commands.registerCommand("lux.auditar", async () => {
       const ruta = await obtenerArchivoLuxActivo();
       if (!ruta) return;
-      await ejecutarCliEnCanal("auditar", ruta, "Auditoría WASM");
+      const cfg = obtenerConfig();
+      const binario = rutaBinarioActiva
+        ? { ruta: rutaBinarioActiva }
+        : await asegurarBinarioNativo({ permitirDescarga: cfg.descargaAutomatica });
+      if (binario) {
+        await ejecutarCliEnCanal(binario.ruta, "auditar", ruta, "Auditoría WASM");
+        return;
+      }
+      if (cfg.usarWasmRespaldo && wasmFallback.wasmDisponible()) {
+        await auditarConWasmFallback(ruta);
+        return;
+      }
+      await notificarSinBinario(cfg);
     }),
 
     vscode.commands.registerCommand("lux.reiniciarLsp", async () => {
+      avisoSinBinarioMostrado = false;
       await iniciarLsp();
-      vscode.window.showInformationMessage("Servidor Lux LSP reiniciado.");
+      if (cliente && cliente.iniciado) {
+        vscode.window.showInformationMessage(
+          `Servidor Lux LSP conectado (${rutaBinarioActiva}).`
+        );
+      } else if (obtenerConfig().usarWasmRespaldo && wasmFallback.wasmDisponible()) {
+        vscode.window.showInformationMessage(
+          "Sin binario nativo: usando motor WASM offline integrado."
+        );
+      } else {
+        vscode.window.showWarningMessage("Lux LSP no pudo iniciarse.");
+      }
+    }),
+
+    vscode.commands.registerCommand("lux.instalarBinario", async () => {
+      try {
+        await descargarBinarioConProgreso({ silencioso: false });
+        avisoSinBinarioMostrado = false;
+        await iniciarLsp();
+      } catch (err) {
+        logLsp(`[lux-bin] error al instalar binario: ${err.message}`);
+        vscode.window.showErrorMessage(`No se pudo descargar el binario de Lux: ${err.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("lux.estadoMotor", async () => {
+      const cfg = obtenerConfig();
+      const binario = await resolverBinarioLocal({
+        rutaConfigurada: cfg.rutaBinario,
+        storageDir: obtenerStorageDir()
+      });
+      const tieneWasm = wasmFallback.wasmDisponible();
+      const rutaWasm = wasmFallback.rutaWasmIntegrado();
+      const tamWasm = tieneWasm ? `${Math.round(fs.statSync(rutaWasm).size / 1024)} KB` : "no encontrado";
+      const asset = resolverNombreAsset() || `sin asset para ${process.platform}/${process.arch}`;
+
+      canalSalida.clear();
+      canalSalida.appendLine("=== Estado de CARC3LT.lux-wasm ===");
+      canalSalida.appendLine(`Extensión       : v${obtenerVersionExtension()}`);
+      canalSalida.appendLine(`Plataforma      : ${process.platform}/${process.arch} (asset: ${asset})`);
+      canalSalida.appendLine(
+        `Binario nativo  : ${binario ? `${binario.ruta} (${binario.origen}${binario.version ? `, ${binario.version}` : ""})` : "no instalado"}`
+      );
+      canalSalida.appendLine(`Servidor LSP    : ${cliente && cliente.iniciado ? "conectado" : "detenido"}`);
+      canalSalida.appendLine(`Motor WASM      : ${tieneWasm ? `disponible (${tamWasm})` : "no disponible"}`);
+      canalSalida.appendLine(`Auto-descarga   : ${cfg.descargaAutomatica ? "habilitada" : "deshabilitada"}`);
+      canalSalida.appendLine(`Respaldo WASM   : ${cfg.usarWasmRespaldo ? "habilitado" : "deshabilitado"}`);
+      canalSalida.show(true);
     })
   );
 

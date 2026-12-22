@@ -1,3 +1,11 @@
+## [5.3.1] - 2026-12-22
+
+- Descarga automática del binario oficial `lux` desde GitHub Releases con verificación obligatoria `SHA-256` (`binario_manager.js`).
+- Motor WebAssembly offline integrado (`lux_playground.wasm` + `wasm_fallback.js`) para ejecutar en sandbox, compilar `.lux` a `.wasm` y auditar `lux.permisos` / `lux.firma` sin binario nativo.
+- Nuevos comandos `Lux: Descargar o actualizar binario nativo (lux)` y `Lux: Ver estado del motor (binario nativo / WASM)`.
+- Nuevos ajustes `lux.descargaAutomatica` y `lux.usarWasmRespaldo`.
+- Corrección de comillas al lanzar `lux ejecutar` desde PowerShell en Windows.
+
 # Registro de cambios — Lux para VS Code
 
 ## 5.2.1

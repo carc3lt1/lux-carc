@@ -150,6 +150,18 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Instalar Rust + target wasm32 (lux_playground.wasm)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Compilar lux_playground.wasm integrado para VS Code
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
+          WASM_SRC=$( [ -f playground/wasm/target/wasm32-unknown-unknown/release/lux_playground.wasm ] && echo playground/wasm/target/wasm32-unknown-unknown/release/lux_playground.wasm || echo target/wasm32-unknown-unknown/release/lux_playground.wasm )
+          cp "$WASM_SRC" editors/vscode/lux_playground.wasm
+
       - name: Empaquetar extensión VS Code (.vsix)
         run: |
           set -euo pipefail

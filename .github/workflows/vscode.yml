@@ -9,6 +9,7 @@ on:
       - "src/lsp.rs"
       - "src/lux.pest"
       - "src/verificador.rs"
+      - "playground/wasm/**"
       - ".github/workflows/vscode.yml"
   pull_request:
     paths:
@@ -16,6 +17,7 @@ on:
       - "src/lsp.rs"
       - "src/lux.pest"
       - "src/verificador.rs"
+      - "playground/wasm/**"
   workflow_dispatch:
 
 jobs:
@@ -28,16 +30,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Instalar Rust
+      - name: Instalar Rust + target wasm32
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Compilar binario lux (debug para E2E)
         run: cargo build --locked
+
+      - name: Compilar lux_playground.wasm integrado para VS Code
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
+          WASM_SRC=$( [ -f playground/wasm/target/wasm32-unknown-unknown/release/lux_playground.wasm ] && echo playground/wasm/target/wasm32-unknown-unknown/release/lux_playground.wasm || echo target/wasm32-unknown-unknown/release/lux_playground.wasm )
+          cp "$WASM_SRC" editors/vscode/lux_playground.wasm
 
       - name: Validar sintaxis JS, JSON y cobertura TextMate
         run: |
           node --check editors/vscode/lsp_client.js
           node --check editors/vscode/extension.js
+          node --check editors/vscode/binario_manager.js
+          node --check editors/vscode/wasm_fallback.js
           node - << 'JS'
           const fs = require("fs");
           for (const f of [
@@ -85,6 +98,8 @@ jobs:
         env:
           LUX_BIN: ${{ github.workspace }}/target/debug/lux
         run: |
+          node editors/vscode/test_binario_manager.js
+          node editors/vscode/test_wasm_fallback.js
           node editors/vscode/test_lsp_e2e.js
           node editors/vscode/test_extension_e2e.js
 

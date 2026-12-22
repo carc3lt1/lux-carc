@@ -16,6 +16,9 @@ ARCHIVOS_EXTENSION = [
     "package.json",
     "extension.js",
     "lsp_client.js",
+    "binario_manager.js",
+    "wasm_fallback.js",
+    "lux_playground.wasm",
     "language-configuration.json",
     "syntaxes/lux.tmLanguage.json",
     "snippets/lux.json",
@@ -115,6 +118,9 @@ def validar_vsix(ruta_vsix: Path) -> None:
             "extension/icon.png",
             "extension/CHANGELOG.md",
             "extension/LICENSE.txt",
+            "extension/binario_manager.js",
+            "extension/wasm_fallback.js",
+            "extension/lux_playground.wasm",
         ):
             if req not in nombres:
                 raise RuntimeError(f"Falta archivo obligatorio en VSIX: {req}")
@@ -122,6 +128,10 @@ def validar_vsix(ruta_vsix: Path) -> None:
         for n in nombres:
             if "test_" in n or n.endswith(".py") or n.endswith(".vsix"):
                 raise RuntimeError(f"Archivo de desarrollo filtrado dentro del VSIX: {n}")
+
+        wasm = zf.read("extension/lux_playground.wasm")
+        if wasm[:8] != b"\x00asm\x01\x00\x00\x00":
+            raise RuntimeError("extension/lux_playground.wasm no tiene cabecera WASM v1 válida")
 
         png = zf.read("extension/icon.png")
         if png[:8] != b"\x89PNG\r\n\x1a\n":

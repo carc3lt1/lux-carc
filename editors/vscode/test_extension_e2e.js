@@ -20,6 +20,7 @@ function localizarBinario() {
 }
 
 const bin = localizarBinario();
+const cfgOverride = { rutaBinario: bin, descargaAutomatica: false, usarWasmRespaldo: true };
 
 // Harness mínimo de la API de VS Code para validar extension.js contra `lux` real
 const hooks = {
@@ -95,7 +96,7 @@ const vscodeMock = {
     workspaceFolders: [],
     textDocuments: [],
     getConfiguration: () => ({
-      get: (k, def) => (k === "rutaBinario" ? bin : def)
+      get: (k, def) => (Object.prototype.hasOwnProperty.call(cfgOverride, k) ? cfgOverride[k] : def)
     }),
     onDidOpenTextDocument: (fn) => { hooks.events.open = fn; return { dispose() {} }; },
     onDidChangeTextDocument: (fn) => { hooks.events.change = fn; return { dispose() {} }; },
@@ -215,6 +216,39 @@ function esperarDiag() {
     await hooks.commands["lux.auditar"]();
     assert(hooks.salidas["Lux"].includes("consola"), "lux.auditar debe mostrar permiso 'consola'");
     console.log("OK comando lux.auditar");
+
+    // 4) Respaldo WASM offline (sin binario nativo configurado)
+    cfgOverride.rutaBinario = path.join(tmpDir, "lux-inexistente");
+    await hooks.commands["lux.reiniciarLsp"]();
+
+    const archivoWasmTest = path.join(tmpDir, "offline.lux");
+    const docOffline = {
+      uri: Uri.file(archivoWasmTest),
+      languageId: "lux",
+      version: 1,
+      isDirty: false,
+      _texto: 'pide consola\nmuestra "Hola desde WASM " + a_texto(21 * 2)\n',
+      getText() { return this._texto; },
+      async save() {}
+    };
+    fs.writeFileSync(archivoWasmTest, docOffline._texto, "utf8");
+    vscodeMock.window.activeTextEditor = { document: docOffline };
+
+    await hooks.commands["lux.ejecutar"]();
+    assert(hooks.salidas["Lux"].includes("Hola desde WASM 42"), `ejecutar WASM fallo: ${hooks.salidas["Lux"]}`);
+
+    await hooks.commands["lux.compilar"]();
+    const outWasm = path.join(tmpDir, "offline.wasm");
+    assert(fs.existsSync(outWasm), "compilar WASM debe generar offline.wasm");
+    assert.deepStrictEqual(Array.from(fs.readFileSync(outWasm).subarray(0, 4)), [0x00, 0x61, 0x73, 0x6d]);
+
+    await hooks.commands["lux.auditar"]();
+    assert(hooks.salidas["Lux"].includes("consola"), `auditar WASM sin consola: ${hooks.salidas["Lux"]}`);
+    assert(hooks.salidas["Lux"].includes("wasi_snapshot_preview1.fd_write"), `auditar WASM sin import: ${hooks.salidas["Lux"]}`);
+
+    await hooks.commands["lux.estadoMotor"]();
+    assert(hooks.salidas["Lux"].includes("no instalado") && hooks.salidas["Lux"].includes("disponible"), hooks.salidas["Lux"]);
+    console.log("OK respaldo WASM offline (ejecutar / compilar / auditar / estadoMotor)");
 
     await ext.deactivate();
     console.log("=== EXTENSION.JS E2E COMPLETO EN VERDE ===");

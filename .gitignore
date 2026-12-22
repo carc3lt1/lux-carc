@@ -8,3 +8,4 @@ playground/web/lux_playground.wasm
 !playground/web/index.html
 
 editors/vscode/*.vsix
+editors/vscode/lux_playground.wasm
