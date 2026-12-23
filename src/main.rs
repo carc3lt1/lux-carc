@@ -16,6 +16,7 @@ mod diagnostico;
 mod diccionario;
 mod docker;
 mod ebpf;
+mod kernel_c;
 mod edge;
 mod ejecutor;
 mod empaquetar;
@@ -261,6 +262,7 @@ fn ejecutar_cli() -> Result<(), String> {
             Ok(())
         }
         Some("ebpf") => cli::ebpf::ejecutar(&args[2..]),
+        Some("kernel-c") => cli::kernel_c::ejecutar(&args[2..]),
         Some("probar") => {
             let mut cfg = probador::ConfigProbar {
                 limites: ejecutor::LimitesEjecucion::desde_entorno(),
