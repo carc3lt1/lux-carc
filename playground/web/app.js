@@ -277,7 +277,7 @@ function inferirCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.3.4");
+  worker = new Worker("worker.js?v=5.3.5");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -718,7 +718,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.3.4");
+    espWorker = new Worker("worker.js?v=5.3.5");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);

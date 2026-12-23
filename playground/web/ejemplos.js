@@ -9,7 +9,7 @@ funcion saludar(nombre: texto) -> texto {
     retorna "Hola, " + nombre + " desde WebAssembly nativo"
 }
 
-sea version = "v5.3.0"
+sea version = "v5.3.1"
 muestra saludar("Lux " + version)
 muestra "21 * 2 = " + a_texto(21 * 2)
 `
@@ -74,7 +74,7 @@ muestra contenido
     codigo: `pide consola
 
 fijo PROYECTO = "Lux"
-fijo VERSION = "v5.3.0"
+fijo VERSION = "v5.3.1"
 sea gotas = 1
 sea latencia_ms = 640
 
@@ -122,6 +122,90 @@ cronos_puntuar(a * b)
 
 muestra "Universo ganador #\${cronos_universo()}"
 muestra "Solución óptima: a=\${a}, b=\${b} -> producto=\${a * b}"
+`
+  },
+  {
+    id: "pseint_cadenas",
+    titulo: "9. PSeInt -> Lux: Cadenas de texto",
+    esperaCompilar: true,
+    codigo: `// Equivalente a 'Algoritmo CadenasDeTexto' en PSeInt
+pide consola
+
+sea pokemon = "Pikachu"
+sea tamanio = longitud(pokemon)
+sea prefijo = subcadena(pokemon, 0, 4)
+
+muestra "Pokemon: " + pokemon
+muestra "Longitud: " + a_texto(tamanio)
+muestra "Primeras 4 letras: " + prefijo
+muestra "Mayusculas: " + a_mayusculas(pokemon)
+muestra "Contiene 'ka': " + a_texto(contiene_texto(pokemon, "ka"))
+`
+  },
+  {
+    id: "pseint_mayor3",
+    titulo: "10. PSeInt -> Lux: Mayor de 3 números",
+    esperaCompilar: true,
+    codigo: `// Análisis clásico: encontrar el mayor entre tres números
+pide consola
+
+funcion mayor_de_tres(n1: entero, n2: entero, n3: entero) -> entero {
+    sea mayor = n1
+    si n2 > mayor {
+        mayor = n2
+    }
+    si n3 > mayor {
+        mayor = n3
+    }
+    retorna mayor
+}
+
+sea n1 = 854
+sea n2 = 27
+sea n3 = 987
+sea resultado = mayor_de_tres(n1, n2, n3)
+
+muestra "Numeros: \${n1}, \${n2}, \${n3}"
+muestra "\${resultado} es el mayor"
+`
+  },
+  {
+    id: "pseint_reloj",
+    titulo: "11. PSeInt -> Lux: Reloj 24 h (si + mientras)",
+    esperaCompilar: true,
+    codigo: `// Condicionales anidadas + ciclo 'mientras': paso por medianoche
+pide consola
+
+funcion dos_digitos(n: entero) -> texto {
+    si n < 10 {
+        retorna "0" + a_texto(n)
+    } sino {
+        retorna a_texto(n)
+    }
+}
+
+sea hr = 23
+sea min = 59
+sea seg = 58
+sea pasos = 0
+
+mientras pasos < 4 {
+    muestra dos_digitos(hr) + ":" + dos_digitos(min) + ":" + dos_digitos(seg)
+
+    seg = seg + 1
+    si seg == 60 {
+        seg = 0
+        min = min + 1
+        si min == 60 {
+            min = 0
+            hr = hr + 1
+            si hr == 24 {
+                hr = 0
+            }
+        }
+    }
+    pasos = pasos + 1
+}
 `
   }
 ];
