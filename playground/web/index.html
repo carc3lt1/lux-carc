@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="stylesheet" href="styles.css?v=5.3.5" />
+  <link rel="stylesheet" href="styles.css?v=5.3.6" />
 </head>
 <body>
   <header class="topbar">
@@ -200,15 +200,26 @@
 
   <main class="workspace">
     <section class="pane">
-      <div class="pane-header">
-        <span>programa.lux</span>
-        <span id="cursor-pos">Ln 1, Col 1 · Ctrl+Enter</span>
+      <div class="pane-header editor-pane-header">
+        <div class="pane-title-group">
+          <span id="nombre-archivo">programa.lux</span>
+          <span id="cursor-pos" class="cursor-meta">Ln 1, Col 1</span>
+        </div>
+        <div class="pane-actions">
+          <button id="btn-ejecutar-inline" type="button" class="btn-primary btn-small" title="Compilar y ejecutar tu código (Ctrl+Enter)">▶ Ejecutar</button>
+          <button id="btn-nuevo" type="button" class="btn-small" title="Empezar un programa nuevo desde cero">✎ Nuevo</button>
+          <label class="btn-file btn-small" title="Abrir un archivo .lux desde tu dispositivo">
+            📂 Abrir .lux
+            <input type="file" id="lux-file-input" accept=".lux,.txt" hidden />
+          </label>
+          <button id="btn-guardar-lux" type="button" class="btn-small" title="Descargar el código actual como archivo .lux">💾 .lux</button>
+        </div>
       </div>
       <div class="editor-shell">
         <div id="editor-gutter" class="editor-gutter" aria-hidden="true">1</div>
         <div class="editor-stage">
           <pre id="editor-highlight" class="editor-layer editor-highlight" aria-hidden="true"><code id="editor-code"></code></pre>
-          <textarea id="editor" class="editor-layer editor-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off"></textarea>
+          <textarea id="editor" class="editor-layer editor-input" placeholder="Escribe tu código Lux aquí (ej. pide consola)..." spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off"></textarea>
         </div>
       </div>
       <div class="status-bar">
@@ -239,7 +250,7 @@
     </div>
   </main>
 
-  <script src="ejemplos.js?v=5.3.5"></script>
-  <script src="app.js?v=5.3.5"></script>
+  <script src="ejemplos.js?v=5.3.6"></script>
+  <script src="app.js?v=5.3.6"></script>
 </body>
 </html>

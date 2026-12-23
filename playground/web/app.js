@@ -2,13 +2,13 @@ const TIMEOUT_MS = 3000;
 
 const ESTADO_HOST_INICIAL = {
   archivos: {
-    "/datos/config.txt": "proyecto=Lux\nversion=5.3.0\nmodo=sandbox-virtual",
+    "/datos/config.txt": "proyecto=Lux\nversion=5.3.1\nmodo=sandbox-virtual",
     "/datos/notas.txt": "Archivo virtual en RAM del Playground"
   },
   entorno: {
     MODO: "web-sandbox",
     USUARIO: "CARC3LT",
-    VERSION_LUX: "5.3.0"
+    VERSION_LUX: "5.3.1"
   },
   kv: {
     visitas: "0"
@@ -38,6 +38,11 @@ const editorGutter = document.getElementById("editor-gutter");
 const cursorPosEl = document.getElementById("cursor-pos");
 const selectEjemplo = document.getElementById("ejemplo-select");
 const btnEjecutar = document.getElementById("btn-ejecutar");
+const btnEjecutarInline = document.getElementById("btn-ejecutar-inline");
+const btnNuevo = document.getElementById("btn-nuevo");
+const btnGuardarLux = document.getElementById("btn-guardar-lux");
+const luxFileInput = document.getElementById("lux-file-input");
+const nombreArchivoEl = document.getElementById("nombre-archivo");
 const btnDescargar = document.getElementById("btn-descargar");
 const btnCompartir = document.getElementById("btn-compartir");
 const btnEstadoHost = document.getElementById("btn-estado-host");
@@ -277,7 +282,7 @@ function inferirCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.3.5");
+  worker = new Worker("worker.js?v=5.3.6");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -523,7 +528,88 @@ function desdeBase64Url(b64) {
   return new TextDecoder().decode(bytes);
 }
 
-// Inicializar selector de ejemplos
+const BORRADOR_STORAGE_KEY = "lux_playground_borrador_v1";
+const PLANTILLA_NUEVO = [
+  "pide consola",
+  "",
+  "// Escribe tu programa en Lux aquí",
+  'sea nombre = "Mundo"',
+  'muestra "Hola, " + nombre + "!"',
+  ""
+].join("\n");
+
+let nombreArchivoActual = "programa.lux";
+let optPersonalizado = null;
+
+function fijarNombreArchivo(nombre) {
+  nombreArchivoActual = (nombre || "programa.lux").trim() || "programa.lux";
+  if (nombreArchivoEl) nombreArchivoEl.textContent = nombreArchivoActual;
+}
+
+function guardarBorradorLocal() {
+  try {
+    localStorage.setItem(
+      BORRADOR_STORAGE_KEY,
+      JSON.stringify({ nombre: nombreArchivoActual, codigo: editor.value })
+    );
+  } catch {}
+}
+
+function leerBorradorLocal() {
+  try {
+    const raw = localStorage.getItem(BORRADOR_STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (data && typeof data.codigo === "string") return data;
+  } catch {}
+  return null;
+}
+
+function limpiarBorradorLocal() {
+  try {
+    localStorage.removeItem(BORRADOR_STORAGE_KEY);
+  } catch {}
+}
+
+function marcarComoPersonalizado() {
+  if (optPersonalizado) {
+    optPersonalizado.hidden = false;
+    selectEjemplo.value = "__custom__";
+  }
+}
+
+function iniciarNuevoPrograma() {
+  fijarNombreArchivo("mi_programa.lux");
+  editor.value = PLANTILLA_NUEVO;
+  marcarComoPersonalizado();
+  guardarBorradorLocal();
+  actualizarEditorVisual();
+  editor.focus();
+  const pos = editor.value.length;
+  editor.setSelectionRange(pos, pos);
+  ejecutar();
+}
+
+function ejecutarConFocoSalida() {
+  ejecutar();
+  if (window.innerWidth < 960 && salidaEl) {
+    const panelSalida = salidaEl.closest(".pane") || salidaEl;
+    panelSalida.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+// Inicializar selector: modo propio + nuevo + ejemplos precargados
+optPersonalizado = document.createElement("option");
+optPersonalizado.value = "__custom__";
+optPersonalizado.textContent = "✎ Mi código (guardado)";
+optPersonalizado.hidden = true;
+selectEjemplo.appendChild(optPersonalizado);
+
+const optNuevo = document.createElement("option");
+optNuevo.value = "__nuevo__";
+optNuevo.textContent = "0. ✎ Nuevo programa (en blanco)";
+selectEjemplo.appendChild(optNuevo);
+
 for (const ej of LUX_EJEMPLOS) {
   const opt = document.createElement("option");
   opt.value = ej.id;
@@ -532,19 +618,69 @@ for (const ej of LUX_EJEMPLOS) {
 }
 
 selectEjemplo.addEventListener("change", () => {
+  if (selectEjemplo.value === "__nuevo__") {
+    iniciarNuevoPrograma();
+    return;
+  }
   const ej = LUX_EJEMPLOS.find((e) => e.id === selectEjemplo.value);
   if (ej) {
+    fijarNombreArchivo("programa.lux");
+    limpiarBorradorLocal();
+    if (optPersonalizado) optPersonalizado.hidden = true;
     editor.value = ej.codigo;
     actualizarEditorVisual();
     ejecutar();
   }
 });
 
+editor.addEventListener("input", () => {
+  marcarComoPersonalizado();
+  guardarBorradorLocal();
+});
+
 for (const el of Object.values(permChecks)) {
   if (el) el.addEventListener("change", () => ejecutar());
 }
 
-btnEjecutar.addEventListener("click", () => ejecutar());
+btnEjecutar.addEventListener("click", () => ejecutarConFocoSalida());
+if (btnEjecutarInline) {
+  btnEjecutarInline.addEventListener("click", () => ejecutarConFocoSalida());
+}
+if (btnNuevo) {
+  btnNuevo.addEventListener("click", () => iniciarNuevoPrograma());
+}
+if (btnGuardarLux) {
+  btnGuardarLux.addEventListener("click", () => {
+    const blob = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = nombreArchivoActual.endsWith(".lux")
+      ? nombreArchivoActual
+      : `${nombreArchivoActual}.lux`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+}
+if (luxFileInput) {
+  luxFileInput.addEventListener("change", async () => {
+    const file = luxFileInput.files && luxFileInput.files[0];
+    if (!file) return;
+    try {
+      const texto = await file.text();
+      fijarNombreArchivo(file.name);
+      editor.value = texto;
+      marcarComoPersonalizado();
+      guardarBorradorLocal();
+      actualizarEditorVisual();
+      ejecutarConFocoSalida();
+    } finally {
+      luxFileInput.value = "";
+    }
+  });
+}
 
 btnEstadoHost.addEventListener("click", () => {
   panelHost.classList.toggle("hidden");
@@ -599,16 +735,25 @@ editor.addEventListener("keydown", (ev) => {
 
 cargarEstadoHostInicial();
 
-// Cargar snippet desde URL o primer ejemplo
+// Cargar snippet desde URL, borrador guardado o primer ejemplo
 const matchHash = location.hash.match(/^#code=([A-Za-z0-9_-]+)$/);
+const borradorPrevio = leerBorradorLocal();
 if (matchHash) {
   try {
     editor.value = desdeBase64Url(matchHash[1]);
+    fijarNombreArchivo("compartido.lux");
+    marcarComoPersonalizado();
   } catch {
     editor.value = LUX_EJEMPLOS[0].codigo;
+    selectEjemplo.value = LUX_EJEMPLOS[0].id;
   }
+} else if (borradorPrevio) {
+  editor.value = borradorPrevio.codigo;
+  fijarNombreArchivo(borradorPrevio.nombre || "mi_programa.lux");
+  marcarComoPersonalizado();
 } else {
   editor.value = LUX_EJEMPLOS[0].codigo;
+  selectEjemplo.value = LUX_EJEMPLOS[0].id;
 }
 
 actualizarEditorVisual();
@@ -718,7 +863,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.3.5");
+    espWorker = new Worker("worker.js?v=5.3.6");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);

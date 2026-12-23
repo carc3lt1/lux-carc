@@ -765,3 +765,32 @@ button:disabled {
 @media (max-width: 820px) {
   .esp-cifrado-grid { grid-template-columns: 1fr; }
 }
+
+.editor-pane-header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pane-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cursor-meta {
+  font-size: 0.74rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.pane-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-file.btn-small {
+  font-size: 0.76rem;
+  padding: 4px 9px;
+}
