@@ -1428,7 +1428,7 @@ fn ejecutar_interno_origen(
                 .actualizar_estado(pid, crate::kernel::EstadoProceso::Ejecutando);
             estado.kernel_pid = pid;
         }
-    
+
         if let Ok(bind_addr) = std::env::var("LUX_KERNEL_PUENTE") {
             let bind_addr = bind_addr.trim().to_string();
             if !bind_addr.is_empty() {

@@ -8,7 +8,7 @@ use crate::ast::{Expr, OpBinario, OpUnario, Programa, Sentencia};
 use crate::ebpf::capacidades::{
     analizar_capacidades_ebpf, ContratoEbpf, DescriptorMapa, TipoMapaBpf, TipoProgramaBpf,
 };
-use crate::ebpf::isa::{helpers, BpfInsn, CondicionSalto, EnsambladorBpf, R0, R1, R2, R3, R4, R10};
+use crate::ebpf::isa::{helpers, BpfInsn, CondicionSalto, EnsambladorBpf, R0, R1, R10, R2, R3, R4};
 
 const LIMITE_PILA_BPF: i16 = -512;
 const MAX_ITERACIONES_RANGO: i64 = 1024;
@@ -142,9 +142,10 @@ pub fn compilar_ebpf(programa: &Programa) -> Result<ProgramaEbpf, String> {
 
 impl CompiladorEbpf {
     fn reservar_slot(&mut self, linea: usize) -> Result<i16, String> {
-        let nuevo = self.pila_actual.checked_sub(8).ok_or_else(|| {
-            format!("Línea {}: desbordamiento de pila eBPF", linea)
-        })?;
+        let nuevo = self
+            .pila_actual
+            .checked_sub(8)
+            .ok_or_else(|| format!("Línea {}: desbordamiento de pila eBPF", linea))?;
         if nuevo < LIMITE_PILA_BPF {
             return Err(format!(
                 "Línea {}: se superó el límite de pila eBPF de 512 bytes",
@@ -191,7 +192,12 @@ impl CompiladorEbpf {
         }
     }
 
-    fn exigir_helper(&self, helper_id: i32, nombre_builtin: &str, linea: usize) -> Result<(), String> {
+    fn exigir_helper(
+        &self,
+        helper_id: i32,
+        nombre_builtin: &str,
+        linea: usize,
+    ) -> Result<(), String> {
         if !self.contrato.helper_permitido(helper_id) {
             return Err(format!(
                 "Línea {}: '{}' no está autorizado por tus declaraciones 'pide ebpf'",
@@ -607,14 +613,16 @@ impl CompiladorEbpf {
             "k_pid" => {
                 exigir_aridad(nombre, args, 0, linea)?;
                 self.exigir_helper(helpers::GET_CURRENT_PID_TGID, nombre, linea)?;
-                self.asm.emitir(BpfInsn::call(helpers::GET_CURRENT_PID_TGID));
+                self.asm
+                    .emitir(BpfInsn::call(helpers::GET_CURRENT_PID_TGID));
                 self.asm.emitir(BpfInsn::rsh64_imm(R0, 32));
                 Ok(())
             }
             "k_tid" => {
                 exigir_aridad(nombre, args, 0, linea)?;
                 self.exigir_helper(helpers::GET_CURRENT_PID_TGID, nombre, linea)?;
-                self.asm.emitir(BpfInsn::call(helpers::GET_CURRENT_PID_TGID));
+                self.asm
+                    .emitir(BpfInsn::call(helpers::GET_CURRENT_PID_TGID));
                 // Limpiar los 32 bits superiores sin extensión de signo.
                 self.asm.emitir(BpfInsn::lsh64_imm(R0, 32));
                 self.asm.emitir(BpfInsn::rsh64_imm(R0, 32));
@@ -644,7 +652,8 @@ impl CompiladorEbpf {
             "k_cpu" => {
                 exigir_aridad(nombre, args, 0, linea)?;
                 self.exigir_helper(helpers::GET_SMP_PROCESSOR_ID, nombre, linea)?;
-                self.asm.emitir(BpfInsn::call(helpers::GET_SMP_PROCESSOR_ID));
+                self.asm
+                    .emitir(BpfInsn::call(helpers::GET_SMP_PROCESSOR_ID));
                 Ok(())
             }
             "k_mapa_leer" => {
@@ -722,7 +731,8 @@ impl CompiladorEbpf {
 
                 if args.len() == 3 {
                     self.compilar_expr(&args[2])?;
-                    self.asm.emitir(BpfInsn::stx_dw(R10, R0, delta_off.unwrap()));
+                    self.asm
+                        .emitir(BpfInsn::stx_dw(R10, R0, delta_off.unwrap()));
                 } else if let Some(d_off) = delta_off {
                     self.asm.emitir(BpfInsn::mov64_imm(R0, 1));
                     self.asm.emitir(BpfInsn::stx_dw(R10, R0, d_off));
@@ -1038,13 +1048,16 @@ k_ringbuf_enviar("eventos", pid, uid, k_tiempo_ns())
 
     #[test]
     fn rechaza_decimales_y_mapas_no_declarados() {
-        let prog_float = parser::parsear("pide ebpf \"traza:sched/sched_process_exec\"\nsea x = 3.14\n")
-            .expect("parseo decimal");
+        let prog_float =
+            parser::parsear("pide ebpf \"traza:sched/sched_process_exec\"\nsea x = 3.14\n")
+                .expect("parseo decimal");
         let err = compilar_ebpf(&prog_float).unwrap_err();
         assert!(err.contains("punto flotante"));
 
-        let prog_mapa = parser::parsear("pide ebpf \"traza:sched/sched_process_exec\"\nk_mapa_inc(\"fantasma\", 0)\n")
-            .expect("parseo mapa");
+        let prog_mapa = parser::parsear(
+            "pide ebpf \"traza:sched/sched_process_exec\"\nk_mapa_inc(\"fantasma\", 0)\n",
+        )
+        .expect("parseo mapa");
         let err2 = compilar_ebpf(&prog_mapa).unwrap_err();
         assert!(err2.contains("no está autorizado") || err2.contains("no fue declarado"));
     }

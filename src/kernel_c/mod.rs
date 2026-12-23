@@ -77,7 +77,10 @@ impl<'a> CompiladorKernelC<'a> {
         inmutable: bool,
         linea: usize,
     ) -> Result<String, String> {
-        let actual = self.ambitos.last_mut().expect("ámbito base siempre presente");
+        let actual = self
+            .ambitos
+            .last_mut()
+            .expect("ámbito base siempre presente");
         if actual.contains_key(nombre) {
             return Err(format!(
                 "Línea {}: la variable '{}' ya está declarada en este ámbito",
@@ -526,9 +529,7 @@ fn validar_nombre_debugfs(nombre: &str) -> Result<(), String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
-        return Err(
-            "El nombre de debugfs solo admite caracteres ASCII [A-Za-z0-9_.-]".to_string(),
-        );
+        return Err("El nombre de debugfs solo admite caracteres ASCII [A-Za-z0-9_.-]".to_string());
     }
     Ok(())
 }
@@ -550,7 +551,10 @@ fn validar_contrato_kernel_c(contrato: &ContratoEbpf) -> Result<(), String> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
             {
-                return Err(format!("Símbolo kprobe inválido para kernel-c: '{}'", simbolo));
+                return Err(format!(
+                    "Símbolo kprobe inválido para kernel-c: '{}'",
+                    simbolo
+                ));
             }
         }
         EngancheBpf::Xdp { .. } => {
@@ -663,7 +667,7 @@ pub fn compilar_fuente_kernel_c(
     codigo: &str,
     opciones: &OpcionesKernelC,
 ) -> Result<ProgramaKernelC, String> {
-    let programa = crate::parser::parsear(codigo).map_err(|e| format!("{}", e))?;
+    let programa = crate::parser::parsear(codigo).map_err(|e| e.to_string())?;
     compilar_programa_kernel_c(&programa, opciones)
 }
 
@@ -675,10 +679,7 @@ fn emitir_archivo_c(
 ) -> String {
     let mut out = String::with_capacity(4096);
 
-    let origen = opciones
-        .archivo_origen
-        .as_deref()
-        .unwrap_or("<fuente.lux>");
+    let origen = opciones.archivo_origen.as_deref().unwrap_or("<fuente.lux>");
 
     let _ = writeln!(
         out,
@@ -1125,9 +1126,15 @@ mod tests {
             .expect("debe generar C válido");
         assert!(res.codigo_c.contains("register_trace_sched_process_exec"));
         assert!(res.codigo_c.contains("late_initcall(lux_core_init);"));
-        assert!(res.codigo_c.contains("atomic64_t lux_arr_totales[LUX_ARR_TOTALES_MAX];"));
-        assert!(res.codigo_c.contains("DEFINE_RAW_SPINLOCK(lux_hash_por_uid_lock);"));
-        assert!(res.codigo_c.contains("debugfs_create_file(\"lux_core\", 0400"));
+        assert!(res
+            .codigo_c
+            .contains("atomic64_t lux_arr_totales[LUX_ARR_TOTALES_MAX];"));
+        assert!(res
+            .codigo_c
+            .contains("DEFINE_RAW_SPINLOCK(lux_hash_por_uid_lock);"));
+        assert!(res
+            .codigo_c
+            .contains("debugfs_create_file(\"lux_core\", 0400"));
         assert!(!res.codigo_c.contains("printk("));
         assert!(!res.codigo_c.contains("pr_info("));
         assert!(!res.codigo_c.contains("EXPORT_SYMBOL"));

@@ -35,16 +35,16 @@ pub mod helpers {
 /// Condición de salto para comparaciones de 64 bits (`BPF_JMP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CondicionSalto {
-    Igual,          // ==
-    Distinto,       // !=
-    MayorSinSigno,  // > (u64)
-    MayorIgualU,    // >= (u64)
-    MenorSinSigno,  // < (u64)
-    MenorIgualU,    // <= (u64)
-    Mayor,          // > (i64)
-    MayorIgual,     // >= (i64)
-    Menor,          // < (i64)
-    MenorIgual,     // <= (i64)
+    Igual,         // ==
+    Distinto,      // !=
+    MayorSinSigno, // > (u64)
+    MayorIgualU,   // >= (u64)
+    MenorSinSigno, // < (u64)
+    MenorIgualU,   // <= (u64)
+    Mayor,         // > (i64)
+    MayorIgual,    // >= (i64)
+    Menor,         // < (i64)
+    MenorIgual,    // <= (i64)
 }
 
 impl CondicionSalto {
@@ -109,51 +109,107 @@ impl BpfInsn {
     }
 
     // --- Movimientos y ALU 32/64 ---
-    pub const fn mov32_imm(dst: u8, imm: i32) -> Self { Self::new(0xb4, dst, 0, 0, imm) }
-    pub const fn mov64_imm(dst: u8, imm: i32) -> Self { Self::new(0xb7, dst, 0, 0, imm) }
-    pub const fn mov64_reg(dst: u8, src: u8) -> Self { Self::new(0xbf, dst, src, 0, 0) }
+    pub const fn mov32_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0xb4, dst, 0, 0, imm)
+    }
+    pub const fn mov64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0xb7, dst, 0, 0, imm)
+    }
+    pub const fn mov64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0xbf, dst, src, 0, 0)
+    }
 
-    pub const fn add64_imm(dst: u8, imm: i32) -> Self { Self::new(0x07, dst, 0, 0, imm) }
-    pub const fn add64_reg(dst: u8, src: u8) -> Self { Self::new(0x0f, dst, src, 0, 0) }
-    pub const fn sub64_imm(dst: u8, imm: i32) -> Self { Self::new(0x17, dst, 0, 0, imm) }
-    pub const fn sub64_reg(dst: u8, src: u8) -> Self { Self::new(0x1f, dst, src, 0, 0) }
-    pub const fn mul64_imm(dst: u8, imm: i32) -> Self { Self::new(0x27, dst, 0, 0, imm) }
-    pub const fn mul64_reg(dst: u8, src: u8) -> Self { Self::new(0x2f, dst, src, 0, 0) }
-    pub const fn div64_imm(dst: u8, imm: i32) -> Self { Self::new(0x37, dst, 0, 0, imm) }
-    pub const fn div64_reg(dst: u8, src: u8) -> Self { Self::new(0x3f, dst, src, 0, 0) }
-    pub const fn mod64_imm(dst: u8, imm: i32) -> Self { Self::new(0x97, dst, 0, 0, imm) }
-    pub const fn mod64_reg(dst: u8, src: u8) -> Self { Self::new(0x9f, dst, src, 0, 0) }
-    pub const fn neg64(dst: u8) -> Self { Self::new(0x87, dst, 0, 0, 0) }
+    pub const fn add64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x07, dst, 0, 0, imm)
+    }
+    pub const fn add64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x0f, dst, src, 0, 0)
+    }
+    pub const fn sub64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x17, dst, 0, 0, imm)
+    }
+    pub const fn sub64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x1f, dst, src, 0, 0)
+    }
+    pub const fn mul64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x27, dst, 0, 0, imm)
+    }
+    pub const fn mul64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x2f, dst, src, 0, 0)
+    }
+    pub const fn div64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x37, dst, 0, 0, imm)
+    }
+    pub const fn div64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x3f, dst, src, 0, 0)
+    }
+    pub const fn mod64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x97, dst, 0, 0, imm)
+    }
+    pub const fn mod64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x9f, dst, src, 0, 0)
+    }
+    pub const fn neg64(dst: u8) -> Self {
+        Self::new(0x87, dst, 0, 0, 0)
+    }
 
-    pub const fn or64_reg(dst: u8, src: u8) -> Self { Self::new(0x4f, dst, src, 0, 0) }
-    pub const fn and64_imm(dst: u8, imm: i32) -> Self { Self::new(0x57, dst, 0, 0, imm) }
-    pub const fn and64_reg(dst: u8, src: u8) -> Self { Self::new(0x5f, dst, src, 0, 0) }
-    pub const fn xor64_reg(dst: u8, src: u8) -> Self { Self::new(0xaf, dst, src, 0, 0) }
-    pub const fn lsh64_imm(dst: u8, imm: i32) -> Self { Self::new(0x67, dst, 0, 0, imm) }
-    pub const fn rsh64_imm(dst: u8, imm: i32) -> Self { Self::new(0x77, dst, 0, 0, imm) }
+    pub const fn or64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x4f, dst, src, 0, 0)
+    }
+    pub const fn and64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x57, dst, 0, 0, imm)
+    }
+    pub const fn and64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0x5f, dst, src, 0, 0)
+    }
+    pub const fn xor64_reg(dst: u8, src: u8) -> Self {
+        Self::new(0xaf, dst, src, 0, 0)
+    }
+    pub const fn lsh64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x67, dst, 0, 0, imm)
+    }
+    pub const fn rsh64_imm(dst: u8, imm: i32) -> Self {
+        Self::new(0x77, dst, 0, 0, imm)
+    }
 
     // --- Memoria (pila R10 o puntero de mapa verificado) ---
     /// `dst = *(u32*)(src + off)`
-    pub const fn ldx_w(dst: u8, src: u8, off: i16) -> Self { Self::new(0x61, dst, src, off, 0) }
+    pub const fn ldx_w(dst: u8, src: u8, off: i16) -> Self {
+        Self::new(0x61, dst, src, off, 0)
+    }
     /// `dst = *(u64*)(src + off)`
-    pub const fn ldx_dw(dst: u8, src: u8, off: i16) -> Self { Self::new(0x79, dst, src, off, 0) }
+    pub const fn ldx_dw(dst: u8, src: u8, off: i16) -> Self {
+        Self::new(0x79, dst, src, off, 0)
+    }
     /// `*(u32*)(dst + off) = src`
-    pub const fn stx_w(dst: u8, src: u8, off: i16) -> Self { Self::new(0x63, dst, src, off, 0) }
+    pub const fn stx_w(dst: u8, src: u8, off: i16) -> Self {
+        Self::new(0x63, dst, src, off, 0)
+    }
     /// `*(u64*)(dst + off) = src`
-    pub const fn stx_dw(dst: u8, src: u8, off: i16) -> Self { Self::new(0x7b, dst, src, off, 0) }
+    pub const fn stx_dw(dst: u8, src: u8, off: i16) -> Self {
+        Self::new(0x7b, dst, src, off, 0)
+    }
     /// `lock *(u64*)(dst + off) += src`
-    pub const fn atomic_add_dw(dst: u8, src: u8, off: i16) -> Self { Self::new(0xdb, dst, src, off, 0) }
+    pub const fn atomic_add_dw(dst: u8, src: u8, off: i16) -> Self {
+        Self::new(0xdb, dst, src, off, 0)
+    }
 
     // --- Control de flujo ---
-    pub const fn ja(off: i16) -> Self { Self::new(0x05, 0, 0, off, 0) }
+    pub const fn ja(off: i16) -> Self {
+        Self::new(0x05, 0, 0, off, 0)
+    }
     pub const fn jmp_imm(cond: CondicionSalto, dst: u8, imm: i32, off: i16) -> Self {
         Self::new(cond.opcode_imm(), dst, 0, off, imm)
     }
     pub const fn jmp_reg(cond: CondicionSalto, dst: u8, src: u8, off: i16) -> Self {
         Self::new(cond.opcode_reg(), dst, src, off, 0)
     }
-    pub const fn call(helper_id: i32) -> Self { Self::new(0x85, 0, 0, 0, helper_id) }
-    pub const fn exit() -> Self { Self::new(0x95, 0, 0, 0, 0) }
+    pub const fn call(helper_id: i32) -> Self {
+        Self::new(0x85, 0, 0, 0, helper_id)
+    }
+    pub const fn exit() -> Self {
+        Self::new(0x95, 0, 0, 0, 0)
+    }
 
     // --- Instrucciones anchas de 16 bytes (2 slots `BpfInsn`) ---
     /// Carga una constante de 64 bits en `dst`.

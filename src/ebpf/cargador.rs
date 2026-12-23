@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::ffi::{c_long, CString};
 use std::fs;
 use std::io::Error;
-use std::mem::{size_of, zeroed};
 use std::marker::PhantomData;
+use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -153,10 +153,7 @@ impl Drop for SesionEbpf {
 
 impl SesionEbpf {
     /// Crea los mapas, parchea los FDs y verifica/carga el bytecode en el kernel sin adjuntarlo.
-    pub fn cargar_sin_adjuntar(
-        programa: &ProgramaEbpf,
-        nombre_prog: &str,
-    ) -> Result<Self, String> {
+    pub fn cargar_sin_adjuntar(programa: &ProgramaEbpf, nombre_prog: &str) -> Result<Self, String> {
         let mut ensamblador = programa.ensamblador.clone();
         let mut mapas = HashMap::new();
 
@@ -191,15 +188,17 @@ impl SesionEbpf {
 
         // 3. Cargar y verificar el bytecode (JIT ARM64/x86_64)
         let insns = ensamblador.instrucciones();
-        let prog_fd = match cargar_programa_bpf(programa.contrato.tipo_programa() as u32, insns, nombre_prog) {
-            Ok(fd) => fd,
-            Err(e) => {
-                for (_, m) in mapas.drain() {
-                    cerrar_fd(m.fd);
+        let prog_fd =
+            match cargar_programa_bpf(programa.contrato.tipo_programa() as u32, insns, nombre_prog)
+            {
+                Ok(fd) => fd,
+                Err(e) => {
+                    for (_, m) in mapas.drain() {
+                        cerrar_fd(m.fd);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
 
         Ok(Self {
             contrato: programa.contrato.clone(),
@@ -211,10 +210,7 @@ impl SesionEbpf {
     }
 
     /// Carga, verifica y adjunta el programa al punto de enganche en todos los CPUs activos.
-    pub fn cargar_y_adjuntar(
-        programa: &ProgramaEbpf,
-        nombre_prog: &str,
-    ) -> Result<Self, String> {
+    pub fn cargar_y_adjuntar(programa: &ProgramaEbpf, nombre_prog: &str) -> Result<Self, String> {
         let mut sesion = Self::cargar_sin_adjuntar(programa, nombre_prog)?;
         sesion.adjuntar()?;
         Ok(sesion)
@@ -232,6 +228,7 @@ impl SesionEbpf {
                 // En Linux, PERF_EVENT_IOC_SET_BPF adjunta al prog_array global del tracepoint
                 // (cubre todos los CPUs con un único perf_event ancla, igual que libbpf).
                 let cpu = cpus_online().into_iter().next().unwrap_or(0);
+                // SAFETY: PerfEventAttr es una estructura C POD donde todos los campos a cero son válidos.
                 let mut attr: PerfEventAttr = unsafe { zeroed() };
                 attr.type_ = PERF_TYPE_TRACEPOINT;
                 attr.size = size_of::<PerfEventAttr>() as u32;
@@ -254,6 +251,7 @@ impl SesionEbpf {
                 let c_simbolo = CString::new(simbolo.as_str())
                     .map_err(|_| format!("Símbolo kprobe con byte NUL inválido: '{}'", simbolo))?;
                 let cpu = cpus_online().into_iter().next().unwrap_or(0);
+                // SAFETY: PerfEventAttr es una estructura C POD donde todos los campos a cero son válidos.
                 let mut attr: PerfEventAttr = unsafe { zeroed() };
                 attr.type_ = pmu_type;
                 attr.size = size_of::<PerfEventAttr>() as u32;
@@ -291,7 +289,10 @@ impl SesionEbpf {
         match mapa.descriptor.tipo {
             TipoMapaBpf::Array => {
                 let k32 = u32::try_from(clave).map_err(|_| {
-                    format!("Clave {} fuera de rango u32 para mapa Array '{}'", clave, nombre_mapa)
+                    format!(
+                        "Clave {} fuera de rango u32 para mapa Array '{}'",
+                        clave, nombre_mapa
+                    )
                 })?;
                 if k32 >= mapa.descriptor.max_entries {
                     return Ok(None);
@@ -316,6 +317,7 @@ impl SesionEbpf {
                     value_or_next: &mut val as *mut u64 as u64,
                     flags: 0,
                 };
+                // SAFETY: attr y los búferes de clave/valor permanecen válidos durante la syscall SYS_BPF.
                 let ret = unsafe {
                     syscall(
                         sys::SYS_BPF,
@@ -329,7 +331,10 @@ impl SesionEbpf {
                     if err.raw_os_error() == Some(ENOENT) {
                         return Ok(None);
                     }
-                    return Err(format!("BPF_MAP_LOOKUP_ELEM falló en '{}': {}", nombre_mapa, err));
+                    return Err(format!(
+                        "BPF_MAP_LOOKUP_ELEM falló en '{}': {}",
+                        nombre_mapa, err
+                    ));
                 }
                 Ok(Some(val))
             }
@@ -350,7 +355,10 @@ impl SesionEbpf {
         match mapa.descriptor.tipo {
             TipoMapaBpf::Array => {
                 let k32 = u32::try_from(clave).map_err(|_| {
-                    format!("Clave {} fuera de rango u32 para mapa Array '{}'", clave, nombre_mapa)
+                    format!(
+                        "Clave {} fuera de rango u32 para mapa Array '{}'",
+                        clave, nombre_mapa
+                    )
                 })?;
                 let attr = BpfMapElemAttr {
                     map_fd: mapa.fd as u32,
@@ -385,7 +393,10 @@ impl SesionEbpf {
             .get(nombre_mapa)
             .ok_or_else(|| format!("Mapa '{}' no existe en la sesión eBPF", nombre_mapa))?;
         if mapa.descriptor.tipo != TipoMapaBpf::Hash {
-            return Err(format!("Solo los mapas 'mapa_hash' permiten borrar claves ('{}')", nombre_mapa));
+            return Err(format!(
+                "Solo los mapas 'mapa_hash' permiten borrar claves ('{}')",
+                nombre_mapa
+            ));
         }
         let attr = BpfMapElemAttr {
             map_fd: mapa.fd as u32,
@@ -394,6 +405,7 @@ impl SesionEbpf {
             value_or_next: 0,
             flags: 0,
         };
+        // SAFETY: attr y el puntero de clave permanecen válidos durante la syscall SYS_BPF.
         let ret = unsafe {
             syscall(
                 sys::SYS_BPF,
@@ -407,7 +419,10 @@ impl SesionEbpf {
             if err.raw_os_error() == Some(ENOENT) {
                 return Ok(false);
             }
-            return Err(format!("BPF_MAP_DELETE_ELEM falló en '{}': {}", nombre_mapa, err));
+            return Err(format!(
+                "BPF_MAP_DELETE_ELEM falló en '{}': {}",
+                nombre_mapa, err
+            ));
         }
         Ok(true)
     }
@@ -451,6 +466,7 @@ impl SesionEbpf {
                         value_or_next: &mut siguiente as *mut u64 as u64,
                         flags: 0,
                     };
+                    // SAFETY: attr y los punteros de clave actual/siguiente son válidos durante SYS_BPF.
                     let ret = unsafe {
                         syscall(
                             sys::SYS_BPF,
@@ -510,6 +526,7 @@ impl SesionEbpf {
             return Err("La sesión eBPF no declara ningún mapa de tipo 'ringbuf'".to_string());
         }
 
+        // SAFETY: epoll_create1(EPOLL_CLOEXEC) no dereferencia punteros ni rompe invariantes.
         let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
             return Err(format!("epoll_create1 falló: {}", Error::last_os_error()));
@@ -520,9 +537,9 @@ impl SesionEbpf {
                 events: libc::EPOLLIN as u32,
                 u64: idx as u64,
             };
-            let ret = unsafe {
-                libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, anillo.map_fd, &mut ev)
-            };
+            // SAFETY: epoll_fd y anillo.map_fd son descriptores válidos y ev apunta a memoria en pila.
+            let ret =
+                unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, anillo.map_fd, &mut ev) };
             if ret < 0 {
                 let err = Error::last_os_error();
                 cerrar_fd(epoll_fd);
@@ -543,6 +560,7 @@ impl SesionEbpf {
 
 fn cerrar_fd(fd: i32) {
     if fd >= 0 {
+        // SAFETY: fd >= 0 es un descriptor abierto gestionado por este módulo.
         unsafe {
             syscall(sys::SYS_CLOSE, fd as c_long);
         }
@@ -568,6 +586,7 @@ fn crear_mapa_bpf(desc: &DescriptorMapa) -> Result<i32, String> {
         numa_node: 0,
         map_name: formatear_nombre_bpf(&desc.nombre),
     };
+    // SAFETY: attr referencia un BpfMapCreateAttr válido durante la syscall SYS_BPF.
     let fd = unsafe {
         syscall(
             sys::SYS_BPF,
@@ -630,6 +649,7 @@ fn cargar_programa_bpf(
         prog_flags: 0,
         prog_name: formatear_nombre_bpf(nombre_prog),
     };
+    // SAFETY: attr y los búferes de instrucciones, licencia y log viven durante SYS_BPF.
     let prog_fd = unsafe {
         syscall(
             sys::SYS_BPF,
@@ -640,7 +660,10 @@ fn cargar_programa_bpf(
     } as i32;
     if prog_fd < 0 {
         let err = Error::last_os_error();
-        let fin = log_buf.iter().position(|&b| b == 0).unwrap_or(log_buf.len());
+        let fin = log_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(log_buf.len());
         let log = String::from_utf8_lossy(&log_buf[..fin]).trim().to_string();
         return Err(if log.is_empty() {
             format!("BPF_PROG_LOAD falló ({}) sin registro del verificador", err)
@@ -652,6 +675,7 @@ fn cargar_programa_bpf(
 }
 
 fn bpf_lookup_raw(attr: &BpfMapElemAttr, nombre: &str) -> Result<(), String> {
+    // SAFETY: attr y los búferes de clave/valor permanecen válidos durante la syscall SYS_BPF.
     let ret = unsafe {
         syscall(
             sys::SYS_BPF,
@@ -671,6 +695,7 @@ fn bpf_lookup_raw(attr: &BpfMapElemAttr, nombre: &str) -> Result<(), String> {
 }
 
 fn bpf_update_raw(attr: &BpfMapElemAttr, nombre: &str) -> Result<(), String> {
+    // SAFETY: attr referencia un BpfMapElemAttr válido durante la syscall SYS_BPF.
     let ret = unsafe {
         syscall(
             sys::SYS_BPF,
@@ -690,6 +715,7 @@ fn bpf_update_raw(attr: &BpfMapElemAttr, nombre: &str) -> Result<(), String> {
 }
 
 fn abrir_y_adjuntar_perf(attr: &PerfEventAttr, cpu: i32, prog_fd: i32) -> Result<i32, String> {
+    // SAFETY: attr referencia un PerfEventAttr inicializado durante SYS_PERF_EVENT_OPEN.
     let pfd = unsafe {
         syscall(
             sys::SYS_PERF_EVENT_OPEN,
@@ -703,12 +729,30 @@ fn abrir_y_adjuntar_perf(attr: &PerfEventAttr, cpu: i32, prog_fd: i32) -> Result
     if pfd < 0 {
         return Err(format!("perf_event_open: {}", Error::last_os_error()));
     }
-    if unsafe { syscall(sys::SYS_IOCTL, pfd as c_long, PERF_EVENT_IOC_SET_BPF, prog_fd as c_long) } < 0 {
+    // SAFETY: pfd es un descriptor perf_event abierto y el argumento de ioctl es válido.
+    if unsafe {
+        syscall(
+            sys::SYS_IOCTL,
+            pfd as c_long,
+            PERF_EVENT_IOC_SET_BPF,
+            prog_fd as c_long,
+        )
+    } < 0
+    {
         let err = Error::last_os_error();
         cerrar_fd(pfd);
         return Err(format!("PERF_EVENT_IOC_SET_BPF: {}", err));
     }
-    if unsafe { syscall(sys::SYS_IOCTL, pfd as c_long, PERF_EVENT_IOC_ENABLE, 0 as c_long) } < 0 {
+    // SAFETY: pfd es un descriptor perf_event abierto y el argumento de ioctl es válido.
+    if unsafe {
+        syscall(
+            sys::SYS_IOCTL,
+            pfd as c_long,
+            PERF_EVENT_IOC_ENABLE,
+            0 as c_long,
+        )
+    } < 0
+    {
         let err = Error::last_os_error();
         cerrar_fd(pfd);
         return Err(format!("PERF_EVENT_IOC_ENABLE: {}", err));
@@ -719,16 +763,22 @@ fn abrir_y_adjuntar_perf(attr: &PerfEventAttr, cpu: i32, prog_fd: i32) -> Result
 fn leer_tracepoint_id(categoria: &str, evento: &str) -> Result<u64, String> {
     let candidatos = [
         format!("/sys/kernel/tracing/events/{}/{}/id", categoria, evento),
-        format!("/sys/kernel/debug/tracing/events/{}/{}/id", categoria, evento),
+        format!(
+            "/sys/kernel/debug/tracing/events/{}/{}/id",
+            categoria, evento
+        ),
     ];
     for ruta in &candidatos {
         if Path::new(ruta).exists() {
             let contenido = fs::read_to_string(ruta)
                 .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
-            return contenido
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("ID de tracepoint inválido en '{}': '{}'", ruta, contenido.trim()));
+            return contenido.trim().parse::<u64>().map_err(|_| {
+                format!(
+                    "ID de tracepoint inválido en '{}': '{}'",
+                    ruta,
+                    contenido.trim()
+                )
+            });
         }
     }
     Err(format!(
@@ -739,8 +789,8 @@ fn leer_tracepoint_id(categoria: &str, evento: &str) -> Result<u64, String> {
 
 fn leer_pmu_kprobe_type() -> Result<u32, String> {
     let ruta = "/sys/bus/event_source/devices/kprobe/type";
-    let contenido = fs::read_to_string(ruta)
-        .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+    let contenido =
+        fs::read_to_string(ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
     contenido
         .trim()
         .parse::<u32>()
@@ -794,8 +844,11 @@ impl EventoRingBuf {
     /// Decodifica el payload como palabras `u64` little-endian (formato de `k_ringbuf_enviar`).
     pub fn campos_u64(&self) -> Vec<u64> {
         self.datos
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
             .collect()
     }
 }
@@ -825,6 +878,7 @@ impl AnilloMmap {
             ));
         }
 
+        // SAFETY: map_fd es un mapa ringbuf BPF válido y la longitud está alineada al tamaño de página.
         let cons_ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -850,6 +904,7 @@ impl AnilloMmap {
             .checked_add(doble)
             .ok_or_else(|| format!("Desbordamiento de mmap en ringbuf '{}'", nombre))?;
 
+        // SAFETY: map_fd es un mapa ringbuf BPF válido y la longitud está alineada al tamaño de página.
         let prod_ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -862,6 +917,7 @@ impl AnilloMmap {
         };
         if prod_ptr == libc::MAP_FAILED {
             let err = Error::last_os_error();
+            // SAFETY: los punteros provienen de un mmap previo exitoso y se liberan con su longitud exacta.
             unsafe {
                 libc::munmap(cons_ptr, page_size);
             }
@@ -871,6 +927,7 @@ impl AnilloMmap {
             ));
         }
 
+        // SAFETY: prod_ptr cubre al menos page_size + ring_size bytes mapeados contiguamente.
         let data_ptr = unsafe { (prod_ptr as *const u8).add(page_size) };
         Ok(Self {
             nombre,
@@ -885,6 +942,7 @@ impl AnilloMmap {
     }
 
     fn drenar(&self, salida: &mut Vec<EventoRingBuf>) -> usize {
+        // SAFETY: los punteros al anillo y contadores atómicos apuntan a memoria válida de tamaño ring_size.
         unsafe {
             let cons_atomic = &*(self.cons_ptr as *const AtomicUsize);
             let prod_atomic = &*(self.prod_ptr as *const AtomicUsize);
@@ -902,6 +960,7 @@ impl AnilloMmap {
 
 impl Drop for AnilloMmap {
     fn drop(&mut self) {
+        // SAFETY: los punteros provienen de un mmap previo exitoso y se liberan con su longitud exacta.
         unsafe {
             libc::munmap(self.prod_ptr, self.prod_mmap_len);
             libc::munmap(self.cons_ptr, self.page_size);
@@ -945,6 +1004,7 @@ impl ConsumidorRingBuf<'_> {
         }
 
         let mut listos = vec![libc::epoll_event { events: 0, u64: 0 }; self.anillos.len().max(1)];
+        // SAFETY: epoll_fd es válido y listos tiene capacidad suficiente para el máximo indicado.
         let n = unsafe {
             libc::epoll_wait(
                 self.epoll_fd,
@@ -972,6 +1032,7 @@ impl ConsumidorRingBuf<'_> {
 }
 
 fn tamano_pagina_so() -> Result<usize, String> {
+    // SAFETY: sysconf(_SC_PAGESIZE) es una consulta POSIX sin punteros.
     let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if ps <= 0 {
         return Err(format!(
@@ -1160,7 +1221,9 @@ k_mapa_inc("por_uid", uid)
         let cons = AtomicUsize::new(0);
         let prod = AtomicUsize::new(0);
 
-        let escribir = |off: usize, hdr: u32, campos: &[u64]| unsafe {
+        let escribir = |off: usize, hdr: u32, campos: &[u64]|
+            // SAFETY: el búfer de prueba tiene espacio suficiente en off para cabecera y campos u64.
+            unsafe {
             let p = base.add(off);
             (p as *mut u32).write(hdr);
             (p.add(4) as *mut u32).write(0);
@@ -1178,7 +1241,9 @@ k_mapa_inc("por_uid", uid)
         prod.store(72, Ordering::Release);
 
         let mut eventos = Vec::new();
-        let n1 = unsafe { drenar_anillo_raw("eventos", &cons, &prod, base, ring_size, &mut eventos) };
+        // SAFETY: los punteros al anillo y contadores atómicos apuntan a memoria válida de tamaño ring_size.
+        let n1 =
+            unsafe { drenar_anillo_raw("eventos", &cons, &prod, base, ring_size, &mut eventos) };
         assert_eq!(n1, 1);
         assert_eq!(eventos.len(), 1);
         assert_eq!(eventos[0].campos_u64(), vec![101, 1000, 999_999]);
@@ -1186,10 +1251,13 @@ k_mapa_inc("por_uid", uid)
         assert_eq!(cons.load(Ordering::Acquire), 48);
 
         // El productor confirma el registro en offset 48 (limpia BUSY_BIT)
+        // SAFETY: los punteros al anillo y contadores atómicos apuntan a memoria válida de tamaño ring_size.
         unsafe {
             (*(base.add(48) as *const AtomicU32)).store(16, Ordering::Release);
         }
-        let n2 = unsafe { drenar_anillo_raw("eventos", &cons, &prod, base, ring_size, &mut eventos) };
+        // SAFETY: los punteros al anillo y contadores atómicos apuntan a memoria válida de tamaño ring_size.
+        let n2 =
+            unsafe { drenar_anillo_raw("eventos", &cons, &prod, base, ring_size, &mut eventos) };
         assert_eq!(n2, 1);
         assert_eq!(eventos.len(), 2);
         assert_eq!(eventos[1].campos_u64(), vec![202, 2000]);

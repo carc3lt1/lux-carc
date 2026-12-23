@@ -325,10 +325,7 @@ fn validar_ident_kernel(s: &str, etiqueta: &str, linea: usize) -> Result<(), Str
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if !valido {
-        return Err(format!(
-            "Línea {}: {} inválido '{}'",
-            linea, etiqueta, s
-        ));
+        return Err(format!("Línea {}: {} inválido '{}'", linea, etiqueta, s));
     }
     Ok(())
 }
@@ -428,8 +425,8 @@ mod tests {
 
     #[test]
     fn rechaza_path_traversal_en_tracepoint() {
-        let err = analizar_capacidades_ebpf(&[pide("ebpf", Some("traza:../etc/passwd"), 1)])
-            .unwrap_err();
+        let err =
+            analizar_capacidades_ebpf(&[pide("ebpf", Some("traza:../etc/passwd"), 1)]).unwrap_err();
         assert!(err.contains("tracepoint inválido"));
     }
 

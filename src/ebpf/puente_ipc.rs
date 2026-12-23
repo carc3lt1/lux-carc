@@ -286,7 +286,13 @@ mod tests {
         ];
         let mut seq = 0u64;
         let mut stats = EstadisticasPuente::default();
-        bombear_lote_ipc(&destino, &lote, "tracepoint:sched/sched_process_exec", &mut seq, &mut stats);
+        bombear_lote_ipc(
+            &destino,
+            &lote,
+            "tracepoint:sched/sched_process_exec",
+            &mut seq,
+            &mut stats,
+        );
 
         assert_eq!(stats.enviados, 2);
         assert_eq!(stats.errores, 0);
@@ -332,7 +338,13 @@ mod tests {
         let ev = evento_sintetico("eventos", &[8218, 0, 14963171473584]);
         let mut seq = 0u64;
         let mut stats = EstadisticasPuente::default();
-        bombear_lote_ipc(&destino, &[ev], "kprobe:do_sys_openat2", &mut seq, &mut stats);
+        bombear_lote_ipc(
+            &destino,
+            &[ev],
+            "kprobe:do_sys_openat2",
+            &mut seq,
+            &mut stats,
+        );
 
         detener.store(true, Ordering::Relaxed);
 
@@ -409,7 +421,11 @@ k_ringbuf_enviar("eventos", pid, uid, ts)
             stats,
             recibidos.first().map(|m| m.carga.as_str()).unwrap_or("-")
         );
-        assert!(recibidos.len() >= 5, "esperados >= 5 mensajes IPC, recibidos {}", recibidos.len());
+        assert!(
+            recibidos.len() >= 5,
+            "esperados >= 5 mensajes IPC, recibidos {}",
+            recibidos.len()
+        );
         assert_eq!(stats.errores, 0);
         assert!(recibidos[0].carga.contains("\"mapa\":\"eventos\""));
     }

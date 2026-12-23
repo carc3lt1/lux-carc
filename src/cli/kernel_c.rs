@@ -10,7 +10,9 @@ fn mostrar_ayuda() {
     println!("Uso: lux kernel-c <subcomando> [opciones]");
     println!();
     println!("Subcomandos:");
-    println!("  inspeccionar <archivo.lux>                 Valida contrato Ring 0 y muestra resumen");
+    println!(
+        "  inspeccionar <archivo.lux>                 Valida contrato Ring 0 y muestra resumen"
+    );
     println!("  compilar <archivo.lux> [opciones]          Genera un driver C nativo (obj-y) para Linux 6.6+");
     println!();
     println!("Opciones de 'compilar':");
@@ -38,8 +40,8 @@ fn cmd_inspeccionar(args: &[String]) -> Result<(), String> {
     let ruta = args
         .first()
         .ok_or_else(|| "Uso: lux kernel-c inspeccionar <archivo.lux>".to_string())?;
-    let codigo = fs::read_to_string(ruta)
-        .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+    let codigo =
+        fs::read_to_string(ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
 
     let opts = OpcionesKernelC {
         archivo_origen: Some(ruta.clone()),
@@ -126,8 +128,8 @@ fn cmd_compilar(args: &[String]) -> Result<(), String> {
     })?;
     opts.archivo_origen = Some(ruta.clone());
 
-    let codigo = fs::read_to_string(&ruta)
-        .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+    let codigo =
+        fs::read_to_string(&ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
     let prog = compilar_fuente_kernel_c(&codigo, &opts)?;
 
     let ruta_salida = salida.unwrap_or_else(|| "lux_core.c".to_string());

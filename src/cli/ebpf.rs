@@ -35,15 +35,17 @@ fn imprimir_ayuda() {
     println!("  --segundos <N>        Duración en segundos antes de descargar (por defecto: 5)");
     println!("  --intervalo-ms <M>    Frecuencia de lectura de mapas en ms (por defecto: 1000)");
     println!("  --json                Imprime el volcado final de mapas en formato JSON");
-    println!("  --ipc <host:puerto>   Reenvía eventos ringbuf vía LUXKIPC01 cifrado a un NucleoLux");
+    println!(
+        "  --ipc <host:puerto>   Reenvía eventos ringbuf vía LUXKIPC01 cifrado a un NucleoLux"
+    );
     println!("  --destino <uri>       Destino IPC en el NucleoLux (por defecto: lux://proc/ebpf)");
     println!("  --asunto <texto>      Asunto del mensaje IPC (por defecto: ebpf.evento)");
     println!("  --clave <secreto>     Clave compartida LUXKIPC01 (o env LUX_IPC_CLAVE)");
 }
 
 fn compilar_desde_archivo(ruta: &str) -> Result<ProgramaEbpf, String> {
-    let codigo = fs::read_to_string(ruta)
-        .map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
+    let codigo =
+        fs::read_to_string(ruta).map_err(|e| format!("No se pudo leer '{}': {}", ruta, e))?;
     let programa = parser::parsear(&codigo)?;
     compilar_ebpf(&programa)
 }
@@ -86,7 +88,11 @@ fn formatear_inspeccion(ruta: &str, prog: &ProgramaEbpf, mostrar_hex: bool) -> S
     out.push_str(&format!("Pila usada:    {} / 512 bytes\n", prog.bytes_pila));
     out.push_str(&format!(
         "Log kernel:    {}\n",
-        if prog.contrato.log_habilitado { "habilitado" } else { "silencioso" }
+        if prog.contrato.log_habilitado {
+            "habilitado"
+        } else {
+            "silencioso"
+        }
     ));
 
     if prog.contrato.mapas.is_empty() {
@@ -135,11 +141,16 @@ fn cmd_inspeccionar(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--hex" => mostrar_hex = true,
             otro if otro.starts_with('-') => {
-                return Err(format!("Opción desconocida en 'lux ebpf inspeccionar': '{}'", otro));
+                return Err(format!(
+                    "Opción desconocida en 'lux ebpf inspeccionar': '{}'",
+                    otro
+                ));
             }
             valor => {
                 if ruta.is_some() {
-                    return Err("Solo se admite un archivo '.lux' en 'lux ebpf inspeccionar'".to_string());
+                    return Err(
+                        "Solo se admite un archivo '.lux' en 'lux ebpf inspeccionar'".to_string(),
+                    );
                 }
                 ruta = Some(valor.to_string());
             }
@@ -172,11 +183,16 @@ fn cmd_compilar(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             otro if otro.starts_with('-') => {
-                return Err(format!("Opción desconocida en 'lux ebpf compilar': '{}'", otro));
+                return Err(format!(
+                    "Opción desconocida en 'lux ebpf compilar': '{}'",
+                    otro
+                ));
             }
             valor => {
                 if entrada.is_some() {
-                    return Err("Solo se admite un archivo de entrada en 'lux ebpf compilar'".to_string());
+                    return Err(
+                        "Solo se admite un archivo de entrada en 'lux ebpf compilar'".to_string(),
+                    );
                 }
                 entrada = Some(valor.to_string());
                 i += 1;
@@ -285,11 +301,16 @@ fn parsear_opciones_ejecutar(args: &[String]) -> Result<OpcionesEjecutar, String
                 i += 2;
             }
             otro if otro.starts_with('-') => {
-                return Err(format!("Opción desconocida en 'lux ebpf ejecutar': '{}'", otro));
+                return Err(format!(
+                    "Opción desconocida en 'lux ebpf ejecutar': '{}'",
+                    otro
+                ));
             }
             valor => {
                 if ruta.is_some() {
-                    return Err("Solo se admite un archivo '.lux' en 'lux ebpf ejecutar'".to_string());
+                    return Err(
+                        "Solo se admite un archivo '.lux' en 'lux ebpf ejecutar'".to_string()
+                    );
                 }
                 ruta = Some(valor.to_string());
                 i += 1;
@@ -320,7 +341,13 @@ fn nombre_programa_desde_ruta(ruta: &str) -> String {
         .unwrap_or("lux_ebpf");
     let limpio: String = base
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(11)
         .collect();
     if limpio.is_empty() {
@@ -484,7 +511,14 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
 
     if opts.en_json {
         let ipc_opt = puente_ipc.as_ref().map(|_| &stats_ipc);
-        imprimir_json_final(&prog, &sesion, &mapas_kv, &eventos_json, ipc_opt, opts.segundos)?;
+        imprimir_json_final(
+            &prog,
+            &sesion,
+            &mapas_kv,
+            &eventos_json,
+            ipc_opt,
+            opts.segundos,
+        )?;
     } else {
         if !mapas_kv.is_empty() {
             println!("=== VOLCADO FINAL ({}s) ===", opts.segundos);
@@ -542,7 +576,11 @@ fn imprimir_json_final(
         .iter()
         .map(|ev| {
             let campos: Vec<String> = ev.campos_u64().iter().map(|v| v.to_string()).collect();
-            format!("{{\"mapa\":\"{}\",\"campos\":[{}]}}", ev.mapa, campos.join(","))
+            format!(
+                "{{\"mapa\":\"{}\",\"campos\":[{}]}}",
+                ev.mapa,
+                campos.join(",")
+            )
         })
         .collect();
     let bloque_ipc = match stats_ipc {
@@ -569,7 +607,10 @@ fn imprimir_json_final(
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
     let _ = parsear_opciones_ejecutar(args)?;
-    Err("El subcomando 'lux ebpf ejecutar' solo está soportado en Linux y Android (SYS_bpf)".to_string())
+    Err(
+        "El subcomando 'lux ebpf ejecutar' solo está soportado en Linux y Android (SYS_bpf)"
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -638,7 +679,7 @@ k_mapa_inc("execs", 0)
         .expect("compilación CLI exitosa");
 
         let bytes = fs::read(&out).expect("debe existir archivo .ebpf");
-        assert!(bytes.len() >= 16 && bytes.len() % 8 == 0);
+        assert!(bytes.len() >= 16 && bytes.len().is_multiple_of(8));
         let _ = fs::remove_dir_all(&dir);
     }
 
