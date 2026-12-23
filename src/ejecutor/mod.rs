@@ -1405,6 +1405,15 @@ fn ejecutar_interno_origen(
     limites: LimitesEjecucion,
 ) -> Result<(EstadoHost, Result<(), String>), String> {
     estado.permisos_actuales = caps.serializar_permisos();
+    struct GuardiaPuenteKernel(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for GuardiaPuenteKernel {
+        fn drop(&mut self) {
+            if let Some(ref detener) = self.0 {
+                detener.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let mut _guardia_puente_kernel = GuardiaPuenteKernel(None);
     let es_raiz_kernel = caps.kernel && estado.kernel_pid == 0;
     if es_raiz_kernel {
         if let Ok(pid) = estado.nucleo.registrar_proceso(
@@ -1418,6 +1427,20 @@ fn ejecutar_interno_origen(
                 .nucleo
                 .actualizar_estado(pid, crate::kernel::EstadoProceso::Ejecutando);
             estado.kernel_pid = pid;
+        }
+    
+        if let Ok(bind_addr) = std::env::var("LUX_KERNEL_PUENTE") {
+            let bind_addr = bind_addr.trim().to_string();
+            if !bind_addr.is_empty() {
+                let clave = obtener_clave_puente_kernel()?;
+                let (addr_local, detener) = crate::enjambre::iniciar_puente_kernel_remoto(
+                    &bind_addr,
+                    clave,
+                    std::sync::Arc::clone(&estado.nucleo),
+                )?;
+                eprintln!("[lux-kernel] Puente LUXKIPC01 activo en {}", addr_local);
+                _guardia_puente_kernel.0 = Some(detener);
+            }
         }
     }
     let es_replay = matches!(estado.caja_negra, ModoCajaNegra::Reproducir(_));
