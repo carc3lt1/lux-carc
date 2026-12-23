@@ -35,6 +35,10 @@ fn imprimir_ayuda() {
     println!("  --segundos <N>        Duración en segundos antes de descargar (por defecto: 5)");
     println!("  --intervalo-ms <M>    Frecuencia de lectura de mapas en ms (por defecto: 1000)");
     println!("  --json                Imprime el volcado final de mapas en formato JSON");
+    println!("  --ipc <host:puerto>   Reenvía eventos ringbuf vía LUXKIPC01 cifrado a un NucleoLux");
+    println!("  --destino <uri>       Destino IPC en el NucleoLux (por defecto: lux://proc/ebpf)");
+    println!("  --asunto <texto>      Asunto del mensaje IPC (por defecto: ebpf.evento)");
+    println!("  --clave <secreto>     Clave compartida LUXKIPC01 (o env LUX_IPC_CLAVE)");
 }
 
 fn compilar_desde_archivo(ruta: &str) -> Result<ProgramaEbpf, String> {
@@ -204,6 +208,10 @@ struct OpcionesEjecutar {
     segundos: u64,
     intervalo_ms: u64,
     en_json: bool,
+    ipc_nodo: Option<String>,
+    ipc_destino: String,
+    ipc_asunto: String,
+    ipc_clave: Option<String>,
 }
 
 fn parsear_opciones_ejecutar(args: &[String]) -> Result<OpcionesEjecutar, String> {
@@ -211,6 +219,10 @@ fn parsear_opciones_ejecutar(args: &[String]) -> Result<OpcionesEjecutar, String
     let mut segundos: u64 = 5;
     let mut intervalo_ms: u64 = 1000;
     let mut en_json = false;
+    let mut ipc_nodo: Option<String> = None;
+    let mut ipc_destino = "lux://proc/ebpf".to_string();
+    let mut ipc_asunto = "ebpf.evento".to_string();
+    let mut ipc_clave: Option<String> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -243,6 +255,35 @@ fn parsear_opciones_ejecutar(args: &[String]) -> Result<OpcionesEjecutar, String
                 en_json = true;
                 i += 1;
             }
+            "--ipc" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("Falta la dirección host:puerto tras --ipc")?;
+                ipc_nodo = Some(raw.clone());
+                i += 2;
+            }
+            "--destino" => {
+                ipc_destino = args
+                    .get(i + 1)
+                    .ok_or("Falta la URI destino tras --destino")?
+                    .clone();
+                i += 2;
+            }
+            "--asunto" => {
+                ipc_asunto = args
+                    .get(i + 1)
+                    .ok_or("Falta el asunto tras --asunto")?
+                    .clone();
+                i += 2;
+            }
+            "--clave" => {
+                ipc_clave = Some(
+                    args.get(i + 1)
+                        .ok_or("Falta el secreto tras --clave")?
+                        .clone(),
+                );
+                i += 2;
+            }
             otro if otro.starts_with('-') => {
                 return Err(format!("Opción desconocida en 'lux ebpf ejecutar': '{}'", otro));
             }
@@ -257,7 +298,7 @@ fn parsear_opciones_ejecutar(args: &[String]) -> Result<OpcionesEjecutar, String
     }
 
     let ruta = ruta.ok_or(
-        "Uso: lux ebpf ejecutar <archivo.lux> [--segundos N] [--intervalo-ms M] [--json]",
+        "Uso: lux ebpf ejecutar <archivo.lux> [--segundos N] [--intervalo-ms M] [--json] [--ipc host:puerto]",
     )?;
 
     Ok(OpcionesEjecutar {
@@ -265,6 +306,10 @@ fn parsear_opciones_ejecutar(args: &[String]) -> Result<OpcionesEjecutar, String
         segundos,
         intervalo_ms,
         en_json,
+        ipc_nodo,
+        ipc_destino,
+        ipc_asunto,
+        ipc_clave,
     })
 }
 
@@ -291,9 +336,36 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
     use std::time::{Duration, Instant};
 
     use crate::ebpf::cargador::{EventoRingBuf, SesionEbpf};
+    use crate::ebpf::puente_ipc::{bombear_lote_ipc, DestinoIpc, EstadisticasPuente};
 
     let opts = parsear_opciones_ejecutar(args)?;
     let prog = compilar_desde_archivo(&opts.ruta)?;
+
+    let puente_ipc = if let Some(ref nodo) = opts.ipc_nodo {
+        if !prog.contrato.tiene_ringbuf() {
+            return Err(
+                "La opción --ipc requiere que el programa declare al menos un 'ringbuf' en 'pide ebpf'"
+                    .to_string(),
+            );
+        }
+        let clave = opts
+            .ipc_clave
+            .clone()
+            .or_else(|| std::env::var("LUX_IPC_CLAVE").ok())
+            .filter(|k| !k.trim().is_empty())
+            .ok_or("La opción --ipc requiere una clave compartida mediante --clave <secreto> o env LUX_IPC_CLAVE")?;
+        Some(DestinoIpc::Remoto {
+            nodo: nodo.clone(),
+            clave,
+            origen_uri: "lux://sistema/ebpf".to_string(),
+            destino: opts.ipc_destino.clone(),
+            asunto: opts.ipc_asunto.clone(),
+            timeout_ms: 2000,
+        })
+    } else {
+        None
+    };
+
     let nombre_prog = nombre_programa_desde_ruta(&opts.ruta);
     let sesion = SesionEbpf::cargar_y_adjuntar(&prog, &nombre_prog)?;
     let mut ringbufs = if prog.contrato.tiene_ringbuf() {
@@ -302,19 +374,26 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
         None
     };
 
+    let enganche_desc = describir_enganche(&prog.contrato.enganche);
+
     if !opts.en_json {
         let sufijo_rb = match &ringbufs {
             Some(rb) => format!(" | {} ringbuf(s) epoll", rb.cantidad_anillos()),
             None => String::new(),
         };
+        let sufijo_ipc = match &opts.ipc_nodo {
+            Some(nodo) => format!(" | IPC -> {} ({})", nodo, opts.ipc_destino),
+            None => String::new(),
+        };
         println!(
-            "[+] Lux eBPF activo en Ring 0: {} | {} insns | {}B pila | prog_fd={} | ancla CPU {:?}{}",
-            describir_enganche(&prog.contrato.enganche),
+            "[+] Lux eBPF activo en Ring 0: {} | {} insns | {}B pila | prog_fd={} | ancla CPU {:?}{}{}",
+            enganche_desc,
             prog.instrucciones().len(),
             prog.bytes_pila,
             sesion.prog_fd,
             sesion.cpus_adjuntas,
-            sufijo_rb
+            sufijo_rb,
+            sufijo_ipc
         );
     }
 
@@ -332,6 +411,8 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
     let mut siguiente_snapshot = inicio + paso;
     let mut total_eventos_rb: usize = 0;
     let mut eventos_json: Vec<EventoRingBuf> = Vec::new();
+    let mut seq_ipc: u64 = 0;
+    let mut stats_ipc = EstadisticasPuente::default();
 
     while inicio.elapsed() < duracion {
         let ahora = Instant::now();
@@ -346,17 +427,22 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
                 espera.as_millis().clamp(1, i32::MAX as u128) as i32
             };
             let lote = rb.esperar_eventos(timeout_ms)?;
-            for ev in lote {
-                total_eventos_rb += 1;
-                if opts.en_json {
-                    eventos_json.push(ev);
-                } else {
-                    println!(
-                        "[{:>5.2}s] ringbuf:{} -> {:?}",
-                        inicio.elapsed().as_secs_f32(),
-                        ev.mapa,
-                        ev.campos_u64()
-                    );
+            if !lote.is_empty() {
+                if let Some(ref dest) = puente_ipc {
+                    bombear_lote_ipc(dest, &lote, &enganche_desc, &mut seq_ipc, &mut stats_ipc);
+                }
+                for ev in lote {
+                    total_eventos_rb += 1;
+                    if opts.en_json {
+                        eventos_json.push(ev);
+                    } else {
+                        println!(
+                            "[{:>5.2}s] ringbuf:{} -> {:?}",
+                            inicio.elapsed().as_secs_f32(),
+                            ev.mapa,
+                            ev.campos_u64()
+                        );
+                    }
                 }
             }
         } else if !espera.is_zero() {
@@ -374,25 +460,31 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // Drenar cualquier evento residual que haya llegado justo al cerrar la ventana.
     if let Some(ref mut rb) = ringbufs {
-        for ev in rb.drenar_disponibles() {
-            total_eventos_rb += 1;
-            if opts.en_json {
-                eventos_json.push(ev);
-            } else {
-                println!(
-                    "[{:>5.2}s] ringbuf:{} -> {:?}",
-                    inicio.elapsed().as_secs_f32(),
-                    ev.mapa,
-                    ev.campos_u64()
-                );
+        let finales = rb.drenar_disponibles();
+        if !finales.is_empty() {
+            if let Some(ref dest) = puente_ipc {
+                bombear_lote_ipc(dest, &finales, &enganche_desc, &mut seq_ipc, &mut stats_ipc);
+            }
+            for ev in finales {
+                total_eventos_rb += 1;
+                if opts.en_json {
+                    eventos_json.push(ev);
+                } else {
+                    println!(
+                        "[{:>5.2}s] ringbuf:{} -> {:?}",
+                        inicio.elapsed().as_secs_f32(),
+                        ev.mapa,
+                        ev.campos_u64()
+                    );
+                }
             }
         }
     }
 
     if opts.en_json {
-        imprimir_json_final(&prog, &sesion, &mapas_kv, &eventos_json, opts.segundos)?;
+        let ipc_opt = puente_ipc.as_ref().map(|_| &stats_ipc);
+        imprimir_json_final(&prog, &sesion, &mapas_kv, &eventos_json, ipc_opt, opts.segundos)?;
     } else {
         if !mapas_kv.is_empty() {
             println!("=== VOLCADO FINAL ({}s) ===", opts.segundos);
@@ -400,6 +492,12 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
         }
         if prog.contrato.tiene_ringbuf() {
             println!("[+] Total eventos ringbuf recibidos: {}", total_eventos_rb);
+        }
+        if puente_ipc.is_some() {
+            println!(
+                "[+] Puente IPC: enviados={}, backpressure={}, errores={}",
+                stats_ipc.enviados, stats_ipc.rechazados_backpressure, stats_ipc.errores
+            );
         }
         println!("[+] Programa eBPF descargado limpiamente.");
     }
@@ -428,6 +526,7 @@ fn imprimir_json_final(
     sesion: &crate::ebpf::cargador::SesionEbpf,
     mapas_kv: &[String],
     eventos: &[crate::ebpf::cargador::EventoRingBuf],
+    stats_ipc: Option<&crate::ebpf::puente_ipc::EstadisticasPuente>,
     segundos: u64,
 ) -> Result<(), String> {
     let mut mapas_json = Vec::with_capacity(mapas_kv.len());
@@ -446,15 +545,23 @@ fn imprimir_json_final(
             format!("{{\"mapa\":\"{}\",\"campos\":[{}]}}", ev.mapa, campos.join(","))
         })
         .collect();
+    let bloque_ipc = match stats_ipc {
+        Some(st) => format!(
+            ",\"ipc\":{{\"enviados\":{},\"rechazados\":{},\"errores\":{}}}",
+            st.enviados, st.rechazados_backpressure, st.errores
+        ),
+        None => String::new(),
+    };
     println!(
-        "{{\"enganche\":\"{}\",\"instrucciones\":{},\"bytes_pila\":{},\"segundos\":{},\"mapas\":{{{}}},\"total_eventos\":{},\"eventos\":[{}]}}",
+        "{{\"enganche\":\"{}\",\"instrucciones\":{},\"bytes_pila\":{},\"segundos\":{},\"mapas\":{{{}}},\"total_eventos\":{},\"eventos\":[{}]{}}}",
         describir_enganche(&prog.contrato.enganche),
         prog.instrucciones().len(),
         prog.bytes_pila,
         segundos,
         mapas_json.join(","),
         eventos.len(),
-        eventos_json.join(",")
+        eventos_json.join(","),
+        bloque_ipc
     );
     Ok(())
 }
@@ -533,5 +640,25 @@ k_mapa_inc("execs", 0)
         let bytes = fs::read(&out).expect("debe existir archivo .ebpf");
         assert!(bytes.len() >= 16 && bytes.len() % 8 == 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parsea_opciones_ipc_en_ejecutar() {
+        let args = vec![
+            "sonda.lux".to_string(),
+            "--ipc".to_string(),
+            "127.0.0.1:9000".to_string(),
+            "--destino".to_string(),
+            "lux://proc/monitor".to_string(),
+            "--asunto".to_string(),
+            "ebpf.exec".to_string(),
+            "--clave".to_string(),
+            "mi_clave".to_string(),
+        ];
+        let opts = parsear_opciones_ejecutar(&args).expect("opciones ipc válidas");
+        assert_eq!(opts.ipc_nodo.as_deref(), Some("127.0.0.1:9000"));
+        assert_eq!(opts.ipc_destino, "lux://proc/monitor");
+        assert_eq!(opts.ipc_asunto, "ebpf.exec");
+        assert_eq!(opts.ipc_clave.as_deref(), Some("mi_clave"));
     }
 }
