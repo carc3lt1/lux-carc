@@ -7,6 +7,7 @@
 
 #[cfg(feature = "playground")]
 pub mod ast;
+pub mod ebpf;
 #[cfg(feature = "playground")]
 pub mod codegen;
 #[cfg(feature = "playground")]
