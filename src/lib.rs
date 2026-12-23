@@ -10,6 +10,8 @@ pub mod ast;
 #[cfg(feature = "playground")]
 pub mod ebpf;
 #[cfg(feature = "playground")]
+pub mod kernel_c;
+#[cfg(feature = "playground")]
 pub mod codegen;
 #[cfg(feature = "playground")]
 pub mod diagnostico;
