@@ -15,6 +15,7 @@ mod diagnostico;
 #[cfg(feature = "diccionario")]
 mod diccionario;
 mod docker;
+mod ebpf;
 mod edge;
 mod ejecutor;
 mod empaquetar;
@@ -259,6 +260,7 @@ fn ejecutar_cli() -> Result<(), String> {
             println!("lux {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("ebpf") => cli::ebpf::ejecutar(&args[2..]),
         Some("probar") => {
             let mut cfg = probador::ConfigProbar {
                 limites: ejecutor::LimitesEjecucion::desde_entorno(),
