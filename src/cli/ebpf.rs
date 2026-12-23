@@ -290,21 +290,31 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ebpf::cargador::SesionEbpf;
+    use crate::ebpf::cargador::{EventoRingBuf, SesionEbpf};
 
     let opts = parsear_opciones_ejecutar(args)?;
     let prog = compilar_desde_archivo(&opts.ruta)?;
     let nombre_prog = nombre_programa_desde_ruta(&opts.ruta);
     let sesion = SesionEbpf::cargar_y_adjuntar(&prog, &nombre_prog)?;
+    let mut ringbufs = if prog.contrato.tiene_ringbuf() {
+        Some(sesion.abrir_ringbufs()?)
+    } else {
+        None
+    };
 
     if !opts.en_json {
+        let sufijo_rb = match &ringbufs {
+            Some(rb) => format!(" | {} ringbuf(s) epoll", rb.cantidad_anillos()),
+            None => String::new(),
+        };
         println!(
-            "[+] Lux eBPF activo en Ring 0: {} | {} insns | {}B pila | prog_fd={} | ancla CPU {:?}",
+            "[+] Lux eBPF activo en Ring 0: {} | {} insns | {}B pila | prog_fd={} | ancla CPU {:?}{}",
             describir_enganche(&prog.contrato.enganche),
             prog.instrucciones().len(),
             prog.bytes_pila,
             sesion.prog_fd,
-            sesion.cpus_adjuntas
+            sesion.cpus_adjuntas,
+            sufijo_rb
         );
     }
 
@@ -319,21 +329,77 @@ fn cmd_ejecutar(args: &[String]) -> Result<(), String> {
     let inicio = Instant::now();
     let duracion = Duration::from_secs(opts.segundos);
     let paso = Duration::from_millis(opts.intervalo_ms.min(opts.segundos * 1000));
+    let mut siguiente_snapshot = inicio + paso;
+    let mut total_eventos_rb: usize = 0;
+    let mut eventos_json: Vec<EventoRingBuf> = Vec::new();
 
     while inicio.elapsed() < duracion {
+        let ahora = Instant::now();
         let restante = duracion.saturating_sub(inicio.elapsed());
-        thread::sleep(paso.min(restante));
-        if !opts.en_json && !mapas_kv.is_empty() && inicio.elapsed() < duracion {
-            imprimir_snapshot(&sesion, &mapas_kv, inicio.elapsed().as_secs_f32())?;
+        let hasta_snap = siguiente_snapshot.saturating_duration_since(ahora);
+        let espera = restante.min(hasta_snap);
+
+        if let Some(ref mut rb) = ringbufs {
+            let timeout_ms = if espera.is_zero() {
+                0
+            } else {
+                espera.as_millis().clamp(1, i32::MAX as u128) as i32
+            };
+            let lote = rb.esperar_eventos(timeout_ms)?;
+            for ev in lote {
+                total_eventos_rb += 1;
+                if opts.en_json {
+                    eventos_json.push(ev);
+                } else {
+                    println!(
+                        "[{:>5.2}s] ringbuf:{} -> {:?}",
+                        inicio.elapsed().as_secs_f32(),
+                        ev.mapa,
+                        ev.campos_u64()
+                    );
+                }
+            }
+        } else if !espera.is_zero() {
+            thread::sleep(espera);
+        }
+
+        let ahora = Instant::now();
+        if ahora >= siguiente_snapshot && inicio.elapsed() < duracion {
+            if !opts.en_json && !mapas_kv.is_empty() {
+                imprimir_snapshot(&sesion, &mapas_kv, inicio.elapsed().as_secs_f32())?;
+            }
+            while siguiente_snapshot <= ahora {
+                siguiente_snapshot += paso;
+            }
+        }
+    }
+
+    // Drenar cualquier evento residual que haya llegado justo al cerrar la ventana.
+    if let Some(ref mut rb) = ringbufs {
+        for ev in rb.drenar_disponibles() {
+            total_eventos_rb += 1;
+            if opts.en_json {
+                eventos_json.push(ev);
+            } else {
+                println!(
+                    "[{:>5.2}s] ringbuf:{} -> {:?}",
+                    inicio.elapsed().as_secs_f32(),
+                    ev.mapa,
+                    ev.campos_u64()
+                );
+            }
         }
     }
 
     if opts.en_json {
-        imprimir_json_final(&prog, &sesion, &mapas_kv, opts.segundos)?;
+        imprimir_json_final(&prog, &sesion, &mapas_kv, &eventos_json, opts.segundos)?;
     } else {
         if !mapas_kv.is_empty() {
             println!("=== VOLCADO FINAL ({}s) ===", opts.segundos);
             imprimir_snapshot(&sesion, &mapas_kv, opts.segundos as f32)?;
+        }
+        if prog.contrato.tiene_ringbuf() {
+            println!("[+] Total eventos ringbuf recibidos: {}", total_eventos_rb);
         }
         println!("[+] Programa eBPF descargado limpiamente.");
     }
@@ -361,6 +427,7 @@ fn imprimir_json_final(
     prog: &ProgramaEbpf,
     sesion: &crate::ebpf::cargador::SesionEbpf,
     mapas_kv: &[String],
+    eventos: &[crate::ebpf::cargador::EventoRingBuf],
     segundos: u64,
 ) -> Result<(), String> {
     let mut mapas_json = Vec::with_capacity(mapas_kv.len());
@@ -372,13 +439,22 @@ fn imprimir_json_final(
             .collect();
         mapas_json.push(format!("\"{}\":[{}]", nombre, items.join(",")));
     }
+    let eventos_json: Vec<String> = eventos
+        .iter()
+        .map(|ev| {
+            let campos: Vec<String> = ev.campos_u64().iter().map(|v| v.to_string()).collect();
+            format!("{{\"mapa\":\"{}\",\"campos\":[{}]}}", ev.mapa, campos.join(","))
+        })
+        .collect();
     println!(
-        "{{\"enganche\":\"{}\",\"instrucciones\":{},\"bytes_pila\":{},\"segundos\":{},\"mapas\":{{{}}}}}",
+        "{{\"enganche\":\"{}\",\"instrucciones\":{},\"bytes_pila\":{},\"segundos\":{},\"mapas\":{{{}}},\"total_eventos\":{},\"eventos\":[{}]}}",
         describir_enganche(&prog.contrato.enganche),
         prog.instrucciones().len(),
         prog.bytes_pila,
         segundos,
-        mapas_json.join(",")
+        mapas_json.join(","),
+        eventos.len(),
+        eventos_json.join(",")
     );
     Ok(())
 }

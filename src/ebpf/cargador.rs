@@ -7,7 +7,10 @@ use std::ffi::{c_long, CString};
 use std::fs;
 use std::io::Error;
 use std::mem::{size_of, zeroed};
+use std::marker::PhantomData;
 use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::ebpf::capacidades::{
     ContratoEbpf, DescriptorMapa, EngancheBpf, TipoMapaBpf, MAX_NOMBRE_BPF,
@@ -56,6 +59,9 @@ const PERF_EVENT_IOC_SET_BPF: c_long = 0x4004_2408;
 
 const TAMANO_LOG_VERIFICADOR: usize = 65_536;
 const ENOENT: i32 = 2;
+const BPF_RINGBUF_HDR_SZ: usize = 8;
+const BPF_RINGBUF_BUSY_BIT: u32 = 1 << 31;
+const BPF_RINGBUF_DISCARD_BIT: u32 = 1 << 30;
 
 extern "C" {
     fn syscall(num: c_long, ...) -> c_long;
@@ -478,6 +484,61 @@ impl SesionEbpf {
             )),
         }
     }
+
+    /// Mapea (`mmap`) y registra en `epoll` todos los mapas `ringbuf` declarados en la sesión.
+    pub fn abrir_ringbufs(&self) -> Result<ConsumidorRingBuf<'_>, String> {
+        let page_size = tamano_pagina_so()?;
+        let mut anillos = Vec::new();
+
+        for desc in &self.contrato.mapas {
+            if desc.tipo != TipoMapaBpf::RingBuf {
+                continue;
+            }
+            let mapa = self
+                .mapas
+                .get(&desc.nombre)
+                .ok_or_else(|| format!("RingBuf '{}' no está cargado en la sesión", desc.nombre))?;
+            anillos.push(AnilloMmap::abrir(
+                desc.nombre.clone(),
+                mapa.fd,
+                desc.max_entries as usize,
+                page_size,
+            )?);
+        }
+
+        if anillos.is_empty() {
+            return Err("La sesión eBPF no declara ningún mapa de tipo 'ringbuf'".to_string());
+        }
+
+        let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epoll_fd < 0 {
+            return Err(format!("epoll_create1 falló: {}", Error::last_os_error()));
+        }
+
+        for (idx, anillo) in anillos.iter().enumerate() {
+            let mut ev = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: idx as u64,
+            };
+            let ret = unsafe {
+                libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, anillo.map_fd, &mut ev)
+            };
+            if ret < 0 {
+                let err = Error::last_os_error();
+                cerrar_fd(epoll_fd);
+                return Err(format!(
+                    "epoll_ctl(ADD) falló para ringbuf '{}': {}",
+                    anillo.nombre, err
+                ));
+            }
+        }
+
+        Ok(ConsumidorRingBuf {
+            epoll_fd,
+            anillos,
+            _sesion: PhantomData,
+        })
+    }
 }
 
 fn cerrar_fd(fd: i32) {
@@ -722,6 +783,264 @@ pub fn parsear_lista_cpus(texto: &str) -> Vec<i32> {
     cpus
 }
 
+/// Evento binario recibido desde Ring 0 a través de un mapa `BPF_MAP_TYPE_RINGBUF`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventoRingBuf {
+    pub mapa: String,
+    pub datos: Vec<u8>,
+}
+
+impl EventoRingBuf {
+    /// Decodifica el payload como palabras `u64` little-endian (formato de `k_ringbuf_enviar`).
+    pub fn campos_u64(&self) -> Vec<u64> {
+        self.datos
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect()
+    }
+}
+
+struct AnilloMmap {
+    nombre: String,
+    map_fd: i32,
+    ring_size: usize,
+    page_size: usize,
+    cons_ptr: *mut libc::c_void,
+    prod_ptr: *mut libc::c_void,
+    prod_mmap_len: usize,
+    data_ptr: *const u8,
+}
+
+impl AnilloMmap {
+    fn abrir(
+        nombre: String,
+        map_fd: i32,
+        ring_size: usize,
+        page_size: usize,
+    ) -> Result<Self, String> {
+        if ring_size < page_size || !ring_size.is_power_of_two() {
+            return Err(format!(
+                "Tamaño inválido ({}B) para ringbuf '{}' con páginas de {}B",
+                ring_size, nombre, page_size
+            ));
+        }
+
+        let cons_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                map_fd,
+                0,
+            )
+        };
+        if cons_ptr == libc::MAP_FAILED {
+            return Err(format!(
+                "mmap(consumer_page) falló para ringbuf '{}': {}",
+                nombre,
+                Error::last_os_error()
+            ));
+        }
+
+        let doble = ring_size
+            .checked_mul(2)
+            .ok_or_else(|| format!("Desbordamiento de tamaño en ringbuf '{}'", nombre))?;
+        let prod_mmap_len = page_size
+            .checked_add(doble)
+            .ok_or_else(|| format!("Desbordamiento de mmap en ringbuf '{}'", nombre))?;
+
+        let prod_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                prod_mmap_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                map_fd,
+                page_size as libc::off_t,
+            )
+        };
+        if prod_ptr == libc::MAP_FAILED {
+            let err = Error::last_os_error();
+            unsafe {
+                libc::munmap(cons_ptr, page_size);
+            }
+            return Err(format!(
+                "mmap(producer+data) falló para ringbuf '{}': {}",
+                nombre, err
+            ));
+        }
+
+        let data_ptr = unsafe { (prod_ptr as *const u8).add(page_size) };
+        Ok(Self {
+            nombre,
+            map_fd,
+            ring_size,
+            page_size,
+            cons_ptr,
+            prod_ptr,
+            prod_mmap_len,
+            data_ptr,
+        })
+    }
+
+    fn drenar(&self, salida: &mut Vec<EventoRingBuf>) -> usize {
+        unsafe {
+            let cons_atomic = &*(self.cons_ptr as *const AtomicUsize);
+            let prod_atomic = &*(self.prod_ptr as *const AtomicUsize);
+            drenar_anillo_raw(
+                &self.nombre,
+                cons_atomic,
+                prod_atomic,
+                self.data_ptr,
+                self.ring_size,
+                salida,
+            )
+        }
+    }
+}
+
+impl Drop for AnilloMmap {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.prod_ptr, self.prod_mmap_len);
+            libc::munmap(self.cons_ptr, self.page_size);
+        }
+    }
+}
+
+/// Consumidor `epoll` + `mmap` para recibir eventos de uno o más mapas `ringbuf` en tiempo real.
+pub struct ConsumidorRingBuf<'a> {
+    epoll_fd: i32,
+    anillos: Vec<AnilloMmap>,
+    _sesion: PhantomData<&'a SesionEbpf>,
+}
+
+impl Drop for ConsumidorRingBuf<'_> {
+    fn drop(&mut self) {
+        cerrar_fd(self.epoll_fd);
+        self.epoll_fd = -1;
+    }
+}
+
+impl ConsumidorRingBuf<'_> {
+    pub fn cantidad_anillos(&self) -> usize {
+        self.anillos.len()
+    }
+
+    /// Extrae sin bloquear todos los registros confirmados pendientes en todos los anillos.
+    pub fn drenar_disponibles(&mut self) -> Vec<EventoRingBuf> {
+        let mut eventos = Vec::new();
+        for anillo in &self.anillos {
+            anillo.drenar(&mut eventos);
+        }
+        eventos
+    }
+
+    /// Drena eventos pendientes o bloquea con `epoll_wait` hasta `timeout_ms` milisegundos.
+    pub fn esperar_eventos(&mut self, timeout_ms: i32) -> Result<Vec<EventoRingBuf>, String> {
+        let mut eventos = self.drenar_disponibles();
+        if !eventos.is_empty() || timeout_ms == 0 {
+            return Ok(eventos);
+        }
+
+        let mut listos = vec![libc::epoll_event { events: 0, u64: 0 }; self.anillos.len().max(1)];
+        let n = unsafe {
+            libc::epoll_wait(
+                self.epoll_fd,
+                listos.as_mut_ptr(),
+                listos.len() as i32,
+                timeout_ms,
+            )
+        };
+        if n < 0 {
+            let err = Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(Vec::new());
+            }
+            return Err(format!("epoll_wait falló en ringbuf: {}", err));
+        }
+
+        for ev in &listos[..n as usize] {
+            let idx = ev.u64 as usize;
+            if let Some(anillo) = self.anillos.get(idx) {
+                anillo.drenar(&mut eventos);
+            }
+        }
+        Ok(eventos)
+    }
+}
+
+fn tamano_pagina_so() -> Result<usize, String> {
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps <= 0 {
+        return Err(format!(
+            "sysconf(_SC_PAGESIZE) falló: {}",
+            Error::last_os_error()
+        ));
+    }
+    Ok(ps as usize)
+}
+
+/// Calcula el avance total en bytes de un registro RingBuf (8B cabecera + payload alineado a 8B).
+#[inline]
+pub fn redondear_tamano_registro(len_word: u32) -> usize {
+    let payload = (len_word & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
+    (payload + BPF_RINGBUF_HDR_SZ + 7) & !7
+}
+
+/// Drena en orden los registros confirmados de un búfer circular doblemente mapeado (`2 * ring_size`).
+unsafe fn drenar_anillo_raw(
+    nombre: &str,
+    cons_pos_atomic: &AtomicUsize,
+    prod_pos_atomic: &AtomicUsize,
+    data_ptr: *const u8,
+    ring_size: usize,
+    salida: &mut Vec<EventoRingBuf>,
+) -> usize {
+    let mask = ring_size - 1;
+    let mut leidos = 0usize;
+    let mut cons_pos = cons_pos_atomic.load(Ordering::Relaxed);
+    let mut hubo_datos = true;
+
+    while hubo_datos {
+        hubo_datos = false;
+        let prod_pos = prod_pos_atomic.load(Ordering::Acquire);
+
+        while (prod_pos.wrapping_sub(cons_pos) as isize) > 0 {
+            let offset = cons_pos & mask;
+            let hdr_ptr = data_ptr.add(offset) as *const AtomicU32;
+            let len_word = (*hdr_ptr).load(Ordering::Acquire);
+
+            if (len_word & BPF_RINGBUF_BUSY_BIT) != 0 {
+                return leidos;
+            }
+
+            hubo_datos = true;
+            let payload_len =
+                (len_word & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
+            if payload_len > ring_size {
+                return leidos;
+            }
+
+            cons_pos = cons_pos.wrapping_add(redondear_tamano_registro(len_word));
+
+            if (len_word & BPF_RINGBUF_DISCARD_BIT) == 0 {
+                let sample_ptr = data_ptr.add(offset + BPF_RINGBUF_HDR_SZ);
+                let datos = std::slice::from_raw_parts(sample_ptr, payload_len).to_vec();
+                salida.push(EventoRingBuf {
+                    mapa: nombre.to_string(),
+                    datos,
+                });
+                leidos += 1;
+            }
+
+            cons_pos_atomic.store(cons_pos, Ordering::Release);
+        }
+    }
+    leidos
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,5 +1140,117 @@ k_mapa_inc("por_uid", uid)
         );
         assert!(delta >= 5, "esperado delta >= 5, obtenido {}", delta);
         assert!(!por_uid.is_empty(), "mapa_hash por_uid no debe estar vacío");
+    }
+
+    #[test]
+    fn redondeo_tamano_registro_ringbuf_respeta_alineacion_y_flags() {
+        assert_eq!(redondear_tamano_registro(8), 16);
+        assert_eq!(redondear_tamano_registro(24), 32);
+        assert_eq!(redondear_tamano_registro(1), 16);
+        assert_eq!(redondear_tamano_registro(24 | BPF_RINGBUF_DISCARD_BIT), 32);
+        assert_eq!(redondear_tamano_registro(16 | BPF_RINGBUF_BUSY_BIT), 24);
+    }
+
+    #[test]
+    fn drena_anillo_con_eventos_descartados_ocupados_y_wraparound() {
+        // Anillo simulado de 64B doblemente mapeado en 128B (16 x u64, alineado a 8B).
+        let ring_size = 64usize;
+        let mut doble = vec![0u64; 16];
+        let base = doble.as_mut_ptr() as *mut u8;
+        let cons = AtomicUsize::new(0);
+        let prod = AtomicUsize::new(0);
+
+        let escribir = |off: usize, hdr: u32, campos: &[u64]| unsafe {
+            let p = base.add(off);
+            (p as *mut u32).write(hdr);
+            (p.add(4) as *mut u32).write(0);
+            for (i, &v) in campos.iter().enumerate() {
+                (p.add(8 + i * 8) as *mut u64).write(v);
+            }
+        };
+
+        // 1) Registro válido en offset 0 (24B -> avance 32B)
+        escribir(0, 24, &[101, 1000, 999_999]);
+        // 2) Registro descartado en offset 32 (8B -> avance 16B)
+        escribir(32, 8 | BPF_RINGBUF_DISCARD_BIT, &[777]);
+        // 3) Registro aún ocupado (BUSY) en offset 48 que cruza el borde 64->72 (16B -> avance 24B)
+        escribir(48, 16 | BPF_RINGBUF_BUSY_BIT, &[202, 2000]);
+        prod.store(72, Ordering::Release);
+
+        let mut eventos = Vec::new();
+        let n1 = unsafe { drenar_anillo_raw("eventos", &cons, &prod, base, ring_size, &mut eventos) };
+        assert_eq!(n1, 1);
+        assert_eq!(eventos.len(), 1);
+        assert_eq!(eventos[0].campos_u64(), vec![101, 1000, 999_999]);
+        // Debe haberse detenido justo en el registro BUSY (offset 48)
+        assert_eq!(cons.load(Ordering::Acquire), 48);
+
+        // El productor confirma el registro en offset 48 (limpia BUSY_BIT)
+        unsafe {
+            (*(base.add(48) as *const AtomicU32)).store(16, Ordering::Release);
+        }
+        let n2 = unsafe { drenar_anillo_raw("eventos", &cons, &prod, base, ring_size, &mut eventos) };
+        assert_eq!(n2, 1);
+        assert_eq!(eventos.len(), 2);
+        assert_eq!(eventos[1].campos_u64(), vec![202, 2000]);
+        assert_eq!(cons.load(Ordering::Acquire), 72);
+    }
+
+    /// Prueba E2E real de RingBuf en kernel 6.6.118 (ejecutar como root con `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn e2e_kernel_66118_ringbuf_eventos_en_tiempo_real() {
+        let codigo = r#"
+pide ebpf "traza:sched/sched_process_exec"
+pide ebpf "ringbuf:eventos:64"
+
+sea pid = k_pid()
+sea uid = k_uid()
+sea ts = k_tiempo_ns()
+k_ringbuf_enviar("eventos", pid, uid, ts)
+"#;
+        let prog = parser::parsear(codigo).expect("parseo Lux ringbuf");
+        let ebpf = compilar_ebpf(&prog).expect("compilación eBPF ringbuf");
+        let sesion = SesionEbpf::cargar_y_adjuntar(&ebpf, "lux_e2e_rb")
+            .expect("carga y adjunte ringbuf en 6.6.118");
+        let mut consumidor = sesion.abrir_ringbufs().expect("abrir mmap/epoll ringbuf");
+        assert_eq!(consumidor.cantidad_anillos(), 1);
+
+        let bin_true = if Path::new("/system/bin/true").exists() {
+            "/system/bin/true"
+        } else {
+            "true"
+        };
+        for _ in 0..5 {
+            let _ = std::process::Command::new(bin_true).status();
+        }
+
+        let mut recibidos = Vec::new();
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while recibidos.len() < 5 && std::time::Instant::now() < limite {
+            recibidos.extend(consumidor.esperar_eventos(250).expect("epoll_wait ringbuf"));
+        }
+
+        println!(
+            "[+] RingBuf en vivo ({} insns) -> {} eventos recibidos. Muestra: {:?}",
+            ebpf.instrucciones().len(),
+            recibidos.len(),
+            recibidos
+                .iter()
+                .take(5)
+                .map(|e| e.campos_u64())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            recibidos.len() >= 5,
+            "esperados >= 5 eventos ringbuf, recibidos {}",
+            recibidos.len()
+        );
+        for ev in &recibidos {
+            let campos = ev.campos_u64();
+            assert_eq!(campos.len(), 3);
+            assert!(campos[0] > 0, "pid debe ser > 0");
+            assert!(campos[2] > 0, "timestamp ktime_get_ns debe ser > 0");
+        }
     }
 }
