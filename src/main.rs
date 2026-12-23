@@ -15,6 +15,7 @@ mod diagnostico;
 #[cfg(feature = "diccionario")]
 mod diccionario;
 mod docker;
+mod ebpf;
 mod edge;
 mod ejecutor;
 mod empaquetar;
