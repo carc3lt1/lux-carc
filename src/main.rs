@@ -911,6 +911,8 @@ fn ejecutar_cli() -> Result<(), String> {
         }
         Some("empaquetar") => {
             let mut usar_docker = false;
+            let mut usar_zstd = false;
+            let mut nivel_zstd = compresion::NIVEL_ZSTD_DEFECTO;
             let mut archivo: Option<String> = None;
             let mut dir_salida: Option<String> = None;
             let mut puerto: Option<u16> = None;
@@ -920,6 +922,28 @@ fn ejecutar_cli() -> Result<(), String> {
                     "--docker" => {
                         usar_docker = true;
                         i += 1;
+                    }
+                    "--zstd" => {
+                        usar_zstd = true;
+                        i += 1;
+                    }
+                    "--nivel" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or("Falta el nivel de compresión Zstd (1-19) tras --nivel")?;
+                        let n: i32 = val
+                            .parse()
+                            .map_err(|_| format!("Nivel Zstd inválido en --nivel: '{}'", val))?;
+                        if !(1..=compresion::NIVEL_ZSTD_MAX).contains(&n) {
+                            return Err(format!(
+                                "Nivel Zstd fuera de rango en --nivel: {} (usa 1..={})",
+                                n,
+                                compresion::NIVEL_ZSTD_MAX
+                            ));
+                        }
+                        nivel_zstd = n;
+                        usar_zstd = true;
+                        i += 2;
                     }
                     "--salida" | "-o" => {
                         let val = args.get(i + 1).ok_or("Falta el directorio para --salida")?;
@@ -938,8 +962,8 @@ fn ejecutar_cli() -> Result<(), String> {
                     }
                     "--ayuda" | "-h" => {
                         println!("Uso:");
-                        println!("  lux empaquetar <archivo.lux|.wasm> [-o <salida>]");
-                        println!("    Empaqueta un programa en un binario nativo autónomo con verificación SHA-256.");
+                        println!("  lux empaquetar <archivo.lux|.wasm|.lxz> [-o <salida>] [--zstd] [--nivel <1-19>]");
+                        println!("    Empaqueta un programa en un binario nativo autónomo con verificación SHA-256 (y compresión Zstd opcional).");
                         println!("  lux empaquetar --docker <archivo.lux> [--salida <dir>] [--puerto <p>]");
                         println!("    Compila a .wasm auditable y genera Dockerfile multi-etapa + .dockerignore.");
                         return Ok(());
@@ -963,7 +987,15 @@ fn ejecutar_cli() -> Result<(), String> {
                             .to_string(),
                     );
                 }
-                return ejecutar_cli_empaquetar_autonomo(archivo, dir_salida);
+                return ejecutar_cli_empaquetar_autonomo_con_opciones(
+                    archivo, dir_salida, usar_zstd, nivel_zstd,
+                );
+            }
+            if usar_zstd {
+                return Err(
+                    "Las opciones --zstd/--nivel en 'lux empaquetar' solo aplican a binarios autónomos (sin --docker)"
+                        .to_string(),
+                );
             }
             let ruta_str = archivo.ok_or(
                 "Falta el archivo fuente .lux. Uso: lux empaquetar --docker <archivo.lux>",

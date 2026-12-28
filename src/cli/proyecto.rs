@@ -6,10 +6,113 @@ use crate::cli::boveda::{
 use crate::cli::inspeccion::{inspeccionar_wasm, permisos_a_capacidades};
 use crate::cli::luxnet::{env_firmar_activo, firmar_wasm_automatico};
 use crate::{
-    boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_dependencias, ejecutor,
-    emitir_puente_edge_si_aplica, manifiesto, sello,
+    boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_dependencias, compresion,
+    ejecutor, emitir_puente_edge_si_aplica, manifiesto, sello,
 };
 use std::fs;
+
+fn es_ruta_binario_ejecutable(ruta: &str) -> bool {
+    ruta.ends_with(".wasm") || ruta.ends_with(".luxb") || ruta.ends_with(".lxz")
+}
+
+fn parsear_nivel_zstd_cli(val: &str) -> Result<i32, String> {
+    let n: i32 = val
+        .parse()
+        .map_err(|_| format!("Nivel Zstd inválido tras --nivel: '{}'", val))?;
+    if !(1..=compresion::NIVEL_ZSTD_MAX).contains(&n) {
+        return Err(format!(
+            "Nivel Zstd fuera de rango en --nivel: {} (usa 1..={})",
+            n,
+            compresion::NIVEL_ZSTD_MAX
+        ));
+    }
+    Ok(n)
+}
+
+fn ejecutar_wasm_segun_motor(
+    wasm_bytes: &[u8],
+    caps: &crate::ast::Capacidades,
+    prog_args: Vec<String>,
+    cfg_exec: ejecutor::ConfigEjecucion,
+    capturar: bool,
+    usar_turbo: bool,
+) -> Result<String, String> {
+    if usar_turbo {
+        #[cfg(feature = "turbo")]
+        {
+            if capturar {
+                return ejecutor::turbo::ejecutar_turbo_capturado(
+                    wasm_bytes,
+                    caps,
+                    cfg_exec.limites,
+                );
+            } else {
+                ejecutor::turbo::ejecutar_turbo(wasm_bytes, caps, cfg_exec.limites)?;
+                return Ok(String::new());
+            }
+        }
+        #[cfg(not(feature = "turbo"))]
+        {
+            return Err(
+                "La opción '--turbo' requiere compilar Lux con el motor Cranelift (--features turbo)"
+                    .to_string(),
+            );
+        }
+    }
+    if capturar {
+        ejecutor::ejecutar_wasm_capturado_con_config(wasm_bytes, caps, prog_args, "", cfg_exec)
+    } else {
+        ejecutor::ejecutar_wasm_con_config(wasm_bytes, caps, prog_args, cfg_exec)?;
+        Ok(String::new())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ejecutar_aot_lxz1_cli(
+    bytes: &[u8],
+    ruta_display: &str,
+    limites: ejecutor::LimitesEjecucion,
+    politica: &PoliticaFirmaWasm,
+    permisos_permitidos: Option<&[String]>,
+    permisos_bloqueados: Option<&[String]>,
+    capturar: bool,
+) -> Result<String, String> {
+    if politica.requiere_firma() {
+        return Err(format!(
+            "El artefacto Cranelift AOT '{}' no admite validación Ed25519 (--exigir-firma); usa .wasm firmado o .luxb",
+            ruta_display
+        ));
+    }
+    #[cfg(feature = "turbo")]
+    {
+        let caps = ejecutor::turbo::inspeccionar_aot_lxz1(bytes)?;
+        manifiesto::validar_politica_permisos_completa(
+            &caps,
+            permisos_permitidos,
+            permisos_bloqueados,
+        )?;
+        if capturar {
+            ejecutor::turbo::ejecutar_turbo_capturado(bytes, &caps, limites)
+        } else {
+            ejecutor::turbo::ejecutar_turbo(bytes, &caps, limites)?;
+            Ok(String::new())
+        }
+    }
+    #[cfg(not(feature = "turbo"))]
+    {
+        let _ = (
+            bytes,
+            limites,
+            permisos_permitidos,
+            permisos_bloqueados,
+            capturar,
+        );
+        Err(format!(
+            "El artefacto '{}' contiene código máquina Cranelift AOT (LXZ1) y requiere compilar Lux con '--features turbo'",
+            ruta_display
+        ))
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ejecutar_binario_desde_bytes(
@@ -24,7 +127,42 @@ pub(crate) fn ejecutar_binario_desde_bytes(
     entorno: Option<std::collections::BTreeMap<String, String>>,
     capturar: bool,
 ) -> Result<String, String> {
+    ejecutar_binario_desde_bytes_con_motor(
+        bytes,
+        ruta_display,
+        prog_args,
+        limites,
+        politica,
+        permisos_permitidos,
+        permisos_bloqueados,
+        fuente_cred,
+        entorno,
+        capturar,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ejecutar_binario_desde_bytes_con_motor(
+    bytes: Vec<u8>,
+    ruta_display: &str,
+    prog_args: Vec<String>,
+    limites: ejecutor::LimitesEjecucion,
+    politica: &PoliticaFirmaWasm,
+    permisos_permitidos: Option<&[String]>,
+    permisos_bloqueados: Option<&[String]>,
+    fuente_cred: Option<&boveda::FuenteCredencial>,
+    entorno: Option<std::collections::BTreeMap<String, String>>,
+    capturar: bool,
+    usar_turbo: bool,
+) -> Result<String, String> {
     if boveda::es_boveda_lux(&bytes) {
+        if usar_turbo {
+            return Err(
+                "La opción '--turbo' no soporta todavía bóvedas blindadas (.luxb); ejecuta sin '--turbo'"
+                    .to_string(),
+            );
+        }
         // 1. Verificar firma Ed25519 y clave esperada ANTES de descifrar ni derivar claves.
         let rep = boveda::inspeccionar_boveda(&bytes, politica.clave_publica.as_ref())?;
         // 2. Verificar permisos_aad contra restricciones/políticas ANTES de descifrar.
@@ -65,10 +203,63 @@ pub(crate) fn ejecutar_binario_desde_bytes(
             ejecutor::ejecutar_wasm_boveda_con_config(descifrado, &caps, prog_args, cfg_exec)?;
             Ok(String::new())
         }
+    } else if compresion::es_lxz1(&bytes) {
+        let cab = compresion::leer_cabecera_lxz1(&bytes)?;
+        match cab.tipo {
+            compresion::TipoPayloadLxz::AotCranelift => ejecutar_aot_lxz1_cli(
+                &bytes,
+                ruta_display,
+                limites,
+                politica,
+                permisos_permitidos,
+                permisos_bloqueados,
+                capturar,
+            ),
+            compresion::TipoPayloadLxz::Wasm => {
+                let wasm_bytes = compresion::descomprimir_wasm_si_lxz1(&bytes)?;
+                validar_sello_antes_de_cargar_wasm(&wasm_bytes, politica, ruta_display)?;
+                let rep = inspeccionar_wasm(&wasm_bytes)?;
+                if !rep.inconsistencias_permisos.is_empty() {
+                    return Err(format!(
+                        "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                        ruta_display,
+                        rep.inconsistencias_permisos.join("; ")
+                    ));
+                }
+                let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+                manifiesto::validar_politica_permisos_completa(
+                    &caps,
+                    permisos_permitidos,
+                    permisos_bloqueados,
+                )?;
+                let cfg_exec = ejecutor::ConfigEjecucion {
+                    limites,
+                    entorno: entorno.unwrap_or_default(),
+                };
+                ejecutar_wasm_segun_motor(
+                    &wasm_bytes,
+                    &caps,
+                    prog_args,
+                    cfg_exec,
+                    capturar,
+                    usar_turbo,
+                )
+            }
+            compresion::TipoPayloadLxz::Generico => Err(format!(
+                "El archivo LXZ1 '{}' es de tipo Generico y no es ejecutable",
+                ruta_display
+            )),
+        }
     } else {
         if ruta_display.ends_with(".luxb") {
             return Err(format!(
                 "El archivo '{}' no tiene cabecera válida de bóveda .luxb",
+                ruta_display
+            ));
+        }
+        if ruta_display.ends_with(".lxz") {
+            return Err(format!(
+                "El archivo '{}' no tiene cabecera válida de contenedor LXZ1",
                 ruta_display
             ));
         }
@@ -91,12 +282,7 @@ pub(crate) fn ejecutar_binario_desde_bytes(
             limites,
             entorno: entorno.unwrap_or_default(),
         };
-        if capturar {
-            ejecutor::ejecutar_wasm_capturado_con_config(&bytes, &caps, prog_args, "", cfg_exec)
-        } else {
-            ejecutor::ejecutar_wasm_con_config(&bytes, &caps, prog_args, cfg_exec)?;
-            Ok(String::new())
-        }
+        ejecutar_wasm_segun_motor(&bytes, &caps, prog_args, cfg_exec, capturar, usar_turbo)
     }
 }
 
@@ -106,7 +292,7 @@ pub(crate) fn ejecutar_archivo_con_politica(
     limites: ejecutor::LimitesEjecucion,
     politica: &PoliticaFirmaWasm,
 ) -> Result<(), String> {
-    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") {
+    if es_ruta_binario_ejecutable(entrada) {
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
         let _ = ejecutar_binario_desde_bytes(
@@ -154,6 +340,9 @@ pub(crate) fn ejecutar_cli_construir_en(
     let mut clave_cli: Option<String> = None;
     let mut autor_cli: Option<String> = None;
     let mut target_cli: Option<codegen::TargetCompilacion> = None;
+    let mut usar_zstd = false;
+    let mut usar_aot = false;
+    let mut nivel_zstd = compresion::NIVEL_ZSTD_DEFECTO;
 
     let mut i = 0;
     while i < args.len() {
@@ -234,9 +423,27 @@ pub(crate) fn ejecutar_cli_construir_en(
                 autor_cli = Some(val);
                 i += 2;
             }
+            "--zstd" => {
+                usar_zstd = true;
+                i += 1;
+            }
+            "--aot" => {
+                usar_aot = true;
+                i += 1;
+            }
+            "--nivel" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or("Falta el nivel de compresión Zstd (1-19) tras --nivel")?;
+                nivel_zstd = parsear_nivel_zstd_cli(val)?;
+                if !usar_aot {
+                    usar_zstd = true;
+                }
+                i += 2;
+            }
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--target <wasm|edge>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]"
+                    "Uso: lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--target <wasm|edge>] [--zstd] [--aot] [--nivel <1-19>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]"
                 );
                 return Ok(());
             }
@@ -315,8 +522,9 @@ pub(crate) fn ejecutar_cli_construir_en(
         None
     };
 
+    let salida_cli_explicita = salida_cli.is_some();
     let salida_cli_path = salida_cli.map(|s| resolver_ruta_cli_en(&s, dir_actual));
-    let destino = destino_salida_construir(&cfg, debe_blindar, salida_cli_path);
+    let mut destino = destino_salida_construir(&cfg, debe_blindar, salida_cli_path);
     let debe_generar_boveda = debe_blindar
         || destino
             .extension()
@@ -327,6 +535,36 @@ pub(crate) fn ejecutar_cli_construir_en(
             "Target 'edge' es incompatible con construcción blindada (.luxb); usa target = \"wasm\" o elimina --blindar"
                 .to_string(),
         );
+    }
+    if (usar_zstd || usar_aot) && debe_generar_boveda {
+        return Err(
+            "Las opciones --zstd y --aot son incompatibles con construcción blindada (.luxb)"
+                .to_string(),
+        );
+    }
+    if (usar_zstd || usar_aot) && target_efectivo == codegen::TargetCompilacion::Edge {
+        return Err(
+            "Las opciones --zstd y --aot requieren target = \"wasm\" (incompatibles con target 'edge')"
+                .to_string(),
+        );
+    }
+    if usar_aot && debe_firmar {
+        return Err(
+            "La opción --aot es incompatible con --firmar (Ed25519 en sección WASM); usa --sin-firma o --zstd"
+                .to_string(),
+        );
+    }
+    if usar_aot && cfg!(not(feature = "turbo")) {
+        return Err(
+            "La opción '--aot' requiere compilar Lux con el motor Cranelift (--features turbo)"
+                .to_string(),
+        );
+    }
+    if (usar_zstd || usar_aot)
+        && !salida_cli_explicita
+        && !destino.to_string_lossy().ends_with(".lxz")
+    {
+        destino = destino.with_extension("lxz");
     }
 
     let resumen_permisos = caps.serializar_permisos();
@@ -406,6 +644,66 @@ pub(crate) fn ejecutar_cli_construir_en(
         return Ok(());
     }
 
+    if usar_aot {
+        #[cfg(feature = "turbo")]
+        {
+            let (aot_lxz1, stats) = ejecutor::turbo::precompilar_aot_lxz1_con_caps(
+                &wasm_bytes,
+                &caps,
+                ejecutor::LimitesEjecucion::desde_entorno(),
+                nivel_zstd,
+            )?;
+            fs::write(&destino, &aot_lxz1)
+                .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
+            println!(
+                "[Construir] {} v{} (perfil: {}) -> {} (Cranelift AOT+Zstd: {} -> {} bytes, ahorro {:.1}%) | Permisos: {}",
+                cfg.nombre,
+                cfg.version,
+                etiqueta_perfil,
+                destino.display(),
+                stats.bytes_originales,
+                stats.bytes_comprimidos,
+                stats.ahorro_porcentaje,
+                resumen_permisos
+            );
+            return Ok(());
+        }
+        #[cfg(not(feature = "turbo"))]
+        {
+            return Err(
+                "La opción '--aot' requiere compilar Lux con el motor Cranelift (--features turbo)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if usar_zstd {
+        let comprimido =
+            compresion::comprimir_lxz1(&wasm_bytes, compresion::TipoPayloadLxz::Wasm, nivel_zstd)?;
+        let stats =
+            compresion::EstadisticasCompresion::calcular(wasm_bytes.len(), comprimido.len());
+        fs::write(&destino, &comprimido)
+            .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
+        println!(
+            "[Construir] {} v{} (perfil: {}) -> {} (Zstd LXZ1: {} -> {} bytes, ahorro {:.1}%) | Permisos: {}",
+            cfg.nombre,
+            cfg.version,
+            etiqueta_perfil,
+            destino.display(),
+            stats.bytes_originales,
+            stats.bytes_comprimidos,
+            stats.ahorro_porcentaje,
+            resumen_permisos
+        );
+        if let Some((id_firmante, autor_txt)) = info_firma {
+            println!(
+                "Sello Ed25519 (lux.sello) aplicado antes de comprimir: autor='{}' | firmante={}",
+                autor_txt, id_firmante
+            );
+        }
+        return Ok(());
+    }
+
     fs::write(&destino, &wasm_bytes)
         .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
     let info_edge =
@@ -478,6 +776,7 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
     let mut manifiesto_ruta: Option<String> = None;
     let mut perfil: Option<String> = None;
     let mut selector = SelectorCredencialCli::default();
+    let mut usar_turbo = false;
     let mut entrada_posicional: Option<String> = None;
     let mut prog_args: Vec<String> = Vec::new();
 
@@ -531,6 +830,10 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
                 perfil = Some(val);
                 i += 2;
             }
+            "--turbo" => {
+                usar_turbo = true;
+                i += 1;
+            }
             "--" => {
                 i += 1;
                 prog_args.extend(args[i..].iter().cloned());
@@ -555,6 +858,12 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
         }
     }
 
+    if usar_turbo && cfg!(not(feature = "turbo")) {
+        return Err(
+            "La opción '--turbo' requiere compilar Lux con el motor Cranelift (--features turbo)"
+                .to_string(),
+        );
+    }
     let cred_cli = selector.a_fuente_en(dir_actual)?;
 
     let ruta_man_opt = match manifiesto_ruta {
@@ -602,10 +911,10 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
         let salida_objetivo = destino_salida_construir(&cfg, cfg.blindar, None);
 
         if let Some(ref archivo) = entrada_posicional {
-            if archivo.ends_with(".wasm") || archivo.ends_with(".luxb") {
+            if es_ruta_binario_ejecutable(archivo) {
                 let bytes = fs::read(archivo)
                     .map_err(|e| format!("No se pudo leer '{}': {}", archivo, e))?;
-                return ejecutar_binario_desde_bytes(
+                return ejecutar_binario_desde_bytes_con_motor(
                     bytes,
                     archivo,
                     prog_args,
@@ -616,6 +925,7 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
                     fuente_efectiva.as_ref(),
                     Some(cfg.entorno),
                     capturar,
+                    usar_turbo,
                 );
             } else {
                 let (wasm_bytes, caps, _) = compilar_desde_archivo_con_dependencias(
@@ -635,18 +945,14 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
                     limites,
                     entorno: cfg.entorno,
                 };
-                if capturar {
-                    return ejecutor::ejecutar_wasm_capturado_con_config(
-                        &wasm_bytes,
-                        &caps,
-                        prog_args,
-                        "",
-                        cfg_exec,
-                    );
-                } else {
-                    ejecutor::ejecutar_wasm_con_config(&wasm_bytes, &caps, prog_args, cfg_exec)?;
-                    return Ok(String::new());
-                }
+                return ejecutar_wasm_segun_motor(
+                    &wasm_bytes,
+                    &caps,
+                    prog_args,
+                    cfg_exec,
+                    capturar,
+                    usar_turbo,
+                );
             }
         } else if necesita_recompilar_manifiesto(
             &cfg.entrada,
@@ -720,19 +1026,14 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
                     limites,
                     entorno: cfg.entorno,
                 };
-                if capturar {
-                    return ejecutor::ejecutar_wasm_capturado_con_config(
-                        &bytes, &caps, prog_args, "", cfg_exec,
-                    );
-                } else {
-                    ejecutor::ejecutar_wasm_con_config(&bytes, &caps, prog_args, cfg_exec)?;
-                    return Ok(String::new());
-                }
+                return ejecutar_wasm_segun_motor(
+                    &bytes, &caps, prog_args, cfg_exec, capturar, usar_turbo,
+                );
             }
         } else {
             let bytes = fs::read(&salida_objetivo)
                 .map_err(|e| format!("No se pudo leer '{}': {}", salida_objetivo.display(), e))?;
-            return ejecutar_binario_desde_bytes(
+            return ejecutar_binario_desde_bytes_con_motor(
                 bytes,
                 &salida_objetivo.to_string_lossy(),
                 prog_args,
@@ -743,6 +1044,7 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
                 fuente_efectiva.as_ref(),
                 Some(cfg.entorno),
                 capturar,
+                usar_turbo,
             );
         }
     }
@@ -758,10 +1060,10 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
         limites.max_combustible = pasos;
     }
 
-    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") {
+    if es_ruta_binario_ejecutable(&entrada) {
         let bytes =
             fs::read(&entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
-        return ejecutar_binario_desde_bytes(
+        return ejecutar_binario_desde_bytes_con_motor(
             bytes,
             &entrada,
             prog_args,
@@ -772,17 +1074,173 @@ pub(crate) fn ejecutar_cli_ejecutar_capturado_en(
             cred_cli.as_ref(),
             None,
             capturar,
+            usar_turbo,
         );
     }
 
-    if capturar {
+    if usar_turbo || capturar {
         let (wasm_bytes, caps) = compilar_desde_archivo(&entrada)?;
         if politica.requiere_firma() {
             validar_sello_antes_de_cargar_wasm(&wasm_bytes, &politica, &entrada)?;
         }
-        ejecutor::ejecutar_wasm_capturado_con_limites(&wasm_bytes, &caps, prog_args, "", limites)
+        let cfg_exec = ejecutor::ConfigEjecucion {
+            limites,
+            entorno: std::collections::BTreeMap::new(),
+        };
+        ejecutar_wasm_segun_motor(
+            &wasm_bytes,
+            &caps,
+            prog_args,
+            cfg_exec,
+            capturar,
+            usar_turbo,
+        )
     } else {
         ejecutar_archivo_con_politica(&entrada, prog_args, limites, &politica)?;
         Ok(String::new())
+    }
+}
+
+#[cfg(test)]
+mod tests_modulo3_cli {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn dir_temporal(etiqueta: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lux_m3_{}_{}", etiqueta, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_cli_construir_zstd_y_ejecutar_lxz_transparente() {
+        let dir = dir_temporal("zstd");
+        fs::write(
+            dir.join("lux.toml"),
+            "[proyecto]\nnombre = \"demo_zstd\"\nversion = \"0.1.0\"\nentrada = \"src/main.lux\"\nsalida = \"dist/app.wasm\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/main.lux"),
+            "pide consola\nsea s = 0\npara i en 1..=25 { s += i }\nmuestra s\n",
+        )
+        .unwrap();
+
+        let args_build = vec!["--zstd".to_string(), "--nivel".to_string(), "6".to_string()];
+        ejecutar_cli_construir_en(&args_build, &dir).expect("lux construir --zstd debe funcionar");
+
+        let salida_lxz = dir.join("dist/app.lxz");
+        assert!(salida_lxz.is_file(), "debe emitir dist/app.lxz");
+        let bytes = fs::read(&salida_lxz).unwrap();
+        assert!(compresion::es_lxz1(&bytes), "debe tener cabecera LXZ1");
+
+        let out = ejecutar_cli_ejecutar_capturado_en(
+            &[salida_lxz.to_string_lossy().into_owned()],
+            &dir,
+            true,
+        )
+        .expect("lux ejecutar dist/app.lxz debe descomprimir y ejecutar");
+        assert_eq!(out.trim(), "325");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "turbo"))]
+    #[test]
+    fn test_cli_sin_feature_turbo_informa_claramente() {
+        let dir = dir_temporal("sin_turbo");
+        fs::write(
+            dir.join("lux.toml"),
+            "[proyecto]\nnombre = \"demo\"\nversion = \"0.1.0\"\nentrada = \"src/main.lux\"\nsalida = \"dist/app.wasm\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.lux"), "pide consola\nmuestra 42\n").unwrap();
+
+        let err_aot = ejecutar_cli_construir_en(&["--aot".to_string()], &dir).unwrap_err();
+        assert!(err_aot.contains("--features turbo"), "{}", err_aot);
+
+        let err_run = ejecutar_cli_ejecutar_capturado_en(
+            &[
+                "--turbo".to_string(),
+                dir.join("src/main.lux").to_string_lossy().into_owned(),
+            ],
+            &dir,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_run.contains("--features turbo"), "{}", err_run);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "turbo")]
+    #[test]
+    fn test_cli_construir_aot_y_ejecutar_turbo_e2e_y_politica() {
+        let dir = dir_temporal("aot_turbo");
+        fs::write(
+            dir.join("lux.toml"),
+            "[proyecto]\nnombre = \"demo_aot\"\nversion = \"0.1.0\"\nentrada = \"src/main.lux\"\nsalida = \"dist/app.wasm\"\n",
+        )
+        .unwrap();
+        let ruta_src = dir.join("src/main.lux");
+        fs::write(
+            &ruta_src,
+            "pide consola\nsea s = 0\npara i en 1..=100 { s += i }\nmuestra s\n",
+        )
+        .unwrap();
+
+        // 1. Ejecutar fuente directo con --turbo (Cranelift JIT)
+        let out_jit = ejecutar_cli_ejecutar_capturado_en(
+            &[
+                "--turbo".to_string(),
+                ruta_src.to_string_lossy().into_owned(),
+            ],
+            &dir,
+            true,
+        )
+        .expect("lux ejecutar --turbo debe correr en Cranelift JIT");
+        assert_eq!(out_jit.trim(), "5050");
+
+        // 2. Precompilar con --aot -> dist/app.lxz (Cranelift AOT + Zstd)
+        ejecutar_cli_construir_en(&["--aot".to_string()], &dir)
+            .expect("lux construir --aot debe generar .lxz");
+        let salida_aot = dir.join("dist/app.lxz");
+        assert!(salida_aot.is_file());
+        let cab = compresion::leer_cabecera_lxz1(&fs::read(&salida_aot).unwrap()).unwrap();
+        assert_eq!(cab.tipo, compresion::TipoPayloadLxz::AotCranelift);
+
+        // 3. Ejecutar el artefacto AOT+Zstd
+        let out_aot = ejecutar_cli_ejecutar_capturado_en(
+            &[salida_aot.to_string_lossy().into_owned()],
+            &dir,
+            true,
+        )
+        .expect("lux ejecutar dist/app.lxz debe ejecutar AOT+Zstd");
+        assert_eq!(out_aot.trim(), "5050");
+
+        // 4. Verificar que la política de permisos en lux.toml bloquea el AOT si consola está prohibida
+        fs::write(
+            dir.join("lux.toml"),
+            "[proyecto]\nnombre = \"demo_aot\"\nversion = \"0.1.0\"\nentrada = \"src/main.lux\"\nsalida = \"dist/app.wasm\"\n[seguridad]\npermisos_bloqueados = [\"consola\"]\n",
+        )
+        .unwrap();
+        let err_pol = ejecutar_cli_ejecutar_capturado_en(
+            &[
+                "--manifiesto".to_string(),
+                dir.join("lux.toml").to_string_lossy().into_owned(),
+                salida_aot.to_string_lossy().into_owned(),
+            ],
+            &dir,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_pol.contains("consola") || err_pol.contains("bloquead"),
+            "{}",
+            err_pol
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

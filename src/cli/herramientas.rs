@@ -1,27 +1,47 @@
 use crate::{
-    ast, caja_negra, compilar_desde_archivo, ejecutor, empaquetar, enjambre, formateador,
-    inspeccionar_wasm, permisos_a_capacidades, sanar,
+    ast, caja_negra, compilar_desde_archivo, compresion, ejecutor, empaquetar, enjambre,
+    formateador, inspeccionar_wasm, permisos_a_capacidades, sanar,
 };
 use std::env;
 use std::fs;
 
+#[allow(dead_code)]
 pub(crate) fn ejecutar_cli_empaquetar_autonomo(
     archivo: Option<String>,
     salida_opt: Option<String>,
 ) -> Result<(), String> {
+    ejecutar_cli_empaquetar_autonomo_con_opciones(
+        archivo,
+        salida_opt,
+        false,
+        compresion::NIVEL_ZSTD_DEFECTO,
+    )
+}
+
+pub(crate) fn ejecutar_cli_empaquetar_autonomo_con_opciones(
+    archivo: Option<String>,
+    salida_opt: Option<String>,
+    usar_zstd: bool,
+    nivel_zstd: i32,
+) -> Result<(), String> {
     let ruta_str = archivo.ok_or_else(|| {
-        "Falta el archivo fuente .lux o .wasm. Uso: lux empaquetar <archivo.lux|.wasm> [-o <salida>]"
+        "Falta el archivo fuente .lux, .wasm o .lxz. Uso: lux empaquetar <archivo.lux|.wasm|.lxz> [-o <salida>] [--zstd] [--nivel <1-19>]"
             .to_string()
     })?;
     let ruta_entrada = std::path::Path::new(&ruta_str);
-    let es_wasm = ruta_entrada
+    let es_binario = ruta_entrada
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wasm"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("wasm") || e.eq_ignore_ascii_case("lxz"));
 
-    let (wasm_bytes, caps) = if es_wasm {
-        let bytes =
+    let (wasm_bytes, caps) = if es_binario {
+        let raw =
             fs::read(ruta_entrada).map_err(|e| format!("No se pudo leer '{}': {}", ruta_str, e))?;
+        let bytes = if compresion::es_lxz1(&raw) {
+            compresion::descomprimir_wasm_si_lxz1(&raw)?
+        } else {
+            raw
+        };
         let rep = inspeccionar_wasm(&bytes)?;
         if !rep.inconsistencias_permisos.is_empty() {
             return Err(format!(
@@ -54,15 +74,35 @@ pub(crate) fn ejecutar_cli_empaquetar_autonomo(
     let exe_actual_raw = env::current_exe()
         .map_err(|e| format!("No se pudo localizar el ejecutable actual de lux: {}", e))?;
     let exe_actual = fs::canonicalize(&exe_actual_raw).unwrap_or(exe_actual_raw);
-    let total = empaquetar::empaquetar_ejecutable(&exe_actual, &wasm_bytes, &caps, &ruta_salida)?;
 
-    println!(
-        "¡Listo! Binario autónomo generado en {} ({} bytes | WASM: {} bytes | Permisos: {})",
-        ruta_salida.display(),
-        total,
-        wasm_bytes.len(),
-        caps.serializar_permisos()
-    );
+    if usar_zstd {
+        let (total, stats) = empaquetar::empaquetar_ejecutable_comprimido(
+            &exe_actual,
+            &wasm_bytes,
+            &caps,
+            &ruta_salida,
+            nivel_zstd,
+        )?;
+        println!(
+            "¡Listo! Binario autónomo generado en {} ({} bytes | WASM Zstd LXZ1: {} -> {} bytes, ahorro {:.1}% | Permisos: {})",
+            ruta_salida.display(),
+            total,
+            stats.bytes_originales,
+            stats.bytes_comprimidos,
+            stats.ahorro_porcentaje,
+            caps.serializar_permisos()
+        );
+    } else {
+        let total =
+            empaquetar::empaquetar_ejecutable(&exe_actual, &wasm_bytes, &caps, &ruta_salida)?;
+        println!(
+            "¡Listo! Binario autónomo generado en {} ({} bytes | WASM: {} bytes | Permisos: {})",
+            ruta_salida.display(),
+            total,
+            wasm_bytes.len(),
+            caps.serializar_permisos()
+        );
+    }
     Ok(())
 }
 
