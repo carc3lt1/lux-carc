@@ -590,4 +590,24 @@ mod tests {
             "Ningún ejemplo pudo verificarse en el round-trip AST"
         );
     }
+
+    #[test]
+    fn formatea_identificadores_unicode_espanol_idempotente() {
+        let codigo = "pide consola
+
+sea año = 2026
+sea oído = 5
+
+funcion cálculo(número: entero) -> entero {
+    retorna número + año + oído
+}
+
+muestra cálculo(1)
+";
+        let f1 = formatear_codigo(codigo, 4);
+        let f2 = formatear_codigo(&f1, 4);
+        assert_eq!(f1, f2);
+        assert!(f1.contains("sea año = 2026"));
+        assert!(f1.contains("funcion cálculo(número: entero) -> entero"));
+    }
 }

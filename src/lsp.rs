@@ -2611,4 +2611,17 @@ c.
         assert!(comp.contains("\"label\":\"incrementar\""), "comp={}", comp);
         assert!(comp.contains("\"label\":\"valor\""), "comp={}", comp);
     }
+
+    #[test]
+    fn lsp_soporta_identificadores_unicode_espanol() {
+        let codigo = "estructura Configuración {\n    tamaño: entero,\n    funcion añadir(paso: entero) {\n        yo.tamaño += paso\n    }\n}\nsea año = 2026\nsea cfg = Configuración { tamaño: año }\ncfg.\n";
+        let sims = extraer_simbolos(codigo);
+        assert!(sims.iter().any(|s| s.nombre == "Configuración" && s.kind == 23));
+        assert!(sims.iter().any(|s| s.nombre == "añadir" && s.kind == 6));
+        assert!(sims.iter().any(|s| s.nombre == "año" && s.kind == 13));
+        assert_eq!(palabra_en_posicion(codigo, 6, 5).as_deref(), Some("año"));
+        let comp = construir_completaciones(Some(codigo), 8, 4, &ConfigLsp::default());
+        assert!(comp.contains("\"label\":\"añadir\""), "comp={}", comp);
+        assert!(comp.contains("\"label\":\"tamaño\""), "comp={}", comp);
+    }
 }

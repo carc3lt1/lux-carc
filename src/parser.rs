@@ -1456,4 +1456,27 @@ sea r = c.reiniciar()
         assert_eq!(metodos[1].parametros.len(), 1);
         assert_eq!(metodos[1].parametros[0].nombre, "yo");
     }
+
+    #[test]
+    fn parsea_identificadores_unicode_espanol_sin_partir_palabras_clave() {
+        let codigo = r#"
+estructura Configuración {
+    tamaño: entero,
+    señal: texto,
+
+    funcion añadir(incremento: entero) -> entero {
+        yo.tamaño += incremento
+        retorna yo.tamaño
+    }
+}
+sea año = 2026
+sea oído = 7
+sea siá = 3
+sea último = oído + siá
+sea cfg = Configuración { tamaño: año, señal: "ñandú" }
+sea total = cfg.añadir(último)
+"#;
+        let prog = parsear(codigo).expect("debe parsear identificadores Unicode en español");
+        assert!(prog.sentencias.len() >= 6);
+    }
 }

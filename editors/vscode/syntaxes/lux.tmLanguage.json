@@ -70,7 +70,7 @@
     "declaraciones": {
       "patterns": [
         {
-          "match": "\\b(funcion)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "match": "(?<![\\p{L}0-9_])(funcion)\\s+([\\p{L}_][\\p{L}0-9_]*)(?![\\p{L}0-9_])",
           "captures": {
             "1": {
               "name": "storage.type.function.lux"
@@ -81,7 +81,7 @@
           }
         },
         {
-          "match": "\\b(estructura)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "match": "(?<![\\p{L}0-9_])(estructura)\\s+([\\p{L}_][\\p{L}0-9_]*)(?![\\p{L}0-9_])",
           "captures": {
             "1": {
               "name": "storage.type.struct.lux"
@@ -92,7 +92,7 @@
           }
         },
         {
-          "match": "\\b(sea|fijo)\\b",
+          "match": "(?<![\\p{L}0-9_])(sea|fijo)(?![\\p{L}0-9_])",
           "name": "storage.type.variable.lux"
         }
       ]
@@ -164,7 +164,7 @@
       "patterns": [
         {
           "name": "constant.language.boolean.lux",
-          "match": "\\b(verdadero|falso)\\b"
+          "match": "(?<![\\p{L}0-9_])(verdadero|falso)(?![\\p{L}0-9_])"
         },
         {
           "name": "variable.language.wildcard.lux",
@@ -172,7 +172,7 @@
         },
         {
           "name": "variable.language.self.lux",
-          "match": "\\b(yo)\\b"
+          "match": "(?<![\\p{L}0-9_])(yo)(?![\\p{L}0-9_])"
         }
       ]
     },
@@ -180,7 +180,7 @@
       "patterns": [
         {
           "name": "keyword.control.lux",
-          "match": "\\b(si|sino|coincidir|mientras|para|en|retorna|romper|continuar|intentar|capturar|lanzar)\\b"
+          "match": "(?<![\\p{L}0-9_])(si|sino|coincidir|mientras|para|en|retorna|romper|continuar|intentar|capturar|lanzar)(?![\\p{L}0-9_])"
         },
         {
           "name": "support.function.builtin.lux",
@@ -192,7 +192,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.lux",
-          "match": "\\b(entero|decimal|booleano|texto|bytes|vacio|lista|mapa)\\b"
+          "match": "(?<![\\p{L}0-9_])(entero|decimal|booleano|texto|bytes|vacio|lista|mapa)(?![\\p{L}0-9_])"
         }
       ]
     },
@@ -200,7 +200,7 @@
       "patterns": [
         {
           "name": "keyword.operator.logical.lux",
-          "match": "\\b(y|o|no)\\b"
+          "match": "(?<![\\p{L}0-9_])(y|o|no)(?![\\p{L}0-9_])"
         },
         {
           "name": "keyword.operator.lux",
@@ -211,7 +211,7 @@
     "llamadas": {
       "patterns": [
         {
-          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "match": "(?<![\\p{L}0-9_])([\\p{L}_][\\p{L}0-9_]*)\\s*(?=\\()",
           "captures": {
             "1": {
               "name": "entity.name.function.call.lux"

@@ -512,6 +512,8 @@ fn sanitizar_ident(s: &str) -> String {
     for c in s.chars() {
         if c.is_ascii_alphanumeric() || c == '_' {
             out.push(c);
+        } else if !c.is_ascii() {
+            let _ = write!(out, "_u{:x}_", c as u32);
         } else {
             out.push('_');
         }
@@ -1188,5 +1190,15 @@ mod tests {
             muestra 1
         "#;
         assert!(compilar_fuente_kernel_c(m, &OpcionesKernelC::default()).is_err());
+    }
+
+    #[test]
+    fn sanitiza_identificadores_unicode_espanol_sin_colisiones() {
+        let a = sanitizar_ident("año");
+        let b = sanitizar_ident("aío");
+        let c = sanitizar_ident("configuración");
+        assert_ne!(a, b);
+        assert!(a.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+        assert!(c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
     }
 }
