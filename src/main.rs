@@ -9,6 +9,7 @@ mod cargador;
 mod cli;
 mod codegen;
 mod colas;
+mod compresion;
 mod cripto;
 mod cronos;
 mod diagnostico;

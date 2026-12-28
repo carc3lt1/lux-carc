@@ -121,7 +121,12 @@ pub fn detectar_payload_embebido(exe: &Path) -> Result<Option<(Vec<u8>, Capacida
         "Integridad comprometida: metadatos de capacidades UTF-8 inválidos".to_string()
     })?;
     let caps = Capacidades::desde_permisos(Some(caps_str));
-    Ok(Some((wasm_bytes, caps)))
+    let wasm_final = if crate::compresion::es_lxz1(&wasm_bytes) {
+        crate::compresion::descomprimir_wasm_si_lxz1(&wasm_bytes)?
+    } else {
+        wasm_bytes
+    };
+    Ok(Some((wasm_final, caps)))
 }
 
 /// Empaqueta `stub_exe` + `wasm_bytes` + `caps` + trailer `LUXPACK1` (52 bytes) en `salida`,
@@ -132,7 +137,48 @@ pub fn empaquetar_ejecutable(
     caps: &Capacidades,
     salida: &Path,
 ) -> Result<usize, String> {
+    empaquetar_ejecutable_interno(stub_exe, wasm_bytes, caps, salida, false)
+}
+
+#[allow(dead_code)]
+pub fn empaquetar_ejecutable_comprimido(
+    stub_exe: &Path,
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    salida: &Path,
+    nivel: i32,
+) -> Result<(usize, crate::compresion::EstadisticasCompresion), String> {
     if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\0asm" {
+        return Err(
+            "El payload a empaquetar no corresponde a un módulo WebAssembly válido (\\0asm)"
+                .to_string(),
+        );
+    }
+    let comprimido = crate::compresion::comprimir_lxz1(
+        wasm_bytes,
+        crate::compresion::TipoPayloadLxz::Wasm,
+        nivel,
+    )?;
+    let stats =
+        crate::compresion::EstadisticasCompresion::calcular(wasm_bytes.len(), comprimido.len());
+    let total = empaquetar_ejecutable_interno(stub_exe, &comprimido, caps, salida, true)?;
+    Ok((total, stats))
+}
+
+fn empaquetar_ejecutable_interno(
+    stub_exe: &Path,
+    wasm_bytes: &[u8],
+    caps: &Capacidades,
+    salida: &Path,
+    permitir_lxz1: bool,
+) -> Result<usize, String> {
+    let valido = if permitir_lxz1 {
+        crate::compresion::es_lxz1(wasm_bytes)
+            || (wasm_bytes.len() >= 8 && &wasm_bytes[0..4] == b"\0asm")
+    } else {
+        wasm_bytes.len() >= 8 && &wasm_bytes[0..4] == b"\0asm"
+    };
+    if !valido {
         return Err(
             "El payload a empaquetar no corresponde a un módulo WebAssembly válido (\\0asm)"
                 .to_string(),
@@ -376,6 +422,45 @@ mod tests {
         let err_no_wasm =
             empaquetar_ejecutable(&stub, b"NOT_WASM", &caps, &tmp.join("mal_wasm")).unwrap_err();
         assert!(err_no_wasm.contains("WebAssembly"), "{}", err_no_wasm);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_luxpack_con_compresion_lxz1_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("lux_pack_zstd_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let stub = tmp.join("stub_bin");
+        fs::write(&stub, b"#!/bin/sh\necho STUB\n").unwrap();
+
+        let (wasm, caps) =
+            compilar_fuente("pide consola\nsea s = 0\npara i en 1..=20 { s += i }\nmuestra s\n")
+                .expect("debe compilar");
+        let sin_comp = tmp.join("app_cruda");
+        let con_comp = tmp.join("app_zstd");
+
+        let total_crudo = empaquetar_ejecutable(&stub, &wasm, &caps, &sin_comp).unwrap();
+        let (total_comp, stats) = empaquetar_ejecutable_comprimido(
+            &stub,
+            &wasm,
+            &caps,
+            &con_comp,
+            crate::compresion::NIVEL_ZSTD_DEFECTO,
+        )
+        .unwrap();
+        println!(
+            "[LUXPACK1+Zstd] crudo={} B -> comprimido={} B (payload ahorro {:.1}%)",
+            total_crudo, total_comp, stats.ahorro_porcentaje
+        );
+        assert!(total_comp < total_crudo);
+
+        let (wasm_rec, caps_rec) = detectar_payload_embebido(&con_comp)
+            .unwrap()
+            .expect("debe detectar LUXPACK1 comprimido");
+        assert_eq!(wasm_rec, wasm);
+        assert_eq!(caps_rec, caps);
 
         let _ = fs::remove_dir_all(&tmp);
     }
