@@ -1122,7 +1122,7 @@ fn ejecutar_cli() -> Result<(), String> {
                 }
             }
             let ruta = entrada.ok_or(
-                "Indica un archivo .lux, .wasm o .luxb para auditar (ej: lux auditar programa.lux --json)",
+                "Indica un archivo .lux, .wasm, .lxz o .luxb para auditar (ej: lux auditar programa.lux --json)",
             )?;
             auditar_archivo(&ruta, en_json)
         }
@@ -1143,6 +1143,13 @@ fn ejecutar_cli() -> Result<(), String> {
             } else if ruta.ends_with(".luxb") {
                 Err(format!(
                     "El archivo '{}' no tiene cabecera válida .luxb",
+                    ruta
+                ))
+            } else if compresion::es_lxz1(&bytes) {
+                cli::inspeccion::inspeccionar_lxz1_texto(&ruta, &bytes)
+            } else if ruta.ends_with(".lxz") {
+                Err(format!(
+                    "El archivo '{}' no tiene cabecera válida de contenedor LXZ1",
                     ruta
                 ))
             } else {

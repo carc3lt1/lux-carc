@@ -1,6 +1,7 @@
 use crate::ast::Capacidades;
 use crate::compresion::{
-    comprimir_lxz1, descomprimir_lxz1, descomprimir_wasm_si_lxz1, es_lxz1, leer_cabecera_lxz1,
+    comprimir_lxz1, descomprimir_lxz1, descomprimir_wasm_si_lxz1, desenvolver_lxa1, envolver_lxa1,
+    es_lxz1, inspeccionar_aot_lxz1 as inspeccionar_metadatos_aot_lxz1, leer_cabecera_lxz1,
     EstadisticasCompresion, TipoPayloadLxz,
 };
 use crate::ejecutor::LimitesEjecucion;
@@ -9,11 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{
     Caller, Config, Engine, Linker, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder, Trap,
 };
-
-const MAGIC_LXA1: &[u8; 4] = b"LXA1";
-const CABECERA_LXA1_LEN: usize = 12;
-const FLAG_LXA1_CONSUME_FUEL: u8 = 0x01;
-const MAX_CAPS_LXA1: usize = 1024 * 1024;
 
 struct EstadoTurbo {
     limites: StoreLimits,
@@ -34,69 +30,6 @@ fn construir_limites_turbo(max_memoria_bytes: usize) -> StoreLimits {
         .tables(8)
         .memories(2)
         .build()
-}
-
-fn envolver_lxa1(
-    aot_bytes: &[u8],
-    caps: &Capacidades,
-    consume_fuel: bool,
-) -> Result<Vec<u8>, String> {
-    let permisos_str = caps.serializar_permisos();
-    let permisos_bytes = permisos_str.as_bytes();
-    if permisos_bytes.len() > MAX_CAPS_LXA1 {
-        return Err("Metadatos de capacidades exceden el límite permitido en LXA1".to_string());
-    }
-    let caps_len = u32::try_from(permisos_bytes.len())
-        .map_err(|_| "Longitud de capacidades excede u32 en LXA1".to_string())?;
-
-    let mut salida = Vec::with_capacity(CABECERA_LXA1_LEN + permisos_bytes.len() + aot_bytes.len());
-    salida.extend_from_slice(MAGIC_LXA1);
-    salida.push(if consume_fuel {
-        FLAG_LXA1_CONSUME_FUEL
-    } else {
-        0
-    });
-    salida.extend_from_slice(&[0u8; 3]);
-    salida.extend_from_slice(&caps_len.to_le_bytes());
-    salida.extend_from_slice(permisos_bytes);
-    salida.extend_from_slice(aot_bytes);
-    Ok(salida)
-}
-
-struct SobreLxa1<'a> {
-    caps: Capacidades,
-    consume_fuel: bool,
-    aot_bytes: &'a [u8],
-}
-
-fn desenvolver_lxa1(datos: &[u8]) -> Result<Option<SobreLxa1<'_>>, String> {
-    if datos.len() < CABECERA_LXA1_LEN || &datos[0..4] != MAGIC_LXA1 {
-        return Ok(None);
-    }
-    let flags = datos[4];
-    let consume_fuel = (flags & FLAG_LXA1_CONSUME_FUEL) != 0;
-    let mut len_arr = [0u8; 4];
-    len_arr.copy_from_slice(&datos[8..12]);
-    let caps_len = u32::from_le_bytes(len_arr) as usize;
-    if caps_len > MAX_CAPS_LXA1 {
-        return Err(
-            "Cabecera LXA1 inválida: metadatos de capacidades exceden el máximo".to_string(),
-        );
-    }
-    let inicio_aot = CABECERA_LXA1_LEN
-        .checked_add(caps_len)
-        .ok_or_else(|| "Desbordamiento leyendo cabecera LXA1".to_string())?;
-    if inicio_aot > datos.len() {
-        return Err("Contenedor LXA1 truncado: permisos incompletos".to_string());
-    }
-    let permisos_str = std::str::from_utf8(&datos[CABECERA_LXA1_LEN..inicio_aot])
-        .map_err(|_| "Cabecera LXA1 inválida: permisos UTF-8 corruptos".to_string())?;
-    let caps = Capacidades::desde_permisos(Some(permisos_str));
-    Ok(Some(SobreLxa1 {
-        caps,
-        consume_fuel,
-        aot_bytes: &datos[inicio_aot..],
-    }))
 }
 
 fn registrar_hostcalls_turbo(
@@ -246,20 +179,7 @@ pub fn precompilar_aot_lxz1(
 
 /// Valida integridad SHA-256 de un artefacto `LXZ1` AOT y extrae sus capacidades `pide`.
 pub fn inspeccionar_aot_lxz1(contenedor: &[u8]) -> Result<Capacidades, String> {
-    let (cab, datos) = descomprimir_lxz1(contenedor)?;
-    if cab.tipo != TipoPayloadLxz::AotCranelift {
-        return Err(format!(
-            "Se esperaba artefacto LXZ1 de tipo AotCranelift, pero contiene {:?}",
-            cab.tipo
-        ));
-    }
-    match desenvolver_lxa1(&datos)? {
-        Some(sobre) => Ok(sobre.caps),
-        None => Err(
-            "El artefacto Cranelift AOT no contiene metadatos de capacidades LXA1 verificables"
-                .to_string(),
-        ),
-    }
+    inspeccionar_metadatos_aot_lxz1(contenedor).map(|m| m.caps)
 }
 
 fn cargar_engine_y_modulo(

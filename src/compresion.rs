@@ -29,6 +29,14 @@ impl TipoPayloadLxz {
             otro => Err(format!("Tipo de payload LXZ1 desconocido: {}", otro)),
         }
     }
+
+    pub fn como_str(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::AotCranelift => "aot_cranelift",
+            Self::Generico => "generico",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +287,110 @@ pub fn entrenar_diccionario_zstd(
     }
     zstd::dict::from_samples(muestras, max_bytes_dict.max(256))
         .map_err(|e| format!("Error entrenando diccionario Zstd: {}", e))
+}
+
+pub const MAGIC_LXA1: &[u8; 4] = b"LXA1";
+pub const CABECERA_LXA1_LEN: usize = 12;
+const FLAG_LXA1_CONSUME_FUEL: u8 = 0x01;
+const MAX_CAPS_LXA1: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SobreLxa1<'a> {
+    pub caps: crate::ast::Capacidades,
+    pub consume_fuel: bool,
+    pub aot_bytes: &'a [u8],
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadatosAotLxz1 {
+    pub cabecera: CabeceraLxz1,
+    pub caps: crate::ast::Capacidades,
+    pub consume_fuel: bool,
+    pub aot_bytes: usize,
+    pub tamano_descomprimido: usize,
+}
+
+#[allow(dead_code)]
+pub fn envolver_lxa1(
+    aot_bytes: &[u8],
+    caps: &crate::ast::Capacidades,
+    consume_fuel: bool,
+) -> Result<Vec<u8>, String> {
+    let permisos_str = caps.serializar_permisos();
+    let permisos_bytes = permisos_str.as_bytes();
+    if permisos_bytes.len() > MAX_CAPS_LXA1 {
+        return Err("Metadatos de capacidades exceden el límite permitido en LXA1".to_string());
+    }
+    let caps_len = u32::try_from(permisos_bytes.len())
+        .map_err(|_| "Longitud de capacidades excede u32 en LXA1".to_string())?;
+
+    let mut salida = Vec::with_capacity(CABECERA_LXA1_LEN + permisos_bytes.len() + aot_bytes.len());
+    salida.extend_from_slice(MAGIC_LXA1);
+    salida.push(if consume_fuel {
+        FLAG_LXA1_CONSUME_FUEL
+    } else {
+        0
+    });
+    salida.extend_from_slice(&[0u8; 3]);
+    salida.extend_from_slice(&caps_len.to_le_bytes());
+    salida.extend_from_slice(permisos_bytes);
+    salida.extend_from_slice(aot_bytes);
+    Ok(salida)
+}
+
+pub fn desenvolver_lxa1(datos: &[u8]) -> Result<Option<SobreLxa1<'_>>, String> {
+    if datos.len() < CABECERA_LXA1_LEN || &datos[0..4] != MAGIC_LXA1 {
+        return Ok(None);
+    }
+    let flags = datos[4];
+    let consume_fuel = (flags & FLAG_LXA1_CONSUME_FUEL) != 0;
+    let mut len_arr = [0u8; 4];
+    len_arr.copy_from_slice(&datos[8..12]);
+    let caps_len = u32::from_le_bytes(len_arr) as usize;
+    if caps_len > MAX_CAPS_LXA1 {
+        return Err(
+            "Cabecera LXA1 inválida: metadatos de capacidades exceden el máximo".to_string(),
+        );
+    }
+    let inicio_aot = CABECERA_LXA1_LEN
+        .checked_add(caps_len)
+        .ok_or_else(|| "Desbordamiento leyendo cabecera LXA1".to_string())?;
+    if inicio_aot > datos.len() {
+        return Err("Contenedor LXA1 truncado: permisos incompletos".to_string());
+    }
+    let permisos_str = std::str::from_utf8(&datos[CABECERA_LXA1_LEN..inicio_aot])
+        .map_err(|_| "Cabecera LXA1 inválida: permisos UTF-8 corruptos".to_string())?;
+    let caps = crate::ast::Capacidades::desde_permisos(Some(permisos_str));
+    Ok(Some(SobreLxa1 {
+        caps,
+        consume_fuel,
+        aot_bytes: &datos[inicio_aot..],
+    }))
+}
+
+#[allow(dead_code)]
+pub fn inspeccionar_aot_lxz1(contenedor: &[u8]) -> Result<MetadatosAotLxz1, String> {
+    let (cabecera, datos) = descomprimir_lxz1(contenedor)?;
+    if cabecera.tipo != TipoPayloadLxz::AotCranelift {
+        return Err(format!(
+            "Se esperaba artefacto LXZ1 de tipo AotCranelift, pero contiene {:?}",
+            cabecera.tipo
+        ));
+    }
+    match desenvolver_lxa1(&datos)? {
+        Some(sobre) => Ok(MetadatosAotLxz1 {
+            cabecera,
+            caps: sobre.caps,
+            consume_fuel: sobre.consume_fuel,
+            aot_bytes: sobre.aot_bytes.len(),
+            tamano_descomprimido: datos.len(),
+        }),
+        None => Err(
+            "El artefacto Cranelift AOT no contiene metadatos de capacidades LXA1 verificables"
+                .to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]

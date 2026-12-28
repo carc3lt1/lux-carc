@@ -1,8 +1,8 @@
 use crate::cli::boveda::{imprimir_reporte_boveda_texto, modo_boveda_str};
 use crate::cli::luxnet::{firmar_wasm_automatico, generar_html};
 use crate::{
-    ast, boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_target, ejecutor,
-    emitir_puente_edge_si_aplica, luxnet, sello,
+    ast, boveda, codegen, compilar_desde_archivo, compilar_desde_archivo_con_target, compresion,
+    ejecutor, emitir_puente_edge_si_aplica, luxnet, sello,
 };
 use std::fs;
 
@@ -204,6 +204,81 @@ pub(crate) fn formatear_auditoria_json_boveda(
         rep.tamano_total_boveda,
         boveda_json,
         sello_json,
+        formatear_capacidades_json(caps),
+        lista_json(&advertencias),
+    )
+}
+
+fn formatear_cabecera_lxz1_json(
+    cab: &compresion::CabeceraLxz1,
+    stats: &compresion::EstadisticasCompresion,
+) -> String {
+    format!(
+        "{{\"tipo\": \"{}\", \"nivel_zstd\": {}, \"con_diccionario\": {}, \"sha256\": \"{}\", \"sha256_valido\": true, \"bytes_originales\": {}, \"bytes_comprimidos\": {}, \"ahorro_porcentaje\": {:.2}}}",
+        cab.tipo.como_str(),
+        cab.nivel,
+        cab.con_diccionario,
+        luxnet::a_hex(&cab.sha256),
+        stats.bytes_originales,
+        stats.bytes_comprimidos,
+        stats.ahorro_porcentaje,
+    )
+}
+
+pub(crate) fn formatear_auditoria_json_lxz1_wasm(
+    ruta: &str,
+    caps: &ast::Capacidades,
+    cab: &compresion::CabeceraLxz1,
+    stats: &compresion::EstadisticasCompresion,
+    bytes_wasm: usize,
+    reporte: &WasmReporte,
+) -> String {
+    let (riesgo, advertencias) = clasificar_riesgo(caps);
+    let etiqueta_compilador = reporte
+        .firma_lux
+        .as_deref()
+        .map(|f| format!("\"{}\"", escapar_json(f)))
+        .unwrap_or_else(|| "null".to_string());
+    let sello_json = formatear_sello_json(Some(reporte));
+    let lxz1_json = formatear_cabecera_lxz1_json(cab, stats);
+    format!(
+        "{{\n  \"archivo\": \"{}\",\n  \"formato\": \"lxz1_wasm\",\n  \"riesgo\": \"{}\",\n  \"contenedor_bytes\": {},\n  \"wasm_bytes\": {},\n  \"etiqueta_compilador\": {},\n  \"lxz1\": {},\n  \"sello_criptografico\": {},\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
+        escapar_json(ruta),
+        riesgo,
+        stats.bytes_comprimidos,
+        bytes_wasm,
+        etiqueta_compilador,
+        lxz1_json,
+        sello_json,
+        formatear_capacidades_json(caps),
+        lista_json(&advertencias),
+    )
+}
+
+pub(crate) fn formatear_auditoria_json_lxz1_aot(
+    ruta: &str,
+    caps: &ast::Capacidades,
+    cab: &compresion::CabeceraLxz1,
+    stats: &compresion::EstadisticasCompresion,
+    aot_bytes: usize,
+    consume_fuel: bool,
+) -> String {
+    let (riesgo, advertencias) = clasificar_riesgo(caps);
+    let lxz1_json = formatear_cabecera_lxz1_json(cab, stats);
+    let lxa1_json = format!(
+        "{{\"presente\": true, \"consume_fuel\": {}, \"permisos\": \"{}\", \"aot_bytes\": {}}}",
+        consume_fuel,
+        escapar_json(&caps.serializar_permisos()),
+        aot_bytes,
+    );
+    format!(
+        "{{\n  \"archivo\": \"{}\",\n  \"formato\": \"lxz1_aot\",\n  \"riesgo\": \"{}\",\n  \"contenedor_bytes\": {},\n  \"aot_bytes\": {},\n  \"wasm_bytes\": null,\n  \"etiqueta_compilador\": null,\n  \"lxz1\": {},\n  \"lxa1\": {},\n  \"sello_criptografico\": null,\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
+        escapar_json(ruta),
+        riesgo,
+        stats.bytes_comprimidos,
+        aot_bytes,
+        lxz1_json,
+        lxa1_json,
         formatear_capacidades_json(caps),
         lista_json(&advertencias),
     )
@@ -430,8 +505,175 @@ pub(crate) fn imprimir_estado_sello_texto(rep: &WasmReporte) {
     }
 }
 
+pub(crate) fn inspeccionar_lxz1_texto(ruta: &str, bytes: &[u8]) -> Result<(), String> {
+    let (cab, datos) = compresion::descomprimir_lxz1(bytes)?;
+    let stats =
+        compresion::EstadisticasCompresion::calcular(cab.tamano_original as usize, bytes.len());
+    println!("=== Inspección de contenedor LXZ1: {} ===", ruta);
+    println!("Tipo payload : {}", cab.tipo.como_str());
+    println!("Nivel Zstd   : {}", cab.nivel);
+    println!(
+        "Diccionario  : {}",
+        if cab.con_diccionario { "sí" } else { "no" }
+    );
+    println!("Contenedor   : {} bytes", bytes.len());
+    println!(
+        "Descomprimido: {} bytes (ahorro {:.1}%)",
+        datos.len(),
+        stats.ahorro_porcentaje
+    );
+    println!("SHA-256      : {} (VÁLIDO)", luxnet::a_hex(&cab.sha256));
+
+    match cab.tipo {
+        compresion::TipoPayloadLxz::Wasm => {
+            let reporte = inspeccionar_wasm(&datos)?;
+            imprimir_reporte(ruta, &reporte);
+            if !reporte.inconsistencias_permisos.is_empty() {
+                return Err(format!(
+                    "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                    ruta,
+                    reporte.inconsistencias_permisos.join("; ")
+                ));
+            }
+            Ok(())
+        }
+        compresion::TipoPayloadLxz::AotCranelift => {
+            let Some(sobre) = compresion::desenvolver_lxa1(&datos)? else {
+                return Err(format!(
+                    "El artefacto Cranelift AOT '{}' no contiene metadatos de capacidades LXA1 verificables",
+                    ruta
+                ));
+            };
+            println!("Sobre LXA1   : presente (capacidades protegidas por SHA-256)");
+            println!(
+                "Código AOT   : {} bytes (Cranelift nativo)",
+                sobre.aot_bytes.len()
+            );
+            println!(
+                "Combustible  : {}",
+                if sobre.consume_fuel {
+                    "habilitado (--max-pasos compatible)"
+                } else {
+                    "deshabilitado"
+                }
+            );
+            println!("Permisos LXA1: {}", sobre.caps.serializar_permisos());
+            imprimir_capacidades_y_advertencias_texto(&sobre.caps);
+            Ok(())
+        }
+        compresion::TipoPayloadLxz::Generico => {
+            println!(
+                "Nota         : payload genérico (no es módulo WASM ni artefacto Cranelift AOT)"
+            );
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn auditar_lxz1_bytes(
+    entrada: &str,
+    bytes: &[u8],
+    en_json: bool,
+) -> Result<Option<String>, String> {
+    let (cab, datos) = compresion::descomprimir_lxz1(bytes)?;
+    let stats =
+        compresion::EstadisticasCompresion::calcular(cab.tamano_original as usize, bytes.len());
+    match cab.tipo {
+        compresion::TipoPayloadLxz::Wasm => {
+            let rep = inspeccionar_wasm(&datos)?;
+            if !rep.inconsistencias_permisos.is_empty() {
+                return Err(format!(
+                    "Inconsistencia/manipulación de capacidades detectada en '{}': {}",
+                    entrada,
+                    rep.inconsistencias_permisos.join("; ")
+                ));
+            }
+            let caps = permisos_a_capacidades(rep.permisos_lux.as_deref());
+            if en_json {
+                return Ok(Some(formatear_auditoria_json_lxz1_wasm(
+                    entrada,
+                    &caps,
+                    &cab,
+                    &stats,
+                    datos.len(),
+                    &rep,
+                )));
+            }
+            let (riesgo, _) = clasificar_riesgo(&caps);
+            println!("=== Auditoría de seguridad Lux (.lxz / WASM) ===");
+            println!("Archivo    : {}", entrada);
+            println!("Riesgo     : {}", riesgo);
+            println!(
+                "Contenedor : {} bytes LXZ1 (nivel Zstd {} | ahorro {:.1}%)",
+                bytes.len(),
+                cab.nivel,
+                stats.ahorro_porcentaje
+            );
+            println!(
+                "WASM       : {} bytes (SHA-256: {} VÁLIDO)",
+                datos.len(),
+                luxnet::a_hex(&cab.sha256)
+            );
+            imprimir_estado_sello_texto(&rep);
+            imprimir_capacidades_y_advertencias_texto(&caps);
+            Ok(None)
+        }
+        compresion::TipoPayloadLxz::AotCranelift => {
+            let Some(sobre) = compresion::desenvolver_lxa1(&datos)? else {
+                return Err(format!(
+                    "El artefacto Cranelift AOT '{}' no contiene metadatos de capacidades LXA1 verificables",
+                    entrada
+                ));
+            };
+            let caps = sobre.caps;
+            if en_json {
+                return Ok(Some(formatear_auditoria_json_lxz1_aot(
+                    entrada,
+                    &caps,
+                    &cab,
+                    &stats,
+                    sobre.aot_bytes.len(),
+                    sobre.consume_fuel,
+                )));
+            }
+            let (riesgo, _) = clasificar_riesgo(&caps);
+            println!("=== Auditoría de seguridad Lux (.lxz / Cranelift AOT) ===");
+            println!("Archivo      : {}", entrada);
+            println!("Riesgo       : {}", riesgo);
+            println!(
+                "Contenedor   : {} bytes LXZ1 (nivel Zstd {} | ahorro {:.1}%)",
+                bytes.len(),
+                cab.nivel,
+                stats.ahorro_porcentaje
+            );
+            println!(
+                "Código AOT   : {} bytes (SHA-256: {} VÁLIDO)",
+                sobre.aot_bytes.len(),
+                luxnet::a_hex(&cab.sha256)
+            );
+            println!(
+                "Sobre LXA1   : presente | combustible: {}",
+                if sobre.consume_fuel {
+                    "habilitado"
+                } else {
+                    "deshabilitado"
+                }
+            );
+            println!(
+                "Sello Ed25519: no aplica a artefactos AOT (integridad verificada por SHA-256 LXZ1)"
+            );
+            imprimir_capacidades_y_advertencias_texto(&caps);
+            Ok(None)
+        }
+        compresion::TipoPayloadLxz::Generico => Err(format!(
+            "El contenedor LXZ1 '{}' es de tipo 'generico' y no contiene un módulo ejecutable auditable (usa 'lux inspeccionar' para ver su cabecera)",
+            entrada
+        )),
+    }
+}
+
 pub(crate) fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String> {
-    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") {
+    if entrada.ends_with(".wasm") || entrada.ends_with(".luxb") || entrada.ends_with(".lxz") {
         let bytes =
             fs::read(entrada).map_err(|e| format!("No se pudo leer '{}': {}", entrada, e))?;
         if boveda::es_boveda_lux(&bytes) {
@@ -451,6 +693,18 @@ pub(crate) fn auditar_archivo(entrada: &str, en_json: bool) -> Result<(), String
         if entrada.ends_with(".luxb") {
             return Err(format!(
                 "El archivo '{}' no tiene cabecera válida de bóveda .luxb",
+                entrada
+            ));
+        }
+        if compresion::es_lxz1(&bytes) {
+            if let Some(json) = auditar_lxz1_bytes(entrada, &bytes, en_json)? {
+                println!("{}", json);
+            }
+            return Ok(());
+        }
+        if entrada.ends_with(".lxz") {
+            return Err(format!(
+                "El archivo '{}' no tiene cabecera válida de contenedor LXZ1",
                 entrada
             ));
         }
@@ -895,4 +1149,108 @@ pub(crate) fn saltar_limites(bytes: &[u8], pos: &mut usize) -> Result<(), String
         let _ = leer_u32_leb(bytes, pos)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests_inspeccion_lxz1 {
+    use super::*;
+    use crate::compilar_fuente;
+
+    #[test]
+    fn test_inspeccionar_y_auditar_lxz1_wasm_y_corrupcion() {
+        let codigo = r#"
+pide consola
+pide entorno "APP_ENV"
+muestra "hola lxz1"
+"#;
+        let (wasm, _) = compilar_fuente(codigo).expect("debe compilar fuente");
+        let lxz = compresion::comprimir_lxz1(&wasm, compresion::TipoPayloadLxz::Wasm, 3)
+            .expect("debe comprimir en LXZ1");
+
+        // Inspección en texto
+        inspeccionar_lxz1_texto("app.lxz", &lxz).expect("inspeccionar LXZ1 WASM debe pasar");
+
+        // Auditoría JSON
+        let json = auditar_lxz1_bytes("app.lxz", &lxz, true)
+            .expect("auditar LXZ1 WASM JSON debe pasar")
+            .expect("debe retornar JSON");
+        assert!(json.contains("\"formato\": \"lxz1_wasm\""), "{}", json);
+        assert!(json.contains("\"riesgo\": \"MEDIO\""), "{}", json);
+        assert!(json.contains("\"sha256_valido\": true"), "{}", json);
+        assert!(json.contains("\"APP_ENV\""), "{}", json);
+
+        // Alterar 1 byte debe fallar verificación SHA-256 / Zstd
+        let mut corrupto = lxz.clone();
+        let ultimo = corrupto.len() - 1;
+        corrupto[ultimo] ^= 0xFF;
+        assert!(inspeccionar_lxz1_texto("app.lxz", &corrupto).is_err());
+        assert!(auditar_lxz1_bytes("app.lxz", &corrupto, true).is_err());
+    }
+
+    #[test]
+    fn test_inspeccionar_y_auditar_lxz1_aot_lxa1_sin_depender_de_turbo() {
+        let caps = ast::Capacidades {
+            consola: true,
+            sistema: true,
+            sistema_libre: true,
+            ..Default::default()
+        };
+
+        let payload_aot_sintetico = vec![0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00];
+        let envuelto = compresion::envolver_lxa1(&payload_aot_sintetico, &caps, true)
+            .expect("debe envolver en LXA1");
+        let lxz_aot =
+            compresion::comprimir_lxz1(&envuelto, compresion::TipoPayloadLxz::AotCranelift, 3)
+                .expect("debe comprimir AOT en LXZ1");
+
+        inspeccionar_lxz1_texto("app_aot.lxz", &lxz_aot)
+            .expect("inspeccionar LXZ1 AOT debe funcionar incluso sin --features turbo");
+
+        let json = auditar_lxz1_bytes("app_aot.lxz", &lxz_aot, true)
+            .expect("auditar LXZ1 AOT JSON debe funcionar sin --features turbo")
+            .expect("debe retornar JSON");
+        assert!(json.contains("\"formato\": \"lxz1_aot\""), "{}", json);
+        assert!(json.contains("\"riesgo\": \"ALTO\""), "{}", json);
+        assert!(json.contains("\"consume_fuel\": true"), "{}", json);
+        assert!(json.contains("\"aot_bytes\": 8"), "{}", json);
+        assert!(json.contains("pide sistema"), "{}", json);
+
+        // Un artefacto AOT sin sobre LXA1 debe ser rechazado
+        let aot_sin_lxa1 = compresion::comprimir_lxz1(
+            &payload_aot_sintetico,
+            compresion::TipoPayloadLxz::AotCranelift,
+            3,
+        )
+        .unwrap();
+        let err = auditar_lxz1_bytes("inseguro.lxz", &aot_sin_lxa1, true).unwrap_err();
+        assert!(err.contains("LXA1"), "{}", err);
+    }
+
+    #[cfg(feature = "turbo")]
+    #[test]
+    fn test_auditar_e2e_archivo_aot_cranelift_real() {
+        let codigo = "pide consola\nmuestra 123\n";
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar");
+        let (aot_lxz, _) = ejecutor::turbo::precompilar_aot_lxz1_con_caps(
+            &wasm,
+            &caps,
+            ejecutor::LimitesEjecucion::desde_entorno(),
+            3,
+        )
+        .expect("debe precompilar AOT");
+
+        let ruta = std::env::temp_dir().join(format!("lux_audit_aot_{}.lxz", std::process::id()));
+        fs::write(&ruta, &aot_lxz).unwrap();
+        let ruta_str = ruta.to_string_lossy().to_string();
+
+        auditar_archivo(&ruta_str, false).expect("auditar texto en archivo .lxz AOT real");
+        let json = auditar_lxz1_bytes(&ruta_str, &aot_lxz, true)
+            .expect("auditar JSON AOT real")
+            .unwrap();
+        assert!(json.contains("\"formato\": \"lxz1_aot\""), "{}", json);
+        assert!(json.contains("\"riesgo\": \"BAJO\""), "{}", json);
+        assert!(json.contains("\"consola\": true"), "{}", json);
+
+        let _ = fs::remove_file(&ruta);
+    }
 }
