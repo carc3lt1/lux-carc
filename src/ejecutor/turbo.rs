@@ -8,7 +8,7 @@ use crate::ejecutor::{ConfigEjecucion, LimitesEjecucion};
 use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG};
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ use wasmtime::{
 struct EstadoTurbo {
     limites: StoreLimits,
     salida_capturada: Option<Vec<u8>>,
+    entrada_simulada: Option<(Vec<u8>, usize)>,
     caps: Capacidades,
     args: Vec<String>,
     entorno_proyecto: BTreeMap<String, String>,
@@ -334,6 +335,86 @@ fn registrar_hostcalls_turbo(
                 },
             )
             .map_err(|e| format!("Error enlazando consola en Cranelift: {}", e))?;
+    }
+
+    if caps.teclado {
+        linker
+            .func_wrap(
+                "wasi_snapshot_preview1",
+                "fd_read",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 _fd: i32,
+                 iovs: i32,
+                 iovs_len: i32,
+                 nread: i32|
+                 -> i32 {
+                    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
+                    else {
+                        return 1;
+                    };
+                    let mut destinos = Vec::new();
+                    {
+                        let data = mem.data(&caller);
+                        let count = iovs_len.max(0) as usize;
+                        let Ok(iovs_base) = usize::try_from(iovs) else {
+                            return 1;
+                        };
+                        for i in 0..count {
+                            let Some(base) = iovs_base.checked_add(i.saturating_mul(8)) else {
+                                break;
+                            };
+                            if base.saturating_add(8) > data.len() {
+                                break;
+                            }
+                            let ptr = u32::from_le_bytes([
+                                data[base],
+                                data[base + 1],
+                                data[base + 2],
+                                data[base + 3],
+                            ]) as usize;
+                            let len = u32::from_le_bytes([
+                                data[base + 4],
+                                data[base + 5],
+                                data[base + 6],
+                                data[base + 7],
+                            ]) as usize;
+                            destinos.push((ptr, len));
+                        }
+                    }
+
+                    let mut total = 0usize;
+                    for (ptr, len) in destinos {
+                        if len == 0 {
+                            continue;
+                        }
+                        let mut temp = vec![0u8; len];
+                        let leidos = if let Some((ref datos, ref mut pos)) =
+                            caller.data_mut().entrada_simulada
+                        {
+                            let disp = datos.len().saturating_sub(*pos);
+                            let n = disp.min(len);
+                            temp[..n].copy_from_slice(&datos[*pos..*pos + n]);
+                            *pos += n;
+                            n
+                        } else {
+                            io::stdin().read(&mut temp).unwrap_or(0)
+                        };
+                        if leidos > 0 {
+                            let _ = mem.write(&mut caller, ptr, &temp[..leidos]);
+                            total += leidos;
+                        }
+                        if leidos < len {
+                            break;
+                        }
+                    }
+
+                    if let Ok(off) = usize::try_from(nread) {
+                        let _ = mem.write(&mut caller, off, &(total as u32).to_le_bytes());
+                    }
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando teclado en Cranelift: {}", e))?;
     }
 
     if caps.tiempo {
@@ -871,6 +952,193 @@ fn registrar_hostcalls_turbo(
             .map_err(|e| format!("Error enlazando info_archivo en Cranelift: {}", e))?;
     }
 
+    if caps.cripto {
+        linker
+            .func_wrap(
+                "lux",
+                "sha256",
+                |mut caller: Caller<'_, EstadoTurbo>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&mut caller, datos_ptr);
+                    let hex = crate::cripto::sha256_hex(&datos);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando sha256 en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "sha256_bytes",
+                |mut caller: Caller<'_, EstadoTurbo>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&mut caller, datos_ptr);
+                    let hex = crate::cripto::sha256_hex(&datos);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando sha256_bytes en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hmac_sha256",
+                |mut caller: Caller<'_, EstadoTurbo>, clave_ptr: i32, msg_ptr: i32| -> i32 {
+                    let clave = leer_bytes_wasm(&mut caller, clave_ptr);
+                    let msg = leer_bytes_wasm(&mut caller, msg_ptr);
+                    let hex = crate::cripto::hmac_sha256_hex(&clave, &msg);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando hmac_sha256 en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hmac_sha256_bytes",
+                |mut caller: Caller<'_, EstadoTurbo>, clave_ptr: i32, msg_ptr: i32| -> i32 {
+                    let clave = leer_bytes_wasm(&mut caller, clave_ptr);
+                    let msg = leer_bytes_wasm(&mut caller, msg_ptr);
+                    let mac = crate::cripto::hmac_sha256_bytes(&clave, &msg);
+                    escribir_bytes_wasm(&mut caller, &mac)
+                },
+            )
+            .map_err(|e| format!("Error enlazando hmac_sha256_bytes en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hex_codificar",
+                |mut caller: Caller<'_, EstadoTurbo>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&mut caller, datos_ptr);
+                    let hex = crate::cripto::hex_codificar(&datos);
+                    escribir_texto_wasm(&mut caller, &hex)
+                },
+            )
+            .map_err(|e| format!("Error enlazando hex_codificar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "hex_decodificar",
+                |mut caller: Caller<'_, EstadoTurbo>, txt_ptr: i32| -> i32 {
+                    let txt = leer_texto_wasm(&mut caller, txt_ptr);
+                    match crate::cripto::hex_decodificar(&txt) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando hex_decodificar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64_codificar",
+                |mut caller: Caller<'_, EstadoTurbo>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&mut caller, datos_ptr);
+                    let b64 = crate::cripto::base64_codificar(&datos);
+                    escribir_texto_wasm(&mut caller, &b64)
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64_codificar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64_decodificar",
+                |mut caller: Caller<'_, EstadoTurbo>, txt_ptr: i32| -> i32 {
+                    let txt = leer_texto_wasm(&mut caller, txt_ptr);
+                    match crate::cripto::base64_decodificar(&txt) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64_decodificar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64url_codificar",
+                |mut caller: Caller<'_, EstadoTurbo>, datos_ptr: i32| -> i32 {
+                    let datos = leer_bytes_wasm(&mut caller, datos_ptr);
+                    let b64 = crate::cripto::base64url_codificar(&datos);
+                    escribir_texto_wasm(&mut caller, &b64)
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64url_codificar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "base64url_decodificar",
+                |mut caller: Caller<'_, EstadoTurbo>, txt_ptr: i32| -> i32 {
+                    let txt = leer_texto_wasm(&mut caller, txt_ptr);
+                    match crate::cripto::base64url_decodificar(&txt) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando base64url_decodificar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "aleatorio_bytes",
+                |mut caller: Caller<'_, EstadoTurbo>, n: i64| -> i32 {
+                    match crate::cripto::aleatorio_bytes(n) {
+                        Ok(bytes) => escribir_bytes_wasm(&mut caller, &bytes),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando aleatorio_bytes en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "uuid_v4",
+                |mut caller: Caller<'_, EstadoTurbo>| -> i32 {
+                    match crate::cripto::uuid_v4() {
+                        Ok(u) => escribir_texto_wasm(&mut caller, &u),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando uuid_v4 en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "comparar_constante",
+                |mut caller: Caller<'_, EstadoTurbo>, a_ptr: i32, b_ptr: i32| -> i32 {
+                    let a = leer_bytes_wasm(&mut caller, a_ptr);
+                    let b = leer_bytes_wasm(&mut caller, b_ptr);
+                    if crate::cripto::comparar_constante(&a, &b) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando comparar_constante en Cranelift: {}", e))?;
+    }
+
     Ok(())
 }
 
@@ -878,6 +1146,7 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
     for imp in module.imports() {
         let soportado = match (imp.module(), imp.name()) {
             ("wasi_snapshot_preview1", "fd_write") => caps.consola,
+            ("wasi_snapshot_preview1", "fd_read") => caps.teclado,
             ("wasi_snapshot_preview1", "clock_time_get") => caps.tiempo,
             ("lux", "ahora_ms" | "dormir" | "tarea_cada" | "tarea_detener") => caps.tiempo,
             ("lux", "argumentos" | "ejecutar_comando" | "ejecutar_shell") => caps.sistema,
@@ -888,6 +1157,22 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
                 | "borrar_archivo" | "crear_carpeta" | "listar_carpeta" | "leer_bytes"
                 | "escribir_bytes" | "info_archivo",
             ) => caps.archivos,
+            (
+                "lux",
+                "sha256"
+                | "sha256_bytes"
+                | "hmac_sha256"
+                | "hmac_sha256_bytes"
+                | "hex_codificar"
+                | "hex_decodificar"
+                | "base64_codificar"
+                | "base64_decodificar"
+                | "base64url_codificar"
+                | "base64url_decodificar"
+                | "aleatorio_bytes"
+                | "uuid_v4"
+                | "comparar_constante",
+            ) => caps.cripto,
             _ => false,
         };
         if !soportado {
@@ -989,6 +1274,7 @@ fn ejecutar_modulo_interno(
     payload: &[u8],
     caps: &Capacidades,
     prog_args: Vec<String>,
+    entrada_simulada: Option<Vec<u8>>,
     cfg_exec: ConfigEjecucion,
     capturar: bool,
 ) -> Result<Option<String>, String> {
@@ -1018,6 +1304,7 @@ fn ejecutar_modulo_interno(
     let estado = EstadoTurbo {
         limites: construir_limites_turbo(limites.max_memoria_bytes),
         salida_capturada: capturar.then(Vec::new),
+        entrada_simulada: entrada_simulada.map(|d| (d, 0)),
         caps: caps.clone(),
         args: prog_args,
         entorno_proyecto: cfg_exec.entorno,
@@ -1080,7 +1367,7 @@ pub fn ejecutar_turbo_con_config(
     prog_args: Vec<String>,
     cfg_exec: ConfigEjecucion,
 ) -> Result<(), String> {
-    ejecutar_modulo_interno(payload, caps, prog_args, cfg_exec, false)?;
+    ejecutar_modulo_interno(payload, caps, prog_args, None, cfg_exec, false)?;
     Ok(())
 }
 
@@ -1090,7 +1377,29 @@ pub fn ejecutar_turbo_capturado_con_config(
     prog_args: Vec<String>,
     cfg_exec: ConfigEjecucion,
 ) -> Result<String, String> {
-    Ok(ejecutar_modulo_interno(payload, caps, prog_args, cfg_exec, true)?.unwrap_or_default())
+    Ok(
+        ejecutar_modulo_interno(payload, caps, prog_args, None, cfg_exec, true)?
+            .unwrap_or_default(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn ejecutar_turbo_capturado_con_entrada(
+    payload: &[u8],
+    caps: &Capacidades,
+    prog_args: Vec<String>,
+    entrada: &str,
+    cfg_exec: ConfigEjecucion,
+) -> Result<String, String> {
+    Ok(ejecutar_modulo_interno(
+        payload,
+        caps,
+        prog_args,
+        Some(entrada.as_bytes().to_vec()),
+        cfg_exec,
+        true,
+    )?
+    .unwrap_or_default())
 }
 
 #[allow(dead_code)]
@@ -1507,5 +1816,187 @@ muestra "sh=" + ejecutar_shell("echo shell_ok_123")
         caps_sin_tiempo.tiempo = false;
         let err_t = ejecutar_turbo_capturado(&wasm_r, &caps_sin_tiempo, limites).unwrap_err();
         assert!(err_t.contains("no autorizado por 'pide'"), "{}", err_t);
+    }
+
+    #[test]
+    fn test_turbo_teclado_y_cripto_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+        let cfg = ConfigEjecucion {
+            limites,
+            entorno: BTreeMap::new(),
+        };
+
+        // 1. Teclado (WASI fd_read): leer() + leer_todo() con entrada simulada
+        let cod_teclado = r#"
+pide consola
+pide teclado
+sea l1 = leer()
+sea resto = leer_todo()
+muestra "l1=" + l1
+muestra "resto=" + resto
+"#;
+        let (wasm_t, caps_t) = compilar_fuente(cod_teclado).expect("debe compilar teclado");
+        let entrada_sim = "primera linea\nsegunda linea\ntercera";
+
+        let out_t_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_t, &caps_t, vec![], entrada_sim, limites)
+                .expect("wasmi debe ejecutar teclado");
+        let out_t_jit = ejecutar_turbo_capturado_con_entrada(
+            &wasm_t,
+            &caps_t,
+            vec![],
+            entrada_sim,
+            cfg.clone(),
+        )
+        .expect("Cranelift JIT debe ejecutar teclado");
+
+        let (aot_t, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_t, &caps_t, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_t = inspeccionar_aot_lxz1(&aot_t).unwrap();
+        let out_t_aot = ejecutar_turbo_capturado_con_entrada(
+            &aot_t,
+            &caps_aot_t,
+            vec![],
+            entrada_sim,
+            cfg.clone(),
+        )
+        .expect("Cranelift AOT debe ejecutar teclado");
+
+        assert_eq!(out_t_wasmi, out_t_jit);
+        assert_eq!(out_t_wasmi, out_t_aot);
+        assert!(out_t_jit.contains("l1=primera linea"), "{}", out_t_jit);
+        assert!(
+            out_t_jit.contains("resto=segunda linea\ntercera"),
+            "{}",
+            out_t_jit
+        );
+
+        // Revocar pide teclado bloquea antes de instanciar
+        let mut caps_sin_teclado = caps_t.clone();
+        caps_sin_teclado.teclado = false;
+        let err_sin_tec = ejecutar_turbo_capturado_con_entrada(
+            &wasm_t,
+            &caps_sin_teclado,
+            vec![],
+            entrada_sim,
+            cfg.clone(),
+        )
+        .unwrap_err();
+        assert!(err_sin_tec.contains("fd_read"), "{}", err_sin_tec);
+
+        // 2. Cripto determinista + errores de decodificación capturados
+        let cod_cripto_det = r#"
+pide consola
+pide cripto
+
+muestra "sha=" + sha256("lux-cranelift")
+muestra "shab=" + sha256_bytes(a_bytes("lux-cranelift"))
+muestra "hmac=" + hmac_sha256("clave-turbo", "mensaje-turbo")
+muestra "hmacb=" + hex_codificar(hmac_sha256_bytes("clave-turbo", "mensaje-turbo"))
+
+sea h = hex_codificar(a_bytes("Lux!"))
+muestra "hex=" + h + "|" + a_texto(hex_decodificar(h))
+
+sea b64 = base64_codificar(a_bytes("Hola+Lux/=="))
+muestra "b64=" + b64 + "|" + a_texto(base64_decodificar(b64))
+
+sea b64u = base64url_codificar(a_bytes("Hola+Lux/=="))
+muestra "b64u=" + b64u + "|" + a_texto(base64url_decodificar(b64u))
+
+muestra "cmp_eq=" + a_texto(comparar_constante("secreto-lux", "secreto-lux"))
+muestra "cmp_ne=" + a_texto(comparar_constante("secreto-lux", "secreto-otro"))
+
+intentar {
+    hex_decodificar("ZZ")
+    muestra "HEX_NO_DEBE"
+} capturar e {
+    muestra "HEX_ERR=" + a_texto(longitud(e) > 0)
+}
+
+intentar {
+    base64_decodificar("!!!")
+    muestra "B64_NO_DEBE"
+} capturar e {
+    muestra "B64_ERR=" + a_texto(longitud(e) > 0)
+}
+
+intentar {
+    base64url_decodificar("!!!")
+    muestra "B64U_NO_DEBE"
+} capturar e {
+    muestra "B64U_ERR=" + a_texto(longitud(e) > 0)
+}
+"#;
+        let (wasm_c, caps_c) =
+            compilar_fuente(cod_cripto_det).expect("debe compilar cripto determinista");
+        let out_c_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_c, &caps_c, vec![], "", limites)
+                .expect("wasmi debe ejecutar cripto determinista");
+        let out_c_jit = ejecutar_turbo_capturado(&wasm_c, &caps_c, limites)
+            .expect("Cranelift JIT debe ejecutar cripto determinista");
+
+        let (aot_c, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_c, &caps_c, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_c = inspeccionar_aot_lxz1(&aot_c).unwrap();
+        let out_c_aot = ejecutar_turbo_capturado(&aot_c, &caps_aot_c, limites)
+            .expect("Cranelift AOT debe ejecutar cripto determinista");
+
+        assert_eq!(out_c_wasmi, out_c_jit);
+        assert_eq!(out_c_wasmi, out_c_aot);
+        assert!(out_c_jit.contains("cmp_eq=verdadero"), "{}", out_c_jit);
+        assert!(out_c_jit.contains("cmp_ne=falso"), "{}", out_c_jit);
+        assert!(out_c_jit.contains("HEX_ERR=verdadero"), "{}", out_c_jit);
+        assert!(out_c_jit.contains("B64_ERR=verdadero"), "{}", out_c_jit);
+        assert!(out_c_jit.contains("B64U_ERR=verdadero"), "{}", out_c_jit);
+        assert!(!out_c_jit.contains("NO_DEBE"), "{}", out_c_jit);
+
+        // 3. CSPRNG: aleatorio_bytes + uuid_v4 + validación de tamaño negativo
+        let cod_rng = r#"
+pide consola
+pide cripto
+
+sea r1 = aleatorio_bytes(32)
+sea r2 = aleatorio_bytes(32)
+muestra "rng_len=" + a_texto(longitud(r1) == 32)
+muestra "rng_diff=" + a_texto(hex_codificar(r1) != hex_codificar(r2))
+
+sea u1 = uuid_v4()
+sea u2 = uuid_v4()
+muestra "uuid_len=" + a_texto(longitud(u1) == 36)
+muestra "uuid_diff=" + a_texto(u1 != u2)
+
+intentar {
+    aleatorio_bytes(-5)
+    muestra "RNG_NO_DEBE"
+} capturar e {
+    muestra "RNG_ERR=" + a_texto(longitud(e) > 0)
+}
+"#;
+        let (wasm_r, caps_r) = compilar_fuente(cod_rng).expect("debe compilar cripto CSPRNG");
+        let out_r_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_r, &caps_r, vec![], "", limites).unwrap();
+        let out_r_jit = ejecutar_turbo_capturado(&wasm_r, &caps_r, limites).unwrap();
+        let (aot_r, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_r, &caps_r, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_r = inspeccionar_aot_lxz1(&aot_r).unwrap();
+        let out_r_aot = ejecutar_turbo_capturado(&aot_r, &caps_aot_r, limites).unwrap();
+
+        assert_eq!(out_r_wasmi, out_r_jit);
+        assert_eq!(out_r_wasmi, out_r_aot);
+        assert!(out_r_jit.contains("rng_len=verdadero"), "{}", out_r_jit);
+        assert!(out_r_jit.contains("rng_diff=verdadero"), "{}", out_r_jit);
+        assert!(out_r_jit.contains("uuid_len=verdadero"), "{}", out_r_jit);
+        assert!(out_r_jit.contains("uuid_diff=verdadero"), "{}", out_r_jit);
+        assert!(out_r_jit.contains("RNG_ERR=verdadero"), "{}", out_r_jit);
+        assert!(!out_r_jit.contains("RNG_NO_DEBE"), "{}", out_r_jit);
+
+        // 4. Revocar pide cripto bloquea antes de instanciar
+        let mut caps_sin_cripto = caps_c.clone();
+        caps_sin_cripto.cripto = false;
+        let err_c = ejecutar_turbo_capturado(&wasm_c, &caps_sin_cripto, limites).unwrap_err();
+        assert!(err_c.contains("no autorizado por 'pide'"), "{}", err_c);
     }
 }
