@@ -582,9 +582,7 @@ impl NucleoLux {
             motivo: MotivoFalloRpc::Otro,
             mensaje,
         };
-        let (canon, destino) = self
-            .resolver_handle(origen_pid, handle)
-            .map_err(&err_otro)?;
+        let (canon, destino) = self.resolver_handle(origen_pid, handle).map_err(err_otro)?;
         match destino {
             DestinoHandle::Local { destino_pid } => {
                 let asunto = format!("op:{}", op_id);
@@ -609,7 +607,7 @@ impl NucleoLux {
             motivo: MotivoFalloRpc::Otro,
             mensaje,
         };
-        let destino_pid = self.resolver_pid(destino_str).map_err(&err_otro)?;
+        let destino_pid = self.resolver_pid(destino_str).map_err(err_otro)?;
         self.llamar_detallado_pid(origen_pid, destino_pid, asunto, carga, timeout_ms)
     }
 
