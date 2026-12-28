@@ -169,6 +169,10 @@
         {
           "name": "variable.language.wildcard.lux",
           "match": "\\b_\\b(?=\\s*=>)"
+        },
+        {
+          "name": "variable.language.self.lux",
+          "match": "\\b(yo)\\b"
         }
       ]
     },

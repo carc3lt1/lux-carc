@@ -1,5 +1,6 @@
 use crate::ast::{
-    Acceso, Expr, OpBinario, OpUnario, Parametro, Programa, SegmentoTexto, Sentencia, Tipo,
+    Acceso, Expr, MetodoEstructura, OpBinario, OpUnario, Parametro, Programa, SegmentoTexto,
+    Sentencia, Tipo,
 };
 use pest::iterators::Pair;
 use pest::Parser;
@@ -327,24 +328,91 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
         Rule::declaracion_estructura => {
             let mut nombre = String::new();
             let mut campos = Vec::new();
+            let mut metodos = Vec::new();
             for p in comando.into_inner() {
                 match p.as_rule() {
                     Rule::identificador => nombre = p.as_str().to_string(),
-                    Rule::lista_campos_def => {
-                        for campo_pair in p.into_inner() {
-                            let mut c_nombre = String::new();
-                            let mut c_tipo = Tipo::Entero;
-                            for cp in campo_pair.into_inner() {
-                                match cp.as_rule() {
-                                    Rule::identificador => c_nombre = cp.as_str().to_string(),
-                                    Rule::tipo => c_tipo = parsear_tipo(cp),
-                                    _ => {}
+                    Rule::miembro_estructura => {
+                        if let Some(miembro) = p.into_inner().next() {
+                            match miembro.as_rule() {
+                                Rule::campo_def => {
+                                    let mut c_nombre = String::new();
+                                    let mut c_tipo = Tipo::Entero;
+                                    for cp in miembro.into_inner() {
+                                        match cp.as_rule() {
+                                            Rule::identificador => {
+                                                c_nombre = cp.as_str().to_string()
+                                            }
+                                            Rule::tipo => c_tipo = parsear_tipo(cp),
+                                            _ => {}
+                                        }
+                                    }
+                                    campos.push(Parametro {
+                                        nombre: c_nombre,
+                                        tipo: c_tipo,
+                                    });
                                 }
+                                Rule::declaracion_funcion => {
+                                    let m_linea = linea_de(&miembro);
+                                    let mut m_nombre = String::new();
+                                    let mut m_params = Vec::new();
+                                    let mut m_retorno = None;
+                                    let mut m_cuerpo = Vec::new();
+                                    for fp in miembro.into_inner() {
+                                        match fp.as_rule() {
+                                            Rule::identificador => {
+                                                m_nombre = fp.as_str().to_string()
+                                            }
+                                            Rule::lista_parametros => {
+                                                for param_pair in fp.into_inner() {
+                                                    let mut p_nombre = String::new();
+                                                    let mut p_tipo = Tipo::Entero;
+                                                    let mut tiene_tipo = false;
+                                                    for pp in param_pair.into_inner() {
+                                                        match pp.as_rule() {
+                                                            Rule::identificador => {
+                                                                p_nombre = pp.as_str().to_string()
+                                                            }
+                                                            Rule::tipo => {
+                                                                p_tipo = parsear_tipo(pp);
+                                                                tiene_tipo = true;
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    if p_nombre == "yo" && !tiene_tipo {
+                                                        p_tipo = Tipo::Estructura(nombre.clone());
+                                                    }
+                                                    m_params.push(Parametro {
+                                                        nombre: p_nombre,
+                                                        tipo: p_tipo,
+                                                    });
+                                                }
+                                            }
+                                            Rule::tipo => m_retorno = Some(parsear_tipo(fp)),
+                                            Rule::bloque => m_cuerpo = parsear_bloque(fp)?,
+                                            _ => {}
+                                        }
+                                    }
+                                    if m_params.first().map(|p| p.nombre.as_str()) != Some("yo") {
+                                        m_params.insert(
+                                            0,
+                                            Parametro {
+                                                nombre: "yo".to_string(),
+                                                tipo: Tipo::Estructura(nombre.clone()),
+                                            },
+                                        );
+                                    }
+                                    metodos.push(MetodoEstructura {
+                                        nombre: m_nombre,
+                                        parametros: m_params,
+                                        tipo_retorno: m_retorno,
+                                        cuerpo: m_cuerpo,
+                                        linea: m_linea,
+                                    });
+                                }
+                                _ => {}
                             }
-                            campos.push(Parametro {
-                                nombre: c_nombre,
-                                tipo: c_tipo,
-                            });
                         }
                     }
                     _ => {}
@@ -353,6 +421,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
             Ok(Sentencia::Estructura {
                 nombre,
                 campos,
+                metodos,
                 linea,
             })
         }
@@ -723,6 +792,12 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
         Rule::sentencia_expr => {
             let llamada = comando.into_inner().next().unwrap();
             let expr = parsear_expr(llamada)?;
+            if !matches!(expr, Expr::Llamada { .. } | Expr::LlamadaMetodo { .. }) {
+                return Err(format!(
+                    "Línea {}: se esperaba una llamada a función o método",
+                    linea
+                ));
+            }
             Ok(Sentencia::Expresion { expr, linea })
         }
         otra => Err(format!("Línea {}: sentencia inesperada {:?}", linea, otra)),
@@ -765,24 +840,54 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
                 parsear_expr(primero)
             }
         }
-        Rule::postfijo => {
+        Rule::postfijo | Rule::llamada_metodo_stmt => {
             let mut inner = pair.into_inner();
             let mut expr = parsear_expr(inner.next().unwrap())?;
-            for acc_pair in inner {
-                match parsear_acceso(acc_pair)? {
-                    Acceso::Indice(indice, l) => {
+            for op_pair in inner {
+                let op_linea = linea_de(&op_pair);
+                let detalle = op_pair.into_inner().next().unwrap();
+                match detalle.as_rule() {
+                    Rule::expresion => {
                         expr = Expr::Indice {
                             objetivo: Box::new(expr),
-                            indice: Box::new(indice),
-                            linea: l,
+                            indice: Box::new(parsear_expr(detalle)?),
+                            linea: op_linea,
                         };
                     }
-                    Acceso::Campo(campo, l) => {
+                    Rule::llamada_metodo => {
+                        let m_linea = linea_de(&detalle);
+                        let mut metodo = String::new();
+                        let mut argumentos = Vec::new();
+                        for mp in detalle.into_inner() {
+                            match mp.as_rule() {
+                                Rule::identificador => metodo = mp.as_str().to_string(),
+                                Rule::lista_argumentos => {
+                                    for arg in mp.into_inner() {
+                                        argumentos.push(parsear_expr(arg)?);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        expr = Expr::LlamadaMetodo {
+                            objetivo: Box::new(expr),
+                            metodo,
+                            argumentos,
+                            linea: m_linea,
+                        };
+                    }
+                    Rule::identificador => {
                         expr = Expr::Campo {
                             objetivo: Box::new(expr),
-                            campo,
-                            linea: l,
+                            campo: detalle.as_str().to_string(),
+                            linea: op_linea,
                         };
+                    }
+                    otra => {
+                        return Err(format!(
+                            "Línea {}: operación postfija inesperada {:?}",
+                            op_linea, otra
+                        ));
                     }
                 }
             }
@@ -1075,6 +1180,18 @@ fn desplazar_lineas_expr(expr: &mut Expr, delta: usize) {
                 desplazar_lineas_expr(a, delta);
             }
         }
+        Expr::LlamadaMetodo {
+            objetivo,
+            argumentos,
+            linea,
+            ..
+        } => {
+            *linea += delta;
+            desplazar_lineas_expr(objetivo, delta);
+            for a in argumentos {
+                desplazar_lineas_expr(a, delta);
+            }
+        }
     }
 }
 
@@ -1306,5 +1423,37 @@ para i en 1..=5 {
             )
         });
         assert!(tiene_inclusivo, "debe marcar ParaRango como inclusivo");
+    }
+
+    #[test]
+    fn parsea_metodos_en_estructura_y_llamadas_encadenadas() {
+        let codigo = r#"
+estructura Contador {
+    valor: entero,
+
+    funcion incrementar(paso: entero) {
+        yo.valor += paso
+    }
+
+    funcion reiniciar(yo) -> entero {
+        yo.valor = 0
+        retorna yo.valor
+    }
+}
+sea c = Contador { valor: 5 }
+c.incrementar(3)
+sea r = c.reiniciar()
+"#;
+        let prog = parsear(codigo).expect("debe parsear métodos en estructura");
+        let est = prog.sentencias.iter().find_map(|st| match st {
+            Sentencia::Estructura { metodos, .. } => Some(metodos),
+            _ => None,
+        });
+        let metodos = est.expect("debe existir la estructura");
+        assert_eq!(metodos.len(), 2);
+        assert_eq!(metodos[0].parametros.len(), 2);
+        assert_eq!(metodos[0].parametros[0].nombre, "yo");
+        assert_eq!(metodos[1].parametros.len(), 1);
+        assert_eq!(metodos[1].parametros[0].nombre, "yo");
     }
 }

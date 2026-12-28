@@ -80,14 +80,14 @@ fn es_expr_pura(e: &Expr) -> bool {
                 es_expr_pura(izq) && es_expr_pura(der)
             }
         }
-        Expr::Indice { .. } | Expr::Campo { .. } | Expr::Llamada { .. } => false,
+        Expr::Indice { .. } | Expr::Campo { .. } | Expr::Llamada { .. } | Expr::LlamadaMetodo { .. } => false,
     }
 }
 
 fn es_expr_pura_sin_trampas_enteras(e: &Expr) -> bool {
     !matches!(
         e,
-        Expr::Llamada { .. } | Expr::Indice { .. } | Expr::Campo { .. }
+        Expr::Llamada { .. } | Expr::LlamadaMetodo { .. } | Expr::Indice { .. } | Expr::Campo { .. }
     ) && es_expr_pura(e)
 }
 
@@ -172,8 +172,28 @@ fn optimizar_y_emitir_sentencia(
     cambio: &mut bool,
 ) {
     match s {
-        Sentencia::Pide { .. } | Sentencia::Importar { .. } | Sentencia::Estructura { .. } => {
+        Sentencia::Pide { .. } | Sentencia::Importar { .. } => {
             salida.push(s)
+        }
+        Sentencia::Estructura {
+            nombre,
+            campos,
+            metodos,
+            linea,
+        } => {
+            let metodos_opt = metodos
+                .into_iter()
+                .map(|mut m| {
+                    m.cuerpo = optimizar_bloque(m.cuerpo, false, cambio);
+                    m
+                })
+                .collect();
+            salida.push(Sentencia::Estructura {
+                nombre,
+                campos,
+                metodos: metodos_opt,
+                linea,
+            });
         }
         Sentencia::Funcion {
             nombre,
@@ -622,6 +642,20 @@ fn optimizar_expr(expr: Expr, cambio: &mut bool) -> Expr {
         } => Expr::Campo {
             objetivo: Box::new(optimizar_expr(*objetivo, cambio)),
             campo,
+            linea,
+        },
+        Expr::LlamadaMetodo {
+            objetivo,
+            metodo,
+            argumentos,
+            linea,
+        } => Expr::LlamadaMetodo {
+            objetivo: Box::new(optimizar_expr(*objetivo, cambio)),
+            metodo,
+            argumentos: argumentos
+                .into_iter()
+                .map(|a| optimizar_expr(a, cambio))
+                .collect(),
             linea,
         },
         Expr::Unaria { op, expr, linea } => {

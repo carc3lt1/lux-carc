@@ -354,7 +354,8 @@ impl<'a> CompiladorKernelC<'a> {
             | Expr::Mapa(_, linea)
             | Expr::CrearEstructura { linea, .. }
             | Expr::Indice { linea, .. }
-            | Expr::Campo { linea, .. } => Err(format!(
+            | Expr::Campo { linea, .. }
+            | Expr::LlamadaMetodo { linea, .. } => Err(format!(
                 "Línea {}: estructuras dinámicas no soportadas en kernel-c (Ring 0 sin heap)",
                 linea
             )),

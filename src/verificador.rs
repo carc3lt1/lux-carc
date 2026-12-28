@@ -65,6 +65,7 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         capacidades: Capacidades::default(),
         funciones: HashMap::new(),
         estructuras: HashMap::new(),
+        metodos_estructura: HashMap::new(),
         ambitos: vec![HashMap::new()],
         inmutables: vec![std::collections::HashSet::new()],
         retorno_actual: None,
@@ -956,6 +957,7 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             Sentencia::Estructura {
                 nombre,
                 campos,
+                metodos,
                 linea,
             } => {
                 if v.estructuras.contains_key(nombre) {
@@ -976,6 +978,40 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
                     lista.push((c.nombre.clone(), c.tipo.clone()));
                 }
                 v.estructuras.insert(nombre.clone(), lista);
+
+                let mut metodos_vistos = HashSet::new();
+                let mut lista_metodos = Vec::new();
+                for m in metodos {
+                    if vistos.contains(&m.nombre) {
+                        return Err(format!(
+                            "Línea {}: el método '{}' colisiona con un campo de la estructura '{}'",
+                            m.linea, m.nombre, nombre
+                        ));
+                    }
+                    if !metodos_vistos.insert(m.nombre.clone()) {
+                        return Err(format!(
+                            "Línea {}: el método '{}' está repetido en la estructura '{}'",
+                            m.linea, m.nombre, nombre
+                        ));
+                    }
+                    let tipo_yo = Tipo::Estructura(nombre.clone());
+                    if m.parametros.first().map(|p| &p.tipo) != Some(&tipo_yo) {
+                        return Err(format!(
+                            "Línea {}: el primer parámetro 'yo' del método '{}.{}' debe ser de tipo '{}'",
+                            m.linea, nombre, m.nombre, nombre
+                        ));
+                    }
+                    let clave = crate::ast::nombre_interno_metodo(nombre, &m.nombre);
+                    v.funciones.insert(
+                        clave,
+                        FirmaFuncion {
+                            parametros: m.parametros.iter().map(|p| p.tipo.clone()).collect(),
+                            retorno: m.tipo_retorno.clone().unwrap_or(Tipo::Vacio),
+                        },
+                    );
+                    lista_metodos.push(m.nombre.clone());
+                }
+                v.metodos_estructura.insert(nombre.clone(), lista_metodos);
             }
             Sentencia::Funcion {
                 nombre,
@@ -1031,9 +1067,22 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
     // Validar que los tipos declarados en estructuras y funciones existan
     for s in &programa.sentencias {
         match s {
-            Sentencia::Estructura { campos, linea, .. } => {
+            Sentencia::Estructura {
+                campos,
+                metodos,
+                linea,
+                ..
+            } => {
                 for c in campos {
                     v.validar_tipo(&c.tipo, *linea)?;
+                }
+                for m in metodos {
+                    for p in &m.parametros {
+                        v.validar_tipo(&p.tipo, m.linea)?;
+                    }
+                    if let Some(tr) = &m.tipo_retorno {
+                        v.validar_tipo(tr, m.linea)?;
+                    }
                 }
             }
             Sentencia::Funcion {
@@ -1066,30 +1115,51 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
         }
     }
 
-    // Pasada 3: verificar el cuerpo de cada función
+    // Pasada 3: verificar el cuerpo de cada función y cada método de estructura
     for s in &programa.sentencias {
-        if let Sentencia::Funcion {
-            parametros,
-            tipo_retorno,
-            cuerpo,
-            ..
-        } = s
-        {
-            let mut ambito_fn = HashMap::new();
-            for p in parametros {
-                ambito_fn.insert(p.nombre.clone(), p.tipo.clone());
-            }
-            v.ambitos.push(ambito_fn);
-            v.inmutables.push(std::collections::HashSet::new());
-            v.retorno_actual = Some(tipo_retorno.clone().unwrap_or(Tipo::Vacio));
+        match s {
+            Sentencia::Funcion {
+                parametros,
+                tipo_retorno,
+                cuerpo,
+                ..
+            } => {
+                let mut ambito_fn = HashMap::new();
+                for p in parametros {
+                    ambito_fn.insert(p.nombre.clone(), p.tipo.clone());
+                }
+                v.ambitos.push(ambito_fn);
+                v.inmutables.push(std::collections::HashSet::new());
+                v.retorno_actual = Some(tipo_retorno.clone().unwrap_or(Tipo::Vacio));
 
-            for instr in cuerpo {
-                v.verificar_sentencia(instr)?;
-            }
+                for instr in cuerpo {
+                    v.verificar_sentencia(instr)?;
+                }
 
-            v.retorno_actual = None;
-            v.ambitos.pop();
-            v.inmutables.pop();
+                v.retorno_actual = None;
+                v.ambitos.pop();
+                v.inmutables.pop();
+            }
+            Sentencia::Estructura { metodos, .. } => {
+                for m in metodos {
+                    let mut ambito_fn = HashMap::new();
+                    for p in &m.parametros {
+                        ambito_fn.insert(p.nombre.clone(), p.tipo.clone());
+                    }
+                    v.ambitos.push(ambito_fn);
+                    v.inmutables.push(std::collections::HashSet::new());
+                    v.retorno_actual = Some(m.tipo_retorno.clone().unwrap_or(Tipo::Vacio));
+
+                    for instr in &m.cuerpo {
+                        v.verificar_sentencia(instr)?;
+                    }
+
+                    v.retorno_actual = None;
+                    v.ambitos.pop();
+                    v.inmutables.pop();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1100,6 +1170,7 @@ struct Verificador {
     capacidades: Capacidades,
     funciones: HashMap<String, FirmaFuncion>,
     estructuras: HashMap<String, Vec<(String, Tipo)>>,
+    metodos_estructura: HashMap<String, Vec<String>>,
     ambitos: Vec<HashMap<String, Tipo>>,
     inmutables: Vec<std::collections::HashSet<String>>,
     retorno_actual: Option<Tipo>,
@@ -1923,6 +1994,61 @@ impl Verificador {
                         linea, otro, campo
                     )),
                 }
+            }
+            Expr::LlamadaMetodo {
+                objetivo,
+                metodo,
+                argumentos,
+                linea,
+            } => {
+                let to = self.verificar_expr(objetivo)?;
+                let Tipo::Estructura(nom) = to else {
+                    return Err(format!(
+                        "Línea {}: el tipo '{}' no es una estructura, no tiene el método '{}'",
+                        linea, to, metodo
+                    ));
+                };
+                let clave = crate::ast::nombre_interno_metodo(&nom, metodo);
+                let firma = match self.funciones.get(&clave) {
+                    Some(f) => f.clone(),
+                    None => {
+                        let sug = self
+                            .metodos_estructura
+                            .get(&nom)
+                            .map(|ms| sufijo_sugerencia(metodo, ms.iter().map(|m| m.as_str())))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "Línea {}: la estructura '{}' no tiene el método '{}'{}",
+                            linea, nom, metodo, sug
+                        ));
+                    }
+                };
+                let params_sin_yo = &firma.parametros[1..];
+                if argumentos.len() != params_sin_yo.len() {
+                    return Err(format!(
+                        "Línea {}: el método '{}.{}' espera {} argumento(s), recibió {}",
+                        linea,
+                        nom,
+                        metodo,
+                        params_sin_yo.len(),
+                        argumentos.len()
+                    ));
+                }
+                for (i, (arg, esperado)) in argumentos.iter().zip(params_sin_yo).enumerate() {
+                    let actual = self.verificar_expr_con_esperado(arg, Some(esperado))?;
+                    if &actual != esperado {
+                        return Err(format!(
+                            "Línea {}: argumento {} de '{}.{}' debe ser '{}', no '{}'",
+                            arg.linea(),
+                            i + 1,
+                            nom,
+                            metodo,
+                            esperado,
+                            actual
+                        ));
+                    }
+                }
+                Ok(firma.retorno)
             }
             Expr::Unaria { op, expr, linea } => {
                 let t = self.verificar_expr(expr)?;

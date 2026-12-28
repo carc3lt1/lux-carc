@@ -1128,41 +1128,76 @@ fn compilar_con_target_interno(
         }
     }
 
-    // 2. Registrar firmas provisionales de funciones de usuario
+    // 2. Registrar firmas provisionales de funciones de usuario y métodos de estructuras
     let mut defs_usuario = Vec::new();
     for s in &programa.sentencias {
-        if let Sentencia::Funcion {
-            nombre,
-            parametros,
-            tipo_retorno,
-            cuerpo,
-            ..
-        } = s
-        {
-            let params_wasm: Vec<ValType> = parametros.iter().map(|p| valtype(&p.tipo)).collect();
-            let ret = tipo_retorno.clone().unwrap_or(Tipo::Vacio);
-            let res_wasm: Vec<ValType> = match &ret {
-                Tipo::Vacio => vec![],
-                t => vec![valtype(t)],
-            };
+        match s {
+            Sentencia::Funcion {
+                nombre,
+                parametros,
+                tipo_retorno,
+                cuerpo,
+                ..
+            } => {
+                let params_wasm: Vec<ValType> =
+                    parametros.iter().map(|p| valtype(&p.tipo)).collect();
+                let ret = tipo_retorno.clone().unwrap_or(Tipo::Vacio);
+                let res_wasm: Vec<ValType> = match &ret {
+                    Tipo::Vacio => vec![],
+                    t => vec![valtype(t)],
+                };
 
-            gen.funciones.insert(
-                nombre.clone(),
-                InfoFuncion {
-                    fn_idx: siguiente_fn,
-                    retorno: ret.clone(),
-                },
-            );
-            defs_usuario.push((
-                nombre.clone(),
-                siguiente_fn,
-                params_wasm,
-                res_wasm,
-                parametros.clone(),
-                ret,
-                cuerpo.clone(),
-            ));
-            siguiente_fn += 1;
+                gen.funciones.insert(
+                    nombre.clone(),
+                    InfoFuncion {
+                        fn_idx: siguiente_fn,
+                        retorno: ret.clone(),
+                    },
+                );
+                defs_usuario.push((
+                    nombre.clone(),
+                    siguiente_fn,
+                    params_wasm,
+                    res_wasm,
+                    parametros.clone(),
+                    ret,
+                    cuerpo.clone(),
+                ));
+                siguiente_fn += 1;
+            }
+            Sentencia::Estructura {
+                nombre, metodos, ..
+            } => {
+                for m in metodos {
+                    let nombre_interno = crate::ast::nombre_interno_metodo(nombre, &m.nombre);
+                    let params_wasm: Vec<ValType> =
+                        m.parametros.iter().map(|p| valtype(&p.tipo)).collect();
+                    let ret = m.tipo_retorno.clone().unwrap_or(Tipo::Vacio);
+                    let res_wasm: Vec<ValType> = match &ret {
+                        Tipo::Vacio => vec![],
+                        t => vec![valtype(t)],
+                    };
+
+                    gen.funciones.insert(
+                        nombre_interno.clone(),
+                        InfoFuncion {
+                            fn_idx: siguiente_fn,
+                            retorno: ret.clone(),
+                        },
+                    );
+                    defs_usuario.push((
+                        nombre_interno,
+                        siguiente_fn,
+                        params_wasm,
+                        res_wasm,
+                        m.parametros.clone(),
+                        ret,
+                        m.cuerpo.clone(),
+                    ));
+                    siguiente_fn += 1;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1498,6 +1533,18 @@ impl Generador {
             } => match self.inferir_tipo(objetivo, ctx) {
                 Tipo::Estructura(nom) => self.campo_info(&nom, campo).1,
                 _ => Tipo::Entero,
+            },
+            Expr::LlamadaMetodo {
+                objetivo, metodo, ..
+            } => match self.inferir_tipo(objetivo, ctx) {
+                Tipo::Estructura(nom) => {
+                    let clave = crate::ast::nombre_interno_metodo(&nom, metodo);
+                    self.funciones
+                        .get(&clave)
+                        .map(|f| f.retorno.clone())
+                        .unwrap_or(Tipo::Vacio)
+                }
+                _ => Tipo::Vacio,
             },
             Expr::Unaria { op, expr, .. } => match op {
                 OpUnario::Negar => self.inferir_tipo(expr, ctx),
@@ -2893,6 +2940,44 @@ impl Generador {
                     }
                 }
             },
+            Expr::LlamadaMetodo {
+                objetivo,
+                metodo,
+                argumentos,
+                ..
+            } => {
+                let Tipo::Estructura(nom) = self.inferir_tipo(objetivo, ctx) else {
+                    unreachable!("LlamadaMetodo sobre no-estructura debió fallar en verificador");
+                };
+                let clave = crate::ast::nombre_interno_metodo(&nom, metodo);
+                let info = self.funciones.get(&clave).unwrap().clone();
+                self.emitir_expr(objetivo, ctx);
+                for arg in argumentos {
+                    self.emitir_expr(arg, ctx);
+                }
+                ctx.instrs.push(Instruction::Call(info.fn_idx));
+
+                if info.retorno == Tipo::Vacio {
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Load(mem(2)));
+                    ctx.instrs.push(Instruction::If(BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
+                } else {
+                    let tmp = ctx.alloc_local(valtype(&info.retorno));
+                    ctx.instrs.push(Instruction::LocalSet(tmp));
+                    ctx.instrs.push(Instruction::I32Const(ADDR_ERR_FLAG));
+                    ctx.instrs.push(Instruction::I32Load(mem(2)));
+                    ctx.instrs.push(Instruction::If(BlockType::Empty));
+                    ctx.profundidad_bloques += 1;
+                    self.emitir_propagar_error(ctx);
+                    ctx.profundidad_bloques -= 1;
+                    ctx.instrs.push(Instruction::End);
+                    ctx.instrs.push(Instruction::LocalGet(tmp));
+                }
+            }
         }
     }
 

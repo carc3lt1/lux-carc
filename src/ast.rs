@@ -717,6 +717,19 @@ pub struct Parametro {
 }
 
 #[derive(Debug, Clone)]
+pub struct MetodoEstructura {
+    pub nombre: String,
+    pub parametros: Vec<Parametro>,
+    pub tipo_retorno: Option<Tipo>,
+    pub cuerpo: Vec<Sentencia>,
+    pub linea: usize,
+}
+
+pub fn nombre_interno_metodo(estructura: &str, metodo: &str) -> String {
+    format!("{}::{}", estructura, metodo)
+}
+
+#[derive(Debug, Clone)]
 pub enum Sentencia {
     Pide {
         capacidad: String,
@@ -730,6 +743,7 @@ pub enum Sentencia {
     Estructura {
         nombre: String,
         campos: Vec<Parametro>,
+        metodos: Vec<MetodoEstructura>,
         linea: usize,
     },
     Declaracion {
@@ -868,6 +882,12 @@ pub enum Expr {
         argumentos: Vec<Expr>,
         linea: usize,
     },
+    LlamadaMetodo {
+        objetivo: Box<Expr>,
+        metodo: String,
+        argumentos: Vec<Expr>,
+        linea: usize,
+    },
 }
 
 impl Expr {
@@ -886,7 +906,8 @@ impl Expr {
             | Expr::Campo { linea: l, .. }
             | Expr::Binaria { linea: l, .. }
             | Expr::Unaria { linea: l, .. }
-            | Expr::Llamada { linea: l, .. } => *l,
+            | Expr::Llamada { linea: l, .. }
+            | Expr::LlamadaMetodo { linea: l, .. } => *l,
         }
     }
 }

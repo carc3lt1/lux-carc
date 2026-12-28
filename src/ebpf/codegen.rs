@@ -491,7 +491,8 @@ impl CompiladorEbpf {
             | Expr::Mapa(_, linea)
             | Expr::CrearEstructura { linea, .. }
             | Expr::Indice { linea, .. }
-            | Expr::Campo { linea, .. } => Err(format!(
+            | Expr::Campo { linea, .. }
+            | Expr::LlamadaMetodo { linea, .. } => Err(format!(
                 "Línea {}: estructuras dinámicas/heap no permitidas en el subconjunto eBPF v0.1",
                 linea
             )),

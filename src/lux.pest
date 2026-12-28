@@ -26,8 +26,8 @@ bloque = { "{" ~ sentencia* ~ "}" }
 pedir_capacidad = { kw_pide ~ identificador ~ texto? }
 sentencia_importar = { kw_importar ~ texto }
 
-declaracion_estructura = { kw_estructura ~ identificador ~ "{" ~ lista_campos_def ~ "}" }
-lista_campos_def = { campo_def ~ (","? ~ campo_def)* ~ ","? }
+declaracion_estructura = { kw_estructura ~ identificador ~ "{" ~ miembro_estructura+ ~ "}" }
+miembro_estructura = { declaracion_funcion | campo_def ~ ","? }
 campo_def = { identificador ~ ":" ~ tipo }
 
 declaracion_funcion = {
@@ -69,7 +69,8 @@ sentencia_lanzar = { kw_lanzar ~ expresion }
 sentencia_retorna = { kw_retorna ~ expresion? }
 sentencia_romper = { kw_romper }
 sentencia_continuar = { kw_continuar }
-sentencia_expr = { llamada_funcion }
+sentencia_expr = { llamada_metodo_stmt | llamada_funcion }
+llamada_metodo_stmt = { primario ~ postfijo_op+ }
 
 // Precedencia real de menor a mayor
 expresion = { expr_o }
@@ -84,7 +85,13 @@ expr_shift = { expr_suma ~ (op_shift ~ expr_suma)* }
 expr_suma = { expr_mult ~ (op_suma ~ expr_mult)* }
 expr_mult = { expr_unaria ~ (op_mult ~ expr_unaria)* }
 expr_unaria = { op_unario ~ expr_unaria | postfijo }
-postfijo = { primario ~ acceso* }
+postfijo = { primario ~ postfijo_op* }
+postfijo_op = {
+    "[" ~ expresion ~ "]"
+  | llamada_metodo
+  | "." ~ identificador
+}
+llamada_metodo = { "." ~ identificador ~ "(" ~ lista_argumentos? ~ ")" }
 acceso = {
     "[" ~ expresion ~ "]"
   | "." ~ identificador

@@ -961,6 +961,7 @@ enum ContextoCompletado {
     General,
     TrasPide,
     Tipo,
+    TrasPunto,
 }
 
 fn detectar_contexto_completado(
@@ -990,6 +991,9 @@ fn detectar_contexto_completado(
     if sin_prefijo == "pide" {
         return (ContextoCompletado::TrasPide, prefijo);
     }
+    if sin_prefijo.ends_with('.') {
+        return (ContextoCompletado::TrasPunto, prefijo);
+    }
     if sin_prefijo.ends_with("->") || sin_prefijo.ends_with(':') {
         return (ContextoCompletado::Tipo, prefijo);
     }
@@ -1012,6 +1016,78 @@ fn capacidades_declaradas_en(codigo: Option<&str>) -> std::collections::HashSet<
     caps
 }
 
+fn construir_completaciones_miembros(codigo: Option<&str>, prefijo: &str) -> String {
+    let Some(src) = codigo else {
+        return "[]".to_string();
+    };
+    let mut items = Vec::new();
+    let mut vistos = std::collections::HashSet::new();
+    let mut struct_actual: Option<String> = None;
+    let mut prof_struct: i32 = 0;
+
+    for linea_raw in src.lines() {
+        let t = quitar_comentario_linea(linea_raw).trim();
+        if struct_actual.is_none() {
+            if let Some(resto) = t.strip_prefix("estructura ") {
+                let nombre = extraer_identificador(resto.trim_start());
+                if !nombre.is_empty() && t.contains('{') {
+                    let abiertas = t.matches('{').count() as i32;
+                    let cerradas = t.matches('}').count() as i32;
+                    prof_struct = abiertas - cerradas;
+                    if prof_struct > 0 {
+                        struct_actual = Some(nombre);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let nom_struct = struct_actual.clone().unwrap();
+        if prof_struct == 1 {
+            if let Some(resto) = t.strip_prefix("funcion ") {
+                let m_nombre = extraer_identificador(resto.trim_start());
+                if !m_nombre.is_empty()
+                    && (prefijo.is_empty() || m_nombre.starts_with(prefijo))
+                    && vistos.insert(format!("m:{}", m_nombre))
+                {
+                    let firma = t.trim_end_matches('{').trim();
+                    items.push(format!(
+                        "{{\"label\":{},\"kind\":2,\"detail\":{},\"sortText\":\"0_{}\"}}",
+                        json_escapar(&m_nombre),
+                        json_escapar(&format!("Método de {} — {}", nom_struct, firma)),
+                        m_nombre
+                    ));
+                }
+            } else if let Some((izq, der)) = t.split_once(':') {
+                let c_nombre = izq.trim();
+                if !c_nombre.is_empty()
+                    && c_nombre.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && (prefijo.is_empty() || c_nombre.starts_with(prefijo))
+                    && vistos.insert(format!("c:{}", c_nombre))
+                {
+                    let tipo_txt = der.trim().trim_end_matches(',').trim();
+                    items.push(format!(
+                        "{{\"label\":{},\"kind\":5,\"detail\":{},\"sortText\":\"1_{}\"}}",
+                        json_escapar(c_nombre),
+                        json_escapar(&format!("Campo de {}: {}", nom_struct, tipo_txt)),
+                        c_nombre
+                    ));
+                }
+            }
+        }
+
+        let abiertas = t.matches('{').count() as i32;
+        let cerradas = t.matches('}').count() as i32;
+        prof_struct += abiertas - cerradas;
+        if prof_struct <= 0 {
+            struct_actual = None;
+            prof_struct = 0;
+        }
+    }
+
+    format!("[{}]", items.join(","))
+}
+
 fn construir_completaciones(
     codigo: Option<&str>,
     linea: u32,
@@ -1019,6 +1095,9 @@ fn construir_completaciones(
     cfg: &ConfigLsp,
 ) -> String {
     let (contexto, prefijo) = detectar_contexto_completado(codigo, linea, caracter_utf16);
+    if contexto == ContextoCompletado::TrasPunto {
+        return construir_completaciones_miembros(codigo, &prefijo);
+    }
     let caps_activas = capacidades_declaradas_en(codigo);
     let mut items = Vec::new();
 
@@ -1030,6 +1109,7 @@ fn construir_completaciones(
                 ContextoCompletado::TrasPide => e.categoria == CategoriaDiccionario::Capacidad,
                 ContextoCompletado::Tipo => e.categoria == CategoriaDiccionario::Tipo,
                 ContextoCompletado::General => true,
+                ContextoCompletado::TrasPunto => false,
             };
             if !incluir {
                 continue;
@@ -1089,6 +1169,9 @@ fn construir_completaciones(
                     continue;
                 }
                 if !vistos.insert(sim.nombre.clone()) {
+                    continue;
+                }
+                if sim.kind == 6 {
                     continue;
                 }
                 let kind_comp = match sim.kind {
@@ -1353,10 +1436,15 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
                     + longitud_utf16(&resto[..espacios_bytes]);
                 let col_fin = col_inicio + longitud_utf16(&nombre);
                 let firma = t.trim_end_matches('{').trim().to_string();
+                let (kind, detalle) = if es_raiz {
+                    (12, "Función local".to_string())
+                } else {
+                    (6, "Método de estructura".to_string())
+                };
                 simbolos.push(SimboloLocal {
                     nombre,
-                    kind: 12, // Function
-                    detalle: "Función local".to_string(),
+                    kind,
+                    detalle,
                     firma,
                     linea,
                     col_inicio,
@@ -2501,5 +2589,26 @@ muestra res
             "param local: {}",
             sig_loc
         );
+    }
+
+    #[test]
+    fn lsp_detecta_metodos_de_estructura_y_completa_tras_punto() {
+        let codigo = "estructura Contador {
+    valor: entero,
+    funcion incrementar(paso: entero) {
+        yo.valor += paso
+    }
+}
+sea c = Contador { valor: 1 }
+c.
+";
+        let sims = extraer_simbolos(codigo);
+        assert!(
+            sims.iter().any(|s| s.nombre == "incrementar" && s.kind == 6),
+            "debe detectar 'incrementar' como método (kind=6)"
+        );
+        let comp = construir_completaciones(Some(codigo), 7, 2, &ConfigLsp::default());
+        assert!(comp.contains("\"label\":\"incrementar\""), "comp={}", comp);
+        assert!(comp.contains("\"label\":\"valor\""), "comp={}", comp);
     }
 }

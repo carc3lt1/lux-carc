@@ -405,6 +405,23 @@ pub fn formatear_expr(expr: &Expr) -> String {
             let args: Vec<String> = argumentos.iter().map(formatear_expr).collect();
             format!("{}({})", nombre, args.join(", "))
         }
+        Expr::LlamadaMetodo {
+            objetivo,
+            metodo,
+            argumentos,
+            ..
+        } => {
+            let base = if matches!(
+                objetivo.as_ref(),
+                Expr::Binaria { .. } | Expr::Unaria { .. }
+            ) {
+                format!("({})", formatear_expr(objetivo))
+            } else {
+                formatear_expr(objetivo)
+            };
+            let args: Vec<String> = argumentos.iter().map(formatear_expr).collect();
+            format!("{}.{}({})", base, metodo, args.join(", "))
+        }
     }
 }
 
