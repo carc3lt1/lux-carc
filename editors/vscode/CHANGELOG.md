@@ -1,3 +1,9 @@
+## [5.5.0] - 2026-12-28
+
+### Motor nativo, rendimiento y compresión
+- **Sincronización con `lux-compiler v5.5.0`:** soporte de CLI para contenedores comprimidos `LXZ1` (Zstd + SHA-256), motor nativo **Cranelift** (`--turbo` JIT y precompilación AOT `LXA1` con `--aot`) y auditoría `lux inspeccionar` / `lux auditar` sobre `LXZ1`.
+- **Asignador global `mimalloc` por defecto** en el binario CLI nativo (`cli`), manteniendo `lux_playground.wasm` 100 % libre de `mimalloc`.
+
 ## [5.4.0] - 2026-12-28
 
 ### Nuevo en el lenguaje y LSP

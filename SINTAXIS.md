@@ -1,4 +1,4 @@
-# Diccionario de Sintaxis — Lux v5.3.0
+# Diccionario de Sintaxis — Lux v5.5.0
 
 Referencia completa del lenguaje **Lux** (generada directamente desde `src/lux.pest` y `src/verificador.rs`). Lux no usa punto y coma (`;`) al final de las sentencias y utiliza bloques con llaves `{ ... }`.
 
@@ -1138,3 +1138,54 @@ lux cronos mochila.lux --modo mejor --json
 
 # Recolectar todas las soluciones con límites de seguridad explícitos
 lux cronos reinas.wasm --modo todos --max-universos 10000 --max-profundidad 64 --max-pasos 5000000
+```
+
+---
+
+## 24. Ergonomía del Lenguaje, Métodos y Módulos con Alias (`v5.4.0`)
+
+* **Métodos en `estructura` con receptor `yo`:** se declaran con `funcion Tipo.metodo(yo, ...)` (con acceso explícito `yo.campo` o implícito a los campos del receptor), soportan encadenamiento y propagación de `lanzar`.
+* **Importaciones con alias:** `importar "ruta/modulo.lux" como m` expone funciones, constantes, variables y tipos calificados (`m.MiTipo`) en un espacio de nombres estático con cero sobrecarga en WASM.
+* **Identificadores Unicode y sintaxis moderna:** identificadores en español con `ñ` y tildes (`áéíóúü`), comentarios de bloque `/* ... */`, rangos inclusivos `0..=10`, asignación compuesta (`+=`, `-=`, `*=`, `/=`, `%=`) y comas finales en listas, mapas y llamadas.
+
+---
+
+## 25. Motor Cranelift (`--turbo` / AOT `LXA1`), Contenedores `LXZ1` y `mimalloc` (`v5.5.0`)
+
+### Compresión verificada `LXZ1` (Zstd + SHA-256)
+
+`lux construir`, `lux empaquetar` y el precompilador AOT soportan el contenedor binario **`LXZ1`** (Zstd con verificación de huella SHA-256 previa a la descompresión y límites estrictos anti-bomba de descompresión). Tanto `lux inspeccionar` como `lux auditar` aceptan artefactos `LXZ1` (WASM o AOT `LXA1`) sin ejecutar código.
+
+### Motor Cranelift JIT y AOT (`--features turbo`)
+
+Compilando con `--features turbo`, Lux habilita ejecución nativa mediante Cranelift (JIT en memoria con `--turbo` y artefactos precompilados AOT `LXA1` comprimidos en `LXZ1` con `--aot`), manteniendo paridad con `wasmi`, control de combustible (*fuel*) y validación *fail-closed* de `lux.permisos` antes de instanciar.
+
+| Capacidad `pide` | Hostcalls activos en Cranelift (`--turbo` / AOT) |
+| :--- | :--- |
+| `consola` | `wasi_snapshot_preview1.fd_write` |
+| `teclado` | `wasi_snapshot_preview1.fd_read` (`leer`, `leer_todo`) |
+| `archivos` | 10 primitivas sobre `sandbox_fs` (Zero-TOCTOU) |
+| `sistema` | `argumentos`, `ejecutar_comando` (lista blanca estricta), `ejecutar_shell` (solo permiso libre) |
+| `entorno` | `var_entorno` (lista blanca y prioridad de `lux.toml`) |
+| `tiempo` | `clock_time_get`, `ahora_ms`, `dormir` (con recarga de combustible) |
+| `cripto` | 13 primitivas sobre `ring` (`sha256*`, `hmac_sha256*`, `hex_*`, `base64*`, `aleatorio_bytes`, `uuid_v4`, `comparar_constante`) |
+
+```bash
+# Compilar lux con motor Cranelift habilitado
+cargo build --release --features turbo
+
+# Generar artefacto WASM comprimido (LXZ1) o precompilado nativo AOT + Zstd (LXA1 en LXZ1)
+lux construir --zstd --manifiesto lux.toml
+lux construir --aot --manifiesto lux.toml
+
+# Ejecutar en modo Cranelift (JIT para .lux/.wasm o nativo para AOT LXA1)
+lux ejecutar --turbo dist/app.wasm
+
+# Auditar e inspeccionar artefactos LXZ1 / LXA1 sin ejecutarlos
+lux inspeccionar dist/app.wasm
+lux auditar dist/app.wasm --json
+```
+
+### Asignador global `mimalloc` por defecto en el CLI
+
+Desde `v5.5.0`, la feature `cli` activa `mimalloc` por defecto en targets nativos para acelerar la compilación concurrente y reducir fragmentación, manteniendo el perfil `--no-default-features --features playground` (WebAssembly) 100 % libre de `mimalloc`.

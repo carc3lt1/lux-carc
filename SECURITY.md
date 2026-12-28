@@ -8,8 +8,8 @@ Este documento describe de forma directa qué fronteras de seguridad impone **Lu
 
 | Serie | Soporte de seguridad | Notas |
 | --- | --- | --- |
-| `5.3.x` | Activo | Rama actual: Lux Cronos (`pide cronos`), Lux Espectro v4.1 con límites endurecidos y fuzzing, Edge sin JS, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
-| `< 5.3.0` | Sin soporte | Se recomienda actualizar a `5.3.x` |
+| `5.5.x` | Activo | Rama actual: motor Cranelift (`--turbo`/AOT `LXA1`), contenedores `LXZ1` (Zstd+SHA-256), `mimalloc` en CLI, Lux Cronos, Lux Espectro v4.1/NFC, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
+| `< 5.5.0` | Sin soporte | Se recomienda actualizar a `5.5.x` |
 
 ---
 
@@ -43,6 +43,11 @@ Cuando ejecutas código WASM no confiable o parcialmente confiable sobre `lux`:
 
 6. **Resistencia anti-HashDoS en mapas WASM (`src/runtime_mapa.rs`)**
    - Los mapas nativos en WASM puro utilizan semilla por tabla, mezcla no lineal por byte con rotación y finalizador de avalancha (`fmix32`), factor de carga del 50 % y re-semillado adaptativo ante sondeos largos sin introducir imports del host.
+
+7. **Motor Cranelift (`--turbo`), artefactos AOT `LXA1` y contenedores `LXZ1` (`src/ejecutor/turbo.rs`, `src/compresion.rs`)**
+   - Todo contenedor `LXZ1` verifica su huella **SHA-256** y aplica límites estrictos de expansión antes de aceptar la carga útil (protección contra bombas de descompresión y artefactos corruptos).
+   - Antes de instanciar un módulo en Cranelift (JIT o AOT `LXA1`), el motor valida cada import real del módulo contra `lux.permisos` y bloquea cualquier import no autorizado o no soportado bajo política *fail-closed*, manteniendo límites de memoria, combustible (*fuel*) y listas blancas de `sandbox_fs`, `entorno` y `sistema` con paridad respecto a `wasmi`.
+
    - En el host, las estructuras de cabeceras HTTP usan `BTreeMap` (`O(log n)`) o `std::collections::HashMap` con `RandomState` (SipHash) y límites explícitos de tamaño.
 
 7. **Lux Espectro — Capa física acústica y parsers no confiables (`src/espectro/`, `src/fuzz_parsers.rs`)**
