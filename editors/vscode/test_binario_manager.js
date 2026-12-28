@@ -9,6 +9,11 @@ const path = require("path");
 const {
   resolverNombreAsset,
   parsearSha256Sums,
+  esBloqueoAntivirus,
+  registrarFalloDescarga,
+  evaluarAutoDescarga,
+  limpiarEstadoDescarga,
+  leerEstadoDescarga,
   resolverBinarioLocal,
   descargarBinarioOficial
 } = require("./binario_manager");
@@ -135,12 +140,52 @@ async function run() {
     } finally {
       fs.rmSync(tmpBad, { recursive: true, force: true });
     }
+
+    // 5. Clasificacion de bloqueos de Windows Defender / antivirus
+    assert.strictEqual(esBloqueoAntivirus({ code: "EACCES", message: "spawn EACCES" }, { platform: "win32" }), true);
+    assert.strictEqual(esBloqueoAntivirus({ code: "ENOENT", message: "ENOENT" }, { archivoExistiaAntes: true, platform: "win32" }), true);
+    assert.strictEqual(esBloqueoAntivirus({ code: "ENOENT", message: "ENOENT" }, { archivoExistiaAntes: false, platform: "win32" }), false);
+    assert.strictEqual(esBloqueoAntivirus({ message: "Operation did not complete (0x800700e1)" }, { platform: "win32" }), true);
+    assert.strictEqual(esBloqueoAntivirus({ code: "EACCES", message: "EACCES" }, { platform: "linux" }), false);
+
+    // 6. Circuit-breaker: pausa por version (antivirus), cooldown de red y limpieza al descargar bien
+    const tmpCb = fs.mkdtempSync(path.join(os.tmpdir(), "lux-binmgr-cb-"));
+    try {
+      assert.strictEqual(evaluarAutoDescarga(tmpCb, "5.3.1", 1000).permitir, true);
+
+      registrarFalloDescarga(tmpCb, { version: "5.3.1", motivo: "bloqueo_antivirus", detalle: "EACCES", ahoraMs: 1000 });
+      const pMisma = evaluarAutoDescarga(tmpCb, "5.3.1", 999999999);
+      assert.strictEqual(pMisma.permitir, false);
+      assert.strictEqual(pMisma.motivo, "bloqueo_antivirus");
+
+      // Al subir la extension a v5.3.2 se levanta la pausa automaticamente
+      assert.strictEqual(evaluarAutoDescarga(tmpCb, "5.3.2", 2000).permitir, true);
+
+      // Cooldown de red temporal
+      limpiarEstadoDescarga(tmpCb);
+      registrarFalloDescarga(tmpCb, { version: "5.3.1", motivo: "red", detalle: "timeout", ahoraMs: 1000, cooldownMs: 5000 });
+      assert.strictEqual(evaluarAutoDescarga(tmpCb, "5.3.1", 3000).permitir, false);
+      assert.strictEqual(evaluarAutoDescarga(tmpCb, "5.3.1", 6000).permitir, true);
+
+      // Una descarga exitosa limpia el estado de fallo previo
+      registrarFalloDescarga(tmpCb, { version: "5.3.1", motivo: "bloqueo_antivirus", detalle: "EACCES", ahoraMs: 1000 });
+      await descargarBinarioOficial({
+        storageDir: tmpCb,
+        platform: process.platform,
+        arch: process.arch,
+        baseUrls: [`http://127.0.0.1:${port}/latest`],
+        verificarEjecucion: false
+      });
+      assert.strictEqual(leerEstadoDescarga(tmpCb), null);
+    } finally {
+      fs.rmSync(tmpCb, { recursive: true, force: true });
+    }
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  console.log("OK: test_binario_manager (mapeo, SHA256SUMS, fallback 404, 302, checksum corrupto)");
+  console.log("OK: test_binario_manager (mapeo, SHA256SUMS, fallback 404, 302, checksum corrupto, circuit-breaker AV/red)");
 }
 
 run().catch((err) => {

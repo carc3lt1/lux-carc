@@ -10,6 +10,8 @@ const path = require("path");
 const REPO_OFICIAL = "carc3lt1/lux-carc";
 const MAX_REDIRECCIONES = 8;
 const TIMEOUT_MS = 30000;
+const ESTADO_DESCARGA_FILE = "estado_descarga.json";
+const COOLDOWN_RED_MS = 6 * 60 * 60 * 1000;
 
 /**
  * Mapea (process.platform, process.arch) al nombre exacto del asset publicado en GitHub Releases.
@@ -59,7 +61,7 @@ function probarBinario(ruta, timeoutMs = 5000) {
   return new Promise((resolve) => {
     execFile(ruta, ["--version"], { timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err) {
-        resolve({ ok: false, error: err.message });
+        resolve({ ok: false, error: err.message, code: err.code || null, signal: err.signal || null });
         return;
       }
       const salida = `${stdout || ""}${stderr || ""}`.trim();
@@ -206,6 +208,93 @@ async function descargarArchivoConSha256(urlStr, rutaTmp, onProgreso) {
   });
 }
 
+
+function rutaEstadoDescarga(storageDir) {
+  return path.join(storageDir, ESTADO_DESCARGA_FILE);
+}
+
+function esBloqueoAntivirus(err, { archivoExistiaAntes = false, platform = process.platform } = {}) {
+  if (platform !== "win32" || !err) return false;
+  const code = String(err.code || "");
+  const msg = String(err.message || "");
+  if (code === "EACCES" || code === "EPERM" || code === "EBUSY" || code === "UNKNOWN") {
+    return true;
+  }
+  if (archivoExistiaAntes && code === "ENOENT") {
+    return true;
+  }
+  return /\b(225|226)\b|0x800700e1|virus|antivirus|quarantine|defender/i.test(msg);
+}
+
+function leerEstadoDescarga(storageDir) {
+  if (!storageDir) return null;
+  try {
+    const p = rutaEstadoDescarga(storageDir);
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function guardarEstadoDescarga(storageDir, estado) {
+  if (!storageDir) return;
+  try {
+    fs.mkdirSync(storageDir, { recursive: true });
+    fs.writeFileSync(rutaEstadoDescarga(storageDir), JSON.stringify(estado, null, 2), "utf8");
+  } catch {}
+}
+
+function limpiarEstadoDescarga(storageDir) {
+  if (!storageDir) return;
+  try {
+    const p = rutaEstadoDescarga(storageDir);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {}
+}
+
+function registrarFalloDescarga(
+  storageDir,
+  { version = "", motivo = "red", detalle = "", ahoraMs = Date.now(), cooldownMs = COOLDOWN_RED_MS } = {}
+) {
+  if (!storageDir) return null;
+  const estado = {
+    version: String(version || ""),
+    motivo: String(motivo || "red"),
+    detalle: String(detalle || ""),
+    registradoEn: new Date(ahoraMs).toISOString(),
+    bloqueadoHastaMs: motivo === "bloqueo_antivirus" ? null : ahoraMs + cooldownMs
+  };
+  guardarEstadoDescarga(storageDir, estado);
+  return estado;
+}
+
+function evaluarAutoDescarga(storageDir, version, ahoraMs = Date.now()) {
+  const est = leerEstadoDescarga(storageDir);
+  if (!est) return { permitir: true, motivo: null };
+  if (version && est.version && est.version !== String(version)) {
+    return { permitir: true, motivo: null };
+  }
+  if (est.motivo === "bloqueo_antivirus") {
+    return {
+      permitir: false,
+      motivo: "bloqueo_antivirus",
+      detalle: est.detalle || "",
+      version: est.version || ""
+    };
+  }
+  if (est.bloqueadoHastaMs && ahoraMs < est.bloqueadoHastaMs) {
+    return {
+      permitir: false,
+      motivo: est.motivo || "red",
+      detalle: est.detalle || "",
+      hastaMs: est.bloqueadoHastaMs,
+      version: est.version || ""
+    };
+  }
+  return { permitir: true, motivo: null };
+}
+
 async function descargarBinarioOficial({
   storageDir,
   version = null,
@@ -259,14 +348,28 @@ async function descargarBinarioOficial({
       if (platform !== "win32") {
         fs.chmodSync(rutaTmp, 0o755);
       }
-      fs.renameSync(rutaTmp, destino);
+      try {
+        fs.renameSync(rutaTmp, destino);
+      } catch (err) {
+        if (esBloqueoAntivirus(err, { archivoExistiaAntes: true, platform })) {
+          err.bloqueoAntivirus = true;
+        }
+        throw err;
+      }
 
       let salidaVersion = "";
       if (verificarEjecucion) {
+        const existiaAntes = fs.existsSync(destino);
         const prueba = await probarBinario(destino);
         if (!prueba.ok) {
+          const desaparecio = existiaAntes && !fs.existsSync(destino);
           try { fs.unlinkSync(destino); } catch {}
-          throw new Error(`El binario descargado no pudo ejecutarse: ${prueba.error}`);
+          const falloExec = new Error(`El binario descargado no pudo ejecutarse: ${prueba.error}`);
+          falloExec.code = desaparecio ? "ENOENT" : (prueba.code || undefined);
+          falloExec.bloqueoAntivirus =
+            esBloqueoAntivirus(falloExec, { archivoExistiaAntes: existiaAntes, platform }) ||
+            (platform === "win32" && desaparecio);
+          throw falloExec;
         }
         salidaVersion = prueba.salida;
       }
@@ -280,6 +383,7 @@ async function descargarBinarioOficial({
         instaladoEn: new Date().toISOString()
       };
       fs.writeFileSync(path.join(binDir, "version.json"), JSON.stringify(meta, null, 2));
+      limpiarEstadoDescarga(storageDir);
 
       return {
         origen: "descargado",
@@ -305,12 +409,20 @@ async function descargarBinarioOficial({
 
 module.exports = {
   REPO_OFICIAL,
+  COOLDOWN_RED_MS,
   resolverNombreAsset,
   nombreEjecutableLocal,
   rutaBinarioAdministrado,
+  rutaEstadoDescarga,
   construirUrlsBase,
   parsearSha256Sums,
   probarBinario,
+  esBloqueoAntivirus,
+  leerEstadoDescarga,
+  guardarEstadoDescarga,
+  limpiarEstadoDescarga,
+  registrarFalloDescarga,
+  evaluarAutoDescarga,
   resolverBinarioLocal,
   descargarBinarioOficial
 };

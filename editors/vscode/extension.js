@@ -8,7 +8,11 @@ const { LuxLspClient } = require("./lsp_client");
 const {
   resolverNombreAsset,
   resolverBinarioLocal,
-  descargarBinarioOficial
+  descargarBinarioOficial,
+  esBloqueoAntivirus,
+  limpiarEstadoDescarga,
+  registrarFalloDescarga,
+  evaluarAutoDescarga
 } = require("./binario_manager");
 const wasmFallback = require("./wasm_fallback");
 
@@ -312,10 +316,36 @@ async function asegurarBinarioNativo({ permitirDescarga = true } = {}) {
     storageDir &&
     resolverNombreAsset()
   ) {
+    const versionExt = obtenerVersionExtension();
+    const politica = evaluarAutoDescarga(storageDir, versionExt);
+    if (!politica.permitir) {
+      if (politica.motivo === "bloqueo_antivirus") {
+        logLsp(
+          `[lux-bin] auto-descarga pausada en v${versionExt} por bloqueo de antivirus. Ejecuta 'Lux: Descargar o actualizar binario nativo (lux)' para reintentar.`
+        );
+      } else {
+        const mins = politica.hastaMs ? Math.max(1, Math.ceil((politica.hastaMs - Date.now()) / 60000)) : 0;
+        logLsp(
+          `[lux-bin] auto-descarga en enfriamiento (${politica.motivo}${mins ? `, ${mins} min restantes` : ""}).`
+        );
+      }
+      return null;
+    }
+
     try {
       return await descargarBinarioConProgreso({ silencioso: true });
     } catch (err) {
-      logLsp(`[lux-bin] descarga automática falló: ${err.message}`);
+      const bloqueoAv =
+        Boolean(err && err.bloqueoAntivirus) ||
+        esBloqueoAntivirus(err, { archivoExistiaAntes: false });
+      registrarFalloDescarga(storageDir, {
+        version: versionExt,
+        motivo: bloqueoAv ? "bloqueo_antivirus" : "red",
+        detalle: err.message
+      });
+      logLsp(
+        `[lux-bin] descarga automática falló (${bloqueoAv ? "bloqueo_antivirus" : "red"}): ${err.message}`
+      );
     }
   }
 
@@ -396,6 +426,20 @@ async function iniciarLsp() {
       sincronizarDocumentoAbierto(doc);
     }
   } catch (err) {
+    const storageDir = obtenerStorageDir();
+    const desaparecioEnWin = process.platform === "win32" && binario.origen === "descargado" && !fs.existsSync(binario.ruta);
+    if (
+      storageDir &&
+      binario.origen === "descargado" &&
+      (desaparecioEnWin || esBloqueoAntivirus(err, { archivoExistiaAntes: true }))
+    ) {
+      registrarFalloDescarga(storageDir, {
+        version: obtenerVersionExtension(),
+        motivo: "bloqueo_antivirus",
+        detalle: err.message
+      });
+      logLsp(`[lux-bin] auto-descarga pausada por posible bloqueo de antivirus al iniciar LSP.`);
+    }
     logLsp(`[lux-lsp] error al iniciar '${binario.ruta}': ${err.message}`);
     await notificarSinBinario(cfg, err.message);
   }
@@ -772,6 +816,8 @@ async function activate(context) {
 
     vscode.commands.registerCommand("lux.instalarBinario", async () => {
       try {
+        const storageDir = obtenerStorageDir();
+        if (storageDir) limpiarEstadoDescarga(storageDir);
         await descargarBinarioConProgreso({ silencioso: false });
         avisoSinBinarioMostrado = false;
         await iniciarLsp();
@@ -801,7 +847,15 @@ async function activate(context) {
       );
       canalSalida.appendLine(`Servidor LSP    : ${cliente && cliente.iniciado ? "conectado" : "detenido"}`);
       canalSalida.appendLine(`Motor WASM      : ${tieneWasm ? `disponible (${tamWasm})` : "no disponible"}`);
-      canalSalida.appendLine(`Auto-descarga   : ${cfg.descargaAutomatica ? "habilitada" : "deshabilitada"}`);
+      const politicaAuto = evaluarAutoDescarga(obtenerStorageDir(), obtenerVersionExtension());
+      let textoAutoDescarga = cfg.descargaAutomatica ? "habilitada" : "deshabilitada";
+      if (cfg.descargaAutomatica && !politicaAuto.permitir) {
+        textoAutoDescarga =
+          politicaAuto.motivo === "bloqueo_antivirus"
+            ? `pausada por bloqueo de antivirus (v${obtenerVersionExtension()})`
+            : `en enfriamiento temporal (${politicaAuto.motivo})`;
+      }
+      canalSalida.appendLine(`Auto-descarga   : ${textoAutoDescarga}`);
       canalSalida.appendLine(`Respaldo WASM   : ${cfg.usarWasmRespaldo ? "habilitado" : "deshabilitado"}`);
       canalSalida.show(true);
     })
