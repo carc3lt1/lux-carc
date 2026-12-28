@@ -41,13 +41,11 @@ fn ejecutar_wasm_segun_motor(
         #[cfg(feature = "turbo")]
         {
             if capturar {
-                return ejecutor::turbo::ejecutar_turbo_capturado(
-                    wasm_bytes,
-                    caps,
-                    cfg_exec.limites,
+                return ejecutor::turbo::ejecutar_turbo_capturado_con_config(
+                    wasm_bytes, caps, prog_args, cfg_exec,
                 );
             } else {
-                ejecutor::turbo::ejecutar_turbo(wasm_bytes, caps, cfg_exec.limites)?;
+                ejecutor::turbo::ejecutar_turbo_con_config(wasm_bytes, caps, prog_args, cfg_exec)?;
                 return Ok(String::new());
             }
         }
@@ -71,7 +69,8 @@ fn ejecutar_wasm_segun_motor(
 fn ejecutar_aot_lxz1_cli(
     bytes: &[u8],
     ruta_display: &str,
-    limites: ejecutor::LimitesEjecucion,
+    prog_args: Vec<String>,
+    cfg_exec: ejecutor::ConfigEjecucion,
     politica: &PoliticaFirmaWasm,
     permisos_permitidos: Option<&[String]>,
     permisos_bloqueados: Option<&[String]>,
@@ -92,9 +91,9 @@ fn ejecutar_aot_lxz1_cli(
             permisos_bloqueados,
         )?;
         if capturar {
-            ejecutor::turbo::ejecutar_turbo_capturado(bytes, &caps, limites)
+            ejecutor::turbo::ejecutar_turbo_capturado_con_config(bytes, &caps, prog_args, cfg_exec)
         } else {
-            ejecutor::turbo::ejecutar_turbo(bytes, &caps, limites)?;
+            ejecutor::turbo::ejecutar_turbo_con_config(bytes, &caps, prog_args, cfg_exec)?;
             Ok(String::new())
         }
     }
@@ -102,7 +101,8 @@ fn ejecutar_aot_lxz1_cli(
     {
         let _ = (
             bytes,
-            limites,
+            prog_args,
+            cfg_exec,
             permisos_permitidos,
             permisos_bloqueados,
             capturar,
@@ -206,15 +206,22 @@ pub(crate) fn ejecutar_binario_desde_bytes_con_motor(
     } else if compresion::es_lxz1(&bytes) {
         let cab = compresion::leer_cabecera_lxz1(&bytes)?;
         match cab.tipo {
-            compresion::TipoPayloadLxz::AotCranelift => ejecutar_aot_lxz1_cli(
-                &bytes,
-                ruta_display,
-                limites,
-                politica,
-                permisos_permitidos,
-                permisos_bloqueados,
-                capturar,
-            ),
+            compresion::TipoPayloadLxz::AotCranelift => {
+                let cfg_exec = ejecutor::ConfigEjecucion {
+                    limites,
+                    entorno: entorno.unwrap_or_default(),
+                };
+                ejecutar_aot_lxz1_cli(
+                    &bytes,
+                    ruta_display,
+                    prog_args,
+                    cfg_exec,
+                    politica,
+                    permisos_permitidos,
+                    permisos_bloqueados,
+                    capturar,
+                )
+            }
             compresion::TipoPayloadLxz::Wasm => {
                 let wasm_bytes = compresion::descomprimir_wasm_si_lxz1(&bytes)?;
                 validar_sello_antes_de_cargar_wasm(&wasm_bytes, politica, ruta_display)?;

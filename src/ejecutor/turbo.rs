@@ -4,16 +4,25 @@ use crate::compresion::{
     es_lxz1, inspeccionar_aot_lxz1 as inspeccionar_metadatos_aot_lxz1, leer_cabecera_lxz1,
     EstadisticasCompresion, TipoPayloadLxz,
 };
-use crate::ejecutor::LimitesEjecucion;
+use crate::ejecutor::{ConfigEjecucion, LimitesEjecucion};
+use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG};
+use std::collections::BTreeMap;
+use std::env;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{
-    Caller, Config, Engine, Linker, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    Caller, Config, Engine, Instance, Linker, Module, OptLevel, Store, StoreLimits,
+    StoreLimitsBuilder, Trap,
 };
 
 struct EstadoTurbo {
     limites: StoreLimits,
     salida_capturada: Option<Vec<u8>>,
+    caps: Capacidades,
+    args: Vec<String>,
+    entorno_proyecto: BTreeMap<String, String>,
+    rutas_archivos: Vec<String>,
+    vars_entorno: Vec<String>,
 }
 
 fn construir_engine_cranelift_con_fuel(consume_fuel: bool) -> Result<Engine, String> {
@@ -31,6 +40,191 @@ fn construir_limites_turbo(max_memoria_bytes: usize) -> StoreLimits {
         .memories(2)
         .build()
 }
+
+// ======================== VALIDACIÓN DE PERMISOS PIDE ========================
+
+fn exigir_permiso_archivos(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.archivos {
+        return Err("permiso denegado: operación de archivos requiere 'pide archivos'".to_string());
+    }
+    Ok(d.rutas_archivos.clone())
+}
+
+fn exigir_permiso_sistema(caller: &Caller<'_, EstadoTurbo>) -> Result<(), String> {
+    if !caller.data().caps.sistema {
+        return Err("permiso denegado: operación de sistema requiere 'pide sistema'".to_string());
+    }
+    Ok(())
+}
+
+fn exigir_permiso_entorno(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.entorno {
+        return Err("permiso denegado: lectura de entorno requiere 'pide entorno'".to_string());
+    }
+    Ok(d.vars_entorno.clone())
+}
+
+// ======================== PUENTE DE MEMORIA LUX <-> RUST ========================
+
+fn leer_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> String {
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return String::new();
+    };
+    let data = mem.data(&*caller);
+    let Ok(p) = usize::try_from(ptr) else {
+        return String::new();
+    };
+    if p.saturating_add(4) > data.len() {
+        return String::new();
+    }
+    let len = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+    if p.saturating_add(4).saturating_add(len) > data.len() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&data[p + 4..p + 4 + len]).to_string()
+}
+
+fn escribir_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, s: &str) -> i32 {
+    escribir_bytes_wasm(caller, s.as_bytes())
+}
+
+fn leer_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> Vec<u8> {
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return Vec::new();
+    };
+    let data = mem.data(&*caller);
+    let Ok(p) = usize::try_from(ptr) else {
+        return Vec::new();
+    };
+    if p.saturating_add(4) > data.len() {
+        return Vec::new();
+    }
+    let len = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+    if p.saturating_add(4).saturating_add(len) > data.len() {
+        return Vec::new();
+    }
+    data[p + 4..p + 4 + len].to_vec()
+}
+
+fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, bytes: &[u8]) -> i32 {
+    let Ok(total) = i32::try_from(4usize.saturating_add(bytes.len())) else {
+        return ADDR_EMPTY_STR;
+    };
+    let Ok(alloc) = caller
+        .get_export("__lux_alloc")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<i32, i32>(&*caller).map_err(|_| ()))
+    else {
+        return ADDR_EMPTY_STR;
+    };
+    let Ok(ptr) = alloc.call(&mut *caller, total) else {
+        return ADDR_EMPTY_STR;
+    };
+    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+        if let Ok(off) = usize::try_from(ptr) {
+            let _ = mem.write(&mut *caller, off, &(bytes.len() as u32).to_le_bytes());
+            let _ = mem.write(&mut *caller, off + 4, bytes);
+        }
+    }
+    ptr
+}
+
+fn escribir_lista_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, items: &[String]) -> i32 {
+    let init_cap = std::cmp::max(4, items.len() as i32);
+    let Ok(list_new) = caller
+        .get_export("__lux_list_new")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<i32, i32>(&*caller).map_err(|_| ()))
+    else {
+        return 0;
+    };
+    let Ok(list_push) = caller
+        .get_export("__lux_list_push")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<(i32, i64), ()>(&*caller).map_err(|_| ()))
+    else {
+        return 0;
+    };
+    let Ok(hdr) = list_new.call(&mut *caller, init_cap) else {
+        return 0;
+    };
+    for item in items {
+        let s_ptr = escribir_texto_wasm(caller, item);
+        let _ = list_push.call(&mut *caller, (hdr, (s_ptr as u32) as i64));
+    }
+    hdr
+}
+
+fn escribir_mapa_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, pares: &[(&str, &str)]) -> i32 {
+    let init_cap = std::cmp::max(8, (pares.len() * 2) as i32);
+    let Ok(map_new) = caller
+        .get_export("__lux_map_new")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<i32, i32>(&*caller).map_err(|_| ()))
+    else {
+        return 0;
+    };
+    let Ok(map_set) = caller
+        .get_export("__lux_map_set")
+        .and_then(|e| e.into_func())
+        .ok_or(())
+        .and_then(|f| f.typed::<(i32, i32, i64), ()>(&*caller).map_err(|_| ()))
+    else {
+        return 0;
+    };
+    let Ok(hdr) = map_new.call(&mut *caller, init_cap) else {
+        return 0;
+    };
+    for (k, v) in pares {
+        let k_ptr = escribir_texto_wasm(caller, k);
+        let v_ptr = escribir_texto_wasm(caller, v);
+        let _ = map_set.call(&mut *caller, (hdr, k_ptr, (v_ptr as u32) as i64));
+    }
+    hdr
+}
+
+fn lanzar_error_host(caller: &mut Caller<'_, EstadoTurbo>, msg: &str) {
+    let msg_ptr = escribir_texto_wasm(caller, msg);
+    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+        let _ = mem.write(
+            &mut *caller,
+            ADDR_ERR_MSG as usize,
+            &(msg_ptr as u32).to_le_bytes(),
+        );
+        let _ = mem.write(&mut *caller, ADDR_ERR_FLAG as usize, &1u32.to_le_bytes());
+    }
+}
+
+fn leer_error_no_capturado(store: &mut Store<EstadoTurbo>, instance: &Instance) -> Option<String> {
+    let mem = instance.get_memory(&mut *store, "memory")?;
+    let data = mem.data(&*store);
+    let f = ADDR_ERR_FLAG as usize;
+    let m = ADDR_ERR_MSG as usize;
+    if m + 4 > data.len() {
+        return None;
+    }
+    let flag = u32::from_le_bytes([data[f], data[f + 1], data[f + 2], data[f + 3]]);
+    if flag == 0 {
+        return None;
+    }
+    let ptr = u32::from_le_bytes([data[m], data[m + 1], data[m + 2], data[m + 3]]) as usize;
+    if ptr + 4 > data.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes([data[ptr], data[ptr + 1], data[ptr + 2], data[ptr + 3]]) as usize;
+    if ptr + 4 + len > data.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&data[ptr + 4..ptr + 4 + len]).to_string())
+}
+
+// ======================== REGISTRO DE HOSTCALLS ========================
 
 fn registrar_hostcalls_turbo(
     linker: &mut Linker<EstadoTurbo>,
@@ -127,6 +321,385 @@ fn registrar_hostcalls_turbo(
             .map_err(|e| format!("Error enlazando reloj en Cranelift: {}", e))?;
     }
 
+    if caps.sistema {
+        linker
+            .func_wrap(
+                "lux",
+                "ejecutar_comando",
+                |mut caller: Caller<'_, EstadoTurbo>, _prog_ptr: i32, _args_ptr: i32| -> i32 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "ejecutar_comando aún no está soportado en motor Cranelift turbo (usa wasmi por defecto)",
+                    );
+                    ADDR_EMPTY_STR
+                },
+            )
+            .map_err(|e| format!("Error enlazando ejecutar_comando en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ejecutar_shell",
+                |mut caller: Caller<'_, EstadoTurbo>, _cmd_ptr: i32| -> i32 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "ejecutar_shell aún no está soportado en motor Cranelift turbo (usa wasmi por defecto)",
+                    );
+                    ADDR_EMPTY_STR
+                },
+            )
+            .map_err(|e| format!("Error enlazando ejecutar_shell en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "argumentos",
+                |mut caller: Caller<'_, EstadoTurbo>| -> i32 {
+                    if let Err(e) = exigir_permiso_sistema(&caller) {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                    let args = caller.data().args.clone();
+                    escribir_lista_textos_wasm(&mut caller, &args)
+                },
+            )
+            .map_err(|e| format!("Error enlazando argumentos en Cranelift: {}", e))?;
+    }
+
+    if caps.entorno {
+        linker
+            .func_wrap(
+                "lux",
+                "var_entorno",
+                |mut caller: Caller<'_, EstadoTurbo>, nombre_ptr: i32| -> i32 {
+                    let nombre = leer_texto_wasm(&mut caller, nombre_ptr);
+                    let permitidas = match exigir_permiso_entorno(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    if !permitidas.is_empty() && !permitidas.iter().any(|v| v == &nombre) {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!(
+                                "permiso denegado: variable de entorno '{}' no autorizada por 'pide entorno'",
+                                nombre
+                            ),
+                        );
+                        return ADDR_EMPTY_STR;
+                    }
+                    let val = caller
+                        .data()
+                        .entorno_proyecto
+                        .get(&nombre)
+                        .cloned()
+                        .or_else(|| env::var(&nombre).ok())
+                        .unwrap_or_default();
+                    escribir_texto_wasm(&mut caller, &val)
+                },
+            )
+            .map_err(|e| format!("Error enlazando var_entorno en Cranelift: {}", e))?;
+    }
+
+    if caps.archivos {
+        linker
+            .func_wrap(
+                "lux",
+                "leer_archivo",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    match crate::sandbox_fs::leer_texto(&ruta, &permitidas) {
+                        Ok(contenido) => escribir_texto_wasm(&mut caller, &contenido),
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al leer archivo '{}': {}", ruta, e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando leer_archivo en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "escribir_archivo",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let cont = leer_texto_wasm(&mut caller, cont_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::escribir_bytes(&ruta, cont.as_bytes(), &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando escribir_archivo en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "agregar_archivo",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32, cont_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let cont = leer_texto_wasm(&mut caller, cont_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::agregar_bytes(&ruta, cont.as_bytes(), &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando agregar_archivo en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "existe_archivo",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::existe(&ruta, &permitidas) {
+                        Ok(true) => 1,
+                        Ok(false) => 0,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando existe_archivo en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "borrar_archivo",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::borrar(&ruta, &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando borrar_archivo en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "crear_carpeta",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::crear_carpeta(&ruta, &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando crear_carpeta en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "listar_carpeta",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::listar_carpeta(&ruta, &permitidas) {
+                        Ok(nombres) => escribir_lista_textos_wasm(&mut caller, &nombres),
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al listar carpeta '{}': {}", ruta, e),
+                            );
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando listar_carpeta en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "leer_bytes",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    match crate::sandbox_fs::leer_bytes(&ruta, &permitidas) {
+                        Ok(datos) => escribir_bytes_wasm(&mut caller, &datos),
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            ADDR_EMPTY_STR
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al leer bytes de '{}': {}", ruta, e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando leer_bytes en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "escribir_bytes",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32, datos_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let datos = leer_bytes_wasm(&mut caller, datos_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return 0;
+                        }
+                    };
+                    match crate::sandbox_fs::escribir_bytes(&ruta, &datos, &permitidas) {
+                        Ok(()) => 1,
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(_)) => 0,
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando escribir_bytes en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "info_archivo",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i32 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    let permitidas = match exigir_permiso_archivos(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return escribir_mapa_textos_wasm(&mut caller, &[]);
+                        }
+                    };
+                    match crate::sandbox_fs::info_archivo(&ruta, &permitidas) {
+                        Ok(info) => {
+                            let existe_s = if info.existe { "verdadero" } else { "falso" };
+                            let tamano_s = info.tamano.to_string();
+                            let mod_s = info.modificado_ms.to_string();
+                            let solo_lectura_s = if info.solo_lectura {
+                                "verdadero"
+                            } else {
+                                "falso"
+                            };
+                            let pares = [
+                                ("existe", existe_s),
+                                ("tipo", info.tipo),
+                                ("tamano", tamano_s.as_str()),
+                                ("modificado_ms", mod_s.as_str()),
+                                ("solo_lectura", solo_lectura_s),
+                            ];
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::PermisoDenegado(e)) => {
+                            lanzar_error_host(&mut caller, &e);
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                        Err(crate::sandbox_fs::ErrorSandbox::Io(e)) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al inspeccionar '{}': {}", ruta, e),
+                            );
+                            escribir_mapa_textos_wasm(&mut caller, &[])
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando info_archivo en Cranelift: {}", e))?;
+    }
+
     Ok(())
 }
 
@@ -135,11 +708,19 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
         let soportado = match (imp.module(), imp.name()) {
             ("wasi_snapshot_preview1", "fd_write") => caps.consola,
             ("wasi_snapshot_preview1", "clock_time_get") => caps.tiempo,
+            ("lux", "argumentos" | "ejecutar_comando" | "ejecutar_shell") => caps.sistema,
+            ("lux", "var_entorno") => caps.entorno,
+            (
+                "lux",
+                "leer_archivo" | "escribir_archivo" | "agregar_archivo" | "existe_archivo"
+                | "borrar_archivo" | "crear_carpeta" | "listar_carpeta" | "leer_bytes"
+                | "escribir_bytes" | "info_archivo",
+            ) => caps.archivos,
             _ => false,
         };
         if !soportado {
             return Err(format!(
-                "Import '{}.{}' no soportado todavía en motor Cranelift turbo (usa wasmi por defecto)",
+                "Import '{}.{}' no soportado o no autorizado por 'pide' en motor Cranelift turbo",
                 imp.module(),
                 imp.name()
             ));
@@ -235,18 +816,36 @@ fn cargar_engine_y_modulo(
 fn ejecutar_modulo_interno(
     payload: &[u8],
     caps: &Capacidades,
-    limites: LimitesEjecucion,
+    prog_args: Vec<String>,
+    cfg_exec: ConfigEjecucion,
     capturar: bool,
 ) -> Result<Option<String>, String> {
+    let limites = cfg_exec.limites;
     let (engine, module, consume_fuel) = cargar_engine_y_modulo(payload, limites)?;
     verificar_imports_soportados(&module, caps)?;
 
     let mut linker = Linker::new(&engine);
     registrar_hostcalls_turbo(&mut linker, caps)?;
 
+    let rutas_archivos = if caps.archivos_libre {
+        Vec::new()
+    } else {
+        caps.rutas_archivos.clone()
+    };
+    let vars_entorno = if caps.entorno_libre {
+        Vec::new()
+    } else {
+        caps.vars_entorno.clone()
+    };
+
     let estado = EstadoTurbo {
         limites: construir_limites_turbo(limites.max_memoria_bytes),
         salida_capturada: capturar.then(Vec::new),
+        caps: caps.clone(),
+        args: prog_args,
+        entorno_proyecto: cfg_exec.entorno,
+        rutas_archivos,
+        vars_entorno,
     };
     let mut store = Store::new(&engine, estado);
     store.limiter(|e| &mut e.limites);
@@ -271,6 +870,9 @@ fn ejecutar_modulo_interno(
         .map_err(|e| format!("El módulo no exporta '_start' ni 'main': {}", e))?;
 
     if let Err(err) = entrada.call(&mut store, ()) {
+        if let Some(msg) = leer_error_no_capturado(&mut store, &instance) {
+            return Err(format!("Error no capturado: {}", msg));
+        }
         if matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
             return Err(format!(
                 "Límite de pasos agotado en motor Cranelift ({} pasos)",
@@ -278,6 +880,10 @@ fn ejecutar_modulo_interno(
             ));
         }
         return Err(format!("Error ejecutando módulo en Cranelift: {}", err));
+    }
+
+    if let Some(msg) = leer_error_no_capturado(&mut store, &instance) {
+        return Err(format!("Error no capturado: {}", msg));
     }
 
     if capturar {
@@ -289,21 +895,57 @@ fn ejecutar_modulo_interno(
     }
 }
 
+pub fn ejecutar_turbo_con_config(
+    payload: &[u8],
+    caps: &Capacidades,
+    prog_args: Vec<String>,
+    cfg_exec: ConfigEjecucion,
+) -> Result<(), String> {
+    ejecutar_modulo_interno(payload, caps, prog_args, cfg_exec, false)?;
+    Ok(())
+}
+
+pub fn ejecutar_turbo_capturado_con_config(
+    payload: &[u8],
+    caps: &Capacidades,
+    prog_args: Vec<String>,
+    cfg_exec: ConfigEjecucion,
+) -> Result<String, String> {
+    Ok(ejecutar_modulo_interno(payload, caps, prog_args, cfg_exec, true)?.unwrap_or_default())
+}
+
+#[allow(dead_code)]
 pub fn ejecutar_turbo(
     payload: &[u8],
     caps: &Capacidades,
     limites: LimitesEjecucion,
 ) -> Result<(), String> {
-    ejecutar_modulo_interno(payload, caps, limites, false)?;
-    Ok(())
+    ejecutar_turbo_con_config(
+        payload,
+        caps,
+        Vec::new(),
+        ConfigEjecucion {
+            limites,
+            entorno: BTreeMap::new(),
+        },
+    )
 }
 
+#[allow(dead_code)]
 pub fn ejecutar_turbo_capturado(
     payload: &[u8],
     caps: &Capacidades,
     limites: LimitesEjecucion,
 ) -> Result<String, String> {
-    Ok(ejecutar_modulo_interno(payload, caps, limites, true)?.unwrap_or_default())
+    ejecutar_turbo_capturado_con_config(
+        payload,
+        caps,
+        Vec::new(),
+        ConfigEjecucion {
+            limites,
+            entorno: BTreeMap::new(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -311,7 +953,10 @@ mod tests {
     use super::*;
     use crate::compilar_fuente;
     use crate::compresion::NIVEL_ZSTD_DEFECTO;
-    use crate::ejecutor::ejecutar_wasm_capturado_con_limites;
+    use crate::ejecutor::{
+        ejecutar_wasm_capturado_con_config, ejecutar_wasm_capturado_con_limites,
+    };
+    use std::fs;
     use std::time::Instant;
 
     #[test]
@@ -405,5 +1050,178 @@ muestra i
             "{}",
             err_corr
         );
+    }
+
+    #[test]
+    fn test_turbo_argumentos_entorno_y_archivos_paridad_wasmi_jit_aot() {
+        let base = std::env::temp_dir().join(format!("lux_turbo_hostcalls_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base_str = base.to_string_lossy().replace('\\', "/");
+
+        let codigo = format!(
+            r#"
+pide consola
+pide sistema
+pide entorno "APP_MODO"
+pide archivos "{base}"
+
+sea args = argumentos()
+muestra "args=" + a_texto(longitud(args)) + ":" + args[0] + "," + args[1]
+muestra "env=" + var_entorno("APP_MODO")
+
+sea sub = "{base}/sub"
+sea f = "{base}/sub/notas.txt"
+sea b = "{base}/sub/bin.dat"
+crear_carpeta(sub)
+escribir_archivo(f, "hola ")
+agregar_archivo(f, "cranelift")
+muestra "existe=" + a_texto(existe_archivo(f))
+muestra "contenido=" + leer_archivo(f)
+
+sea meta = info_archivo(f)
+muestra "meta=" + meta["existe"] + "|" + meta["tipo"] + "|" + meta["tamano"]
+
+escribir_bytes(b, a_bytes("LUX!"))
+muestra "bytes=" + a_texto(leer_bytes(b))
+
+sea entradas = listar_carpeta(sub)
+muestra "lista_n=" + a_texto(longitud(entradas))
+muestra "borrado=" + a_texto(borrar_archivo(f))
+muestra "borrado_b=" + a_texto(borrar_archivo(b))
+"#,
+            base = base_str
+        );
+
+        let (wasm, caps) = compilar_fuente(&codigo).expect("debe compilar hostcalls turbo");
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+        let mut env_map = BTreeMap::new();
+        env_map.insert("APP_MODO".to_string(), "produccion".to_string());
+        let cfg = ConfigEjecucion {
+            limites,
+            entorno: env_map,
+        };
+        let prog_args = vec!["--rapido".to_string(), "42".to_string()];
+
+        let out_wasmi =
+            ejecutar_wasm_capturado_con_config(&wasm, &caps, prog_args.clone(), "", cfg.clone())
+                .expect("wasmi debe ejecutar hostcalls");
+
+        let out_jit =
+            ejecutar_turbo_capturado_con_config(&wasm, &caps, prog_args.clone(), cfg.clone())
+                .expect("Cranelift JIT debe ejecutar hostcalls");
+
+        let (aot_lxz1, _) =
+            precompilar_aot_lxz1_con_caps(&wasm, &caps, limites, NIVEL_ZSTD_DEFECTO)
+                .expect("debe precompilar AOT con hostcalls");
+        let caps_aot = inspeccionar_aot_lxz1(&aot_lxz1).unwrap();
+        let out_aot = ejecutar_turbo_capturado_con_config(&aot_lxz1, &caps_aot, prog_args, cfg)
+            .expect("Cranelift AOT debe ejecutar hostcalls");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(out_jit.contains("args=2:--rapido,42"), "{}", out_jit);
+        assert!(out_jit.contains("env=produccion"), "{}", out_jit);
+        assert!(out_jit.contains("contenido=hola cranelift"), "{}", out_jit);
+        assert!(out_jit.contains("meta=verdadero|archivo|14"), "{}", out_jit);
+        assert!(out_jit.contains("bytes=LUX!"), "{}", out_jit);
+        assert!(out_jit.contains("lista_n=2"), "{}", out_jit);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_turbo_respeta_sandbox_pide_entorno_y_archivos() {
+        let base_ok = std::env::temp_dir().join(format!("lux_turbo_sbx_ok_{}", std::process::id()));
+        let base_fuera =
+            std::env::temp_dir().join(format!("lux_turbo_sbx_fuera_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_ok);
+        let _ = fs::remove_dir_all(&base_fuera);
+        fs::create_dir_all(&base_ok).unwrap();
+        fs::create_dir_all(&base_fuera).unwrap();
+        let secreto = base_fuera.join("secreto.txt");
+        fs::write(&secreto, "NO_LEER").unwrap();
+
+        let limites = LimitesEjecucion::desde_entorno();
+
+        // 1. Variable de entorno fuera de la lista blanca
+        let cod_env = r#"
+pide consola
+pide entorno "PERMITIDA"
+muestra var_entorno("BLOQUEADA")
+"#;
+        let (wasm_env, caps_env) = compilar_fuente(cod_env).unwrap();
+        let mut mapa = BTreeMap::new();
+        mapa.insert("BLOQUEADA".to_string(), "secreto".to_string());
+        let err_env = ejecutar_turbo_capturado_con_config(
+            &wasm_env,
+            &caps_env,
+            vec![],
+            ConfigEjecucion {
+                limites,
+                entorno: mapa,
+            },
+        )
+        .unwrap_err();
+        assert!(err_env.contains("permiso denegado"), "{}", err_env);
+
+        // 2. Ruta de archivo fuera del directorio autorizado por pide archivos
+        let cod_fs = format!(
+            r#"
+pide consola
+pide archivos "{ok}"
+muestra leer_archivo("{fuera}")
+"#,
+            ok = base_ok.to_string_lossy().replace('\\', "/"),
+            fuera = secreto.to_string_lossy().replace('\\', "/"),
+        );
+        let (wasm_fs, caps_fs) = compilar_fuente(&cod_fs).unwrap();
+        let err_fs = ejecutar_turbo_capturado(&wasm_fs, &caps_fs, limites).unwrap_err();
+        assert!(
+            err_fs.contains("permiso denegado") || err_fs.contains("Error no capturado"),
+            "{}",
+            err_fs
+        );
+
+        // 3. Error de permiso capturable con intenta / atrapa
+        let cod_atrapa = format!(
+            r#"
+pide consola
+pide archivos "{ok}"
+intentar {{
+    leer_archivo("{fuera}")
+    muestra "NO_DEBE"
+}} capturar e {{
+    muestra "ATRAPADO:" + e
+}}
+"#,
+            ok = base_ok.to_string_lossy().replace('\\', "/"),
+            fuera = secreto.to_string_lossy().replace('\\', "/"),
+        );
+        let (wasm_atrapa, caps_atrapa) = compilar_fuente(&cod_atrapa).unwrap();
+        let out_atrapa = ejecutar_turbo_capturado(&wasm_atrapa, &caps_atrapa, limites)
+            .expect("intenta/atrapa debe capturar el permiso denegado");
+        assert!(out_atrapa.contains("ATRAPADO:"), "{}", out_atrapa);
+        assert!(!out_atrapa.contains("NO_DEBE"), "{}", out_atrapa);
+
+        // 4. Revocar capacidad 'sistema' bloquea 'argumentos()' antes de instanciar
+        let cod_args = "pide consola\npide sistema\nmuestra longitud(argumentos())\n";
+        let (wasm_args, mut caps_args) = compilar_fuente(cod_args).unwrap();
+        caps_args.sistema = false;
+        let err_args = ejecutar_turbo_capturado(&wasm_args, &caps_args, limites).unwrap_err();
+        assert!(
+            err_args.contains("no autorizado por 'pide'")
+                && (err_args.contains("lux.argumentos")
+                    || err_args.contains("lux.ejecutar_comando")
+                    || err_args.contains("lux.ejecutar_shell")),
+            "{}",
+            err_args
+        );
+
+        let _ = fs::remove_dir_all(&base_ok);
+        let _ = fs::remove_dir_all(&base_fuera);
     }
 }
