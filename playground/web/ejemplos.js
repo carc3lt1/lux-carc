@@ -9,7 +9,7 @@ funcion saludar(nombre: texto) -> texto {
     retorna "Hola, " + nombre + " desde WebAssembly nativo"
 }
 
-sea version = "v5.3.1"
+sea version = "v5.4.0"
 muestra saludar("Lux " + version)
 muestra "21 * 2 = " + a_texto(21 * 2)
 `
@@ -74,7 +74,7 @@ muestra contenido
     codigo: `pide consola
 
 fijo PROYECTO = "Lux"
-fijo VERSION = "v5.3.1"
+fijo VERSION = "v5.4.0"
 sea gotas = 1
 sea latencia_ms = 640
 

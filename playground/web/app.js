@@ -2,13 +2,13 @@ const TIMEOUT_MS = 3000;
 
 const ESTADO_HOST_INICIAL = {
   archivos: {
-    "/datos/config.txt": "proyecto=Lux\nversion=5.3.1\nmodo=sandbox-virtual",
+    "/datos/config.txt": "proyecto=Lux\nversion=5.4.0\nmodo=sandbox-virtual",
     "/datos/notas.txt": "Archivo virtual en RAM del Playground"
   },
   entorno: {
     MODO: "web-sandbox",
     USUARIO: "CARC3LT",
-    VERSION_LUX: "5.3.1"
+    VERSION_LUX: "5.4.0"
   },
   kv: {
     visitas: "0"

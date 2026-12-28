@@ -1,3 +1,14 @@
+## [5.4.0] - 2026-12-28
+
+### Nuevo en el lenguaje y LSP
+- **Métodos en `estructura` con receptor `yo`**: soporte implícito y explícito, llamadas encadenadas, propagación de `lanzar`, símbolos de método y autocompletado tras `.` en el LSP.
+- **Importaciones con alias (`importar "mod.lux" como m`)**: resolución estática por espacio de nombres para funciones, constantes, variables y estructuras/tipos calificados (`m.Tipo`) sin colisiones y con cero sobrecarga en WASM, eBPF y Kernel-C.
+- **Identificadores Unicode en español**: soporte completo para `ñ` y tildes (`áéíóúü`) en gramática, parser, formateador, LSP, sanitización Kernel-C y resaltado TextMate.
+- **Ergonomía moderna**: comentarios de bloque `/* ... */`, rangos inclusivos `..=`, asignación compuesta (`+=`, `-=`, `*=`, `/=`, `%=`) y comas finales en todos los backends.
+
+### Extensión VS Code
+- **Circuit-breaker de autodescarga**: protección frente a bloqueos de antivirus y enfriamiento automático ante fallos de red.
+
 ## [5.3.1] - 2026-12-22
 
 - Descarga automática del binario oficial `lux` desde GitHub Releases con verificación obligatoria `SHA-256` (`binario_manager.js`).
