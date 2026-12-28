@@ -15,6 +15,7 @@ default = ["cli", "diccionario"]
 cli = ["dep:wasmi", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:rusqlite", "dep:libc", "dep:zstd"]
 diccionario = []
 playground = []
+turbo = ["cli", "dep:wasmtime"]
 
 [lib]
 name = "lux_compiler"
@@ -36,6 +37,7 @@ ring = { version = "0.17", optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 libc = { version = "0.2", optional = true }
 zstd = { version = "0.13", optional = true }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"], optional = true }
 
 [profile.release]
 opt-level = "z"

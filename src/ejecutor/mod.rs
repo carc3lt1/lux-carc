@@ -4,6 +4,9 @@ mod host_estado;
 mod host_integracion;
 mod host_kernel;
 mod host_red;
+#[cfg(feature = "turbo")]
+#[allow(dead_code)]
+pub mod turbo;
 
 use crate::ast::Capacidades;
 use crate::caja_negra::{

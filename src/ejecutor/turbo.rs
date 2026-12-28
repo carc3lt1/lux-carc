@@ -1,0 +1,366 @@
+use crate::ast::Capacidades;
+use crate::compresion::{
+    comprimir_lxz1, descomprimir_lxz1, descomprimir_wasm_si_lxz1, es_lxz1, leer_cabecera_lxz1,
+    EstadisticasCompresion, TipoPayloadLxz,
+};
+use crate::ejecutor::LimitesEjecucion;
+use std::io::{self, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+use wasmtime::{
+    Caller, Config, Engine, Linker, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder, Trap,
+};
+
+struct EstadoTurbo {
+    limites: StoreLimits,
+    salida_capturada: Option<Vec<u8>>,
+}
+
+fn construir_engine_cranelift(limites: LimitesEjecucion) -> Result<Engine, String> {
+    let mut cfg = Config::new();
+    cfg.cranelift_opt_level(OptLevel::Speed);
+    cfg.consume_fuel(limites.max_combustible > 0);
+    Engine::new(&cfg).map_err(|e| format!("Error inicializando motor Cranelift: {}", e))
+}
+
+fn construir_limites_turbo(max_memoria_bytes: usize) -> StoreLimits {
+    StoreLimitsBuilder::new()
+        .memory_size(max_memoria_bytes)
+        .instances(4)
+        .tables(8)
+        .memories(2)
+        .build()
+}
+
+fn registrar_hostcalls_turbo(
+    linker: &mut Linker<EstadoTurbo>,
+    caps: &Capacidades,
+) -> Result<(), String> {
+    if caps.consola {
+        linker
+            .func_wrap(
+                "wasi_snapshot_preview1",
+                "fd_write",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 _fd: i32,
+                 iovs: i32,
+                 iovs_len: i32,
+                 nwritten: i32|
+                 -> i32 {
+                    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
+                    else {
+                        return 1;
+                    };
+                    let mut buf = Vec::new();
+                    {
+                        let data = mem.data(&caller);
+                        let count = iovs_len.max(0) as usize;
+                        let Ok(iovs_base) = usize::try_from(iovs) else {
+                            return 1;
+                        };
+                        for i in 0..count {
+                            let Some(base) = iovs_base.checked_add(i.saturating_mul(8)) else {
+                                break;
+                            };
+                            if base.saturating_add(8) > data.len() {
+                                break;
+                            }
+                            let ptr = u32::from_le_bytes([
+                                data[base],
+                                data[base + 1],
+                                data[base + 2],
+                                data[base + 3],
+                            ]) as usize;
+                            let len = u32::from_le_bytes([
+                                data[base + 4],
+                                data[base + 5],
+                                data[base + 6],
+                                data[base + 7],
+                            ]) as usize;
+                            if ptr.checked_add(len).is_some_and(|fin| fin <= data.len()) {
+                                buf.extend_from_slice(&data[ptr..ptr + len]);
+                            }
+                        }
+                    }
+                    let escrito = buf.len() as u32;
+                    if let Some(ref mut cap) = caller.data_mut().salida_capturada {
+                        cap.extend_from_slice(&buf);
+                    } else {
+                        let _ = io::stdout().write_all(&buf);
+                        let _ = io::stdout().flush();
+                    }
+                    if let Ok(off) = usize::try_from(nwritten) {
+                        let _ = mem.write(&mut caller, off, &escrito.to_le_bytes());
+                    }
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando consola en Cranelift: {}", e))?;
+    }
+
+    if caps.tiempo {
+        linker
+            .func_wrap(
+                "wasi_snapshot_preview1",
+                "clock_time_get",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 _clock_id: i32,
+                 _precision: i64,
+                 retptr: i32|
+                 -> i32 {
+                    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
+                    else {
+                        return 1;
+                    };
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    if let Ok(off) = usize::try_from(retptr) {
+                        let _ = mem.write(&mut caller, off, &nanos.to_le_bytes());
+                        0
+                    } else {
+                        1
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando reloj en Cranelift: {}", e))?;
+    }
+
+    Ok(())
+}
+
+fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(), String> {
+    for imp in module.imports() {
+        let soportado = match (imp.module(), imp.name()) {
+            ("wasi_snapshot_preview1", "fd_write") => caps.consola,
+            ("wasi_snapshot_preview1", "clock_time_get") => caps.tiempo,
+            _ => false,
+        };
+        if !soportado {
+            return Err(format!(
+                "Import '{}.{}' no soportado todavía en motor Cranelift turbo (usa wasmi por defecto)",
+                imp.module(),
+                imp.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compila un módulo WASM (crudo o `LXZ1`) a código máquina nativo Cranelift AOT
+/// y lo empaqueta en un contenedor `LXZ1` (`TipoPayloadLxz::AotCranelift`) con Zstd + SHA-256.
+pub fn precompilar_aot_lxz1(
+    wasm_o_lxz1: &[u8],
+    limites: LimitesEjecucion,
+    nivel_zstd: i32,
+) -> Result<(Vec<u8>, EstadisticasCompresion), String> {
+    let wasm = descomprimir_wasm_si_lxz1(wasm_o_lxz1)?;
+    let engine = construir_engine_cranelift(limites)?;
+    let aot_bytes = engine
+        .precompile_module(&wasm)
+        .map_err(|e| format!("Error precompilando módulo con Cranelift AOT: {}", e))?;
+    let contenedor = comprimir_lxz1(&aot_bytes, TipoPayloadLxz::AotCranelift, nivel_zstd)?;
+    let stats = EstadisticasCompresion::calcular(aot_bytes.len(), contenedor.len());
+    Ok((contenedor, stats))
+}
+
+fn cargar_modulo_turbo(engine: &Engine, payload: &[u8]) -> Result<Module, String> {
+    if es_lxz1(payload) {
+        let cab = leer_cabecera_lxz1(payload)?;
+        match cab.tipo {
+            TipoPayloadLxz::Wasm => {
+                let (_, wasm) = descomprimir_lxz1(payload)?;
+                Module::from_binary(engine, &wasm)
+                    .map_err(|e| format!("Error compilando WASM con Cranelift JIT: {}", e))
+            }
+            TipoPayloadLxz::AotCranelift => {
+                let (_, aot_bytes) = descomprimir_lxz1(payload)?;
+                // SAFETY: `descomprimir_lxz1` ya validó el mágico `LXZ1`, el tipo `AotCranelift`,
+                // el tamaño exacto descomprimido y la firma SHA-256 en tiempo constante. Esta ruta
+                // solo debe cargar artefactos AOT confiables generados por la misma versión de
+                // `wasmtime` y arquitectura del host.
+                unsafe { Module::deserialize(engine, &aot_bytes) }
+                    .map_err(|e| format!("Error deserializando artefacto Cranelift AOT: {}", e))
+            }
+            TipoPayloadLxz::Generico => Err(
+                "El contenedor LXZ1 es de tipo Generico y no es ejecutable en Cranelift"
+                    .to_string(),
+            ),
+        }
+    } else {
+        Module::from_binary(engine, payload)
+            .map_err(|e| format!("Error compilando módulo WASM con Cranelift JIT: {}", e))
+    }
+}
+
+fn ejecutar_modulo_interno(
+    payload: &[u8],
+    caps: &Capacidades,
+    limites: LimitesEjecucion,
+    capturar: bool,
+) -> Result<Option<String>, String> {
+    let engine = construir_engine_cranelift(limites)?;
+    let module = cargar_modulo_turbo(&engine, payload)?;
+    verificar_imports_soportados(&module, caps)?;
+
+    let mut linker = Linker::new(&engine);
+    registrar_hostcalls_turbo(&mut linker, caps)?;
+
+    let estado = EstadoTurbo {
+        limites: construir_limites_turbo(limites.max_memoria_bytes),
+        salida_capturada: capturar.then(Vec::new),
+    };
+    let mut store = Store::new(&engine, estado);
+    store.limiter(|e| &mut e.limites);
+    if limites.max_combustible > 0 {
+        store
+            .set_fuel(limites.max_combustible)
+            .map_err(|e| format!("Error configurando combustible en Cranelift: {}", e))?;
+    }
+
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(|e| format!("Error instanciando módulo en Cranelift: {}", e))?;
+
+    let entrada = instance
+        .get_typed_func::<(), ()>(&mut store, "_start")
+        .or_else(|_| instance.get_typed_func::<(), ()>(&mut store, "main"))
+        .map_err(|e| format!("El módulo no exporta '_start' ni 'main': {}", e))?;
+
+    if let Err(err) = entrada.call(&mut store, ()) {
+        if matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
+            return Err(format!(
+                "Límite de pasos agotado en motor Cranelift ({} pasos)",
+                limites.max_combustible
+            ));
+        }
+        return Err(format!("Error ejecutando módulo en Cranelift: {}", err));
+    }
+
+    if capturar {
+        let bytes = store.data_mut().salida_capturada.take().unwrap_or_default();
+        let texto = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(Some(texto))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn ejecutar_turbo(
+    payload: &[u8],
+    caps: &Capacidades,
+    limites: LimitesEjecucion,
+) -> Result<(), String> {
+    ejecutar_modulo_interno(payload, caps, limites, false)?;
+    Ok(())
+}
+
+pub fn ejecutar_turbo_capturado(
+    payload: &[u8],
+    caps: &Capacidades,
+    limites: LimitesEjecucion,
+) -> Result<String, String> {
+    Ok(ejecutar_modulo_interno(payload, caps, limites, true)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compilar_fuente;
+    use crate::compresion::NIVEL_ZSTD_DEFECTO;
+    use crate::ejecutor::ejecutar_wasm_capturado_con_limites;
+    use std::time::Instant;
+
+    #[test]
+    fn test_turbo_cranelift_vs_wasmi_y_aot_zstd() {
+        let codigo = r#"
+pide consola
+funcion suma_pesada(n: entero) -> entero {
+    sea acc = 0
+    sea i = 1
+    mientras i <= n {
+        acc = (acc + (i * 31) ^ (i * 17)) % 1000000007
+        i += 1
+    }
+    retorna acc
+}
+muestra suma_pesada(400000)
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar programa Lux");
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        // 1. Intérprete wasmi
+        let t_wasmi = Instant::now();
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm, &caps, vec![], "", limites)
+            .expect("wasmi debe ejecutar");
+        let dt_wasmi = t_wasmi.elapsed();
+
+        // 2. Cranelift JIT (compilación + ejecución)
+        let t_jit = Instant::now();
+        let out_jit =
+            ejecutar_turbo_capturado(&wasm, &caps, limites).expect("Cranelift JIT debe ejecutar");
+        let dt_jit = t_jit.elapsed();
+
+        // 3. Cranelift AOT + Zstd (precompilar una vez, luego arranque en frío)
+        let (aot_lxz1, stats_aot) = precompilar_aot_lxz1(&wasm, limites, NIVEL_ZSTD_DEFECTO)
+            .expect("debe precompilar AOT y comprimir con Zstd");
+        let t_aot = Instant::now();
+        let out_aot = ejecutar_turbo_capturado(&aot_lxz1, &caps, limites)
+            .expect("Cranelift AOT+Zstd debe ejecutar");
+        let dt_aot = t_aot.elapsed();
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+
+        let speedup_aot = dt_wasmi.as_secs_f64() / dt_aot.as_secs_f64().max(1e-9);
+        println!(
+            "[BENCH Lux 400k iter] wasmi={:.2}ms | Cranelift JIT={:.2}ms | Cranelift AOT+Zstd={:.2}ms (speedup AOT: {:.1}x)",
+            dt_wasmi.as_secs_f64() * 1000.0,
+            dt_jit.as_secs_f64() * 1000.0,
+            dt_aot.as_secs_f64() * 1000.0,
+            speedup_aot
+        );
+        println!(
+            "[AOT+Zstd] WASM={} B | Cranelift AOT crudo={} B -> LXZ1={} B (ahorro AOT {:.1}%)",
+            wasm.len(),
+            stats_aot.bytes_originales,
+            stats_aot.bytes_comprimidos,
+            stats_aot.ahorro_porcentaje
+        );
+    }
+
+    #[test]
+    fn test_turbo_respeta_combustible_y_rechaza_aot_corrupto() {
+        let codigo = r#"
+pide consola
+sea i = 0
+mientras i >= 0 {
+    i += 1
+}
+muestra i
+"#;
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar bucle infinito");
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 16 * 1024 * 1024,
+            max_combustible: 50_000,
+        };
+        let err = ejecutar_turbo_capturado(&wasm, &caps, limites).unwrap_err();
+        assert!(err.contains("Límite de pasos agotado"), "{}", err);
+
+        // Alterar 1 byte del contenedor AOT+LXZ1 debe fallar SHA-256 antes de deserializar
+        let (mut aot_lxz1, _) = precompilar_aot_lxz1(&wasm, limites, 3).unwrap();
+        let idx = aot_lxz1.len() - 1;
+        aot_lxz1[idx] ^= 0x5A;
+        let err_corr = ejecutar_turbo_capturado(&aot_lxz1, &caps, limites).unwrap_err();
+        assert!(
+            err_corr.contains("SHA-256")
+                || err_corr.contains("Zstd")
+                || err_corr.contains("Integridad"),
+            "{}",
+            err_corr
+        );
+    }
+}
