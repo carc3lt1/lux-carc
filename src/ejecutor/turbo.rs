@@ -9,7 +9,9 @@ use crate::runtime::{ADDR_EMPTY_STR, ADDR_ERR_FLAG, ADDR_ERR_MSG};
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Module, OptLevel, Store, StoreLimits,
     StoreLimitsBuilder, Trap,
@@ -23,6 +25,8 @@ struct EstadoTurbo {
     entorno_proyecto: BTreeMap<String, String>,
     rutas_archivos: Vec<String>,
     vars_entorno: Vec<String>,
+    comandos_sistema: Vec<String>,
+    max_combustible: u64,
 }
 
 fn construir_engine_cranelift_con_fuel(consume_fuel: bool) -> Result<Engine, String> {
@@ -51,11 +55,12 @@ fn exigir_permiso_archivos(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<Strin
     Ok(d.rutas_archivos.clone())
 }
 
-fn exigir_permiso_sistema(caller: &Caller<'_, EstadoTurbo>) -> Result<(), String> {
-    if !caller.data().caps.sistema {
+fn exigir_permiso_sistema(caller: &Caller<'_, EstadoTurbo>) -> Result<(bool, Vec<String>), String> {
+    let d = caller.data();
+    if !d.caps.sistema {
         return Err("permiso denegado: operación de sistema requiere 'pide sistema'".to_string());
     }
-    Ok(())
+    Ok((d.caps.sistema_libre, d.comandos_sistema.clone()))
 }
 
 fn exigir_permiso_entorno(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<String>, String> {
@@ -130,6 +135,45 @@ fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, bytes: &[u8]) -> i3
         }
     }
     ptr
+}
+
+fn leer_lista_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, hdr: i32) -> Vec<String> {
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return Vec::new();
+    };
+    let ptrs = {
+        let data = mem.data(&*caller);
+        let Ok(h) = usize::try_from(hdr) else {
+            return Vec::new();
+        };
+        if h.saturating_add(12) > data.len() {
+            return Vec::new();
+        }
+        let len = u32::from_le_bytes([data[h], data[h + 1], data[h + 2], data[h + 3]]) as usize;
+        let data_ptr =
+            u32::from_le_bytes([data[h + 8], data[h + 9], data[h + 10], data[h + 11]]) as usize;
+        let max_items = data.len().saturating_sub(data_ptr) / 8;
+        let total = len.min(max_items);
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let off = data_ptr + i * 8;
+            let val = u64::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+                data[off + 4],
+                data[off + 5],
+                data[off + 6],
+                data[off + 7],
+            ]);
+            out.push(val as i32);
+        }
+        out
+    };
+    ptrs.into_iter()
+        .map(|p| leer_texto_wasm(caller, p))
+        .collect()
 }
 
 fn escribir_lista_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, items: &[String]) -> i32 {
@@ -319,6 +363,70 @@ fn registrar_hostcalls_turbo(
                 },
             )
             .map_err(|e| format!("Error enlazando reloj en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "ahora_ms",
+                |_caller: Caller<'_, EstadoTurbo>| -> i64 {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0)
+                },
+            )
+            .map_err(|e| format!("Error enlazando ahora_ms en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "dormir",
+                |mut caller: Caller<'_, EstadoTurbo>, ms: i64| {
+                    if ms > 0 {
+                        thread::sleep(Duration::from_millis(ms as u64));
+                        let max_fuel = caller.data().max_combustible;
+                        if max_fuel > 0 {
+                            if let Ok(actual) = caller.get_fuel() {
+                                if actual < max_fuel {
+                                    let _ = caller.set_fuel(max_fuel);
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando dormir en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tarea_cada",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 _nombre_ptr: i32,
+                 _intervalo_ms: i64,
+                 _fn_ptr: i32|
+                 -> i64 {
+                    lanzar_error_host(
+                        &mut caller,
+                        "tarea_cada aún no está soportada en motor Cranelift turbo (usa wasmi por defecto)",
+                    );
+                    0
+                },
+            )
+            .map_err(|e| format!("Error enlazando tarea_cada en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "tarea_detener",
+                |mut caller: Caller<'_, EstadoTurbo>, _id: i64| {
+                    lanzar_error_host(
+                        &mut caller,
+                        "tarea_detener aún no está soportada en motor Cranelift turbo (usa wasmi por defecto)",
+                    );
+                },
+            )
+            .map_err(|e| format!("Error enlazando tarea_detener en Cranelift: {}", e))?;
     }
 
     if caps.sistema {
@@ -326,12 +434,43 @@ fn registrar_hostcalls_turbo(
             .func_wrap(
                 "lux",
                 "ejecutar_comando",
-                |mut caller: Caller<'_, EstadoTurbo>, _prog_ptr: i32, _args_ptr: i32| -> i32 {
-                    lanzar_error_host(
-                        &mut caller,
-                        "ejecutar_comando aún no está soportado en motor Cranelift turbo (usa wasmi por defecto)",
-                    );
-                    ADDR_EMPTY_STR
+                |mut caller: Caller<'_, EstadoTurbo>, prog_ptr: i32, args_ptr: i32| -> i32 {
+                    let prog = leer_texto_wasm(&mut caller, prog_ptr);
+                    let (libre, permitidos) = match exigir_permiso_sistema(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    if !libre && !permitidos.iter().any(|c| c == &prog) {
+                        lanzar_error_host(
+                            &mut caller,
+                            &format!(
+                                "permiso denegado: comando '{}' no autorizado por 'pide sistema'",
+                                prog
+                            ),
+                        );
+                        return ADDR_EMPTY_STR;
+                    }
+                    let args = leer_lista_textos_wasm(&mut caller, args_ptr);
+                    match Command::new(&prog).args(&args).output() {
+                        Ok(out) => {
+                            let salida = if !out.stdout.is_empty() {
+                                String::from_utf8_lossy(&out.stdout).to_string()
+                            } else {
+                                String::from_utf8_lossy(&out.stderr).to_string()
+                            };
+                            escribir_texto_wasm(&mut caller, &salida)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al ejecutar comando '{}': {}", prog, e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando ejecutar_comando en Cranelift: {}", e))?;
@@ -340,12 +479,44 @@ fn registrar_hostcalls_turbo(
             .func_wrap(
                 "lux",
                 "ejecutar_shell",
-                |mut caller: Caller<'_, EstadoTurbo>, _cmd_ptr: i32| -> i32 {
-                    lanzar_error_host(
-                        &mut caller,
-                        "ejecutar_shell aún no está soportado en motor Cranelift turbo (usa wasmi por defecto)",
-                    );
-                    ADDR_EMPTY_STR
+                |mut caller: Caller<'_, EstadoTurbo>, cmd_ptr: i32| -> i32 {
+                    let (libre, _) = match exigir_permiso_sistema(&caller) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            return ADDR_EMPTY_STR;
+                        }
+                    };
+                    if !libre {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'ejecutar_shell' no está permitido con 'pide sistema' restringido",
+                        );
+                        return ADDR_EMPTY_STR;
+                    }
+                    let cmd = leer_texto_wasm(&mut caller, cmd_ptr);
+                    let res = if cfg!(target_os = "windows") {
+                        Command::new("cmd").args(["/C", &cmd]).output()
+                    } else {
+                        Command::new("sh").args(["-c", &cmd]).output()
+                    };
+                    match res {
+                        Ok(out) => {
+                            let salida = if !out.stdout.is_empty() {
+                                String::from_utf8_lossy(&out.stdout).to_string()
+                            } else {
+                                String::from_utf8_lossy(&out.stderr).to_string()
+                            };
+                            escribir_texto_wasm(&mut caller, &salida)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(
+                                &mut caller,
+                                &format!("error al ejecutar shell: {}", e),
+                            );
+                            ADDR_EMPTY_STR
+                        }
+                    }
                 },
             )
             .map_err(|e| format!("Error enlazando ejecutar_shell en Cranelift: {}", e))?;
@@ -708,6 +879,7 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
         let soportado = match (imp.module(), imp.name()) {
             ("wasi_snapshot_preview1", "fd_write") => caps.consola,
             ("wasi_snapshot_preview1", "clock_time_get") => caps.tiempo,
+            ("lux", "ahora_ms" | "dormir" | "tarea_cada" | "tarea_detener") => caps.tiempo,
             ("lux", "argumentos" | "ejecutar_comando" | "ejecutar_shell") => caps.sistema,
             ("lux", "var_entorno") => caps.entorno,
             (
@@ -837,6 +1009,11 @@ fn ejecutar_modulo_interno(
     } else {
         caps.vars_entorno.clone()
     };
+    let comandos_sistema = if caps.sistema_libre {
+        Vec::new()
+    } else {
+        caps.comandos_sistema.clone()
+    };
 
     let estado = EstadoTurbo {
         limites: construir_limites_turbo(limites.max_memoria_bytes),
@@ -846,6 +1023,8 @@ fn ejecutar_modulo_interno(
         entorno_proyecto: cfg_exec.entorno,
         rutas_archivos,
         vars_entorno,
+        comandos_sistema,
+        max_combustible: limites.max_combustible,
     };
     let mut store = Store::new(&engine, estado);
     store.limiter(|e| &mut e.limites);
@@ -1223,5 +1402,110 @@ intentar {{
 
         let _ = fs::remove_dir_all(&base_ok);
         let _ = fs::remove_dir_all(&base_fuera);
+    }
+
+    #[test]
+    fn test_turbo_sistema_comando_shell_y_tiempo_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        // 0. Capa estática: el verificador rechaza ejecutar_shell con pide sistema restringido
+        let err_estatico = compilar_fuente(
+            "pide consola\npide sistema \"echo\"\nmuestra ejecutar_shell(\"echo no\")\n",
+        )
+        .unwrap_err();
+        assert!(err_estatico.contains("ejecutar_shell"), "{}", err_estatico);
+
+        // 1. Lista blanca estricta: permite 'echo', bloquea 'uname' y valida ahora_ms/dormir
+        let cod_restringido = r#"
+pide consola
+pide sistema "echo"
+pide tiempo
+
+sea t0 = ahora_ms()
+dormir(20)
+sea t1 = ahora_ms()
+muestra "delta_ok=" + a_texto((t1 - t0) >= 15)
+muestra "epoch_ok=" + a_texto(t0 > 1700000000000)
+
+sea sal = ejecutar_comando("echo", ["hola", "cranelift"])
+muestra "cmd=" + sal
+
+intentar {
+    ejecutar_comando("uname", [])
+    muestra "CMD_NO_DEBE"
+} capturar e {
+    muestra "CMD_BLOQ:" + e
+}
+"#;
+        let (wasm_r, caps_r) =
+            compilar_fuente(cod_restringido).expect("debe compilar programa sistema+tiempo");
+
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm_r, &caps_r, vec![], "", limites)
+            .expect("wasmi debe ejecutar sistema restringido + tiempo");
+        let out_jit = ejecutar_turbo_capturado(&wasm_r, &caps_r, limites)
+            .expect("Cranelift JIT debe ejecutar sistema restringido + tiempo");
+
+        let (aot_r, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_r, &caps_r, limites, NIVEL_ZSTD_DEFECTO)
+                .expect("debe precompilar AOT sistema+tiempo");
+        let caps_aot_r = inspeccionar_aot_lxz1(&aot_r).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot_r, &caps_aot_r, limites)
+            .expect("Cranelift AOT debe ejecutar sistema restringido + tiempo");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(out_jit.contains("delta_ok=verdadero"), "{}", out_jit);
+        assert!(out_jit.contains("epoch_ok=verdadero"), "{}", out_jit);
+        assert!(out_jit.contains("cmd=hola cranelift"), "{}", out_jit);
+        assert!(out_jit.contains("CMD_BLOQ:permiso denegado"), "{}", out_jit);
+        assert!(!out_jit.contains("CMD_NO_DEBE"), "{}", out_jit);
+
+        // 2. 'pide sistema' libre permite ejecutar_shell con paridad wasmi / JIT / AOT
+        let cod_shell = r#"
+pide consola
+pide sistema
+muestra "sh=" + ejecutar_shell("echo shell_ok_123")
+"#;
+        let (wasm_s, caps_s) = compilar_fuente(cod_shell).expect("debe compilar shell libre");
+        let out_sh_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_s, &caps_s, vec![], "", limites)
+                .expect("wasmi debe ejecutar shell");
+        let out_sh_jit = ejecutar_turbo_capturado(&wasm_s, &caps_s, limites)
+            .expect("Cranelift JIT debe ejecutar shell");
+
+        let (aot_s, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_s, &caps_s, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_s = inspeccionar_aot_lxz1(&aot_s).unwrap();
+        let out_sh_aot = ejecutar_turbo_capturado(&aot_s, &caps_aot_s, limites)
+            .expect("Cranelift AOT debe ejecutar shell");
+
+        assert_eq!(out_sh_wasmi, out_sh_jit);
+        assert_eq!(out_sh_wasmi, out_sh_aot);
+        assert!(out_sh_jit.contains("sh=shell_ok_123"), "{}", out_sh_jit);
+
+        // 2b. Defensa en profundidad en runtime: ejecutar wasm_s con capacidades restringidas
+        let mut caps_sh_restringida = caps_s.clone();
+        caps_sh_restringida.sistema_libre = false;
+        caps_sh_restringida.comandos_sistema = vec!["echo".to_string()];
+        let err_sh_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_s, &caps_sh_restringida, vec![], "", limites)
+                .unwrap_err();
+        let err_sh_turbo =
+            ejecutar_turbo_capturado(&wasm_s, &caps_sh_restringida, limites).unwrap_err();
+        assert_eq!(err_sh_wasmi, err_sh_turbo);
+        assert!(
+            err_sh_turbo.contains("permiso denegado"),
+            "{}",
+            err_sh_turbo
+        );
+
+        // 3. Revocar 'pide tiempo' bloquea antes de instanciar
+        let mut caps_sin_tiempo = caps_r.clone();
+        caps_sin_tiempo.tiempo = false;
+        let err_t = ejecutar_turbo_capturado(&wasm_r, &caps_sin_tiempo, limites).unwrap_err();
+        assert!(err_t.contains("no autorizado por 'pide'"), "{}", err_t);
     }
 }
