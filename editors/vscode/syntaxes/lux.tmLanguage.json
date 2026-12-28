@@ -70,6 +70,23 @@
     "declaraciones": {
       "patterns": [
         {
+          "match": "(?<![\\p{L}0-9_])(importar)\\s+(\"[^\"]*\")\\s+(como)\\s+([\\p{L}_][\\p{L}0-9_]*)(?![\\p{L}0-9_])",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.lux"
+            },
+            "2": {
+              "name": "string.quoted.double.lux"
+            },
+            "3": {
+              "name": "keyword.control.import.lux"
+            },
+            "4": {
+              "name": "entity.name.namespace.lux"
+            }
+          }
+        },
+        {
           "match": "(?<![\\p{L}0-9_])(funcion)\\s+([\\p{L}_][\\p{L}0-9_]*)(?![\\p{L}0-9_])",
           "captures": {
             "1": {

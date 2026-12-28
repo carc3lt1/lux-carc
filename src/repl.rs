@@ -319,15 +319,24 @@ impl SesionRepl {
 
         for (sent, fuente) in segmentos {
             let fuente_resuelta = match &sent {
-                Sentencia::Importar { ruta: imp, .. } => {
+                Sentencia::Importar {
+                    ruta: imp, alias, ..
+                } => {
                     let imp_path = Path::new(imp);
                     if imp_path.is_relative() {
                         let res = dir_archivo.join(imp_path);
                         if let Ok(canon) = fs::canonicalize(&res) {
-                            format!(
-                                "importar \"{}\"",
-                                escapar_texto_lux(&canon.to_string_lossy())
-                            )
+                            match alias {
+                                Some(a) => format!(
+                                    "importar \"{}\" como {}",
+                                    escapar_texto_lux(&canon.to_string_lossy()),
+                                    a
+                                ),
+                                None => format!(
+                                    "importar \"{}\"",
+                                    escapar_texto_lux(&canon.to_string_lossy())
+                                ),
+                            }
                         } else {
                             fuente
                         }

@@ -738,6 +738,7 @@ pub enum Sentencia {
     },
     Importar {
         ruta: String,
+        alias: Option<String>,
         linea: usize,
     },
     Estructura {

@@ -1406,7 +1406,31 @@ fn extraer_simbolos(codigo: &str) -> Vec<SimboloLocal> {
         let linea_len = longitud_utf16(linea_limpia);
         let linea = idx as u32;
 
-        if let Some(resto) = t.strip_prefix("pide ") {
+        if let Some(resto) = t.strip_prefix("importar ") {
+            if let Some(idx_como) = resto.rfind(" como ") {
+                let despues = &resto[idx_como + " como ".len()..];
+                let espacios_bytes = despues.len() - despues.trim_start().len();
+                let limpio = despues.trim_start();
+                let alias = extraer_identificador(limpio);
+                if !alias.is_empty() {
+                    let col_inicio = sangria_u16
+                        + longitud_utf16("importar ")
+                        + longitud_utf16(&resto[..idx_como + " como ".len() + espacios_bytes]);
+                    let col_fin = col_inicio + longitud_utf16(&alias);
+                    simbolos.push(SimboloLocal {
+                        nombre: alias,
+                        kind: 2, // Module
+                        detalle: "Alias de módulo importado".to_string(),
+                        firma: t.to_string(),
+                        linea,
+                        col_inicio,
+                        col_fin,
+                        linea_len,
+                        es_raiz,
+                    });
+                }
+            }
+        } else if let Some(resto) = t.strip_prefix("pide ") {
             let cap = resto.trim();
             if !cap.is_empty() {
                 let espacios_bytes = resto.len() - resto.trim_start().len();
@@ -2623,5 +2647,13 @@ c.
         let comp = construir_completaciones(Some(codigo), 8, 4, &ConfigLsp::default());
         assert!(comp.contains("\"label\":\"añadir\""), "comp={}", comp);
         assert!(comp.contains("\"label\":\"tamaño\""), "comp={}", comp);
+    }
+
+    #[test]
+    fn lsp_detecta_alias_de_importacion() {
+        let codigo = "importar \"solar.lux\" como s\nimportar \"red.lux\" como red_local\n";
+        let sims = extraer_simbolos(codigo);
+        assert!(sims.iter().any(|s| s.nombre == "s" && s.kind == 2));
+        assert!(sims.iter().any(|s| s.nombre == "red_local" && s.kind == 2));
     }
 }

@@ -24,7 +24,7 @@ sentencia = {
 bloque = { "{" ~ sentencia* ~ "}" }
 
 pedir_capacidad = { kw_pide ~ identificador ~ texto? }
-sentencia_importar = { kw_importar ~ texto }
+sentencia_importar = { kw_importar ~ texto ~ (kw_como ~ identificador)? }
 
 declaracion_estructura = { kw_estructura ~ identificador ~ "{" ~ miembro_estructura+ ~ "}" }
 miembro_estructura = { declaracion_funcion | campo_def ~ ","? }
@@ -40,8 +40,9 @@ tipo = {
     kw_lista ~ "<" ~ tipo ~ ">"
   | kw_mapa ~ "<" ~ tipo ~ ">"
   | tipo_primitivo
-  | identificador
+  | nombre_tipo
 }
+nombre_tipo = { identificador ~ ("." ~ identificador)? }
 tipo_primitivo = @{
     ("entero" | "decimal" | "booleano" | "texto" | "bytes" | "vacio") ~ !id_cont
 }
@@ -116,7 +117,7 @@ mapa_literal = { "{" ~ lista_pares? ~ "}" }
 lista_pares = { par_mapa ~ ("," ~ par_mapa)* ~ ","? }
 par_mapa = { expresion ~ ":" ~ expresion }
 
-estructura_literal = { identificador ~ "{" ~ lista_campos_val ~ "}" }
+estructura_literal = { nombre_tipo ~ "{" ~ lista_campos_val ~ "}" }
 lista_campos_val = { campo_val ~ ("," ~ campo_val)* ~ ","? }
 campo_val = { identificador ~ ":" ~ expresion }
 
@@ -165,6 +166,7 @@ kw_lista      = @{ "lista"      ~ !id_cont }
 kw_mapa       = @{ "mapa"       ~ !id_cont }
 kw_estructura = @{ "estructura" ~ !id_cont }
 kw_importar   = @{ "importar"   ~ !id_cont }
+kw_como       = @{ "como"       ~ !id_cont }
 kw_intentar   = @{ "intentar"   ~ !id_cont }
 kw_capturar   = @{ "capturar"   ~ !id_cont }
 kw_lanzar     = @{ "lanzar"     ~ !id_cont }

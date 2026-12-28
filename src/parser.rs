@@ -268,6 +268,10 @@ fn parsear_tipo(pair: Pair<Rule>) -> Tipo {
             "vacio" => Tipo::Vacio,
             _ => Tipo::Entero,
         },
+        Rule::nombre_tipo => {
+            let partes: Vec<&str> = primero.into_inner().map(|p| p.as_str()).collect();
+            Tipo::Estructura(partes.join("."))
+        }
         Rule::identificador => Tipo::Estructura(primero.as_str().to_string()),
         _ => Tipo::Entero,
     }
@@ -318,12 +322,15 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
         }
         Rule::sentencia_importar => {
             let mut ruta = String::new();
+            let mut alias = None;
             for p in comando.into_inner() {
-                if p.as_rule() == Rule::texto {
-                    ruta = desescapar(p.as_str());
+                match p.as_rule() {
+                    Rule::texto => ruta = desescapar(p.as_str()),
+                    Rule::identificador => alias = Some(p.as_str().to_string()),
+                    _ => {}
                 }
             }
-            Ok(Sentencia::Importar { ruta, linea })
+            Ok(Sentencia::Importar { ruta, alias, linea })
         }
         Rule::declaracion_estructura => {
             let mut nombre = String::new();
@@ -923,6 +930,10 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
             let mut campos = Vec::new();
             for p in pair.into_inner() {
                 match p.as_rule() {
+                    Rule::nombre_tipo => {
+                        let partes: Vec<&str> = p.into_inner().map(|x| x.as_str()).collect();
+                        nombre = partes.join(".");
+                    }
                     Rule::identificador => nombre = p.as_str().to_string(),
                     Rule::lista_campos_val => {
                         for campo_pair in p.into_inner() {
@@ -1478,5 +1489,23 @@ sea total = cfg.añadir(último)
 "#;
         let prog = parsear(codigo).expect("debe parsear identificadores Unicode en español");
         assert!(prog.sentencias.len() >= 6);
+    }
+
+    #[test]
+    fn parsea_importar_con_alias_y_tipos_calificados() {
+        let codigo = r#"
+importar "matematica.lux" como mat
+sea como = 42
+sea p: mat.Punto = mat.Punto { x: como }
+sea r = mat.sumar(p.x, mat.BASE)
+"#;
+        let prog = parsear(codigo).expect("debe parsear importar con alias y variable 'como'");
+        match &prog.sentencias[0] {
+            Sentencia::Importar { ruta, alias, .. } => {
+                assert_eq!(ruta, "matematica.lux");
+                assert_eq!(alias.as_deref(), Some("mat"));
+            }
+            otro => panic!("esperaba Sentencia::Importar, obtuvo {:?}", otro),
+        }
     }
 }
