@@ -2628,7 +2628,8 @@ c.
 ";
         let sims = extraer_simbolos(codigo);
         assert!(
-            sims.iter().any(|s| s.nombre == "incrementar" && s.kind == 6),
+            sims.iter()
+                .any(|s| s.nombre == "incrementar" && s.kind == 6),
             "debe detectar 'incrementar' como método (kind=6)"
         );
         let comp = construir_completaciones(Some(codigo), 7, 2, &ConfigLsp::default());
@@ -2640,7 +2641,9 @@ c.
     fn lsp_soporta_identificadores_unicode_espanol() {
         let codigo = "estructura Configuración {\n    tamaño: entero,\n    funcion añadir(paso: entero) {\n        yo.tamaño += paso\n    }\n}\nsea año = 2026\nsea cfg = Configuración { tamaño: año }\ncfg.\n";
         let sims = extraer_simbolos(codigo);
-        assert!(sims.iter().any(|s| s.nombre == "Configuración" && s.kind == 23));
+        assert!(sims
+            .iter()
+            .any(|s| s.nombre == "Configuración" && s.kind == 23));
         assert!(sims.iter().any(|s| s.nombre == "añadir" && s.kind == 6));
         assert!(sims.iter().any(|s| s.nombre == "año" && s.kind == 13));
         assert_eq!(palabra_en_posicion(codigo, 6, 5).as_deref(), Some("año"));

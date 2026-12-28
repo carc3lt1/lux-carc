@@ -306,6 +306,7 @@ fn cargar_bytes_dependencia(
     Ok((bytes, canon, raiz_canon))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cargar_dependencia_aislada(
     dep: &DependenciaResuelta,
     origen: &OrigenImportacion<'_>,
@@ -613,20 +614,14 @@ fn empaquetar_modulo_con_alias(
     let mut exp = ExportacionesModulo::default();
     for s in &sentencias {
         match s {
-            Sentencia::Funcion { nombre, .. } => {
-                if !nombre.contains("::") {
-                    exp.funciones.insert(nombre.clone());
-                }
+            Sentencia::Funcion { nombre, .. } if !nombre.contains("::") => {
+                exp.funciones.insert(nombre.clone());
             }
-            Sentencia::Estructura { nombre, .. } => {
-                if !nombre.contains("::") {
-                    exp.estructuras.insert(nombre.clone());
-                }
+            Sentencia::Estructura { nombre, .. } if !nombre.contains("::") => {
+                exp.estructuras.insert(nombre.clone());
             }
-            Sentencia::Declaracion { nombre, .. } => {
-                if !nombre.contains("::") {
-                    exp.variables.insert(nombre.clone());
-                }
+            Sentencia::Declaracion { nombre, .. } if !nombre.contains("::") => {
+                exp.variables.insert(nombre.clone());
             }
             _ => {}
         }
@@ -644,10 +639,8 @@ fn esta_sombreado(nombre: &str, sombras: &[HashSet<String>]) -> bool {
 fn renombrar_tipo_modulo(tipo: &mut Tipo, prefijo: &str, exp: &ExportacionesModulo) {
     match tipo {
         Tipo::Lista(inner) | Tipo::Mapa(inner) => renombrar_tipo_modulo(inner, prefijo, exp),
-        Tipo::Estructura(nom) => {
-            if exp.estructuras.contains(nom.as_str()) {
-                *nom = calificar_simbolo(prefijo, nom);
-            }
+        Tipo::Estructura(nom) if exp.estructuras.contains(nom.as_str()) => {
+            *nom = calificar_simbolo(prefijo, nom);
         }
         _ => {}
     }
@@ -1000,7 +993,13 @@ fn resolver_alias_en_sentencias(
                 ..
             } => {
                 for c in campos.iter_mut() {
-                    resolver_tipo_alias(&mut c.tipo, alias_locales, *linea, archivo_actual, codigo)?;
+                    resolver_tipo_alias(
+                        &mut c.tipo,
+                        alias_locales,
+                        *linea,
+                        archivo_actual,
+                        codigo,
+                    )?;
                 }
                 for m in metodos.iter_mut() {
                     let mut ambito = HashSet::new();
@@ -1037,14 +1036,26 @@ fn resolver_alias_en_sentencias(
             } => {
                 let mut ambito = HashSet::new();
                 for p in parametros.iter_mut() {
-                    resolver_tipo_alias(&mut p.tipo, alias_locales, *linea, archivo_actual, codigo)?;
+                    resolver_tipo_alias(
+                        &mut p.tipo,
+                        alias_locales,
+                        *linea,
+                        archivo_actual,
+                        codigo,
+                    )?;
                     ambito.insert(p.nombre.clone());
                 }
                 if let Some(tr) = tipo_retorno {
                     resolver_tipo_alias(tr, alias_locales, *linea, archivo_actual, codigo)?;
                 }
                 sombras.push(ambito);
-                resolver_alias_en_sentencias(cuerpo, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    cuerpo,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
             }
             Sentencia::Declaracion {
@@ -1073,7 +1084,13 @@ fn resolver_alias_en_sentencias(
             } => {
                 for acc in accesos.iter_mut() {
                     if let Acceso::Indice(idx, _) = acc {
-                        resolver_alias_en_expr(idx, alias_locales, sombras, archivo_actual, codigo)?;
+                        resolver_alias_en_expr(
+                            idx,
+                            alias_locales,
+                            sombras,
+                            archivo_actual,
+                            codigo,
+                        )?;
                     }
                 }
                 resolver_alias_en_expr(valor, alias_locales, sombras, archivo_actual, codigo)?;
@@ -1119,17 +1136,35 @@ fn resolver_alias_en_sentencias(
             } => {
                 resolver_alias_en_expr(condicion, alias_locales, sombras, archivo_actual, codigo)?;
                 sombras.push(HashSet::new());
-                resolver_alias_en_sentencias(bloque_si, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    bloque_si,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
                 for (c, b) in ramas_sino_si.iter_mut() {
                     resolver_alias_en_expr(c, alias_locales, sombras, archivo_actual, codigo)?;
                     sombras.push(HashSet::new());
-                    resolver_alias_en_sentencias(b, alias_locales, sombras, archivo_actual, codigo)?;
+                    resolver_alias_en_sentencias(
+                        b,
+                        alias_locales,
+                        sombras,
+                        archivo_actual,
+                        codigo,
+                    )?;
                     sombras.pop();
                 }
                 if let Some(b) = bloque_sino {
                     sombras.push(HashSet::new());
-                    resolver_alias_en_sentencias(b, alias_locales, sombras, archivo_actual, codigo)?;
+                    resolver_alias_en_sentencias(
+                        b,
+                        alias_locales,
+                        sombras,
+                        archivo_actual,
+                        codigo,
+                    )?;
                     sombras.pop();
                 }
             }
@@ -1145,12 +1180,24 @@ fn resolver_alias_en_sentencias(
                         resolver_alias_en_expr(p, alias_locales, sombras, archivo_actual, codigo)?;
                     }
                     sombras.push(HashSet::new());
-                    resolver_alias_en_sentencias(b, alias_locales, sombras, archivo_actual, codigo)?;
+                    resolver_alias_en_sentencias(
+                        b,
+                        alias_locales,
+                        sombras,
+                        archivo_actual,
+                        codigo,
+                    )?;
                     sombras.pop();
                 }
                 if let Some(b) = defecto {
                     sombras.push(HashSet::new());
-                    resolver_alias_en_sentencias(b, alias_locales, sombras, archivo_actual, codigo)?;
+                    resolver_alias_en_sentencias(
+                        b,
+                        alias_locales,
+                        sombras,
+                        archivo_actual,
+                        codigo,
+                    )?;
                     sombras.pop();
                 }
             }
@@ -1159,7 +1206,13 @@ fn resolver_alias_en_sentencias(
             } => {
                 resolver_alias_en_expr(condicion, alias_locales, sombras, archivo_actual, codigo)?;
                 sombras.push(HashSet::new());
-                resolver_alias_en_sentencias(cuerpo, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    cuerpo,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
             }
             Sentencia::ParaRango {
@@ -1174,7 +1227,13 @@ fn resolver_alias_en_sentencias(
                 let mut ambito = HashSet::new();
                 ambito.insert(variable.clone());
                 sombras.push(ambito);
-                resolver_alias_en_sentencias(cuerpo, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    cuerpo,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
             }
             Sentencia::ParaLista {
@@ -1187,7 +1246,13 @@ fn resolver_alias_en_sentencias(
                 let mut ambito = HashSet::new();
                 ambito.insert(variable.clone());
                 sombras.push(ambito);
-                resolver_alias_en_sentencias(cuerpo, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    cuerpo,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
             }
             Sentencia::Retorna { valor, .. } => {
@@ -1202,12 +1267,24 @@ fn resolver_alias_en_sentencias(
                 ..
             } => {
                 sombras.push(HashSet::new());
-                resolver_alias_en_sentencias(cuerpo, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    cuerpo,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
                 let mut ambito = HashSet::new();
                 ambito.insert(variable_error.clone());
                 sombras.push(ambito);
-                resolver_alias_en_sentencias(capturar, alias_locales, sombras, archivo_actual, codigo)?;
+                resolver_alias_en_sentencias(
+                    capturar,
+                    alias_locales,
+                    sombras,
+                    archivo_actual,
+                    codigo,
+                )?;
                 sombras.pop();
             }
             Sentencia::Romper { .. } | Sentencia::Continuar { .. } => {}
@@ -1307,10 +1384,7 @@ fn resolver_alias_en_expr(
                             return Ok(());
                         }
                         return Err(ErrorCarga {
-                            mensaje: format!(
-                                "Línea {}: el módulo '{}' no exporta '{}'",
-                                l, al, c
-                            ),
+                            mensaje: format!("Línea {}: el módulo '{}' no exporta '{}'", l, al, c),
                             archivo: archivo_actual.map(|s| s.to_string()),
                             fuente: Some(codigo.to_string()),
                         });

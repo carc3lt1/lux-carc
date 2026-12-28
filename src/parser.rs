@@ -152,7 +152,9 @@ fn nombre_regla_legible(regla: &Rule) -> String {
         Rule::lista_argumentos => "argumentos".to_string(),
         Rule::lista_parametros => "parámetros".to_string(),
         Rule::asignacion | Rule::asignacion_acceso => "asignación".to_string(),
-        Rule::op_asignacion => "operador de asignación ('=', '+=', '-=', '*=', '/=', '%=')".to_string(),
+        Rule::op_asignacion => {
+            "operador de asignación ('=', '+=', '-=', '*=', '/=', '%=')".to_string()
+        }
         Rule::op_rango => "operador de rango ('..' o '..=')".to_string(),
         Rule::llamada_funcion => "llamada a función".to_string(),
         otra => format!("{:?}", otra),
@@ -1405,8 +1407,11 @@ muestra x
         let prog = parsear(codigo).expect("debe parsear comentarios de bloque");
         assert_eq!(prog.sentencias.len(), 4);
 
-        let err = parsear("/* sin cerrar
-sea x = 1").unwrap_err();
+        let err = parsear(
+            "/* sin cerrar
+sea x = 1",
+        )
+        .unwrap_err();
         assert!(err.contains("sin cerrar"), "error inesperado: {}", err);
     }
 

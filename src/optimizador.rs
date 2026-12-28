@@ -80,14 +80,20 @@ fn es_expr_pura(e: &Expr) -> bool {
                 es_expr_pura(izq) && es_expr_pura(der)
             }
         }
-        Expr::Indice { .. } | Expr::Campo { .. } | Expr::Llamada { .. } | Expr::LlamadaMetodo { .. } => false,
+        Expr::Indice { .. }
+        | Expr::Campo { .. }
+        | Expr::Llamada { .. }
+        | Expr::LlamadaMetodo { .. } => false,
     }
 }
 
 fn es_expr_pura_sin_trampas_enteras(e: &Expr) -> bool {
     !matches!(
         e,
-        Expr::Llamada { .. } | Expr::LlamadaMetodo { .. } | Expr::Indice { .. } | Expr::Campo { .. }
+        Expr::Llamada { .. }
+            | Expr::LlamadaMetodo { .. }
+            | Expr::Indice { .. }
+            | Expr::Campo { .. }
     ) && es_expr_pura(e)
 }
 
@@ -172,9 +178,7 @@ fn optimizar_y_emitir_sentencia(
     cambio: &mut bool,
 ) {
     match s {
-        Sentencia::Pide { .. } | Sentencia::Importar { .. } => {
-            salida.push(s)
-        }
+        Sentencia::Pide { .. } | Sentencia::Importar { .. } => salida.push(s),
         Sentencia::Estructura {
             nombre,
             campos,
