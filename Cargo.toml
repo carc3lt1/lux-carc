@@ -12,11 +12,11 @@ categories = ["compilers", "wasm"]
 
 [features]
 default = ["cli", "diccionario"]
-cli = ["dep:wasmi", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:rusqlite", "dep:libc", "dep:zstd"]
+cli = ["dep:wasmi", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:rusqlite", "dep:libc", "dep:zstd", "mimalloc"]
 diccionario = []
 playground = []
 turbo = ["cli", "dep:wasmtime"]
-mimalloc = ["cli", "dep:mimalloc"]
+mimalloc = ["dep:mimalloc"]
 
 [lib]
 name = "lux_compiler"
