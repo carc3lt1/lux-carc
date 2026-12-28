@@ -69,6 +69,10 @@ use std::env;
 use std::fs;
 use std::process;
 
+#[cfg(all(feature = "mimalloc", not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     match ejecutar_si_embebido() {
         Ok(true) => return,
@@ -1314,3 +1318,61 @@ fn mostrar_ayuda() {
 #[cfg(test)]
 #[path = "cli/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tests_asignador {
+    use crate::compilar_fuente;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn test_asignador_compilacion_concurrente_y_stress() {
+        let nombre_alloc = if cfg!(feature = "mimalloc") {
+            "mimalloc"
+        } else {
+            "sistema"
+        };
+        let fuente = r#"
+pide consola
+funcion acumular(n: entero) -> entero {
+    sea total = 0
+    para i en 1..=n {
+        total += (i * 7 + 3) % 97
+    }
+    retorna total
+}
+sea a = acumular(40)
+sea b = acumular(80)
+muestra a + b
+"#;
+
+        let inicio = Instant::now();
+        let mut hilos = Vec::new();
+        for _ in 0..4 {
+            let codigo = fuente.to_string();
+            hilos.push(thread::spawn(move || {
+                let mut bytes_totales = 0usize;
+                for _ in 0..30 {
+                    let (wasm, caps) =
+                        compilar_fuente(&codigo).expect("debe compilar en hilo concurrente");
+                    assert!(wasm.len() >= 8 && &wasm[0..4] == b"\0asm");
+                    assert!(caps.consola);
+                    bytes_totales += wasm.len();
+                }
+                bytes_totales
+            }));
+        }
+        let total_bytes: usize = hilos
+            .into_iter()
+            .map(|h| h.join().expect("hilo no debe fallar ni corromper TLS"))
+            .sum();
+        let dt = inicio.elapsed();
+        println!(
+            "[Asignador: {}] 120 compilaciones (4 hilos) en {:.2}ms ({} bytes WASM generados)",
+            nombre_alloc,
+            dt.as_secs_f64() * 1000.0,
+            total_bytes
+        );
+        assert!(total_bytes > 0);
+    }
+}
