@@ -26,6 +26,7 @@ fn validar_limites_fuente(codigo: &str) -> Result<(), String> {
     let mut escapado = false;
     let mut en_comentario_linea = false;
     let mut en_comentario_bloque = false;
+    let mut linea_comentario_bloque = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -70,6 +71,7 @@ fn validar_limites_fuente(codigo: &str) -> Result<(), String> {
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 en_comentario_bloque = true;
+                linea_comentario_bloque = linea;
                 i += 2;
                 continue;
             }
@@ -88,6 +90,13 @@ fn validar_limites_fuente(codigo: &str) -> Result<(), String> {
             _ => {}
         }
         i += 1;
+    }
+
+    if en_comentario_bloque {
+        return Err(format!(
+            "Línea {}: comentario de bloque '/*' sin cerrar",
+            linea_comentario_bloque
+        ));
     }
 
     Ok(())
@@ -142,6 +151,8 @@ fn nombre_regla_legible(regla: &Rule) -> String {
         Rule::lista_argumentos => "argumentos".to_string(),
         Rule::lista_parametros => "parámetros".to_string(),
         Rule::asignacion | Rule::asignacion_acceso => "asignación".to_string(),
+        Rule::op_asignacion => "operador de asignación ('=', '+=', '-=', '*=', '/=', '%=')".to_string(),
+        Rule::op_rango => "operador de rango ('..' o '..=')".to_string(),
         Rule::llamada_funcion => "llamada a función".to_string(),
         otra => format!("{:?}", otra),
     }
@@ -372,37 +383,101 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
         Rule::asignacion_acceso => {
             let mut nombre = String::new();
             let mut accesos = Vec::new();
+            let mut op_compuesto: Option<OpBinario> = None;
             let mut valor = None;
             for p in comando.into_inner() {
                 match p.as_rule() {
                     Rule::identificador => nombre = p.as_str().to_string(),
                     Rule::acceso => accesos.push(parsear_acceso(p)?),
+                    Rule::op_asignacion => {
+                        op_compuesto = match p.as_str() {
+                            "+=" => Some(OpBinario::Suma),
+                            "-=" => Some(OpBinario::Resta),
+                            "*=" => Some(OpBinario::Mult),
+                            "/=" => Some(OpBinario::Div),
+                            "%=" => Some(OpBinario::Mod),
+                            _ => None,
+                        };
+                    }
                     Rule::expresion => valor = Some(parsear_expr(p)?),
                     _ => {}
                 }
             }
+            let rhs = valor.unwrap();
+            let valor_final = if let Some(op) = op_compuesto {
+                let mut objetivo = Expr::Variable(nombre.clone(), linea);
+                for acc in &accesos {
+                    match acc {
+                        Acceso::Indice(idx, l) => {
+                            objetivo = Expr::Indice {
+                                objetivo: Box::new(objetivo),
+                                indice: Box::new(idx.clone()),
+                                linea: *l,
+                            };
+                        }
+                        Acceso::Campo(campo, l) => {
+                            objetivo = Expr::Campo {
+                                objetivo: Box::new(objetivo),
+                                campo: campo.clone(),
+                                linea: *l,
+                            };
+                        }
+                    }
+                }
+                Expr::Binaria {
+                    izq: Box::new(objetivo),
+                    op,
+                    der: Box::new(rhs),
+                    linea,
+                }
+            } else {
+                rhs
+            };
             Ok(Sentencia::AsignacionAcceso {
                 nombre,
                 accesos,
-                valor: valor.unwrap(),
+                valor: valor_final,
                 linea,
             })
         }
         Rule::asignacion => {
             let mut nombre = String::new();
+            let mut op_compuesto: Option<OpBinario> = None;
             let mut valor = None;
 
             for p in comando.into_inner() {
                 match p.as_rule() {
                     Rule::identificador => nombre = p.as_str().to_string(),
+                    Rule::op_asignacion => {
+                        op_compuesto = match p.as_str() {
+                            "+=" => Some(OpBinario::Suma),
+                            "-=" => Some(OpBinario::Resta),
+                            "*=" => Some(OpBinario::Mult),
+                            "/=" => Some(OpBinario::Div),
+                            "%=" => Some(OpBinario::Mod),
+                            _ => None,
+                        };
+                    }
                     Rule::expresion => valor = Some(parsear_expr(p)?),
                     _ => {}
                 }
             }
 
+            let rhs = valor.unwrap();
+            let valor_final = if let Some(op) = op_compuesto {
+                Expr::Binaria {
+                    izq: Box::new(Expr::Variable(nombre.clone(), linea)),
+                    op,
+                    der: Box::new(rhs),
+                    linea,
+                }
+            } else {
+                rhs
+            };
+
             Ok(Sentencia::Asignacion {
                 nombre,
-                valor: valor.unwrap(),
+                valor: valor_final,
                 linea,
             })
         }
@@ -532,10 +607,12 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
         Rule::bucle_para => {
             let mut variable = String::new();
             let mut exprs = Vec::new();
+            let mut inclusivo = false;
             let mut cuerpo = Vec::new();
             for p in comando.into_inner() {
                 match p.as_rule() {
                     Rule::identificador => variable = p.as_str().to_string(),
+                    Rule::op_rango => inclusivo = p.as_str() == "..=",
                     Rule::expresion => exprs.push(parsear_expr(p)?),
                     Rule::bloque => cuerpo = parsear_bloque(p)?,
                     _ => {}
@@ -548,6 +625,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                     variable,
                     inicio,
                     fin,
+                    inclusivo,
                     cuerpo,
                     linea,
                 })
@@ -1184,5 +1262,49 @@ mod tests {
             "err: {}",
             err_sin_cerrar
         );
+    }
+
+    #[test]
+    fn parsea_comentarios_bloque_y_error_sin_cerrar() {
+        let codigo = r#"
+/* comentario
+   de varias lineas */
+pide consola
+sea x = /* inline */ 10
+sea txt = "/* literal */"
+muestra x
+"#;
+        let prog = parsear(codigo).expect("debe parsear comentarios de bloque");
+        assert_eq!(prog.sentencias.len(), 4);
+
+        let err = parsear("/* sin cerrar
+sea x = 1").unwrap_err();
+        assert!(err.contains("sin cerrar"), "error inesperado: {}", err);
+    }
+
+    #[test]
+    fn parsea_asignacion_compuesta_rango_inclusivo_y_comas_finales() {
+        let codigo = r#"
+funcion sumar(a: entero, b: entero,) -> entero {
+    retorna a + b
+}
+sea xs = [1, 2, 3,]
+sea total = sumar(10, 20,)
+para i en 1..=5 {
+    total += i
+    xs[0] *= 2
+}
+"#;
+        let prog = parsear(codigo).expect("debe parsear ergonomía completa");
+        let tiene_inclusivo = prog.sentencias.iter().any(|st| {
+            matches!(
+                st,
+                Sentencia::ParaRango {
+                    inclusivo: true,
+                    ..
+                }
+            )
+        });
+        assert!(tiene_inclusivo, "debe marcar ParaRango como inclusivo");
     }
 }

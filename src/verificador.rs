@@ -1511,6 +1511,7 @@ impl Verificador {
                 variable,
                 inicio,
                 fin,
+                inclusivo: _,
                 cuerpo,
                 linea,
             } => {

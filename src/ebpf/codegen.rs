@@ -312,6 +312,7 @@ impl CompiladorEbpf {
                 variable,
                 inicio,
                 fin,
+                inclusivo,
                 cuerpo,
                 linea,
             } => {
@@ -321,7 +322,16 @@ impl CompiladorEbpf {
                         linea
                     ));
                 };
-                if limite.saturating_sub(*ini) > MAX_ITERACIONES_RANGO {
+                let iters = if *inclusivo {
+                    if *limite >= *ini {
+                        limite.saturating_sub(*ini).saturating_add(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    limite.saturating_sub(*ini)
+                };
+                if iters > MAX_ITERACIONES_RANGO {
                     return Err(format!(
                         "Línea {}: el rango eBPF excede el máximo de {} iteraciones estáticas",
                         linea, MAX_ITERACIONES_RANGO
@@ -338,9 +348,14 @@ impl CompiladorEbpf {
                 let inicio_bucle = self.asm.posicion();
                 self.asm.emitir(BpfInsn::ldx_dw(R0, R10, var_off));
                 self.emitir_constante(R1, *limite);
+                let cond_salida = if *inclusivo {
+                    CondicionSalto::Mayor
+                } else {
+                    CondicionSalto::MayorIgual
+                };
                 let salto_salida = self
                     .asm
-                    .emitir(BpfInsn::jmp_reg(CondicionSalto::MayorIgual, R0, R1, 0));
+                    .emitir(BpfInsn::jmp_reg(cond_salida, R0, R1, 0));
 
                 self.bucles.push(BucleCtx::default());
                 for stmt in cuerpo {
@@ -998,6 +1013,7 @@ k_ringbuf_enviar("eventos", pid, uid, k_tiempo_ns())
                     variable: "i".into(),
                     inicio: Expr::Entero(0, 3),
                     fin: Expr::Entero(5, 3),
+                    inclusivo: false,
                     cuerpo: vec![Sentencia::Si {
                         condicion: Expr::Binaria {
                             izq: Box::new(Expr::Variable("i".into(), 4)),

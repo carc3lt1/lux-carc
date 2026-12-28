@@ -211,6 +211,7 @@ impl<'a> CompiladorKernelC<'a> {
                 variable,
                 inicio,
                 fin,
+                inclusivo,
                 cuerpo,
                 linea,
             } => {
@@ -220,7 +221,16 @@ impl<'a> CompiladorKernelC<'a> {
                         linea
                     ));
                 };
-                if limite.saturating_sub(*ini) > MAX_ITERACIONES_RANGO {
+                let iters = if *inclusivo {
+                    if *limite >= *ini {
+                        limite.saturating_sub(*ini).saturating_add(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    limite.saturating_sub(*ini)
+                };
+                if iters > MAX_ITERACIONES_RANGO {
                     return Err(format!(
                         "Línea {}: el rango excede el máximo de {} iteraciones estáticas en Ring 0",
                         linea, MAX_ITERACIONES_RANGO
@@ -231,12 +241,14 @@ impl<'a> CompiladorKernelC<'a> {
                 let var_c = self.registrar_var(variable, false, *linea)?;
                 let ini_c = literal_s64(*ini);
                 let lim_c = literal_s64(*limite);
+                let op_cmp = if *inclusivo { "<=" } else { "<" };
                 let _ = writeln!(
                     self.cuerpo,
-                    "{}for ({v} = {i}; {v} < {l}; {v}++) {{",
+                    "{}for ({v} = {i}; {v} {op} {l}; {v}++) {{",
                     pad,
                     v = var_c,
                     i = ini_c,
+                    op = op_cmp,
                     l = lim_c
                 );
                 self.indent += 1;

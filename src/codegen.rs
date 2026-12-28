@@ -1770,6 +1770,7 @@ impl Generador {
                 variable,
                 inicio,
                 fin,
+                inclusivo,
                 cuerpo,
                 ..
             } => {
@@ -1790,7 +1791,11 @@ impl Generador {
 
                 ctx.instrs.push(Instruction::LocalGet(var_idx));
                 ctx.instrs.push(Instruction::LocalGet(fin_idx));
-                ctx.instrs.push(Instruction::I64GeS);
+                ctx.instrs.push(if *inclusivo {
+                    Instruction::I64GtS
+                } else {
+                    Instruction::I64GeS
+                });
                 ctx.instrs.push(Instruction::BrIf(1));
 
                 ctx.instrs.push(Instruction::Block(BlockType::Empty));

@@ -355,6 +355,7 @@ fn optimizar_y_emitir_sentencia(
             variable,
             inicio,
             fin,
+            inclusivo,
             cuerpo,
             linea,
         } => {
@@ -362,6 +363,7 @@ fn optimizar_y_emitir_sentencia(
                 variable,
                 inicio: optimizar_expr(inicio, cambio),
                 fin: optimizar_expr(fin, cambio),
+                inclusivo,
                 cuerpo: optimizar_bloque(cuerpo, false, cambio),
                 linea,
             });

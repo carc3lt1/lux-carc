@@ -33,7 +33,7 @@ campo_def = { identificador ~ ":" ~ tipo }
 declaracion_funcion = {
     kw_funcion ~ identificador ~ "(" ~ lista_parametros? ~ ")" ~ ("->" ~ tipo)? ~ bloque
 }
-lista_parametros = { parametro ~ ("," ~ parametro)* }
+lista_parametros = { parametro ~ ("," ~ parametro)* ~ ","? }
 parametro = { identificador ~ (":" ~ tipo)? }
 
 tipo = {
@@ -47,8 +47,9 @@ tipo_primitivo = @{
 }
 
 declaracion_sea = { (kw_sea | kw_fijo) ~ identificador ~ (":" ~ tipo)? ~ "=" ~ expresion }
-asignacion_acceso = { identificador ~ acceso+ ~ "=" ~ expresion }
-asignacion = { identificador ~ "=" ~ expresion }
+op_asignacion = @{ "+=" | "-=" | "*=" | "/=" | "%=" | "=" ~ !"=" }
+asignacion_acceso = { identificador ~ acceso+ ~ op_asignacion ~ expresion }
+asignacion = { identificador ~ op_asignacion ~ expresion }
 llamada_muestra = { kw_muestra ~ expresion }
 
 condicional = { kw_si ~ expresion ~ bloque ~ rama_sino_si* ~ rama_sino? }
@@ -61,7 +62,8 @@ lista_patrones = { expresion ~ ("," ~ expresion)* }
 comodin = @{ "_" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 bucle_mientras = { kw_mientras ~ expresion ~ bloque }
-bucle_para = { kw_para ~ identificador ~ kw_en ~ expresion ~ (".." ~ expresion)? ~ bloque }
+op_rango = @{ "..=" | ".." }
+bucle_para = { kw_para ~ identificador ~ kw_en ~ expresion ~ (op_rango ~ expresion)? ~ bloque }
 bloque_intentar = { kw_intentar ~ bloque ~ kw_capturar ~ identificador ~ bloque }
 sentencia_lanzar = { kw_lanzar ~ expresion }
 sentencia_retorna = { kw_retorna ~ expresion? }
@@ -112,7 +114,7 @@ lista_campos_val = { campo_val ~ ("," ~ campo_val)* ~ ","? }
 campo_val = { identificador ~ ":" ~ expresion }
 
 llamada_funcion = { identificador ~ "(" ~ lista_argumentos? ~ ")" }
-lista_argumentos = { expresion ~ ("," ~ expresion)* }
+lista_argumentos = { expresion ~ ("," ~ expresion)* ~ ","? }
 
 op_o = @{ "o" ~ !(ASCII_ALPHANUMERIC | "_") | "||" }
 op_y = @{ "y" ~ !(ASCII_ALPHANUMERIC | "_") | "&&" }
@@ -167,4 +169,4 @@ palabra_clave = @{
 }
 
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
-COMMENT = _{ "//" ~ (!"\n" ~ ANY)* }
+COMMENT = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }

@@ -776,6 +776,7 @@ pub enum Sentencia {
         variable: String,
         inicio: Expr,
         fin: Expr,
+        inclusivo: bool,
         cuerpo: Vec<Sentencia>,
         linea: usize,
     },
