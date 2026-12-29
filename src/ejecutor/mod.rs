@@ -7,6 +7,8 @@ mod host_red;
 #[cfg(feature = "turbo")]
 #[allow(dead_code)]
 pub mod turbo;
+#[cfg(feature = "turbo")]
+mod turbo_red;
 
 use crate::ast::Capacidades;
 use crate::caja_negra::{

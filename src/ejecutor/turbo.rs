@@ -17,20 +17,33 @@ use wasmtime::{
     StoreLimitsBuilder, Trap,
 };
 
-struct EstadoTurbo {
+pub(super) struct EstadoTurbo {
     limites: StoreLimits,
     salida_capturada: Option<Vec<u8>>,
     entrada_simulada: Option<(Vec<u8>, usize)>,
-    caps: Capacidades,
-    args: Vec<String>,
-    entorno_proyecto: BTreeMap<String, String>,
+    pub(super) caps: Capacidades,
+    pub(super) args: Vec<String>,
+    pub(super) entorno_proyecto: BTreeMap<String, String>,
     rutas_archivos: Vec<String>,
     vars_entorno: Vec<String>,
     comandos_sistema: Vec<String>,
     rutas_base_datos: Vec<String>,
     base_datos_libre: bool,
     bd: crate::bd::GestorBd,
-    max_combustible: u64,
+    pub(super) destinos_red: Vec<String>,
+    pub(super) red: crate::red::GestorRed,
+    pub(super) mqtt: crate::mqtt::GestorMqtt,
+    pub(super) wasm_actual: Option<Vec<u8>>,
+    pub(super) estado_persistente:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(super) pools_workers: super::PoolsWorkers,
+    pub(super) enrutadores: super::EnrutadoresRed,
+    pub(super) kv: super::KvCompartido,
+    pub(super) caches_http: super::CachesHttp,
+    pub(super) colas: super::ColasMapa,
+    pub(super) tareas_cron: super::TareasCronMapa,
+    pub(super) max_memoria_bytes: usize,
+    pub(super) max_combustible: u64,
 }
 
 fn construir_engine_cranelift_con_fuel(consume_fuel: bool) -> Result<Engine, String> {
@@ -51,7 +64,9 @@ fn construir_limites_turbo(max_memoria_bytes: usize) -> StoreLimits {
 
 // ======================== VALIDACIÓN DE PERMISOS PIDE ========================
 
-fn exigir_permiso_archivos(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<String>, String> {
+pub(super) fn exigir_permiso_archivos(
+    caller: &Caller<'_, EstadoTurbo>,
+) -> Result<Vec<String>, String> {
     let d = caller.data();
     if !d.caps.archivos {
         return Err("permiso denegado: operación de archivos requiere 'pide archivos'".to_string());
@@ -77,7 +92,15 @@ fn exigir_permiso_entorno(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<String
 
 // ======================== PUENTE DE MEMORIA LUX <-> RUST ========================
 
-fn leer_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> String {
+pub(super) fn exigir_permiso_red(caller: &Caller<'_, EstadoTurbo>) -> Result<Vec<String>, String> {
+    let d = caller.data();
+    if !d.caps.red {
+        return Err("permiso denegado: operación de red requiere 'pide red'".to_string());
+    }
+    Ok(d.destinos_red.clone())
+}
+
+pub(super) fn leer_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> String {
     let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
         return String::new();
     };
@@ -95,11 +118,11 @@ fn leer_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> String {
     String::from_utf8_lossy(&data[p + 4..p + 4 + len]).to_string()
 }
 
-fn escribir_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, s: &str) -> i32 {
+pub(super) fn escribir_texto_wasm(caller: &mut Caller<'_, EstadoTurbo>, s: &str) -> i32 {
     escribir_bytes_wasm(caller, s.as_bytes())
 }
 
-fn leer_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> Vec<u8> {
+pub(super) fn leer_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> Vec<u8> {
     let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
         return Vec::new();
     };
@@ -117,7 +140,7 @@ fn leer_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, ptr: i32) -> Vec<u8> {
     data[p + 4..p + 4 + len].to_vec()
 }
 
-fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, bytes: &[u8]) -> i32 {
+pub(super) fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, bytes: &[u8]) -> i32 {
     let Ok(total) = i32::try_from(4usize.saturating_add(bytes.len())) else {
         return ADDR_EMPTY_STR;
     };
@@ -208,7 +231,72 @@ fn escribir_lista_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, items: &[Str
     hdr
 }
 
-fn escribir_mapa_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, pares: &[(&str, &str)]) -> i32 {
+pub(super) fn leer_mapa_textos_wasm(
+    caller: &mut Caller<'_, EstadoTurbo>,
+    hdr_ptr: i32,
+) -> Vec<(String, String)> {
+    let mut pares = Vec::new();
+    if hdr_ptr <= 0 {
+        return pares;
+    }
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return pares;
+    };
+    let ptrs = {
+        let data = mem.data(&*caller);
+        let p = hdr_ptr as usize;
+        if p + 20 > data.len() {
+            return pares;
+        }
+        let cap = u32::from_le_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]) as usize;
+        let keys_ptr =
+            u32::from_le_bytes([data[p + 8], data[p + 9], data[p + 10], data[p + 11]]) as usize;
+        let vals_ptr =
+            u32::from_le_bytes([data[p + 12], data[p + 13], data[p + 14], data[p + 15]]) as usize;
+
+        if cap == 0 || cap > 65_536 {
+            return pares;
+        }
+        if keys_ptr.saturating_add(cap * 4) > data.len()
+            || vals_ptr.saturating_add(cap * 8) > data.len()
+        {
+            return pares;
+        }
+
+        let mut ptrs = Vec::new();
+        for i in 0..cap {
+            let kp = keys_ptr + i * 4;
+            let k_ptr = i32::from_le_bytes([data[kp], data[kp + 1], data[kp + 2], data[kp + 3]]);
+            if k_ptr != 0 && k_ptr != 1 {
+                let vp = vals_ptr + i * 8;
+                let v_raw = i64::from_le_bytes([
+                    data[vp],
+                    data[vp + 1],
+                    data[vp + 2],
+                    data[vp + 3],
+                    data[vp + 4],
+                    data[vp + 5],
+                    data[vp + 6],
+                    data[vp + 7],
+                ]);
+                ptrs.push((k_ptr, (v_raw as u32) as i32));
+            }
+        }
+        ptrs
+    };
+
+    for (k_ptr, v_ptr) in ptrs {
+        let k = leer_texto_wasm(caller, k_ptr);
+        let v = leer_texto_wasm(caller, v_ptr);
+        pares.push((k, v));
+    }
+    pares
+}
+
+pub(super) fn escribir_mapa_textos_wasm(
+    caller: &mut Caller<'_, EstadoTurbo>,
+    pares: &[(&str, &str)],
+) -> i32 {
     let init_cap = std::cmp::max(8, (pares.len() * 2) as i32);
     let Ok(map_new) = caller
         .get_export("__lux_map_new")
@@ -237,7 +325,14 @@ fn escribir_mapa_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, pares: &[(&st
     hdr
 }
 
-fn lanzar_error_host(caller: &mut Caller<'_, EstadoTurbo>, msg: &str) {
+pub(super) fn recargar_combustible_espera(caller: &mut Caller<'_, EstadoTurbo>) {
+    let fuel = caller.data().max_combustible;
+    if fuel > 0 {
+        let _ = caller.set_fuel(fuel);
+    }
+}
+
+pub(super) fn lanzar_error_host(caller: &mut Caller<'_, EstadoTurbo>, msg: &str) {
     let msg_ptr = escribir_texto_wasm(caller, msg);
     if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
         let _ = mem.write(
@@ -1354,6 +1449,8 @@ fn registrar_hostcalls_turbo(
             .map_err(|e| format!("Error enlazando db_cerrar en Cranelift: {}", e))?;
     }
 
+    super::turbo_red::registrar_hostcalls_red_turbo(linker, caps)?;
+
     Ok(())
 }
 
@@ -1393,6 +1490,71 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
                 "db_abrir" | "db_ejecutar" | "db_consultar" | "db_consultar_uno" | "db_ultimo_id"
                 | "db_iniciar" | "db_confirmar" | "db_revertir" | "db_cerrar",
             ) => caps.base_datos,
+            (
+                "lux",
+                "ws_conectar"
+                | "ws_escuchar"
+                | "ws_puerto"
+                | "ws_aceptar"
+                | "ws_enviar"
+                | "ws_recibir"
+                | "ws_enviar_bytes"
+                | "ws_recibir_bytes"
+                | "ws_cerrar"
+                | "tcp_escuchar"
+                | "tcp_puerto"
+                | "tcp_aceptar"
+                | "tcp_conectar"
+                | "tcp_leer"
+                | "tcp_escribir"
+                | "tcp_timeout"
+                | "tcp_cerrar"
+                | "tcp_puente"
+                | "ws_puente_tcp"
+                | "tls_conectar"
+                | "tls_aceptar"
+                | "http_obtener"
+                | "http_enviar"
+                | "http_enviar_timeout"
+                | "http_peticion"
+                | "http_peticion_timeout"
+                | "http_escuchar"
+                | "http_puerto"
+                | "http_aceptar"
+                | "http_responder"
+                | "http_cerrar"
+                | "red_filtrar_con"
+                | "red_filtro_estadisticas"
+                | "firewall_contar"
+                | "firewall_banear"
+                | "http_servir_con"
+                | "http_servir_detener"
+                | "http_workers_estadisticas"
+                | "red_enrutar_con"
+                | "red_enrutador_estadisticas"
+                | "enrutador_balancear"
+                | "enrutador_sni"
+                | "enrutador_sano"
+                | "enrutador_detener"
+                | "http_cache_activar"
+                | "http_responder_cache"
+                | "cache_invalidar"
+                | "cache_invalidar_prefijo"
+                | "http_cache_estadisticas"
+                | "traza_otlp_enviar"
+                | "mqtt_conectar"
+                | "mqtt_publicar"
+                | "mqtt_publicar_opciones"
+                | "mqtt_suscribir"
+                | "mqtt_desuscribir"
+                | "mqtt_recibir"
+                | "mqtt_ping"
+                | "mqtt_cerrar"
+                | "mqtt_conectar_opciones"
+                | "mqtt_reconectar",
+            ) => caps.red,
+            ("lux", "https_escuchar" | "tls_escuchar") => caps.red && caps.archivos,
+
             _ => false,
         };
         if !soportado {
@@ -1440,10 +1602,17 @@ pub fn inspeccionar_aot_lxz1(contenedor: &[u8]) -> Result<Capacidades, String> {
     inspeccionar_metadatos_aot_lxz1(contenedor).map(|m| m.caps)
 }
 
+struct ModuloCargado {
+    engine: Engine,
+    module: Module,
+    consume_fuel: bool,
+    wasm_bytes: Option<Vec<u8>>,
+}
+
 fn cargar_engine_y_modulo(
     payload: &[u8],
     limites: LimitesEjecucion,
-) -> Result<(Engine, Module, bool), String> {
+) -> Result<ModuloCargado, String> {
     if es_lxz1(payload) {
         let cab = leer_cabecera_lxz1(payload)?;
         match cab.tipo {
@@ -1453,7 +1622,12 @@ fn cargar_engine_y_modulo(
                 let engine = construir_engine_cranelift_con_fuel(consume_fuel)?;
                 let module = Module::from_binary(&engine, &wasm)
                     .map_err(|e| format!("Error compilando WASM con Cranelift JIT: {}", e))?;
-                Ok((engine, module, consume_fuel))
+                Ok(ModuloCargado {
+                    engine,
+                    module,
+                    consume_fuel,
+                    wasm_bytes: Some(wasm),
+                })
             }
             TipoPayloadLxz::AotCranelift => {
                 let (_, datos) = descomprimir_lxz1(payload)?;
@@ -1474,7 +1648,12 @@ fn cargar_engine_y_modulo(
                 // `wasmtime` y arquitectura del host.
                 let module = unsafe { Module::deserialize(&engine, aot_bytes) }
                     .map_err(|e| format!("Error deserializando artefacto Cranelift AOT: {}", e))?;
-                Ok((engine, module, consume_fuel_aot))
+                Ok(ModuloCargado {
+                    engine,
+                    module,
+                    consume_fuel: consume_fuel_aot,
+                    wasm_bytes: None,
+                })
             }
             TipoPayloadLxz::Generico => Err(
                 "El contenedor LXZ1 es de tipo Generico y no es ejecutable en Cranelift"
@@ -1486,7 +1665,12 @@ fn cargar_engine_y_modulo(
         let engine = construir_engine_cranelift_con_fuel(consume_fuel)?;
         let module = Module::from_binary(&engine, payload)
             .map_err(|e| format!("Error compilando módulo WASM con Cranelift JIT: {}", e))?;
-        Ok((engine, module, consume_fuel))
+        Ok(ModuloCargado {
+            engine,
+            module,
+            consume_fuel,
+            wasm_bytes: Some(payload.to_vec()),
+        })
     }
 }
 
@@ -1499,7 +1683,12 @@ fn ejecutar_modulo_interno(
     capturar: bool,
 ) -> Result<Option<String>, String> {
     let limites = cfg_exec.limites;
-    let (engine, module, consume_fuel) = cargar_engine_y_modulo(payload, limites)?;
+    let ModuloCargado {
+        engine,
+        module,
+        consume_fuel,
+        wasm_bytes,
+    } = cargar_engine_y_modulo(payload, limites)?;
     verificar_imports_soportados(&module, caps)?;
 
     let mut linker = Linker::new(&engine);
@@ -1534,6 +1723,20 @@ fn ejecutar_modulo_interno(
         rutas_base_datos: caps.rutas_base_datos.clone(),
         base_datos_libre: caps.base_datos_libre,
         bd: crate::bd::GestorBd::default(),
+        destinos_red: caps.destinos_red.clone(),
+        red: crate::red::GestorRed::default(),
+        mqtt: crate::mqtt::GestorMqtt::default(),
+        wasm_actual: wasm_bytes,
+        estado_persistente: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        )),
+        pools_workers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        enrutadores: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kv: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::MotorKv::default())),
+        caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        max_memoria_bytes: limites.max_memoria_bytes,
         max_combustible: limites.max_combustible,
     };
     let mut store = Store::new(&engine, estado);
@@ -2340,5 +2543,383 @@ muestra "leido=" + fila["v"]
         caps_sin_bd.base_datos = false;
         let err = ejecutar_turbo_capturado(&wasm_m, &caps_sin_bd, limites).unwrap_err();
         assert!(err.contains("no autorizado por 'pide'"), "{}", err);
+    }
+
+    #[test]
+    fn test_turbo_red_http_cliente_y_servidor_paridad_wasmi_jit_aot() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        // Helper: servidor HTTP mínimo en hilo local que atiende N peticiones deterministas
+        let lanzar_mock_http = |n_reqs: usize| -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let puerto = listener.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                for _ in 0..n_reqs {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let mut fin_cab = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if fin_cab.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                fin_cab = Some(pos + 4);
+                                let cab_txt = String::from_utf8_lossy(&buf[..pos]);
+                                for l in cab_txt.lines() {
+                                    if let Some((k, v)) = l.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(body_ini) = fin_cab {
+                            if buf.len() >= body_ini + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_txt = String::from_utf8_lossy(&buf);
+                    let primera = req_txt.lines().next().unwrap_or("");
+                    let body = fin_cab
+                        .map(|i| String::from_utf8_lossy(&buf[i..]).to_string())
+                        .unwrap_or_default();
+                    let (status, resp_body) = if primera.starts_with("GET /hola ") {
+                        ("200 OK", "saludo-lux".to_string())
+                    } else if primera.starts_with("POST /eco ") {
+                        let tiene_cab =
+                            req_txt.to_ascii_lowercase().contains("x-prueba: cranelift");
+                        ("201 Created", format!("eco:{}:cab={}", body, tiene_cab))
+                    } else {
+                        ("200 OK", format!("ok:{}", primera))
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            (puerto, h)
+        };
+
+        // 1. Cliente HTTP: http_obtener, http_enviar, http_peticion (4 y 5 args) + sandbox
+        let (p_wasmi, h1) = lanzar_mock_http(3);
+        let (p_jit, h2) = lanzar_mock_http(3);
+        let (p_aot, h3) = lanzar_mock_http(3);
+
+        let plantilla_cli = |puerto: u16| -> String {
+            format!(
+                r#"
+pide consola
+pide red "127.0.0.1"
+
+sea r1 = http_obtener("http://127.0.0.1:{p}/hola")
+muestra "get=" + r1["estado"] + "|" + r1["cuerpo"]
+
+sea r2 = http_enviar("POST", "http://127.0.0.1:{p}/eco", {{"X-Prueba": "cranelift"}}, "dato-42")
+muestra "post=" + r2["estado"] + "|" + r2["cuerpo"]
+
+sea r3 = http_peticion("GET", "http://127.0.0.1:{p}/hola", {{}}, "", 4000)
+muestra "pet_ok=" + r3["ok"] + "|" + r3["estado"] + "|" + r3["cuerpo"]
+
+sea r4 = http_peticion("GET", "http://127.0.0.1:1/caido", {{}}, "", 400)
+muestra "pet_fail=" + r4["ok"] + "|" + r4["estado"] + "|" + a_texto(longitud(r4["error"]) > 0)
+
+intentar {{
+    http_obtener("http://example.com/")
+    muestra "NO_DEBE_PASAR"
+}} capturar e {{
+    muestra "SANDBOX_RED_ERR=" + a_texto(longitud(e) > 0)
+}}
+"#,
+                p = puerto
+            )
+        };
+
+        let (wasm_w, caps_w) = compilar_fuente(&plantilla_cli(p_wasmi)).unwrap();
+        let out_cli_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_w, &caps_w, vec![], "", limites).unwrap();
+        h1.join().unwrap();
+
+        let (wasm_j, caps_j) = compilar_fuente(&plantilla_cli(p_jit)).unwrap();
+        let out_cli_jit = ejecutar_turbo_capturado(&wasm_j, &caps_j, limites).unwrap();
+        h2.join().unwrap();
+
+        let (wasm_a, caps_a) = compilar_fuente(&plantilla_cli(p_aot)).unwrap();
+        let (aot_a, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_a, &caps_a, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_a = inspeccionar_aot_lxz1(&aot_a).unwrap();
+        let out_cli_aot = ejecutar_turbo_capturado(&aot_a, &caps_aot_a, limites).unwrap();
+        h3.join().unwrap();
+
+        assert_eq!(out_cli_wasmi, out_cli_jit);
+        assert_eq!(out_cli_wasmi, out_cli_aot);
+        assert!(
+            out_cli_jit.contains("get=200|saludo-lux"),
+            "{}",
+            out_cli_jit
+        );
+        assert!(
+            out_cli_jit.contains("post=201|eco:dato-42:cab=true"),
+            "{}",
+            out_cli_jit
+        );
+        assert!(
+            out_cli_jit.contains("pet_ok=verdadero|200|saludo-lux"),
+            "{}",
+            out_cli_jit
+        );
+        assert!(
+            out_cli_jit.contains("pet_fail=falso|0|verdadero"),
+            "{}",
+            out_cli_jit
+        );
+        assert!(
+            out_cli_jit.contains("SANDBOX_RED_ERR=verdadero"),
+            "{}",
+            out_cli_jit
+        );
+        assert!(!out_cli_jit.contains("NO_DEBE_PASAR"), "{}", out_cli_jit);
+
+        // 2. Servidor HTTP en Lux: http_escuchar, http_puerto, http_aceptar, http_responder, http_cerrar
+        let dir_tmp = std::env::temp_dir().join(format!(
+            "lux_turbo_http_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir_tmp).unwrap();
+        let dir_str = dir_tmp.to_string_lossy().replace('\\', "/");
+        let ruta_puerto = dir_tmp.join("puerto.txt");
+        let ruta_str = ruta_puerto.to_string_lossy().replace('\\', "/");
+
+        let cod_srv = format!(
+            r#"
+pide consola
+pide red "127.0.0.1"
+pide archivos "{dir}"
+
+sea srv = http_escuchar("127.0.0.1:0")
+sea p = http_puerto(srv)
+sea ok_w = escribir_archivo("{ruta}", a_texto(p))
+si ok_w {{
+    sea req = http_aceptar(srv)
+    muestra "srv=" + req["metodo"] + "|" + req["ruta"] + "|" + req["cuerpo"]
+    http_responder(req["id"], 200, {{"X-Srv": "LuxTurbo"}}, "eco:" + req["ruta"] + ":" + req["cuerpo"])
+}} sino {{
+    muestra "ERR_ESCRIBIR_PUERTO=" + a_texto(p)
+}}
+http_cerrar(srv)
+"#,
+            dir = dir_str,
+            ruta = ruta_str
+        );
+        let (wasm_srv, caps_srv) = compilar_fuente(&cod_srv).expect("debe compilar servidor HTTP");
+        let (aot_srv, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_srv, &caps_srv, limites, NIVEL_ZSTD_DEFECTO)
+                .unwrap();
+        let caps_aot_srv = inspeccionar_aot_lxz1(&aot_srv).unwrap();
+
+        let lanzar_cliente_contra =
+            |ruta_p: std::path::PathBuf| -> std::thread::JoinHandle<String> {
+                std::thread::spawn(move || {
+                    let mut puerto = 0u16;
+                    for _ in 0..1500 {
+                        if let Ok(txt) = std::fs::read_to_string(&ruta_p) {
+                            if let Ok(n) = txt.trim().parse::<u16>() {
+                                if n > 0 {
+                                    puerto = n;
+                                    break;
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    assert!(puerto > 0, "el servidor Lux no publicó su puerto a tiempo");
+                    let mut s = TcpStream::connect(("127.0.0.1", puerto)).unwrap();
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                    s.write_all(
+                    b"POST /api/turbo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhola",
+                )
+                .unwrap();
+                    let mut resp = String::new();
+                    s.read_to_string(&mut resp).unwrap();
+                    resp
+                })
+            };
+
+        let _ = std::fs::remove_file(&ruta_puerto);
+        let c1 = lanzar_cliente_contra(ruta_puerto.clone());
+        let out_srv_wasmi =
+            ejecutar_wasm_capturado_con_limites(&wasm_srv, &caps_srv, vec![], "", limites).unwrap();
+        let resp_wasmi = c1.join().unwrap();
+
+        let _ = std::fs::remove_file(&ruta_puerto);
+        let c2 = lanzar_cliente_contra(ruta_puerto.clone());
+        let out_srv_jit = ejecutar_turbo_capturado(&wasm_srv, &caps_srv, limites).unwrap();
+        let resp_jit = c2.join().unwrap();
+
+        let _ = std::fs::remove_file(&ruta_puerto);
+        let c3 = lanzar_cliente_contra(ruta_puerto.clone());
+        let out_srv_aot = ejecutar_turbo_capturado(&aot_srv, &caps_aot_srv, limites).unwrap();
+        let resp_aot = c3.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir_tmp);
+
+        assert_eq!(out_srv_wasmi, out_srv_jit);
+        assert_eq!(out_srv_wasmi, out_srv_aot);
+        assert!(
+            out_srv_jit.contains("srv=POST|/api/turbo|hola"),
+            "{}",
+            out_srv_jit
+        );
+        for resp in [&resp_wasmi, &resp_jit, &resp_aot] {
+            assert!(resp.contains("200"), "{}", resp);
+            assert!(resp.contains("X-Srv: LuxTurbo"), "{}", resp);
+            assert!(resp.contains("eco:/api/turbo:hola"), "{}", resp);
+        }
+
+        // 3. Revocar pide red bloquea antes de instanciar (fail-closed)
+        let mut caps_sin_red = caps_j.clone();
+        caps_sin_red.red = false;
+        let err = ejecutar_turbo_capturado(&wasm_j, &caps_sin_red, limites).unwrap_err();
+        assert!(err.contains("no autorizado por 'pide'"), "{}", err);
+    }
+
+    #[test]
+    fn test_turbo_red_tcp_ws_y_cache_paridad_wasmi_jit_aot() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        // 1. TCP cliente + WebSocket cliente (texto y bytes) + Caché HTTP stats en wasmi / JIT / AOT
+        let lanzar_echo_tcp = || -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let puerto = listener.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf) {
+                        let mut resp = b"ok:".to_vec();
+                        resp.extend_from_slice(&buf[..n]);
+                        let _ = s.write_all(&resp);
+                    }
+                }
+            });
+            (puerto, h)
+        };
+
+        let lanzar_echo_ws = || -> (i64, std::thread::JoinHandle<()>) {
+            let mut srv_red = crate::red::GestorRed::default();
+            let allow = vec!["127.0.0.1".to_string()];
+            let srv = srv_red.escuchar("127.0.0.1:0", &allow).unwrap();
+            let puerto = srv_red.puerto(srv).unwrap();
+            let h = std::thread::spawn(move || {
+                let conn = srv_red.aceptar(srv).unwrap();
+                let txt = srv_red.recibir_texto(conn).unwrap();
+                srv_red.enviar_texto(conn, &format!("eco:{}", txt)).unwrap();
+                let bin = srv_red.recibir_bytes(conn).unwrap();
+                let mut bin_resp = vec![0xAA];
+                bin_resp.extend_from_slice(&bin);
+                srv_red.enviar_bytes(conn, &bin_resp).unwrap();
+                srv_red.cerrar(conn);
+                srv_red.cerrar(srv);
+            });
+            (puerto, h)
+        };
+
+        let plantilla = |p_tcp: u16, p_ws: i64| -> String {
+            format!(
+                r#"
+pide consola
+pide red "127.0.0.1"
+pide cripto
+
+// TCP cliente (bytes)
+sea tc = tcp_conectar("127.0.0.1:{p_tcp}")
+tcp_timeout(tc, 5)
+sea escritos = tcp_escribir(tc, hex_decodificar("6c7578"))
+sea leidos = tcp_leer(tc, 64)
+tcp_cerrar(tc)
+muestra "tcp=" + a_texto(escritos) + "|" + hex_codificar(leidos)
+
+// WebSocket cliente (texto + bytes)
+sea ws = ws_conectar("ws://127.0.0.1:{p_ws}/chat")
+ws_enviar(ws, "hola-turbo")
+sea r_txt = ws_recibir(ws)
+ws_enviar_bytes(ws, hex_decodificar("010203"))
+sea r_bin = ws_recibir_bytes(ws)
+ws_cerrar(ws)
+muestra "ws=" + r_txt + "|" + hex_codificar(r_bin)
+
+// Caché HTTP (activar + estadísticas + invalidar)
+sea h = http_escuchar("127.0.0.1:0")
+http_cache_activar(h, 32, 4)
+sea st = http_cache_estadisticas(h)
+sea inv = cache_invalidar(h, "/nada")
+http_cerrar(h)
+muestra "cache=" + st["activo"] + "|" + st["entradas"] + "|" + a_texto(inv)
+"#,
+                p_tcp = p_tcp,
+                p_ws = p_ws
+            )
+        };
+
+        let (pt1, ht1) = lanzar_echo_tcp();
+        let (pw1, hw1) = lanzar_echo_ws();
+        let (w1, c1) = compilar_fuente(&plantilla(pt1, pw1)).unwrap();
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&w1, &c1, vec![], "", limites).unwrap();
+        ht1.join().unwrap();
+        hw1.join().unwrap();
+
+        let (pt2, ht2) = lanzar_echo_tcp();
+        let (pw2, hw2) = lanzar_echo_ws();
+        let (w2, c2) = compilar_fuente(&plantilla(pt2, pw2)).unwrap();
+        let out_jit = ejecutar_turbo_capturado(&w2, &c2, limites).unwrap();
+        ht2.join().unwrap();
+        hw2.join().unwrap();
+
+        let (pt3, ht3) = lanzar_echo_tcp();
+        let (pw3, hw3) = lanzar_echo_ws();
+        let (w3, c3) = compilar_fuente(&plantilla(pt3, pw3)).unwrap();
+        let (aot3, _) =
+            precompilar_aot_lxz1_con_caps(&w3, &c3, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot3 = inspeccionar_aot_lxz1(&aot3).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot3, &caps_aot3, limites).unwrap();
+        ht3.join().unwrap();
+        hw3.join().unwrap();
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        // "ok:lux" en hex = 6f6b3a6c7578
+        assert!(out_jit.contains("tcp=3|6f6b3a6c7578"), "{}", out_jit);
+        assert!(
+            out_jit.contains("ws=eco:hola-turbo|aa010203"),
+            "{}",
+            out_jit
+        );
+        assert!(out_jit.contains("cache=verdadero|0|0"), "{}", out_jit);
     }
 }
