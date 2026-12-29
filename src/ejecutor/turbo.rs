@@ -24,7 +24,7 @@ pub(super) struct EstadoTurbo {
     pub(super) caps: Capacidades,
     pub(super) args: Vec<String>,
     pub(super) entorno_proyecto: BTreeMap<String, String>,
-    rutas_archivos: Vec<String>,
+    pub(super) rutas_archivos: Vec<String>,
     vars_entorno: Vec<String>,
     comandos_sistema: Vec<String>,
     rutas_base_datos: Vec<String>,
@@ -43,6 +43,9 @@ pub(super) struct EstadoTurbo {
     pub(super) colas: super::ColasMapa,
     pub(super) tareas_cron: super::TareasCronMapa,
     pub(super) fondo_activos: Vec<crate::colas::ManejadorSegundoPlano>,
+    pub(super) nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
+    pub(super) kernel_pid: u64,
+    pub(super) hotswap_arranque: Option<std::sync::Arc<super::SenalArranqueHotswap>>,
     pub(super) max_memoria_bytes: usize,
     pub(super) max_combustible: u64,
 }
@@ -1452,6 +1455,7 @@ fn registrar_hostcalls_turbo(
 
     super::turbo_red::registrar_hostcalls_red_turbo(linker, caps)?;
     super::turbo_estado::registrar_hostcalls_estado_turbo(linker, caps)?;
+    super::turbo_kernel::registrar_hostcalls_kernel_turbo(linker, caps)?;
 
     Ok(())
 }
@@ -1578,6 +1582,33 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
                 | "recarga_pendiente",
             ) => caps.estado,
             ("lux", "enjambre_migrar") => caps.estado && caps.red,
+            (
+                "lux",
+                "kernel_mi_pid"
+                | "kernel_lanzar"
+                | "kernel_detener"
+                | "kernel_recargar"
+                | "kernel_montar"
+                | "kernel_desmontar"
+                | "kernel_enviar"
+                | "kernel_recibir"
+                | "kernel_llamar"
+                | "kernel_abrir"
+                | "kernel_cerrar"
+                | "kernel_enviar_id"
+                | "kernel_llamar_id"
+                | "kernel_responder"
+                | "kernel_mem_crear"
+                | "kernel_mem_otorgar"
+                | "kernel_mem_escribir"
+                | "kernel_mem_leer"
+                | "kernel_mem_liberar"
+                | "kernel_mem_otorgar_modo"
+                | "kernel_mem_presentar"
+                | "kernel_mem_esperar"
+                | "kernel_mem_delta"
+                | "kernel_inspeccionar",
+            ) => caps.kernel,
             _ => false,
         };
         if !soportado {
@@ -1733,7 +1764,7 @@ fn ejecutar_modulo_interno(
         caps.comandos_sistema.clone()
     };
 
-    let estado = EstadoTurbo {
+    let mut estado = EstadoTurbo {
         limites: construir_limites_turbo(limites.max_memoria_bytes),
         salida_capturada: capturar.then(Vec::new),
         entrada_simulada: entrada_simulada.map(|d| (d, 0)),
@@ -1760,9 +1791,28 @@ fn ejecutar_modulo_interno(
         colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         fondo_activos: Vec::new(),
+        nucleo: crate::kernel::NucleoLux::por_defecto(),
+        kernel_pid: 0,
+        hotswap_arranque: None,
         max_memoria_bytes: limites.max_memoria_bytes,
         max_combustible: limites.max_combustible,
     };
+    let es_raiz_kernel = caps.kernel && estado.kernel_pid == 0;
+    if es_raiz_kernel {
+        if let Ok(pid) = estado.nucleo.registrar_proceso(
+            None,
+            "lux://proc/init",
+            caps.clone(),
+            limites.max_combustible,
+            crate::kernel::PoliticaReinicio::Nunca,
+        ) {
+            let _ = estado
+                .nucleo
+                .actualizar_estado(pid, crate::kernel::EstadoProceso::Ejecutando);
+            estado.kernel_pid = pid;
+        }
+    }
+
     let mut store = Store::new(&engine, estado);
     store.limiter(|e| &mut e.limites);
     if consume_fuel {
@@ -1785,25 +1835,52 @@ fn ejecutar_modulo_interno(
         .or_else(|_| instance.get_typed_func::<(), ()>(&mut store, "main"))
         .map_err(|e| format!("El módulo no exporta '_start' ni 'main': {}", e))?;
 
+    let mut error_final: Option<String> = None;
     if let Err(err) = entrada.call(&mut store, ()) {
         if let Some(msg) = leer_error_no_capturado(&mut store, &instance) {
-            return Err(format!("Error no capturado: {}", msg));
-        }
-        if matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
-            return Err(format!(
+            error_final = Some(format!("Error no capturado: {}", msg));
+        } else if matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
+            error_final = Some(format!(
                 "Límite de pasos agotado en motor Cranelift ({} pasos)",
                 limites.max_combustible
             ));
+        } else {
+            error_final = Some(format!("Error ejecutando módulo en Cranelift: {}", err));
         }
-        return Err(format!("Error ejecutando módulo en Cranelift: {}", err));
+    } else if let Some(msg) = leer_error_no_capturado(&mut store, &instance) {
+        error_final = Some(format!("Error no capturado: {}", msg));
     }
 
-    if let Some(msg) = leer_error_no_capturado(&mut store, &instance) {
-        return Err(format!("Error no capturado: {}", msg));
+    let pid_actual = store.data().kernel_pid;
+    if pid_actual > 0 && limites.max_combustible > 0 {
+        if let Ok(restante) = store.get_fuel() {
+            store
+                .data()
+                .nucleo
+                .registrar_fuel(pid_actual, limites.max_combustible.saturating_sub(restante));
+        }
+    }
+    let mut estado_final = store.into_data();
+    estado_final.mqtt.cerrar_todos();
+    if es_raiz_kernel && estado_final.kernel_pid > 0 {
+        estado_final
+            .nucleo
+            .detener_todos_activos_excepto(estado_final.kernel_pid);
+        let estado_cierre = match error_final {
+            Some(ref e) => crate::kernel::EstadoProceso::Fallido(e.clone()),
+            None => crate::kernel::EstadoProceso::Terminado,
+        };
+        let _ = estado_final
+            .nucleo
+            .finalizar_proceso(estado_final.kernel_pid, estado_cierre);
+    }
+
+    if let Some(err_msg) = error_final {
+        return Err(err_msg);
     }
 
     if capturar {
-        let bytes = store.data_mut().salida_capturada.take().unwrap_or_default();
+        let bytes = estado_final.salida_capturada.take().unwrap_or_default();
         let texto = String::from_utf8_lossy(&bytes).into_owned();
         Ok(Some(texto))
     } else {
@@ -3038,6 +3115,102 @@ muestra "recarga=" + a_texto(recarga_pendiente())
         let mut caps_sin_estado = caps.clone();
         caps_sin_estado.estado = false;
         let err = ejecutar_turbo_capturado(&wasm, &caps_sin_estado, limites).unwrap_err();
+        assert!(err.contains("no autorizado por 'pide'"), "{}", err);
+    }
+
+    #[test]
+    fn test_turbo_kernel_ipc_memoria_y_procesos_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        let codigo = r#"
+pide consola
+pide kernel
+pide cripto
+
+sea mi_pid = kernel_mi_pid()
+muestra "pid=" + a_texto(mi_pid)
+
+// 1. Lanzar proceso hijo, montar alias y probar RPC + handles numéricos
+sea cod_hijo = "pide kernel\n"
+    + "sea activo = verdadero\n"
+    + "mientras activo {\n"
+    + "    sea m = kernel_recibir(3000)\n"
+    + "    si longitud(m) == 0 {\n"
+    + "        activo = falso\n"
+    + "    } sino {\n"
+    + "        si m[\"asunto\"] == \"fin\" {\n"
+    + "            activo = falso\n"
+    + "        } sino {\n"
+    + "            kernel_responder(a_entero(m[\"corr_id\"]), \"eco:\" + m[\"asunto\"] + \":\" + m[\"carga\"])\n"
+    + "        }\n"
+    + "    }\n"
+    + "}\n"
+
+sea pid_hijo = kernel_lanzar("lux://proc/eco", cod_hijo, 0, "nunca")
+kernel_montar("lux://servicio/eco", "lux://proc/eco")
+sea r1 = kernel_llamar("lux://servicio/eco", "saludo", "cranelift", 3000)
+
+sea h = kernel_abrir("lux://proc/eco")
+sea r2 = kernel_llamar_id(h, 7, "rapido", 3000)
+sea cerr_h = kernel_cerrar(h)
+sea env_fin = kernel_enviar("lux://proc/eco", "fin", "")
+sea desm = kernel_desmontar("lux://servicio/eco")
+muestra "ipc=" + a_texto(pid_hijo > mi_pid) + "|" + r1 + "|" + r2 + "|" + a_texto(cerr_h) + "|" + a_texto(env_fin) + "|" + a_texto(desm)
+
+// 2. Memoria compartida (crear, otorgar, escribir, presentar, esperar, leer, delta, liberar)
+kernel_mem_crear("lux://mem/buf", 16)
+kernel_mem_otorgar("lux://mem/buf", mi_pid, verdadero)
+kernel_mem_otorgar_modo("lux://mem/buf", mi_pid, "rw")
+sea v_esc = kernel_mem_escribir("lux://mem/buf", 0, hex_decodificar("6c7578"))
+sea v_pres = kernel_mem_presentar("lux://mem/buf")
+sea v_esp = kernel_mem_esperar("lux://mem/buf", 0, 100)
+sea leido = kernel_mem_leer("lux://mem/buf", 0, 3)
+sea delta = kernel_mem_delta("lux://mem/buf", 0)
+sea lib = kernel_mem_liberar("lux://mem/buf")
+muestra "mem=" + a_texto(v_esc) + "|" + a_texto(v_pres) + "|" + a_texto(v_esp) + "|" + hex_codificar(leido) + "|" + a_texto(longitud(delta) > 0) + "|" + a_texto(lib)
+
+// 3. Inspección y detener proceso inexistente devuelve falso
+sea info = kernel_inspeccionar("lux://sistema/procesos")
+sea det_no = kernel_detener("lux://proc/no_existe")
+muestra "insp=" + a_texto(longitud(info) > 20) + "|det=" + a_texto(det_no)
+"#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar prueba pide kernel");
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm, &caps, vec![], "", limites)
+            .expect("wasmi debe ejecutar pide kernel");
+        let out_jit = ejecutar_turbo_capturado(&wasm, &caps, limites)
+            .expect("Cranelift JIT debe ejecutar pide kernel");
+
+        let (aot, _) =
+            precompilar_aot_lxz1_con_caps(&wasm, &caps, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot = inspeccionar_aot_lxz1(&aot).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot, &caps_aot, limites)
+            .expect("Cranelift AOT debe ejecutar pide kernel");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(out_jit.contains("pid=1"), "{}", out_jit);
+        assert!(
+            out_jit.contains(
+                "ipc=verdadero|eco:saludo:cranelift|eco:op:7:rapido|verdadero|verdadero|verdadero"
+            ),
+            "{}",
+            out_jit
+        );
+        assert!(
+            out_jit.contains("mem=2|1|1|6c7578|verdadero|verdadero"),
+            "{}",
+            out_jit
+        );
+        assert!(out_jit.contains("insp=verdadero|det=falso"), "{}", out_jit);
+
+        // 4. Revocar pide kernel bloquea antes de instanciar (fail-closed)
+        let mut caps_sin_kernel = caps.clone();
+        caps_sin_kernel.kernel = false;
+        let err = ejecutar_turbo_capturado(&wasm, &caps_sin_kernel, limites).unwrap_err();
         assert!(err.contains("no autorizado por 'pide'"), "{}", err);
     }
 }
