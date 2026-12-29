@@ -10,7 +10,11 @@ pub mod turbo;
 #[cfg(feature = "turbo")]
 mod turbo_estado;
 #[cfg(feature = "turbo")]
+mod turbo_integracion;
+#[cfg(feature = "turbo")]
 mod turbo_kernel;
+#[cfg(feature = "turbo")]
+mod turbo_luxnet;
 #[cfg(feature = "turbo")]
 mod turbo_red;
 

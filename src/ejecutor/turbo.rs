@@ -46,6 +46,9 @@ pub(super) struct EstadoTurbo {
     pub(super) nucleo: std::sync::Arc<crate::kernel::NucleoLux>,
     pub(super) kernel_pid: u64,
     pub(super) hotswap_arranque: Option<std::sync::Arc<super::SenalArranqueHotswap>>,
+    pub(super) luxnet: std::sync::Arc<crate::lxp::GestorLuxNet>,
+    pub(super) puente: std::sync::Arc<crate::puente::GestorPuente>,
+    pub(super) cronos: Option<crate::cronos::EstadoCintaCronos>,
     pub(super) max_memoria_bytes: usize,
     pub(super) max_combustible: u64,
 }
@@ -168,7 +171,10 @@ pub(super) fn escribir_bytes_wasm(caller: &mut Caller<'_, EstadoTurbo>, bytes: &
     ptr
 }
 
-fn leer_lista_textos_wasm(caller: &mut Caller<'_, EstadoTurbo>, hdr: i32) -> Vec<String> {
+pub(super) fn leer_lista_textos_wasm(
+    caller: &mut Caller<'_, EstadoTurbo>,
+    hdr: i32,
+) -> Vec<String> {
     let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
         return Vec::new();
     };
@@ -1456,6 +1462,8 @@ fn registrar_hostcalls_turbo(
     super::turbo_red::registrar_hostcalls_red_turbo(linker, caps)?;
     super::turbo_estado::registrar_hostcalls_estado_turbo(linker, caps)?;
     super::turbo_kernel::registrar_hostcalls_kernel_turbo(linker, caps)?;
+    super::turbo_luxnet::registrar_hostcalls_luxnet_turbo(linker, caps)?;
+    super::turbo_integracion::registrar_hostcalls_integracion_turbo(linker, caps)?;
 
     Ok(())
 }
@@ -1609,6 +1617,44 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
                 | "kernel_mem_delta"
                 | "kernel_inspeccionar",
             ) => caps.kernel,
+            (
+                "lux",
+                "luxnet_mi_id"
+                | "luxnet_escuchar"
+                | "luxnet_puerto"
+                | "luxnet_aceptar"
+                | "luxnet_conectar"
+                | "luxnet_enviar"
+                | "luxnet_recibir"
+                | "luxnet_responder"
+                | "luxnet_emitir"
+                | "luxnet_recibir_respuesta"
+                | "luxnet_cuerpo_bytes"
+                | "luxnet_cerrar"
+                | "luxnet_sala_unir"
+                | "luxnet_sala_salir"
+                | "luxnet_sala_difundir"
+                | "luxnet_sala_recibir"
+                | "luxnet_sala_contar",
+            ) => caps.luxnet,
+            (
+                "lux",
+                "puente_disponible"
+                | "puente_ejecutar"
+                | "puente_lanzar"
+                | "puente_lanzar_politica"
+                | "puente_llamar"
+                | "puente_detener"
+                | "puente_estado",
+            ) => caps.puente,
+            (
+                "lux",
+                "docker_ping" | "docker_listar" | "docker_ejecutar" | "docker_logs"
+                | "docker_detener",
+            ) => caps.docker,
+            ("lux", "cronos_elegir" | "cronos_exigir" | "cronos_puntuar" | "cronos_universo") => {
+                caps.cronos
+            }
             _ => false,
         };
         if !soportado {
@@ -1794,6 +1840,9 @@ fn ejecutar_modulo_interno(
         nucleo: crate::kernel::NucleoLux::por_defecto(),
         kernel_pid: 0,
         hotswap_arranque: None,
+        luxnet: crate::lxp::GestorLuxNet::por_defecto(),
+        puente: crate::puente::GestorPuente::nuevo(),
+        cronos: None,
         max_memoria_bytes: limites.max_memoria_bytes,
         max_combustible: limites.max_combustible,
     };
@@ -3212,5 +3261,164 @@ muestra "insp=" + a_texto(longitud(info) > 20) + "|det=" + a_texto(det_no)
         caps_sin_kernel.kernel = false;
         let err = ejecutar_turbo_capturado(&wasm, &caps_sin_kernel, limites).unwrap_err();
         assert!(err.contains("no autorizado por 'pide'"), "{}", err);
+    }
+
+    #[test]
+    fn test_turbo_luxnet_lxp1_y_salas_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        let codigo = r#"
+pide consola
+pide luxnet
+pide cripto
+
+sea mi_id = luxnet_mi_id()
+sea srv = luxnet_escuchar("127.0.0.1:0")
+sea puerto = luxnet_puerto(srv)
+sea cli = luxnet_conectar("127.0.0.1:" + a_texto(puerto))
+sea conn_srv = luxnet_aceptar(srv, 3000)
+
+// 1. Petición -> recepción -> respuesta -> evento -> cuerpo_bytes
+sea env_ok = luxnet_enviar(cli, "INVOCAR", 1, "/ping", "text/plain", hex_decodificar("686f6c61"))
+sea pet = luxnet_recibir(conn_srv, 3000)
+sea pet_bytes = luxnet_cuerpo_bytes(conn_srv)
+
+sea resp_ok = luxnet_responder(conn_srv, 1, 20, "text/plain", hex_decodificar("6f6b"))
+sea r1 = luxnet_recibir_respuesta(cli, 3000)
+sea r1_bytes = luxnet_cuerpo_bytes(cli)
+
+sea emit_ok = luxnet_emitir(conn_srv, 1, "text/plain", hex_decodificar("6576"))
+sea r2 = luxnet_recibir_respuesta(cli, 3000)
+
+muestra "lxp=" + a_texto(longitud(mi_id) > 10) + "|" + a_texto(puerto > 0) + "|" + a_texto(env_ok) + "|" + pet["verbo"] + "|" + pet["ruta"] + "|" + hex_codificar(pet_bytes) + "|" + a_texto(resp_ok) + "|" + r1["estado"] + "|" + hex_codificar(r1_bytes) + "|" + a_texto(emit_ok) + "|" + r2["estado"] + "|" + r2["cuerpo"]
+
+// 2. Salas LXP/1: unir, contar, difundir, recibir evento de sala, salir
+sea unido = luxnet_sala_unir("general", conn_srv, 1)
+sea n1 = luxnet_sala_contar("general")
+sea dif = luxnet_sala_difundir("general", "text/plain", hex_decodificar("73616c61"))
+sea r3 = luxnet_recibir_respuesta(cli, 3000)
+sea _ = luxnet_enviar(cli, "ENVIAR", 2, "/chat", "text/plain", hex_decodificar("6d7367"))
+sea ev_sala = luxnet_sala_recibir("general", 3000)
+sea salio = luxnet_sala_salir("general", conn_srv)
+sea n2 = luxnet_sala_contar("general")
+
+sea c1 = luxnet_cerrar(cli)
+sea c2 = luxnet_cerrar(conn_srv)
+sea c3 = luxnet_cerrar(srv)
+
+muestra "sala=" + a_texto(unido) + "|" + a_texto(n1) + "|" + a_texto(dif) + "|" + r3["cuerpo"] + "|" + ev_sala["verbo"] + "|" + ev_sala["cuerpo"] + "|" + a_texto(salio) + "|" + a_texto(n2) + "|" + a_texto(c1) + "|" + a_texto(c2) + "|" + a_texto(c3)
+"#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar prueba pide luxnet");
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm, &caps, vec![], "", limites)
+            .expect("wasmi debe ejecutar pide luxnet");
+        let out_jit = ejecutar_turbo_capturado(&wasm, &caps, limites)
+            .expect("Cranelift JIT debe ejecutar pide luxnet");
+
+        let (aot, _) =
+            precompilar_aot_lxz1_con_caps(&wasm, &caps, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot = inspeccionar_aot_lxz1(&aot).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot, &caps_aot, limites)
+            .expect("Cranelift AOT debe ejecutar pide luxnet");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(
+            out_jit.contains("lxp=verdadero|verdadero|verdadero|INVOCAR|/ping|686f6c61|verdadero|20|6f6b|verdadero|21|ev"),
+            "{}",
+            out_jit
+        );
+        assert!(
+            out_jit.contains(
+                "sala=verdadero|1|1|sala|ENVIAR|msg|verdadero|0|verdadero|verdadero|verdadero"
+            ),
+            "{}",
+            out_jit
+        );
+
+        // 3. Revocar pide luxnet bloquea antes de instanciar (fail-closed)
+        let mut caps_sin_luxnet = caps.clone();
+        caps_sin_luxnet.luxnet = false;
+        let err = ejecutar_turbo_capturado(&wasm, &caps_sin_luxnet, limites).unwrap_err();
+        assert!(err.contains("no autorizado por 'pide'"), "{}", err);
+    }
+
+    #[test]
+    fn test_turbo_puente_docker_y_cronos_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        let codigo = r#"
+pide consola
+pide cronos
+pide puente
+pide docker
+
+// 1. Cronos (ejecución lineal determinista)
+sea univ = cronos_universo()
+sea elegido = cronos_elegir(10, 20)
+cronos_exigir(elegido == 10)
+cronos_puntuar(42)
+muestra "cronos=" + a_texto(univ) + "|" + a_texto(elegido)
+
+// 2. Puente (runtime externo puntual + estado/detener de URI inexistente)
+sea disp = puente_disponible("python3")
+sea res = puente_ejecutar("python3", ["-c", "print('ok_puente')"], "", 3000)
+sea est = puente_estado("lux://proc/puente_inexistente")
+sea det = puente_detener("lux://proc/puente_inexistente")
+muestra "puente=" + a_texto(disp) + "|" + res["ok"] + "|" + res["codigo"] + "|" + est["existe"] + "|" + a_texto(det)
+muestra "puente_out=" + res["salida"]
+
+// 3. Docker (ping a puerto cerrado devuelve falso con paridad exacta)
+sea dping = docker_ping("http://127.0.0.1:1")
+muestra "docker=" + a_texto(dping)
+"#;
+
+        let (wasm, caps) =
+            compilar_fuente(codigo).expect("debe compilar prueba puente/docker/cronos");
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm, &caps, vec![], "", limites)
+            .expect("wasmi debe ejecutar puente/docker/cronos");
+        let out_jit = ejecutar_turbo_capturado(&wasm, &caps, limites)
+            .expect("Cranelift JIT debe ejecutar puente/docker/cronos");
+
+        let (aot, _) =
+            precompilar_aot_lxz1_con_caps(&wasm, &caps, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot = inspeccionar_aot_lxz1(&aot).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot, &caps_aot, limites)
+            .expect("Cranelift AOT debe ejecutar puente/docker/cronos");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(out_jit.contains("cronos=1|10"), "{}", out_jit);
+        assert!(
+            out_jit.contains("puente=verdadero|verdadero|0|falso|falso"),
+            "{}",
+            out_jit
+        );
+        assert!(out_jit.contains("ok_puente"), "{}", out_jit);
+        assert!(out_jit.contains("docker=falso"), "{}", out_jit);
+
+        // 4. Fail-closed al revocar cada capacidad
+        for revocar in ["cronos", "puente", "docker"] {
+            let mut c = caps.clone();
+            match revocar {
+                "cronos" => c.cronos = false,
+                "puente" => c.puente = false,
+                "docker" => c.docker = false,
+                _ => {}
+            }
+            let err = ejecutar_turbo_capturado(&wasm, &c, limites).unwrap_err();
+            assert!(
+                err.contains("no autorizado por 'pide'"),
+                "al revocar {}: {}",
+                revocar,
+                err
+            );
+        }
     }
 }
