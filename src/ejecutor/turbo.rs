@@ -42,6 +42,7 @@ pub(super) struct EstadoTurbo {
     pub(super) caches_http: super::CachesHttp,
     pub(super) colas: super::ColasMapa,
     pub(super) tareas_cron: super::TareasCronMapa,
+    pub(super) fondo_activos: Vec<crate::colas::ManejadorSegundoPlano>,
     pub(super) max_memoria_bytes: usize,
     pub(super) max_combustible: u64,
 }
@@ -1450,6 +1451,7 @@ fn registrar_hostcalls_turbo(
     }
 
     super::turbo_red::registrar_hostcalls_red_turbo(linker, caps)?;
+    super::turbo_estado::registrar_hostcalls_estado_turbo(linker, caps)?;
 
     Ok(())
 }
@@ -1555,6 +1557,27 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
             ) => caps.red,
             ("lux", "https_escuchar" | "tls_escuchar") => caps.red && caps.archivos,
 
+            (
+                "lux",
+                "estado_guardar"
+                | "estado_leer"
+                | "estado_existe"
+                | "estado_borrar"
+                | "kv_poner"
+                | "kv_obtener"
+                | "kv_incrementar"
+                | "kv_cas"
+                | "kv_borrar"
+                | "kv_estadisticas"
+                | "cola_crear"
+                | "cola_enviar"
+                | "cola_consumir_con"
+                | "cola_dlq_leer"
+                | "cola_estadisticas"
+                | "metricas_prometheus"
+                | "recarga_pendiente",
+            ) => caps.estado,
+            ("lux", "enjambre_migrar") => caps.estado && caps.red,
             _ => false,
         };
         if !soportado {
@@ -1736,6 +1759,7 @@ fn ejecutar_modulo_interno(
         caches_http: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         colas: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         tareas_cron: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        fondo_activos: Vec::new(),
         max_memoria_bytes: limites.max_memoria_bytes,
         max_combustible: limites.max_combustible,
     };
@@ -2921,5 +2945,99 @@ muestra "cache=" + st["activo"] + "|" + st["entradas"] + "|" + a_texto(inv)
             out_jit
         );
         assert!(out_jit.contains("cache=verdadero|0|0"), "{}", out_jit);
+    }
+
+    #[test]
+    fn test_turbo_estado_kv_colas_y_metricas_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        let codigo = r#"
+pide consola
+pide estado
+
+funcion handler(msg: mapa<texto>) {
+    sea _ = msg
+}
+
+// 1. Estado persistente
+estado_guardar("nodo", "rpi-ats")
+muestra "est=" + a_texto(estado_existe("nodo")) + "|" + estado_leer("nodo")
+muestra "est_del=" + a_texto(estado_borrar("nodo")) + "|" + a_texto(estado_existe("nodo"))
+
+// 2. KV atómico (poner, obtener, incrementar, CAS, borrar y estadísticas)
+kv_poner("sesion", "v1", 60000)
+sea cas_ok = kv_cas("sesion", "v1", "v2", 60000)
+sea cas_fail = kv_cas("sesion", "v1", "v3", 60000)
+sea c1 = kv_incrementar("hits", 3, 60000)
+sea c2 = kv_incrementar("hits", 4, 60000)
+sea val_s = kv_obtener("sesion")
+sea st_kv = kv_estadisticas()
+sea kv_del = kv_borrar("sesion")
+muestra "kv=" + val_s + "|cas=" + a_texto(cas_ok) + "," + a_texto(cas_fail) + "|cnt=" + a_texto(c1) + "," + a_texto(c2) + "|ent=" + st_kv["entradas"] + "|del=" + a_texto(kv_del)
+
+// 3. Colas internas (crear, enviar, capacidad, estadísticas, DLQ y error controlado)
+cola_crear("trabajos", 2, 1)
+sea e1 = cola_enviar("trabajos", "t1")
+sea e2 = cola_enviar("trabajos", "t2")
+sea e3 = cola_enviar("trabajos", "t3")
+sea st_c = cola_estadisticas("trabajos")
+sea dlq = cola_dlq_leer("trabajos", 5)
+muestra "cola=" + a_texto(e1) + "," + a_texto(e2) + "," + a_texto(e3) + "|pend=" + st_c["pendientes"] + "|rech=" + st_c["rechazados"] + "|dlq=" + dlq
+
+intentar {
+    cola_consumir_con("no_existe", "handler", 1)
+    muestra "NO_DEBE_PASAR"
+} capturar err {
+    muestra "COLA_ERR=" + a_texto(longitud(err) > 0)
+}
+
+// 4. Métricas Prometheus y señal de recarga
+sea prom = metricas_prometheus(0)
+muestra "prom_len=" + a_texto(longitud(prom) > 0)
+muestra prom
+muestra "recarga=" + a_texto(recarga_pendiente())
+"#;
+
+        let (wasm, caps) = compilar_fuente(codigo).expect("debe compilar prueba pide estado");
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm, &caps, vec![], "", limites)
+            .expect("wasmi debe ejecutar pide estado");
+        let out_jit = ejecutar_turbo_capturado(&wasm, &caps, limites)
+            .expect("Cranelift JIT debe ejecutar pide estado");
+
+        let (aot, _) =
+            precompilar_aot_lxz1_con_caps(&wasm, &caps, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot = inspeccionar_aot_lxz1(&aot).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot, &caps_aot, limites)
+            .expect("Cranelift AOT debe ejecutar pide estado");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(out_jit.contains("est=verdadero|rpi-ats"), "{}", out_jit);
+        assert!(out_jit.contains("est_del=verdadero|falso"), "{}", out_jit);
+        assert!(
+            out_jit.contains("kv=v2|cas=verdadero,falso|cnt=3,7|ent=2|del=verdadero"),
+            "{}",
+            out_jit
+        );
+        assert!(
+            out_jit.contains("cola=verdadero,verdadero,falso|pend=2|rech=1|dlq=[]"),
+            "{}",
+            out_jit
+        );
+        assert!(out_jit.contains("COLA_ERR=verdadero"), "{}", out_jit);
+        assert!(!out_jit.contains("NO_DEBE_PASAR"), "{}", out_jit);
+        assert!(out_jit.contains("prom_len=verdadero"), "{}", out_jit);
+        assert!(out_jit.contains("lux_kv_"), "{}", out_jit);
+        assert!(out_jit.contains("trabajos"), "{}", out_jit);
+        assert!(out_jit.contains("recarga=falso"), "{}", out_jit);
+
+        // 5. Revocar pide estado bloquea antes de instanciar (fail-closed)
+        let mut caps_sin_estado = caps.clone();
+        caps_sin_estado.estado = false;
+        let err = ejecutar_turbo_capturado(&wasm, &caps_sin_estado, limites).unwrap_err();
+        assert!(err.contains("no autorizado por 'pide'"), "{}", err);
     }
 }
