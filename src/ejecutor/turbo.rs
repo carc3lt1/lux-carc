@@ -27,6 +27,9 @@ struct EstadoTurbo {
     rutas_archivos: Vec<String>,
     vars_entorno: Vec<String>,
     comandos_sistema: Vec<String>,
+    rutas_base_datos: Vec<String>,
+    base_datos_libre: bool,
+    bd: crate::bd::GestorBd,
     max_combustible: u64,
 }
 
@@ -1139,6 +1142,218 @@ fn registrar_hostcalls_turbo(
             .map_err(|e| format!("Error enlazando comparar_constante en Cranelift: {}", e))?;
     }
 
+    if caps.base_datos {
+        linker
+            .func_wrap(
+                "lux",
+                "db_abrir",
+                |mut caller: Caller<'_, EstadoTurbo>, ruta_ptr: i32| -> i64 {
+                    let ruta = leer_texto_wasm(&mut caller, ruta_ptr);
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_abrir' requiere 'pide base_datos'",
+                        );
+                        return -1;
+                    }
+                    let permitidas = caller.data().rutas_base_datos.clone();
+                    let libre = caller.data().base_datos_libre;
+                    match caller.data_mut().bd.abrir(&ruta, &permitidas, libre) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_abrir en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_ejecutar",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 db_id: i64,
+                 sql_ptr: i32,
+                 params_ptr: i32|
+                 -> i64 {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_ejecutar' requiere 'pide base_datos'",
+                        );
+                        return -1;
+                    }
+                    let sql = leer_texto_wasm(&mut caller, sql_ptr);
+                    let params = leer_lista_textos_wasm(&mut caller, params_ptr);
+                    match caller.data_mut().bd.ejecutar(db_id, &sql, &params) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_ejecutar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_consultar",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 db_id: i64,
+                 sql_ptr: i32,
+                 params_ptr: i32|
+                 -> i32 {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_consultar' requiere 'pide base_datos'",
+                        );
+                        return 0;
+                    }
+                    let sql = leer_texto_wasm(&mut caller, sql_ptr);
+                    let params = leer_lista_textos_wasm(&mut caller, params_ptr);
+                    match caller.data_mut().bd.consultar(db_id, &sql, &params) {
+                        Ok(json) => escribir_texto_wasm(&mut caller, &json),
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_consultar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_consultar_uno",
+                |mut caller: Caller<'_, EstadoTurbo>,
+                 db_id: i64,
+                 sql_ptr: i32,
+                 params_ptr: i32|
+                 -> i32 {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_consultar_uno' requiere 'pide base_datos'",
+                        );
+                        return 0;
+                    }
+                    let sql = leer_texto_wasm(&mut caller, sql_ptr);
+                    let params = leer_lista_textos_wasm(&mut caller, params_ptr);
+                    match caller.data_mut().bd.consultar_uno(db_id, &sql, &params) {
+                        Ok(fila) => {
+                            let pares: Vec<(&str, &str)> =
+                                fila.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            escribir_mapa_textos_wasm(&mut caller, &pares)
+                        }
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_consultar_uno en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_ultimo_id",
+                |mut caller: Caller<'_, EstadoTurbo>, db_id: i64| -> i64 {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_ultimo_id' requiere 'pide base_datos'",
+                        );
+                        return -1;
+                    }
+                    match caller.data().bd.ultimo_id(db_id) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            lanzar_error_host(&mut caller, &e);
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_ultimo_id en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_iniciar",
+                |mut caller: Caller<'_, EstadoTurbo>, db_id: i64| {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_iniciar' requiere 'pide base_datos'",
+                        );
+                        return;
+                    }
+                    if let Err(e) = caller.data_mut().bd.iniciar(db_id) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_iniciar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_confirmar",
+                |mut caller: Caller<'_, EstadoTurbo>, db_id: i64| {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_confirmar' requiere 'pide base_datos'",
+                        );
+                        return;
+                    }
+                    if let Err(e) = caller.data_mut().bd.confirmar(db_id) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_confirmar en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_revertir",
+                |mut caller: Caller<'_, EstadoTurbo>, db_id: i64| {
+                    if !caller.data().caps.base_datos {
+                        lanzar_error_host(
+                            &mut caller,
+                            "permiso denegado: 'db_revertir' requiere 'pide base_datos'",
+                        );
+                        return;
+                    }
+                    if let Err(e) = caller.data_mut().bd.revertir(db_id) {
+                        lanzar_error_host(&mut caller, &e);
+                    }
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_revertir en Cranelift: {}", e))?;
+
+        linker
+            .func_wrap(
+                "lux",
+                "db_cerrar",
+                |mut caller: Caller<'_, EstadoTurbo>, db_id: i64| {
+                    if !caller.data().caps.base_datos {
+                        return;
+                    }
+                    caller.data_mut().bd.cerrar(db_id);
+                },
+            )
+            .map_err(|e| format!("Error enlazando db_cerrar en Cranelift: {}", e))?;
+    }
+
     Ok(())
 }
 
@@ -1173,6 +1388,11 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
                 | "uuid_v4"
                 | "comparar_constante",
             ) => caps.cripto,
+            (
+                "lux",
+                "db_abrir" | "db_ejecutar" | "db_consultar" | "db_consultar_uno" | "db_ultimo_id"
+                | "db_iniciar" | "db_confirmar" | "db_revertir" | "db_cerrar",
+            ) => caps.base_datos,
             _ => false,
         };
         if !soportado {
@@ -1311,6 +1531,9 @@ fn ejecutar_modulo_interno(
         rutas_archivos,
         vars_entorno,
         comandos_sistema,
+        rutas_base_datos: caps.rutas_base_datos.clone(),
+        base_datos_libre: caps.base_datos_libre,
+        bd: crate::bd::GestorBd::default(),
         max_combustible: limites.max_combustible,
     };
     let mut store = Store::new(&engine, estado);
@@ -1998,5 +2221,124 @@ intentar {
         caps_sin_cripto.cripto = false;
         let err_c = ejecutar_turbo_capturado(&wasm_c, &caps_sin_cripto, limites).unwrap_err();
         assert!(err_c.contains("no autorizado por 'pide'"), "{}", err_c);
+    }
+
+    #[test]
+    fn test_turbo_base_datos_paridad_wasmi_jit_aot() {
+        let limites = LimitesEjecucion {
+            max_memoria_bytes: 32 * 1024 * 1024,
+            max_combustible: 500_000_000,
+        };
+
+        // 1. Paridad completa sobre :memory: (CRUD, transacciones commit/rollback, JSON, mapa y sandbox)
+        let cod_mem = r#"
+pide consola
+pide base_datos ":memory:"
+
+sea db = db_abrir(":memory:")
+db_ejecutar(db, "CREATE TABLE sensores (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT NOT NULL, valor INTEGER NOT NULL)", [])
+
+db_iniciar(db)
+sea n1 = db_ejecutar(db, "INSERT INTO sensores (nombre, valor) VALUES (?, ?)", ["solar", "1240"])
+sea id1 = db_ultimo_id(db)
+sea n2 = db_ejecutar(db, "INSERT INTO sensores (nombre, valor) VALUES (?, ?)", ["bateria", "98"])
+sea id2 = db_ultimo_id(db)
+db_confirmar(db)
+
+db_iniciar(db)
+db_ejecutar(db, "INSERT INTO sensores (nombre, valor) VALUES (?, ?)", ["fantasma", "0"])
+db_revertir(db)
+
+sea filas = db_consultar(db, "SELECT id, nombre, valor FROM sensores ORDER BY id ASC", [])
+sea uno = db_consultar_uno(db, "SELECT nombre, valor FROM sensores WHERE id = ?", [a_texto(id1)])
+
+muestra "ins=" + a_texto(n1) + "," + a_texto(n2) + "|ids=" + a_texto(id1) + "," + a_texto(id2)
+muestra "filas=" + filas
+muestra "uno=" + uno["nombre"] + ":" + uno["valor"]
+
+intentar {
+    db_abrir("no_autorizada.db")
+    muestra "NO_DEBE_ABRIR"
+} capturar e {
+    muestra "SANDBOX_BD_ERR=" + a_texto(longitud(e) > 0)
+}
+
+db_cerrar(db)
+"#;
+        let (wasm_m, caps_m) = compilar_fuente(cod_mem).expect("debe compilar prueba base_datos");
+        let out_wasmi = ejecutar_wasm_capturado_con_limites(&wasm_m, &caps_m, vec![], "", limites)
+            .expect("wasmi debe ejecutar base_datos");
+        let out_jit = ejecutar_turbo_capturado(&wasm_m, &caps_m, limites)
+            .expect("Cranelift JIT debe ejecutar base_datos");
+
+        let (aot_m, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_m, &caps_m, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_m = inspeccionar_aot_lxz1(&aot_m).unwrap();
+        let out_aot = ejecutar_turbo_capturado(&aot_m, &caps_aot_m, limites)
+            .expect("Cranelift AOT debe ejecutar base_datos");
+
+        assert_eq!(out_wasmi, out_jit);
+        assert_eq!(out_wasmi, out_aot);
+        assert!(out_jit.contains("ins=1,1|ids=1,2"), "{}", out_jit);
+        assert!(out_jit.contains("solar"), "{}", out_jit);
+        assert!(!out_jit.contains("fantasma"), "{}", out_jit);
+        assert!(out_jit.contains("uno=solar:1240"), "{}", out_jit);
+        assert!(out_jit.contains("SANDBOX_BD_ERR=verdadero"), "{}", out_jit);
+        assert!(!out_jit.contains("NO_DEBE_ABRIR"), "{}", out_jit);
+
+        // 2. Persistencia real en archivo autorizado entre ejecución JIT y lectura AOT
+        let dir_tmp = std::env::temp_dir().join(format!(
+            "lux_turbo_bd_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir_tmp).unwrap();
+        let ruta_db = dir_tmp.join("estado.db");
+        let ruta_str = ruta_db.to_string_lossy().replace('\\', "/");
+
+        let cod_escribir = format!(
+            r#"
+pide consola
+pide base_datos "{ruta}"
+sea db = db_abrir("{ruta}")
+db_ejecutar(db, "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)", [])
+db_ejecutar(db, "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", ["motor", "cranelift-v5.5"])
+db_cerrar(db)
+muestra "ok_write"
+"#,
+            ruta = ruta_str
+        );
+        let cod_leer = format!(
+            r#"
+pide consola
+pide base_datos "{ruta}"
+sea db = db_abrir("{ruta}")
+sea fila = db_consultar_uno(db, "SELECT v FROM kv WHERE k = ?", ["motor"])
+db_cerrar(db)
+muestra "leido=" + fila["v"]
+"#,
+            ruta = ruta_str
+        );
+
+        let (wasm_w, caps_w) = compilar_fuente(&cod_escribir).expect("compilar escritura db");
+        let out_w = ejecutar_turbo_capturado(&wasm_w, &caps_w, limites).expect("JIT escribe db");
+        assert!(out_w.contains("ok_write"), "{}", out_w);
+
+        let (wasm_r, caps_r) = compilar_fuente(&cod_leer).expect("compilar lectura db");
+        let (aot_r, _) =
+            precompilar_aot_lxz1_con_caps(&wasm_r, &caps_r, limites, NIVEL_ZSTD_DEFECTO).unwrap();
+        let caps_aot_r = inspeccionar_aot_lxz1(&aot_r).unwrap();
+        let out_r = ejecutar_turbo_capturado(&aot_r, &caps_aot_r, limites).expect("AOT lee db");
+        assert!(out_r.contains("leido=cranelift-v5.5"), "{}", out_r);
+
+        let _ = std::fs::remove_dir_all(&dir_tmp);
+
+        // 3. Revocar pide base_datos bloquea antes de instanciar (fail-closed)
+        let mut caps_sin_bd = caps_m.clone();
+        caps_sin_bd.base_datos = false;
+        let err = ejecutar_turbo_capturado(&wasm_m, &caps_sin_bd, limites).unwrap_err();
+        assert!(err.contains("no autorizado por 'pide'"), "{}", err);
     }
 }
