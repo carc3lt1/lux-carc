@@ -1237,8 +1237,8 @@ fn mostrar_ayuda() {
     println!(
         "Lux v{} [CARC3LT] - Lenguaje independiente y compilador seguro a WebAssembly\n\n\
          Uso:\n\
-           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--target <wasm|edge>] [--verificar] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]\n\
-                                                      Compila, valida y opcionalmente firma (.wasm) o blinda (.luxb) según lux.toml\n\
+           lux construir [--manifiesto <ruta>] [--perfil <nombre>] [--salida <ruta>] [--target <wasm|edge>] [--verificar] [--zstd|--aot] [--nivel <1-19>] [--firmar|--sin-firma] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave <ruta>] [--autor <texto>]\n\
+                                                      Compila, valida y opcionalmente comprime/precompila AOT (LXZ1 .lxz), firma (.wasm) o blinda (.luxb) según lux.toml\n\
            lux boveda generar-llave [-o <ruta>]       Genera llave simétrica de 256 bits (stdout hex o archivo 0600)\n\
            lux boveda sellar <app.wasm> -o <app.luxb> (--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>) [--clave <key>] [--autor <txt>]\n\
                                                       Empaqueta un .wasm en bóveda binaria .luxb cifrada y firmada\n\
@@ -1252,10 +1252,10 @@ fn mostrar_ayuda() {
                                                       Supervisor nativo de servicios en segundo plano\n\
            lux servicio logs <nombre> [--lineas N] [--seguir | -f]\n\
                                                       Muestra últimas líneas o sigue en vivo el log de un servicio\n\
-           lux ejecutar [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>|--llave-remota <h:p> --servidor-pub <@hex|ruta> [--identidad-nodo <key>] [--relay-boveda <h:p>]] [archivo.lux|.wasm|.luxb] [args...]\n\
-                                                      Ejecuta en sandbox WASM (archivo .lux/.wasm/.luxb o desde lux.toml)\n\
+           lux ejecutar [--turbo] [--manifiesto <ruta>] [--perfil <nombre>] [--max-memoria MB] [--max-pasos N] [--exigir-firma] [--clave-publica <@hex|ruta>] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>|--llave-remota <h:p> --servidor-pub <@hex|ruta> [--identidad-nodo <key>] [--relay-boveda <h:p>]] [archivo.lux|.wasm|.lxz|.luxb] [args...]\n\
+                                                      Ejecuta en sandbox WASM (wasmi, Cranelift JIT con --turbo o AOT LXZ1 .lxz automático; archivo o lux.toml)\n\
            lux correr [opciones] [archivo] [args...]  Alias de 'lux ejecutar'\n\
-           lux auditar <archivo.lux|.wasm|.luxb> [--json]\n\
+           lux auditar <archivo.lux|.wasm|.lxz|.luxb> [--json]\n\
                                                       Audita permisos, riesgo y firma sin descifrar ni ejecutar\n\
            lux probar [ruta] [--json] [--filtro txt]  Ejecuta pruebas en sandbox y funciones prueba_*()\n\
            lux compilar <archivo.lux> [salida] [-o <salida>] [--target <wasm|edge>] [--firmar] [--blindar] [--llave-archivo <ruta>|--llave-env <VAR>|--frase-env <VAR>] [--clave ruta] [--autor texto]\n\
@@ -1267,7 +1267,7 @@ fn mostrar_ayuda() {
            lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]\n\
                                                       Verifica sello Ed25519 e integridad SHA-256 sin descifrar\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
-           lux inspeccionar <archivo.wasm|.luxb>      Audita permisos, imports/exports o cabecera .luxb\n\
+           lux inspeccionar <archivo.wasm|.lxz|.luxb> Audita permisos, imports/exports o cabecera LXZ1/.luxb\n\
            lux vigilar <archivo.lux> [--auto-sanar] [--espera-ms N] [--limpiar] [args...]\n\
                                                       Hot-Swapping en caliente (preserva sockets/estado) e Inmunidad\n\
            lux vigilar --reiniciar <archivo.lux> [--espera-ms N] [--limpiar] [-- args...]\n\
