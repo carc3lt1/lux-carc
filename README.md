@@ -6,9 +6,9 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.5.0-informational.svg" alt="Lux v5.5.0" /></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/badge/VS%20Code-v5.5.0-007ACC?logo=visual-studio-code&logoColor=white" alt="VS Code Marketplace" /></a>
-  <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.5.0-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.6.0-informational.svg" alt="Lux v5.6.0" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/badge/VS%20Code-v5.6.0-007ACC?logo=visual-studio-code&logoColor=white" alt="VS Code Marketplace" /></a>
+  <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.6.0-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-485%20en%20verde-brightgreen.svg" alt="485 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="https://lux.carc3lt.com/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
@@ -77,8 +77,13 @@ cargo build --release
 
 ---
 
-## Características principales (v5.5.0)
+## Características principales (v5.6.0)
 
+* **Paridad 100 % en Motor Cranelift (`--turbo` / `--aot` `LXZ1`, `v5.6.0`):**
+  * **179/179 hostcalls portados con paridad verificada `wasmi` ↔ Cranelift JIT ↔ AOT `LXZ1`:** `base_datos` (SQLite), `red` (62 hostcalls HTTP/HTTPS/TCP/TLS/WS/MQTT/Edge en `turbo_red.rs`), `estado` (18 hostcalls KV/colas/DLQ/Prometheus/enjambre en `turbo_estado.rs`), `kernel` (24 hostcalls microkernel/IPC/memoria compartida en `turbo_kernel.rs`), `luxnet` (17 hostcalls LXP/1 y salas en `turbo_luxnet.rs`), y `puente`, `docker` y `cronos` (16 hostcalls en `turbo_integracion.rs`).
+  * **Validación E2E y seguridad *fail-closed*:** 13 suites dedicadas confirman salida idéntica entre los tres modos y revocación estricta de capacidades antes de instanciar.
+  * **Rendimiento real en ARM64 (`--release --features turbo`, proceso completo con fuel activo):** en 4M–15M iteraciones, Cranelift JIT alcanza `1.4x`–`1.7x` y AOT `LXZ1` alcanza `1.8x`–`1.9x` frente a `wasmi` (`109.7 ms` vs `204.8 ms` en 15M iteraciones), ganando desde el arranque en cargas cortas (`1.2x` en 400k iteraciones).
+  * **CLI sincronizado:** `lux --help` documenta `--turbo`, `--zstd`, `--aot`, `--nivel <1-19>` y soporte de artefactos `.lxz` en `construir`, `ejecutar`, `auditar` e `inspeccionar`.
 * **Motor Cranelift JIT/AOT (`--turbo` / `--aot`), Contenedores `LXZ1` (Zstd) y `mimalloc` (`v5.5.0`):**
   * **Compresión `LXZ1` con Zstd y SHA-256 (`src/compresion.rs`):** comprime artefactos `.wasm`, código máquina precompilado Cranelift (`LXA1`, hasta ~98 % de ahorro) y binarios autónomos `LUXPACK1` con verificación de integridad SHA-256 y protección anti-bomba de descompresión (`--zstd`).
   * **Motor Cranelift nativo (`--features turbo`, `src/ejecutor/turbo.rs`):** ejecución JIT (`--turbo`) y precompilación AOT (`--aot`, aceleraciones de ~400x–670x en bucles intensivos frente a `wasmi`) con paridad de ABI, combustible, sandbox *fail-closed* y hostcalls activos para `consola`, `teclado`, `archivos` (`sandbox_fs`), `sistema` (argumentos, lista blanca de comandos y shell), `entorno`, `tiempo` (`ahora_ms`, `dormir`) y `cripto` (`ring`).

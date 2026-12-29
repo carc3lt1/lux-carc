@@ -1,3 +1,9 @@
+## [5.6.0] - 2026-12-28
+
+### Paridad completa en motor Cranelift (179/179 hostcalls)
+- **100 % de paridad `wasmi` ↔ Cranelift (`--turbo` JIT y `--aot` `LXZ1`):** soporte completo para `pide base_datos` (SQLite), `pide red` (62 hostcalls HTTP/HTTPS/TCP/TLS/WS/MQTT/Edge), `pide estado` (18 hostcalls KV/colas/DLQ/Prometheus/enjambre), `pide kernel` (24 hostcalls microkernel/IPC/memoria compartida), `pide luxnet` (17 hostcalls LXP/1 y salas), `pide puente` (7), `pide docker` (5) y `pide cronos` (4).
+- **Ayuda CLI sincronizada:** `lux --help` documenta `--turbo`, `--zstd`, `--aot`, `--nivel <1-19>` y artefactos `.lxz` en `construir`, `ejecutar`, `auditar` e `inspeccionar`.
+
 ## [5.5.0] - 2026-12-28
 
 ### Motor nativo, rendimiento y compresión
