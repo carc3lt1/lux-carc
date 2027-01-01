@@ -79,7 +79,7 @@ let compiladorPromesa = null;
 async function cargarCompilador() {
   if (!compiladorPromesa) {
     compiladorPromesa = (async () => {
-      const resp = await fetch("./lux_playground.wasm?v=5.6.0-r2");
+      const resp = await fetch("./lux_playground.wasm?v=5.6.0-r3");
       if (!resp.ok) {
         throw new Error(`No se pudo descargar lux_playground.wasm (HTTP ${resp.status})`);
       }
@@ -232,7 +232,10 @@ function generarUuidV4() {
 }
 
 function extraerPromptDeStdout(stdout) {
-  const lineas = String(stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lineas = String(stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("❯ "));
   return lineas.length > 0 ? lineas[lineas.length - 1] : "Ingresa un valor para leer():";
 }
 
@@ -333,6 +336,7 @@ function crearEntornoEjecucion(ctx) {
     ? encoder.encode(ctx.stdinTexto)
     : encoder.encode((ctx.stdinLineas || []).map((l) => `${l}\n`).join(""));
   let stdinPos = 0;
+  let stdinEcoBuf = [];
 
   if (ctx.importsSet.has("wasi_snapshot_preview1.fd_write")) {
     wasiHost.fd_write = (_fd, iovsPtr, iovsLen, nwrittenPtr) => {
@@ -384,8 +388,21 @@ function crearEntornoEjecucion(ctx) {
           if (ptr + k < u8.length) u8[ptr + k] = b;
           totalLeido += 1;
           if (b === 0x0a) {
+            if (!stdinModoLote) {
+              stdout += decoder.decode();
+              const ecoTxt = decoder.decode(new Uint8Array(stdinEcoBuf));
+              stdinEcoBuf = [];
+              const pref = stdout.length > 0 && !stdout.endsWith("\n") ? "\n" : "";
+              const lineaEco = `${pref}❯ ${ecoTxt}\n`;
+              if (totalBytes < MAX_STDOUT_BYTES) {
+                stdout += lineaEco;
+                totalBytes += encoder.encode(lineaEco).length;
+              }
+            }
             finLinea = true;
             break;
+          } else if (!stdinModoLote && b !== 0x0d) {
+            stdinEcoBuf.push(b);
           }
         }
       }

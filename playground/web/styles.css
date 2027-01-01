@@ -441,17 +441,56 @@ button:disabled {
 }
 
 @media (max-width: 860px) {
+  .caps-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 7px 12px;
+  }
+  .caps-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .caps-bar > * {
+    flex-shrink: 0;
+  }
   .workspace {
     grid-template-columns: 1fr;
   }
   .host-grid {
     grid-template-columns: 1fr;
   }
-  .pane {
-    min-height: 300px;
+  .workspace > .pane {
+    min-height: 280px;
+  }
+  .right-col .pane {
+    min-height: auto;
+  }
+  .output {
+    min-height: 76px;
+    max-height: 280px;
   }
   .editor-layer, .editor-gutter {
-    font-size: 0.84rem;
+    font-size: 0.82rem;
+  }
+  .editor-input {
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+}
+
+@media (max-width: 600px) {
+  .editor-layer, .editor-gutter {
+    font-size: 0.77rem;
+  }
+  .editor-gutter {
+    min-width: 34px;
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+  .editor-layer {
+    padding-left: 8px;
+    padding-right: 8px;
   }
 }
 

@@ -335,13 +335,19 @@ function sincronizarScroll() {
   editorGutter.scrollTop = editor.scrollTop;
 }
 
+function fijarEjecucionEnCurso(activo) {
+  if (btnEjecutar) btnEjecutar.disabled = Boolean(activo);
+  if (btnEjecutarInline) btnEjecutarInline.disabled = Boolean(activo);
+}
+
 function actualizarCursor() {
   const pos = editor.selectionStart || 0;
   const antes = editor.value.slice(0, pos);
   const partes = antes.split("\n");
   const ln = partes.length;
   const col = partes[partes.length - 1].length + 1;
-  cursorPosEl.textContent = `Ln ${ln}, Col ${col} · Ctrl+Enter`;
+  const sufijo = window.innerWidth <= 860 ? "" : " · Ctrl+Enter";
+  cursorPosEl.textContent = `Ln ${ln}, Col ${col}${sufijo}`;
 }
 
 function cargarEstadoHostInicial() {
@@ -423,7 +429,7 @@ function clasificarCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.6.0-r2");
+  worker = new Worker("worker.js?v=5.6.0-r3");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -436,7 +442,7 @@ function crearWorker() {
   };
   worker.onerror = (ev) => {
     limpiarTimer();
-    btnEjecutar.disabled = false;
+    fijarEjecucionEnCurso(false);
     estadoEl.textContent = "Error del Worker";
     mostrarSalida(`Error interno del Worker: ${ev.message}`, "err");
   };
@@ -469,13 +475,19 @@ function ocultarTerminalEntrada() {
 function mostrarTerminalEntrada(sesion, promptTexto) {
   esperaEntradaSesion = sesion;
   if (!terminalStdinBar || !terminalStdinInput) return;
+  const estabaOculta = terminalStdinBar.classList.contains("hidden");
   const num = sesion.stdinLineas.length + 1;
   if (terminalStdinBadge) terminalStdinBadge.textContent = `stdin #${num}`;
   if (terminalStdinPrompt) terminalStdinPrompt.textContent = promptTexto || "Ingresa un valor para leer():";
+  terminalStdinInput.placeholder = "Escribe y pulsa Enter...";
   terminalStdinInput.value = "";
   terminalStdinBar.classList.remove("hidden");
-  terminalStdinBar.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  terminalStdinInput.focus();
+  if (estabaOculta) {
+    terminalStdinBar.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  if (document.activeElement !== terminalStdinInput) {
+    terminalStdinInput.focus({ preventScroll: !estabaOculta });
+  }
 }
 
 function enviarEntradaTerminal(esEof) {
@@ -485,13 +497,19 @@ function enviarEntradaTerminal(esEof) {
     return;
   }
   const valor = terminalStdinInput ? terminalStdinInput.value : "";
-  ocultarTerminalEntrada();
+  esperaEntradaSesion = null;
   if (esEof) {
     sesion.stdinEof = true;
+    ocultarTerminalEntrada();
   } else {
     sesion.stdinLineas.push(valor);
+    if (terminalStdinInput) {
+      terminalStdinInput.value = "";
+      terminalStdinInput.placeholder = "Procesando...";
+      terminalStdinInput.focus({ preventScroll: true });
+    }
   }
-  btnEjecutar.disabled = true;
+  fijarEjecucionEnCurso(true);
   estadoEl.textContent = "Ejecutando en WebAssembly...";
   estadoEjecucionEl.textContent = "Ejecutando...";
   programarTimerEjecucion(sesion.id);
@@ -643,7 +661,7 @@ function manejarRespuesta(res) {
   if (res.id !== reqId) return;
   limpiarTimer();
   limpiarAccionesRapidas();
-  btnEjecutar.disabled = false;
+  fijarEjecucionEnCurso(false);
 
   if (res.fatal) {
     ultimoWasm = null;
@@ -672,7 +690,7 @@ function manejarRespuesta(res) {
   btnDescargar.disabled = false;
 
   if (res.necesitaEntrada && ejecucionActiva && ejecucionActiva.id === res.id) {
-    btnEjecutar.disabled = false;
+    fijarEjecucionEnCurso(false);
     estadoEl.textContent = "Esperando entrada en la consola...";
     estadoEjecucionEl.textContent = "Esperando stdin";
     mostrarSalida(res.stdoutParcial || "(Programa esperando lectura de teclado...)", "ok");
@@ -766,7 +784,7 @@ function ejecutar() {
   if (!worker) crearWorker();
   reqId += 1;
   const actual = reqId;
-  btnEjecutar.disabled = true;
+  fijarEjecucionEnCurso(true);
   ocultarTerminalEntrada();
   limpiarAccionesRapidas();
   estadoEl.textContent = "Compilando en WebAssembly...";
@@ -804,7 +822,7 @@ function programarTimerEjecucion(actual) {
   timerId = setTimeout(() => {
     if (actual !== reqId) return;
     crearWorker();
-    btnEjecutar.disabled = false;
+    fijarEjecucionEnCurso(false);
     estadoEl.textContent = "Tiempo agotado";
     estadoEjecucionEl.textContent = "Timeout";
     mostrarSalida(
@@ -1210,7 +1228,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.6.0-r2");
+    espWorker = new Worker("worker.js?v=5.6.0-r3");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);
