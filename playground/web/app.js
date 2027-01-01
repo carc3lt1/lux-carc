@@ -98,9 +98,8 @@ const SINTAXIS_RAPIDA = [
   {
     titulo: "Declarar permisos (pide)",
     tag: "seguridad",
-    claves: "pide permisos consola teclado archivos cripto cronos sandbox",
-    codigo: `pide consola
-pide teclado`
+    claves: "pide permisos consola teclado archivos cripto cronos sandbox agrupado",
+    codigo: `pide consola, teclado, cripto`
   },
   {
     titulo: "Variables, constantes e interpolación",
@@ -111,12 +110,19 @@ sea contador = 10
 muestra "\${PROYECTO} -> \${contador}"`
   },
   {
-    titulo: "Leer teclado y convertir",
+    titulo: "Leer teclado con mensaje",
     tag: "teclado",
-    claves: "leer teclado stdin a_entero a_decimal a_texto input",
-    codigo: `muestra "Ingresa un número:"
-sea n = a_entero(leer())
-muestra "Doble: \${n * 2}"`
+    claves: "leer leer_entero leer_decimal teclado stdin prompt input muestra",
+    codigo: `sea nombre = leer("Tu nombre:")
+sea edad = leer_entero("Tu edad:")
+muestra "Hola", nombre, "| Próximo año:", edad + 1`
+  },
+  {
+    titulo: "Tubería |> y muestra múltiple",
+    tag: "ergonomía",
+    claves: "tuberia pipe |> encadenar muestra varios argumentos texto",
+    codigo: `sea limpio = "  hola lux  " |> recortar |> a_mayusculas |> reemplazar("LUX", "WASM")
+muestra "Resultado:", limpio, "| Largo:", longitud(limpio)`
   },
   {
     titulo: "Condicional si / sino",
@@ -429,7 +435,7 @@ function clasificarCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.6.0-r3");
+  worker = new Worker("worker.js?v=5.6.0-r4");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -1228,7 +1234,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.6.0-r3");
+    espWorker = new Worker("worker.js?v=5.6.0-r4");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);

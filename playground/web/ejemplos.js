@@ -212,23 +212,19 @@ mientras pasos < 4 {
     id: "teclado_intercambio",
     titulo: "12. Teclado interactivo: Intercambiar dos números",
     esperaCompilar: true,
-    codigo: `// Prueba la consola interactiva inline (sin ventanas emergentes).
-pide consola
-pide teclado
+    codigo: `// Ergonomía Lux: pide agrupado, leer_entero("mensaje") y muestra múltiple.
+pide consola, teclado
 
-muestra "Ingresa el valor del primer número:"
-sea num1 = a_entero(leer())
+sea num1 = leer_entero("Ingresa el primer número:")
+sea num2 = leer_entero("Ingresa el segundo número:")
 
-muestra "Ingresa el valor del segundo número:"
-sea num2 = a_entero(leer())
-
-muestra "Antes   -> num1: \${num1}, num2: \${num2}"
+muestra "Antes   -> num1:", num1, "| num2:", num2
 
 sea aux = num1
 num1 = num2
 num2 = aux
 
-muestra "Después -> num1: \${num1}, num2: \${num2}"
+muestra "Después -> num1:", num1, "| num2:", num2
 `
   }
 ];

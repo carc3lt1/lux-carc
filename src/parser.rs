@@ -157,6 +157,8 @@ fn nombre_regla_legible(regla: &Rule) -> String {
         }
         Rule::op_rango => "operador de rango ('..' o '..=')".to_string(),
         Rule::llamada_funcion => "llamada a función".to_string(),
+        Rule::op_tuberia => "operador tubería ('|>')".to_string(),
+        Rule::paso_tuberia => "función destino de '|>'".to_string(),
         otra => format!("{:?}", otra),
     }
 }
@@ -227,7 +229,9 @@ pub fn parsear_segmentos(codigo: &str) -> Result<Vec<(Sentencia, String)>, Strin
     for pair in programa_pair.into_inner() {
         if pair.as_rule() == Rule::sentencia {
             let fuente = pair.as_span().as_str().to_string();
-            salida.push((parsear_sentencia(pair)?, fuente));
+            for sent in parsear_sentencias(pair)? {
+                salida.push((sent, fuente.clone()));
+            }
         }
     }
 
@@ -294,34 +298,46 @@ fn parsear_bloque(pair: Pair<Rule>) -> Result<Vec<Sentencia>, String> {
     let mut sentencias = Vec::new();
     for p in pair.into_inner() {
         if p.as_rule() == Rule::sentencia {
-            sentencias.push(parsear_sentencia(p)?);
+            sentencias.extend(parsear_sentencias(p)?);
         }
     }
     Ok(sentencias)
 }
 
-fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
+fn parsear_sentencias(pair: Pair<Rule>) -> Result<Vec<Sentencia>, String> {
     let _guardia = GuardiaProfundidad::entrar(linea_de(&pair))?;
     let comando = pair.into_inner().next().unwrap();
+    if comando.as_rule() == Rule::pedir_capacidad {
+        let mut salida = Vec::new();
+        for item in comando.into_inner() {
+            if item.as_rule() == Rule::item_capacidad {
+                let item_linea = linea_de(&item);
+                let mut capacidad = String::new();
+                let mut recurso = None;
+                for p in item.into_inner() {
+                    match p.as_rule() {
+                        Rule::identificador => capacidad = p.as_str().to_string(),
+                        Rule::texto => recurso = Some(desescapar(p.as_str())),
+                        _ => {}
+                    }
+                }
+                salida.push(Sentencia::Pide {
+                    capacidad,
+                    recurso,
+                    linea: item_linea,
+                });
+            }
+        }
+        return Ok(salida);
+    }
+    Ok(vec![parsear_comando(comando)?])
+}
+
+fn parsear_comando(comando: Pair<Rule>) -> Result<Sentencia, String> {
     let linea = linea_de(&comando);
 
     match comando.as_rule() {
-        Rule::pedir_capacidad => {
-            let mut capacidad = String::new();
-            let mut recurso = None;
-            for p in comando.into_inner() {
-                match p.as_rule() {
-                    Rule::identificador => capacidad = p.as_str().to_string(),
-                    Rule::texto => recurso = Some(desescapar(p.as_str())),
-                    _ => {}
-                }
-            }
-            Ok(Sentencia::Pide {
-                capacidad,
-                recurso,
-                linea,
-            })
-        }
+        Rule::pedir_capacidad => unreachable!("pedir_capacidad se expande en parsear_sentencias"),
         Rule::sentencia_importar => {
             let mut ruta = String::new();
             let mut alias = None;
@@ -560,16 +576,45 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
             })
         }
         Rule::llamada_muestra => {
-            let mut valor = None;
+            let mut valores = Vec::new();
             for p in comando.into_inner() {
                 if p.as_rule() == Rule::expresion {
-                    valor = Some(parsear_expr(p)?);
+                    valores.push(parsear_expr(p)?);
                 }
             }
-            Ok(Sentencia::Muestra {
-                valor: valor.unwrap(),
-                linea,
-            })
+            let valor = if valores.len() == 1 {
+                valores.into_iter().next().unwrap()
+            } else {
+                let mut iter = valores.into_iter();
+                let primero = iter.next().unwrap();
+                let l0 = primero.linea();
+                let mut acum = Expr::Llamada {
+                    nombre: "a_texto".to_string(),
+                    argumentos: vec![primero],
+                    linea: l0,
+                };
+                for expr in iter {
+                    let lx = expr.linea();
+                    let con_espacio = Expr::Binaria {
+                        izq: Box::new(acum),
+                        op: OpBinario::Suma,
+                        der: Box::new(Expr::Texto(" ".to_string(), lx)),
+                        linea: lx,
+                    };
+                    acum = Expr::Binaria {
+                        izq: Box::new(con_espacio),
+                        op: OpBinario::Suma,
+                        der: Box::new(Expr::Llamada {
+                            nombre: "a_texto".to_string(),
+                            argumentos: vec![expr],
+                            linea: lx,
+                        }),
+                        linea: lx,
+                    };
+                }
+                acum
+            };
+            Ok(Sentencia::Muestra { valor, linea })
         }
         Rule::condicional => {
             let mut condicion = None;
@@ -626,7 +671,7 @@ fn parsear_sentencia(pair: Pair<Rule>) -> Result<Sentencia, String> {
                         let cuerpo_pair = r_inner.next().unwrap();
                         let cuerpo = match cuerpo_pair.as_rule() {
                             Rule::bloque => parsear_bloque(cuerpo_pair)?,
-                            Rule::sentencia => vec![parsear_sentencia(cuerpo_pair)?],
+                            Rule::sentencia => parsear_sentencias(cuerpo_pair)?,
                             _ => unreachable!(),
                         };
                         match pat_pair.as_rule() {
@@ -818,6 +863,49 @@ fn parsear_expr(pair: Pair<Rule>) -> Result<Expr, String> {
     let linea = linea_de(&pair);
     match pair.as_rule() {
         Rule::expresion | Rule::primario => parsear_expr(pair.into_inner().next().unwrap()),
+        Rule::expr_tuberia | Rule::expr_tuberia_stmt => {
+            let mut inner = pair.into_inner();
+            let mut expr = parsear_expr(inner.next().unwrap())?;
+            while let Some(op_pair) = inner.next() {
+                debug_assert_eq!(op_pair.as_rule(), Rule::op_tuberia);
+                let paso = inner.next().unwrap();
+                let paso_linea = linea_de(&paso);
+                let detalle = paso.into_inner().next().unwrap();
+                match detalle.as_rule() {
+                    Rule::identificador => {
+                        expr = Expr::Llamada {
+                            nombre: detalle.as_str().to_string(),
+                            argumentos: vec![expr],
+                            linea: paso_linea,
+                        };
+                    }
+                    Rule::llamada_funcion => {
+                        let mut fn_inner = detalle.into_inner();
+                        let nombre = fn_inner.next().unwrap().as_str().to_string();
+                        let mut argumentos = vec![expr];
+                        if let Some(args_pair) = fn_inner.next() {
+                            for arg in args_pair.into_inner() {
+                                if arg.as_rule() == Rule::expresion {
+                                    argumentos.push(parsear_expr(arg)?);
+                                }
+                            }
+                        }
+                        expr = Expr::Llamada {
+                            nombre,
+                            argumentos,
+                            linea: paso_linea,
+                        };
+                    }
+                    otra => {
+                        return Err(format!(
+                            "Línea {}: paso de tubería '|>' inesperado {:?}",
+                            paso_linea, otra
+                        ));
+                    }
+                }
+            }
+            Ok(expr)
+        }
         Rule::expr_o
         | Rule::expr_y
         | Rule::expr_bit_o

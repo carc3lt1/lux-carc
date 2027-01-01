@@ -79,7 +79,7 @@ let compiladorPromesa = null;
 async function cargarCompilador() {
   if (!compiladorPromesa) {
     compiladorPromesa = (async () => {
-      const resp = await fetch("./lux_playground.wasm?v=5.6.0-r3");
+      const resp = await fetch("./lux_playground.wasm?v=5.6.0-r4");
       if (!resp.ok) {
         throw new Error(`No se pudo descargar lux_playground.wasm (HTTP ${resp.status})`);
       }

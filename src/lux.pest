@@ -23,7 +23,8 @@ sentencia = {
 
 bloque = { "{" ~ sentencia* ~ "}" }
 
-pedir_capacidad = { kw_pide ~ identificador ~ texto? }
+pedir_capacidad = { kw_pide ~ item_capacidad ~ ("," ~ item_capacidad)* }
+item_capacidad = { identificador ~ texto? }
 sentencia_importar = { kw_importar ~ texto ~ (kw_como ~ identificador)? }
 
 declaracion_estructura = { kw_estructura ~ identificador ~ "{" ~ miembro_estructura+ ~ "}" }
@@ -51,7 +52,8 @@ declaracion_sea = { (kw_sea | kw_fijo) ~ identificador ~ (":" ~ tipo)? ~ "=" ~ e
 op_asignacion = @{ "+=" | "-=" | "*=" | "/=" | "%=" | "=" ~ !"=" }
 asignacion_acceso = { identificador ~ acceso+ ~ op_asignacion ~ expresion }
 asignacion = { identificador ~ op_asignacion ~ expresion }
-llamada_muestra = { kw_muestra ~ expresion }
+inicio_rama_coincidir = _{ (comodin | lista_patrones) ~ "=>" }
+llamada_muestra = { kw_muestra ~ expresion ~ ("," ~ !inicio_rama_coincidir ~ expresion)* }
 
 condicional = { kw_si ~ expresion ~ bloque ~ rama_sino_si* ~ rama_sino? }
 rama_sino_si = { kw_sino ~ kw_si ~ expresion ~ bloque }
@@ -70,11 +72,15 @@ sentencia_lanzar = { kw_lanzar ~ expresion }
 sentencia_retorna = { kw_retorna ~ expresion? }
 sentencia_romper = { kw_romper }
 sentencia_continuar = { kw_continuar }
-sentencia_expr = { llamada_metodo_stmt | llamada_funcion }
+sentencia_expr = { expr_tuberia_stmt | llamada_metodo_stmt | llamada_funcion }
+expr_tuberia_stmt = { expr_o ~ (op_tuberia ~ paso_tuberia)+ }
 llamada_metodo_stmt = { primario ~ postfijo_op+ }
 
 // Precedencia real de menor a mayor
-expresion = { expr_o }
+expresion = { expr_tuberia }
+expr_tuberia = { expr_o ~ (op_tuberia ~ paso_tuberia)* }
+op_tuberia = @{ "|>" }
+paso_tuberia = { llamada_funcion | identificador }
 expr_o = { expr_y ~ (op_o ~ expr_y)* }
 expr_y = { expr_bit_o ~ (op_y ~ expr_bit_o)* }
 expr_bit_o = { expr_bit_xor ~ (op_bit_o ~ expr_bit_xor)* }
@@ -126,7 +132,7 @@ lista_argumentos = { expresion ~ ("," ~ expresion)* ~ ","? }
 
 op_o = @{ "o" ~ !id_cont | "||" }
 op_y = @{ "y" ~ !id_cont | "&&" }
-op_bit_o = @{ "|" ~ !"|" }
+op_bit_o = @{ "|" ~ !("|" | ">") }
 op_bit_xor = @{ "^" }
 op_bit_y = @{ "&" ~ !"&" }
 op_igualdad = { "==" | "!=" }

@@ -26,6 +26,9 @@ const FUNCIONES_ESPECIALES: &[&str] = &[
     "longitud",
     "agregar",
     "sacar",
+    "leer",
+    "leer_entero",
+    "leer_decimal",
     "a_entero",
     "a_decimal",
     "a_texto",
@@ -74,7 +77,6 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
 
     // Funciones nativas por capacidad
     let nativas: Vec<(&str, Vec<Tipo>, Tipo)> = vec![
-        ("leer", vec![], Tipo::Texto),
         ("leer_todo", vec![], Tipo::Texto),
         // archivos
         ("leer_archivo", vec![Tipo::Texto], Tipo::Texto),
@@ -1031,6 +1033,9 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
                     "longitud"
                         | "agregar"
                         | "sacar"
+                        | "leer"
+                        | "leer_entero"
+                        | "leer_decimal"
                         | "a_entero"
                         | "a_decimal"
                         | "a_texto"
@@ -1186,6 +1191,44 @@ fn sufijo_sugerencia<'a>(buscado: &str, candidatos: impl IntoIterator<Item = &'a
 
 impl Verificador {
     fn sugerir_funcion(&self, nombre: &str) -> String {
+        let pista = match nombre {
+            "leer_linea" | "leerlinea" | "leer_texto" | "input" | "readline" | "read_line"
+            | "scanf" => Some("en Lux usa 'leer()' o 'leer(\"mensaje\")' con 'pide teclado'"),
+            "leer_num" | "leer_numero" | "leer_int" => {
+                Some("en Lux usa 'leer_entero()' o 'leer_entero(\"mensaje\")' con 'pide teclado'")
+            }
+            "leer_float" | "leer_real" => {
+                Some("en Lux usa 'leer_decimal()' o 'leer_decimal(\"mensaje\")' con 'pide teclado'")
+            }
+            "imprimir" | "escribir" | "mostrar" | "print" | "println" | "printf"
+            | "console_log" => Some("en Lux usa la sentencia 'muestra <valor>' con 'pide consola'"),
+            "len" | "length" | "size" | "tamano" | "tamaño" | "largo" => {
+                Some("¿quisiste decir 'longitud'?")
+            }
+            "str" | "string" | "to_string" | "cadena" | "a_cadena" => {
+                Some("¿quisiste decir 'a_texto'?")
+            }
+            "int" | "parse_int" | "to_int" => Some("¿quisiste decir 'a_entero'?"),
+            "float" | "parse_float" | "to_float" => Some("¿quisiste decir 'a_decimal'?"),
+            "push" | "append" | "anadir" | "añadir" | "insertar" => {
+                Some("¿quisiste decir 'agregar'?")
+            }
+            "pop" | "quitar" => Some("¿quisiste decir 'sacar'?"),
+            "trim" | "strip" => Some("¿quisiste decir 'recortar'?"),
+            "split" | "separar" => Some("¿quisiste decir 'dividir'?"),
+            "join" | "juntar" => Some("¿quisiste decir 'unir'?"),
+            "replace" => Some("¿quisiste decir 'reemplazar'?"),
+            "upper" | "uppercase" | "mayusculas" => Some("¿quisiste decir 'a_mayusculas'?"),
+            "lower" | "lowercase" | "minusculas" => Some("¿quisiste decir 'a_minusculas'?"),
+            "substring" | "substr" | "slice" => Some("¿quisiste decir 'subcadena'?"),
+            "sleep" | "esperar" => Some("¿quisiste decir 'dormir'?"),
+            "assert" => Some("¿quisiste decir 'afirmar'?"),
+            "assert_eq" => Some("¿quisiste decir 'afirmar_igual'?"),
+            _ => None,
+        };
+        if let Some(msg) = pista {
+            return format!(" ({})", msg);
+        }
         let iter = self
             .funciones
             .keys()
@@ -2627,6 +2670,42 @@ impl Verificador {
                         }
                         return Ok(Tipo::Vacio);
                     }
+                    "leer" | "leer_entero" | "leer_decimal" => {
+                        if !self.capacidades.teclado {
+                            return Err(format!(
+                                "Línea {}: '{}()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
+                                linea, nombre
+                            ));
+                        }
+                        if argumentos.len() > 1 {
+                            return Err(format!(
+                                "Línea {}: '{}' espera 0 o 1 argumento (mensaje opcional)",
+                                linea, nombre
+                            ));
+                        }
+                        if let Some(prompt) = argumentos.first() {
+                            if !self.capacidades.consola {
+                                return Err(format!(
+                                    "Línea {}: '{}(mensaje)' requiere permiso de consola para mostrar el mensaje (agrega 'pide consola' al inicio)",
+                                    linea, nombre
+                                ));
+                            }
+                            let t_prompt = self.verificar_expr(prompt)?;
+                            if t_prompt != Tipo::Texto {
+                                return Err(format!(
+                                    "Línea {}: el mensaje de '{}' debe ser 'texto', no '{}'",
+                                    prompt.linea(),
+                                    nombre,
+                                    t_prompt
+                                ));
+                            }
+                        }
+                        return Ok(match nombre.as_str() {
+                            "leer_entero" => Tipo::Entero,
+                            "leer_decimal" => Tipo::Decimal,
+                            _ => Tipo::Texto,
+                        });
+                    }
                     "a_texto" => {
                         if argumentos.len() != 1 {
                             return Err(format!("Línea {}: 'a_texto' espera 1 argumento", linea));
@@ -2779,12 +2858,6 @@ impl Verificador {
                 }
 
                 match nombre.as_str() {
-                    "leer" if !self.capacidades.teclado => {
-                        return Err(format!(
-                            "Línea {}: 'leer()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",
-                            linea
-                        ));
-                    }
                     "leer_todo" if !self.capacidades.teclado => {
                         return Err(format!(
                             "Línea {}: 'leer_todo()' requiere permiso de teclado (agrega 'pide teclado' al inicio)",

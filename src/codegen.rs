@@ -1585,9 +1585,9 @@ impl Generador {
             Expr::Llamada {
                 nombre, argumentos, ..
             } => match nombre.as_str() {
-                "longitud" | "a_entero" => Tipo::Entero,
-                "a_decimal" => Tipo::Decimal,
-                "a_texto" | "recortar" | "a_mayusculas" | "a_minusculas" | "subcadena"
+                "longitud" | "a_entero" | "leer_entero" => Tipo::Entero,
+                "a_decimal" | "leer_decimal" => Tipo::Decimal,
+                "a_texto" | "leer" | "recortar" | "a_mayusculas" | "a_minusculas" | "subcadena"
                 | "reemplazar" | "unir" => Tipo::Texto,
                 "a_bytes" | "crear_bytes" => Tipo::Bytes,
                 "contiene" | "eliminar" | "contiene_texto" | "empieza_con" | "termina_con" => {
@@ -2636,6 +2636,29 @@ impl Generador {
                 "claves" => {
                     self.emitir_expr(&argumentos[0], ctx);
                     ctx.instrs.push(Instruction::Call(self.rt.map_keys));
+                }
+                "leer" => {
+                    if let Some(prompt) = argumentos.first() {
+                        self.emitir_expr(prompt, ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.print_str.unwrap()));
+                    }
+                    ctx.instrs.push(Instruction::Call(self.rt.read_line.unwrap()));
+                }
+                "leer_entero" => {
+                    if let Some(prompt) = argumentos.first() {
+                        self.emitir_expr(prompt, ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.print_str.unwrap()));
+                    }
+                    ctx.instrs.push(Instruction::Call(self.rt.read_line.unwrap()));
+                    ctx.instrs.push(Instruction::Call(self.rt.str_to_i64));
+                }
+                "leer_decimal" => {
+                    if let Some(prompt) = argumentos.first() {
+                        self.emitir_expr(prompt, ctx);
+                        ctx.instrs.push(Instruction::Call(self.rt.print_str.unwrap()));
+                    }
+                    ctx.instrs.push(Instruction::Call(self.rt.read_line.unwrap()));
+                    ctx.instrs.push(Instruction::Call(self.rt.str_to_f64));
                 }
                 "a_entero" => {
                     let t = self.inferir_tipo(&argumentos[0], ctx);
