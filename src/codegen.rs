@@ -2640,24 +2640,30 @@ impl Generador {
                 "leer" => {
                     if let Some(prompt) = argumentos.first() {
                         self.emitir_expr(prompt, ctx);
-                        ctx.instrs.push(Instruction::Call(self.rt.print_str.unwrap()));
+                        ctx.instrs
+                            .push(Instruction::Call(self.rt.print_str.unwrap()));
                     }
-                    ctx.instrs.push(Instruction::Call(self.rt.read_line.unwrap()));
+                    ctx.instrs
+                        .push(Instruction::Call(self.rt.read_line.unwrap()));
                 }
                 "leer_entero" => {
                     if let Some(prompt) = argumentos.first() {
                         self.emitir_expr(prompt, ctx);
-                        ctx.instrs.push(Instruction::Call(self.rt.print_str.unwrap()));
+                        ctx.instrs
+                            .push(Instruction::Call(self.rt.print_str.unwrap()));
                     }
-                    ctx.instrs.push(Instruction::Call(self.rt.read_line.unwrap()));
+                    ctx.instrs
+                        .push(Instruction::Call(self.rt.read_line.unwrap()));
                     ctx.instrs.push(Instruction::Call(self.rt.str_to_i64));
                 }
                 "leer_decimal" => {
                     if let Some(prompt) = argumentos.first() {
                         self.emitir_expr(prompt, ctx);
-                        ctx.instrs.push(Instruction::Call(self.rt.print_str.unwrap()));
+                        ctx.instrs
+                            .push(Instruction::Call(self.rt.print_str.unwrap()));
                     }
-                    ctx.instrs.push(Instruction::Call(self.rt.read_line.unwrap()));
+                    ctx.instrs
+                        .push(Instruction::Call(self.rt.read_line.unwrap()));
                     ctx.instrs.push(Instruction::Call(self.rt.str_to_f64));
                 }
                 "a_entero" => {
