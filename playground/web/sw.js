@@ -1,12 +1,12 @@
-const CACHE_NAME = "lux-playground-v5.3.6";
+const CACHE_NAME = "lux-playground-v5.6.0-r1";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
-  "./styles.css?v=5.3.6",
-  "./ejemplos.js?v=5.3.6",
-  "./app.js?v=5.3.6",
-  "./worker.js?v=5.3.6",
-  "./lux_playground.wasm?v=5.3.6",
+  "./styles.css?v=5.6.0-r1",
+  "./ejemplos.js?v=5.6.0-r1",
+  "./app.js?v=5.6.0-r1",
+  "./worker.js?v=5.6.0-r1",
+  "./lux_playground.wasm?v=5.6.0-r1",
   "./manifest.webmanifest",
   "./icon.svg",
   "./icon-192.png",

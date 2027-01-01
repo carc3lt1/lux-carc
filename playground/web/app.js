@@ -1,6 +1,8 @@
 const TIMEOUT_MS = 3000;
 
 const ESTADO_HOST_INICIAL = {
+  stdin: "",
+  args: ["--modo", "playground"],
   archivos: {
     "/datos/config.txt": "proyecto=Lux\nversion=5.6.0\nmodo=sandbox-virtual",
     "/datos/notas.txt": "Archivo virtual en RAM del Playground"
@@ -48,6 +50,8 @@ const btnCompartir = document.getElementById("btn-compartir");
 const btnEstadoHost = document.getElementById("btn-estado-host");
 const btnResetHost = document.getElementById("btn-reset-host");
 const panelHost = document.getElementById("panel-host");
+const hostStdinEl = document.getElementById("host-stdin");
+const hostArgsEl = document.getElementById("host-args");
 const hostArchivosEl = document.getElementById("host-archivos");
 const hostEntornoEl = document.getElementById("host-entorno");
 const hostKvEl = document.getElementById("host-kv");
@@ -62,17 +66,22 @@ const subtituloEl = document.getElementById("subtitulo");
 
 const permChecks = {
   consola: document.getElementById("perm-consola"),
+  teclado: document.getElementById("perm-teclado"),
   archivos: document.getElementById("perm-archivos"),
   tiempo: document.getElementById("perm-tiempo"),
   entorno: document.getElementById("perm-entorno"),
   estado: document.getElementById("perm-estado"),
-  cronos: document.getElementById("perm-cronos")
+  cronos: document.getElementById("perm-cronos"),
+  cripto: document.getElementById("perm-cripto"),
+  sistema: document.getElementById("perm-sistema")
 };
 
+const MAX_LECTURAS_INTERACTIVAS = 64;
 let worker = null;
 let reqId = 0;
 let timerId = null;
 let ultimoWasm = null;
+let ejecucionActiva = null;
 
 function escaparHtml(s) {
   return String(s)
@@ -234,9 +243,22 @@ function actualizarCursor() {
 }
 
 function cargarEstadoHostInicial() {
+  if (hostStdinEl) hostStdinEl.value = ESTADO_HOST_INICIAL.stdin;
+  if (hostArgsEl) hostArgsEl.value = JSON.stringify(ESTADO_HOST_INICIAL.args, null, 2);
   hostArchivosEl.value = JSON.stringify(ESTADO_HOST_INICIAL.archivos, null, 2);
   hostEntornoEl.value = JSON.stringify(ESTADO_HOST_INICIAL.entorno, null, 2);
   hostKvEl.value = JSON.stringify(ESTADO_HOST_INICIAL.kv, null, 2);
+}
+
+function leerJsonLista(el, nombre) {
+  if (!el) return [];
+  const texto = el.value.trim();
+  if (!texto) return [];
+  const parsed = JSON.parse(texto);
+  if (!Array.isArray(parsed)) {
+    throw new Error(`${nombre} debe ser una lista JSON ["arg1", "arg2"]`);
+  }
+  return parsed.map((v) => String(v));
 }
 
 function leerJsonObjeto(el, nombre) {
@@ -255,6 +277,8 @@ function leerJsonObjeto(el, nombre) {
 
 function leerEstadoHost() {
   return {
+    stdin: hostStdinEl ? hostStdinEl.value : "",
+    args: leerJsonLista(hostArgsEl, "Argumentos CLI"),
     archivos: leerJsonObjeto(hostArchivosEl, "Archivos virtuales"),
     entorno: leerJsonObjeto(hostEntornoEl, "Variables de entorno"),
     kv: leerJsonObjeto(hostKvEl, "Estado / KV")
@@ -267,22 +291,37 @@ function sincronizarEstadoHostUI(estadoHost) {
   if (estadoHost.kv) hostKvEl.value = JSON.stringify(estadoHost.kv, null, 2);
 }
 
-function inferirCapacidadesBloqueadas(importsBloqueados) {
-  const caps = new Set();
+function clasificarCapacidadesBloqueadas(importsBloqueados) {
+  const emulables = new Set();
+  const nativas = new Set();
   for (const imp of importsBloqueados || []) {
-    if (imp === "wasi_snapshot_preview1.fd_write") caps.add("consola");
-    else if (/_archivo$|_carpeta$|_bytes$/.test(imp)) caps.add("archivos");
-    else if (imp === "lux.ahora_ms" || imp === "lux.dormir" || imp.startsWith("lux.tarea_")) caps.add("tiempo");
-    else if (imp === "lux.var_entorno") caps.add("entorno");
-    else if (imp.startsWith("lux.estado_") || imp.startsWith("lux.kv_") || imp.startsWith("lux.cola_") || imp === "lux.metricas_prometheus" || imp === "lux.recarga_pendiente") caps.add("estado");
-    else if (imp.startsWith("lux.cronos_")) caps.add("cronos");
+    if (imp === "wasi_snapshot_preview1.fd_write") emulables.add("consola");
+    else if (imp === "wasi_snapshot_preview1.fd_read") emulables.add("teclado");
+    else if (
+      imp === "lux.sha256" || imp === "lux.sha256_bytes" ||
+      imp === "lux.hmac_sha256" || imp === "lux.hmac_sha256_bytes" ||
+      imp.startsWith("lux.hex_") || imp.startsWith("lux.base64") ||
+      imp === "lux.aleatorio_bytes" || imp === "lux.uuid_v4" || imp === "lux.comparar_constante"
+    ) emulables.add("cripto");
+    else if (imp === "lux.argumentos" || imp === "lux.ejecutar_comando" || imp === "lux.ejecutar_shell") emulables.add("sistema");
+    else if (/_archivo$|_carpeta$|^lux\.(leer|escribir)_bytes$/.test(imp)) emulables.add("archivos");
+    else if (imp === "lux.ahora_ms" || imp === "lux.dormir" || imp.startsWith("lux.tarea_")) emulables.add("tiempo");
+    else if (imp === "lux.var_entorno") emulables.add("entorno");
+    else if (imp.startsWith("lux.estado_") || imp.startsWith("lux.kv_") || imp.startsWith("lux.cola_") || imp === "lux.metricas_prometheus" || imp === "lux.recarga_pendiente") emulables.add("estado");
+    else if (imp.startsWith("lux.cronos_")) emulables.add("cronos");
+    else if (imp.startsWith("lux.db_")) nativas.add("base_datos");
+    else if (imp.startsWith("lux.kernel_")) nativas.add("kernel");
+    else if (imp.startsWith("lux.luxnet_") || imp.startsWith("lux.sala_")) nativas.add("luxnet");
+    else if (imp.startsWith("lux.puente_")) nativas.add("puente");
+    else if (imp.startsWith("lux.docker_")) nativas.add("docker");
+    else nativas.add("red / nativo");
   }
-  return [...caps];
+  return { emulables: [...emulables], nativas: [...nativas] };
 }
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.3.6");
+  worker = new Worker("worker.js?v=5.6.0-r1");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -419,22 +458,76 @@ function manejarRespuesta(res) {
   ultimoWasm = res.wasmBytes;
   btnDescargar.disabled = false;
 
+  if (res.necesitaEntrada && ejecucionActiva && ejecucionActiva.id === res.id) {
+    btnEjecutar.disabled = true;
+    estadoEl.textContent = "Esperando entrada de teclado...";
+    estadoEjecucionEl.textContent = "Esperando stdin";
+    if (res.stdoutParcial) {
+      mostrarSalida(res.stdoutParcial, "ok");
+    }
+    renderizarAuditoria(res.meta, []);
+
+    if (ejecucionActiva.stdinLineas.length >= MAX_LECTURAS_INTERACTIVAS) {
+      btnEjecutar.disabled = false;
+      estadoEl.textContent = "Límite de lecturas interactivas alcanzado";
+      estadoEjecucionEl.textContent = "Detenido";
+      mostrarSalida(
+        `${res.stdoutParcial ? res.stdoutParcial + "\n---\n" : ""}Se alcanzó el límite de ${MAX_LECTURAS_INTERACTIVAS} lecturas interactivas. Para entradas largas, escribe las líneas en '⚙ Estado virtual → Teclado / stdin'.`,
+        "warn"
+      );
+      return;
+    }
+
+    const sesion = ejecucionActiva;
+    setTimeout(() => {
+      if (sesion.id !== reqId) return;
+      const entrada = window.prompt(res.prompt || "Ingresa un valor para leer():", "");
+      if (sesion.id !== reqId) return;
+      if (entrada === null) {
+        sesion.stdinEof = true;
+      } else {
+        sesion.stdinLineas.push(entrada);
+      }
+      estadoEl.textContent = "Ejecutando en WebAssembly...";
+      programarTimerEjecucion(sesion.id);
+      worker.postMessage({
+        id: sesion.id,
+        codigo: sesion.codigo,
+        permisos: sesion.permisos,
+        estadoHost: sesion.estadoHost,
+        stdinLineas: sesion.stdinLineas,
+        stdinEof: sesion.stdinEof,
+        reusarWasm: true
+      });
+    }, 0);
+    return;
+  }
+
   if (res.bloqueadoPorHost) {
     estadoEl.textContent = "Compilado · Ejecución denegada por el sandbox del host";
     estadoEjecucionEl.textContent = "Denegado por host";
     const lista = res.importsBloqueados.map((i) => `  - ${i}`).join("\n");
+    const { emulables, nativas } = clasificarCapacidadesBloqueadas(res.importsBloqueados);
+    const notas = [];
+    if (emulables.length > 0) {
+      notas.push(`• Activables en la barra superior 'Host WASM': ${emulables.join(", ")}.`);
+    }
+    if (nativas.length > 0) {
+      notas.push(
+        `• Capacidades exclusivas del runtime nativo (${nativas.join(", ")}): el navegador no puede emularlas por seguridad; ejecuta este programa en local con 'lux ejecutar programa.lux' (o '--turbo').`
+      );
+    }
     mostrarSalida(
-      `El código compiló a WebAssembly (${res.meta.tamano} bytes), pero el sandbox del navegador bloqueó la ejecución porque requiere capacidades no concedidas por el host:\n\n${lista}\n\nActiva las capacidades correspondientes en la barra superior 'Host WASM' para emularlas en vivo.`,
+      `El código compiló a WebAssembly (${res.meta.tamano} bytes), pero el sandbox del navegador bloqueó la ejecución porque requiere capacidades no concedidas por el host:\n\n${lista}\n\n${notas.join("\n")}`,
       "warn"
     );
-    const capsFaltantes = inferirCapacidadesBloqueadas(res.importsBloqueados);
-    if (capsFaltantes.length > 0) {
+    if (emulables.length > 0 && nativas.length === 0) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn-small btn-primary";
-      btn.textContent = `🔓 Conceder ${capsFaltantes.join(" + ")} y re-ejecutar`;
+      btn.textContent = `🔓 Conceder ${emulables.join(" + ")} y re-ejecutar`;
       btn.addEventListener("click", () => {
-        for (const c of capsFaltantes) {
+        for (const c of emulables) {
           if (permChecks[c]) permChecks[c].checked = true;
         }
         ejecutar();
@@ -486,6 +579,34 @@ function ejecutar() {
   estadoEl.textContent = "Compilando en WebAssembly...";
   estadoEjecucionEl.textContent = "";
 
+  const permisos = {};
+  for (const [k, el] of Object.entries(permChecks)) {
+    permisos[k] = Boolean(el && el.checked);
+  }
+
+  ejecucionActiva = {
+    id: actual,
+    codigo: editor.value,
+    permisos,
+    estadoHost,
+    stdinLineas: [],
+    stdinEof: false
+  };
+
+  programarTimerEjecucion(actual);
+
+  worker.postMessage({
+    id: actual,
+    codigo: ejecucionActiva.codigo,
+    permisos,
+    estadoHost,
+    stdinLineas: [],
+    stdinEof: false,
+    reusarWasm: false
+  });
+}
+
+function programarTimerEjecucion(actual) {
   limpiarTimer();
   timerId = setTimeout(() => {
     if (actual !== reqId) return;
@@ -498,18 +619,6 @@ function ejecutar() {
       "err"
     );
   }, TIMEOUT_MS);
-
-  const permisos = {};
-  for (const [k, el] of Object.entries(permChecks)) {
-    permisos[k] = Boolean(el && el.checked);
-  }
-
-  worker.postMessage({
-    id: actual,
-    codigo: editor.value,
-    permisos,
-    estadoHost
-  });
 }
 
 function aBase64Url(str) {
@@ -863,7 +972,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.3.6");
+    espWorker = new Worker("worker.js?v=5.6.0-r1");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);

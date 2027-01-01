@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="stylesheet" href="styles.css?v=5.3.6" />
+  <link rel="stylesheet" href="styles.css?v=5.6.0-r1" />
 </head>
 <body>
   <header class="topbar">
@@ -40,6 +40,9 @@
     <label class="toggle" title="Concede wasi_snapshot_preview1.fd_write">
       <input type="checkbox" id="perm-consola" checked /> consola
     </label>
+    <label class="toggle" title="Concede lectura interactiva o por stdin (wasi_snapshot_preview1.fd_read / leer())">
+      <input type="checkbox" id="perm-teclado" checked /> teclado
+    </label>
     <label class="toggle" title="Concede sistema de archivos virtual en RAM (lux.*_archivo)">
       <input type="checkbox" id="perm-archivos" /> archivos
     </label>
@@ -54,6 +57,12 @@
     </label>
     <label class="toggle" title="Concede motor de multiversos determinista (lux.cronos_*)">
       <input type="checkbox" id="perm-cronos" checked /> cronos
+    </label>
+    <label class="toggle" title="Concede criptografía en navegador (sha256, hmac, hex, base64, aleatorio, uuid)">
+      <input type="checkbox" id="perm-cripto" checked /> cripto
+    </label>
+    <label class="toggle" title="Concede argumentos CLI virtuales (lux.argumentos); comandos de shell siguen bloqueados">
+      <input type="checkbox" id="perm-sistema" checked /> sistema (args)
     </label>
     <button id="btn-estado-host" type="button" class="btn-small">⚙ Estado virtual</button>
   </section>
@@ -178,6 +187,18 @@
     <div class="host-grid">
       <div class="host-box">
         <div class="host-box-head">
+          <span>Teclado / stdin (vacío = interactivo)</span>
+        </div>
+        <textarea id="host-stdin" class="host-json" spellcheck="false" placeholder="Una línea por cada leer(). Déjalo vacío para preguntar en vivo."></textarea>
+      </div>
+      <div class="host-box">
+        <div class="host-box-head">
+          <span>Argumentos CLI (JSON lista)</span>
+        </div>
+        <textarea id="host-args" class="host-json" spellcheck="false"></textarea>
+      </div>
+      <div class="host-box">
+        <div class="host-box-head">
           <span>Archivos virtuales (JSON ruta → texto)</span>
         </div>
         <textarea id="host-archivos" class="host-json" spellcheck="false"></textarea>
@@ -250,7 +271,7 @@
     </div>
   </main>
 
-  <script src="ejemplos.js?v=5.3.6"></script>
-  <script src="app.js?v=5.3.6"></script>
+  <script src="ejemplos.js?v=5.6.0-r1"></script>
+  <script src="app.js?v=5.6.0-r1"></script>
 </body>
 </html>

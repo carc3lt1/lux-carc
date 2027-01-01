@@ -11,6 +11,7 @@ const encoder = new TextEncoder();
 
 const IMPORTS_POR_CAPACIDAD = {
   consola: ["wasi_snapshot_preview1.fd_write"],
+  teclado: ["wasi_snapshot_preview1.fd_read"],
   archivos: [
     "lux.leer_archivo",
     "lux.escribir_archivo",
@@ -54,7 +55,23 @@ const IMPORTS_POR_CAPACIDAD = {
     "lux.cronos_exigir",
     "lux.cronos_puntuar",
     "lux.cronos_universo"
-  ]
+  ],
+  cripto: [
+    "lux.sha256",
+    "lux.sha256_bytes",
+    "lux.hmac_sha256",
+    "lux.hmac_sha256_bytes",
+    "lux.hex_codificar",
+    "lux.hex_decodificar",
+    "lux.base64_codificar",
+    "lux.base64_decodificar",
+    "lux.base64url_codificar",
+    "lux.base64url_decodificar",
+    "lux.aleatorio_bytes",
+    "lux.uuid_v4",
+    "lux.comparar_constante"
+  ],
+  sistema: ["lux.argumentos", "lux.ejecutar_comando", "lux.ejecutar_shell"]
 };
 
 let compiladorPromesa = null;
@@ -62,7 +79,7 @@ let compiladorPromesa = null;
 async function cargarCompilador() {
   if (!compiladorPromesa) {
     compiladorPromesa = (async () => {
-      const resp = await fetch("./lux_playground.wasm?v=5.3.6");
+      const resp = await fetch("./lux_playground.wasm?v=5.6.0-r1");
       if (!resp.ok) {
         throw new Error(`No se pudo descargar lux_playground.wasm (HTTP ${resp.status})`);
       }
@@ -90,6 +107,133 @@ function compilarEnWasm(ex, codigo) {
     : null;
 
   return { rc, meta, wasmOut };
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]);
+
+function sha256Raw(bytes) {
+  const len = bytes.length;
+  const totalLen = Math.ceil((len + 9) / 64) * 64;
+  const buf = new Uint8Array(totalLen);
+  buf.set(bytes);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  const bitLen = len * 8;
+  dv.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(totalLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, h0, false); ov.setUint32(4, h1, false); ov.setUint32(8, h2, false); ov.setUint32(12, h3, false);
+  ov.setUint32(16, h4, false); ov.setUint32(20, h5, false); ov.setUint32(24, h6, false); ov.setUint32(28, h7, false);
+  return out;
+}
+
+function hmacSha256Raw(claveBytes, msgBytes) {
+  let k = claveBytes.length > 64 ? sha256Raw(claveBytes) : claveBytes;
+  const bloque = new Uint8Array(64);
+  bloque.set(k);
+  const ipad = new Uint8Array(64 + msgBytes.length);
+  const opad = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    ipad[i] = bloque[i] ^ 0x36;
+    opad[i] = bloque[i] ^ 0x5c;
+  }
+  ipad.set(msgBytes, 64);
+  opad.set(sha256Raw(ipad), 64);
+  return sha256Raw(opad);
+}
+
+function bytesAHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexABytes(txt) {
+  const limpio = String(txt || "").trim();
+  if (limpio.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(limpio)) {
+    throw new Error("Cadena hexadecimal inválida");
+  }
+  const out = new Uint8Array(limpio.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(limpio.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesABase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+
+function base64ABytes(txt, esUrl) {
+  let limpio = String(txt || "").replace(/\s+/g, "");
+  if (esUrl) {
+    limpio = limpio.replace(/-/g, "+").replace(/_/g, "/");
+    limpio += "=".repeat((4 - (limpio.length % 4)) % 4);
+  }
+  const bin = atob(limpio);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function generarUuidV4() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = bytesAHex(b);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+function extraerPromptDeStdout(stdout) {
+  const lineas = String(stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lineas.length > 0 ? lineas[lineas.length - 1] : "Ingresa un valor para leer():";
 }
 
 function normalizarRuta(ruta) {
@@ -146,6 +290,23 @@ function crearEntornoEjecucion(ctx) {
     return escribirBytes(encoder.encode(String(str ?? "")));
   }
 
+  function escribirListaTextos(items) {
+    if (
+      !exportsRef ||
+      typeof exportsRef.__lux_list_new !== "function" ||
+      typeof exportsRef.__lux_list_push !== "function"
+    ) {
+      return 0;
+    }
+    const lista = Array.isArray(items) ? items : [];
+    const hdr = exportsRef.__lux_list_new(Math.max(4, lista.length)) | 0;
+    for (const item of lista) {
+      const sPtr = escribirTexto(String(item ?? "")) >>> 0;
+      exportsRef.__lux_list_push(hdr, BigInt(sPtr));
+    }
+    return hdr;
+  }
+
   function lanzarErrorHost(msg) {
     const msgPtr = escribirTexto(msg);
     const view = memView();
@@ -165,31 +326,76 @@ function crearEntornoEjecucion(ctx) {
   }
 
   const importObject = {};
+  const wasiHost = {};
+
+  const stdinModoLote = typeof ctx.stdinTexto === "string" && ctx.stdinTexto.length > 0;
+  const stdinBytes = stdinModoLote
+    ? encoder.encode(ctx.stdinTexto)
+    : encoder.encode((ctx.stdinLineas || []).map((l) => `${l}\n`).join(""));
+  let stdinPos = 0;
 
   if (ctx.importsSet.has("wasi_snapshot_preview1.fd_write")) {
-    importObject.wasi_snapshot_preview1 = {
-      fd_write(_fd, iovsPtr, iovsLen, nwrittenPtr) {
-        const view = memView();
-        const u8 = memU8();
-        let written = 0;
-        for (let i = 0; i < iovsLen; i++) {
-          const ptr = view.getUint32(iovsPtr + i * 8, true);
-          const len = view.getUint32(iovsPtr + i * 8 + 4, true);
-          if (totalBytes < MAX_STDOUT_BYTES) {
-            const restante = MAX_STDOUT_BYTES - totalBytes;
-            const tomar = Math.min(len, restante);
-            stdout += decoder.decode(u8.subarray(ptr, ptr + tomar), { stream: true });
-            totalBytes += tomar;
-            if (tomar < len) truncado = true;
-          } else {
-            truncado = true;
-          }
-          written += len;
+    wasiHost.fd_write = (_fd, iovsPtr, iovsLen, nwrittenPtr) => {
+      const view = memView();
+      const u8 = memU8();
+      let written = 0;
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = view.getUint32(iovsPtr + i * 8, true);
+        const len = view.getUint32(iovsPtr + i * 8 + 4, true);
+        if (totalBytes < MAX_STDOUT_BYTES) {
+          const restante = MAX_STDOUT_BYTES - totalBytes;
+          const tomar = Math.min(len, restante);
+          stdout += decoder.decode(u8.subarray(ptr, ptr + tomar), { stream: true });
+          totalBytes += tomar;
+          if (tomar < len) truncado = true;
+        } else {
+          truncado = true;
         }
-        view.setUint32(nwrittenPtr, written, true);
+        written += len;
+      }
+      view.setUint32(nwrittenPtr, written, true);
+      return 0;
+    };
+  }
+
+  if (ctx.importsSet.has("wasi_snapshot_preview1.fd_read")) {
+    wasiHost.fd_read = (_fd, iovsPtr, iovsLen, nreadPtr) => {
+      if (stdinPos >= stdinBytes.length) {
+        if (!stdinModoLote && !ctx.stdinEof && !ctx.cronos) {
+          const stdoutParcial = stdout + decoder.decode();
+          throw {
+            __necesitaEntrada: true,
+            prompt: extraerPromptDeStdout(stdoutParcial),
+            stdoutParcial
+          };
+        }
+        memView().setUint32(nreadPtr, 0, true);
         return 0;
       }
+      const view = memView();
+      const u8 = memU8();
+      let totalLeido = 0;
+      let finLinea = false;
+      for (let i = 0; i < iovsLen && stdinPos < stdinBytes.length && !finLinea; i++) {
+        const ptr = view.getUint32(iovsPtr + i * 8, true);
+        const len = view.getUint32(iovsPtr + i * 8 + 4, true);
+        for (let k = 0; k < len && stdinPos < stdinBytes.length; k++) {
+          const b = stdinBytes[stdinPos++];
+          if (ptr + k < u8.length) u8[ptr + k] = b;
+          totalLeido += 1;
+          if (b === 0x0a) {
+            finLinea = true;
+            break;
+          }
+        }
+      }
+      view.setUint32(nreadPtr, totalLeido, true);
+      return 0;
     };
+  }
+
+  if (Object.keys(wasiHost).length > 0) {
+    importObject.wasi_snapshot_preview1 = wasiHost;
   }
 
   const luxHost = {};
@@ -407,6 +613,78 @@ function crearEntornoEjecucion(ctx) {
     };
 
     luxHost.cronos_universo = () => BigInt(ctx.cronos.universoId);
+  }
+
+  // ---- cripto (síncrono en navegador) ----
+  if (ctx.permisos.cripto) {
+    luxHost.sha256 = (datosPtr) => escribirTexto(bytesAHex(sha256Raw(leerBytes(datosPtr))));
+    luxHost.sha256_bytes = (datosPtr) => escribirTexto(bytesAHex(sha256Raw(leerBytes(datosPtr))));
+    luxHost.hmac_sha256 = (clavePtr, msgPtr) =>
+      escribirTexto(bytesAHex(hmacSha256Raw(leerBytes(clavePtr), leerBytes(msgPtr))));
+    luxHost.hmac_sha256_bytes = (clavePtr, msgPtr) =>
+      escribirBytes(hmacSha256Raw(leerBytes(clavePtr), leerBytes(msgPtr)));
+    luxHost.hex_codificar = (datosPtr) => escribirTexto(bytesAHex(leerBytes(datosPtr)));
+    luxHost.hex_decodificar = (txtPtr) => {
+      try {
+        return escribirBytes(hexABytes(leerTexto(txtPtr)));
+      } catch (e) {
+        lanzarErrorHost(e instanceof Error ? e.message : String(e));
+        return 0;
+      }
+    };
+    luxHost.base64_codificar = (datosPtr) => escribirTexto(bytesABase64(leerBytes(datosPtr)));
+    luxHost.base64_decodificar = (txtPtr) => {
+      try {
+        return escribirBytes(base64ABytes(leerTexto(txtPtr), false));
+      } catch (_e) {
+        lanzarErrorHost("Base64 inválido");
+        return 0;
+      }
+    };
+    luxHost.base64url_codificar = (datosPtr) =>
+      escribirTexto(bytesABase64(leerBytes(datosPtr)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
+    luxHost.base64url_decodificar = (txtPtr) => {
+      try {
+        return escribirBytes(base64ABytes(leerTexto(txtPtr), true));
+      } catch (_e) {
+        lanzarErrorHost("Base64URL inválido");
+        return 0;
+      }
+    };
+    luxHost.aleatorio_bytes = (nBig) => {
+      const n = Number(nBig);
+      if (!Number.isSafeInteger(n) || n < 0 || n > 1048576) {
+        lanzarErrorHost("aleatorio_bytes: cantidad fuera de rango (0..1048576)");
+        return 0;
+      }
+      const out = new Uint8Array(n);
+      for (let off = 0; off < n; off += 65536) {
+        crypto.getRandomValues(out.subarray(off, Math.min(n, off + 65536)));
+      }
+      return escribirBytes(out);
+    };
+    luxHost.uuid_v4 = () => escribirTexto(generarUuidV4());
+    luxHost.comparar_constante = (aPtr, bPtr) => {
+      const a = leerBytes(aPtr);
+      const b = leerBytes(bPtr);
+      if (a.length !== b.length) return 0;
+      let diff = 0;
+      for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+      return diff === 0 ? 1 : 0;
+    };
+  }
+
+  // ---- sistema (argumentos CLI virtuales; comandos/shell bloqueados en navegador) ----
+  if (ctx.permisos.sistema) {
+    luxHost.argumentos = () => escribirListaTextos(ctx.argsVirtual || []);
+    luxHost.ejecutar_comando = () => {
+      lanzarErrorHost("ejecutar_comando no está permitido en el navegador; ejecuta en local con 'lux ejecutar'");
+      return ADDR_EMPTY_STR;
+    };
+    luxHost.ejecutar_shell = () => {
+      lanzarErrorHost("ejecutar_shell no está permitido en el navegador; ejecuta en local con 'lux ejecutar'");
+      return ADDR_EMPTY_STR;
+    };
   }
 
   if (Object.keys(luxHost).length > 0) {
@@ -669,17 +947,29 @@ self.onmessage = async (ev) => {
     return;
   }
 
-  const { id, codigo, permisos, estadoHost } = ev.data;
+  const { id, codigo, permisos, estadoHost, stdinLineas, stdinEof, reusarWasm } = ev.data;
   try {
-    const ex = await cargarCompilador();
+    let meta;
+    let wasmOut;
+    let tCompilaMs;
 
-    const t0 = performance.now();
-    const { rc, meta, wasmOut } = compilarEnWasm(ex, codigo);
-    const tCompilaMs = +(performance.now() - t0).toFixed(2);
-
-    if (rc !== 0 || !wasmOut) {
-      self.postMessage({ id, ok: false, meta, tCompilaMs });
-      return;
+    if (reusarWasm && self.__luxUltimoCompilado && self.__luxUltimoCompilado.codigo === codigo) {
+      meta = self.__luxUltimoCompilado.meta;
+      wasmOut = self.__luxUltimoCompilado.wasmBytes;
+      tCompilaMs = self.__luxUltimoCompilado.tCompilaMs;
+    } else {
+      const ex = await cargarCompilador();
+      const t0 = performance.now();
+      const comp = compilarEnWasm(ex, codigo);
+      tCompilaMs = +(performance.now() - t0).toFixed(2);
+      if (comp.rc !== 0 || !comp.wasmOut) {
+        self.__luxUltimoCompilado = null;
+        self.postMessage({ id, ok: false, meta: comp.meta, tCompilaMs });
+        return;
+      }
+      meta = comp.meta;
+      wasmOut = comp.wasmOut;
+      self.__luxUltimoCompilado = { codigo, meta, wasmBytes: wasmOut, tCompilaMs };
     }
 
     const perms = permisos || { consola: true };
@@ -701,15 +991,14 @@ self.onmessage = async (ev) => {
           bloqueadoPorHost: true,
           importsBloqueados: bloqueados,
           meta,
-          wasmBytes: wasmOut,
+          wasmBytes: wasmOut.slice(),
           tCompilaMs,
           tEjecutaMs: 0,
           stdout: "",
           truncado: false,
           runtimeError: null,
           estadoHost: null
-        },
-        [wasmOut.buffer]
+        }
       );
       return;
     }
@@ -717,6 +1006,8 @@ self.onmessage = async (ev) => {
     const fsVirtual = { ...((estadoHost && estadoHost.archivos) || {}) };
     const envVirtual = { ...((estadoHost && estadoHost.entorno) || {}) };
     const kvVirtual = { ...((estadoHost && estadoHost.kv) || {}) };
+    const argsVirtual = Array.isArray(estadoHost && estadoHost.args) ? [...estadoHost.args] : [];
+    const stdinTexto = typeof (estadoHost && estadoHost.stdin) === "string" ? estadoHost.stdin : "";
     const importsSet = new Set(importsModulo);
     const usaCronos = importsModulo.some((imp) => imp.startsWith("lux.cronos_"));
 
@@ -732,7 +1023,11 @@ self.onmessage = async (ev) => {
         importsSet,
         fsVirtual,
         envVirtual,
-        kvVirtual
+        kvVirtual,
+        argsVirtual,
+        stdinTexto,
+        stdinLineas: stdinLineas || [],
+        stdinEof: true
       });
       stdout = resCronos.stdout;
       truncado = resCronos.truncado;
@@ -745,6 +1040,10 @@ self.onmessage = async (ev) => {
         fsVirtual,
         envVirtual,
         kvVirtual,
+        argsVirtual,
+        stdinTexto,
+        stdinLineas: stdinLineas || [],
+        stdinEof: Boolean(stdinEof),
         cronos: null
       });
       try {
@@ -758,14 +1057,28 @@ self.onmessage = async (ev) => {
         truncado = res.truncado;
         runtimeError = res.hostError;
       } catch (err) {
+        if (err && err.__necesitaEntrada) {
+          self.postMessage({
+            id,
+            ok: true,
+            necesitaEntrada: true,
+            prompt: err.prompt,
+            stdoutParcial: err.stdoutParcial,
+            meta,
+            wasmBytes: wasmOut.slice(),
+            tCompilaMs
+          });
+          return;
+        }
         const res = ent.obtenerResultado();
         stdout = res.stdout;
         truncado = res.truncado;
-        runtimeError = err instanceof Error ? err.message : String(err);
+        runtimeError = res.hostError || (err instanceof Error ? err.message : String(err));
       }
     }
 
     const tEjecutaMs = +(performance.now() - t1).toFixed(2);
+    const copiaWasm = wasmOut.slice();
 
     self.postMessage(
       {
@@ -775,7 +1088,7 @@ self.onmessage = async (ev) => {
         bloqueadoPorHost: false,
         importsBloqueados: [],
         meta,
-        wasmBytes: wasmOut,
+        wasmBytes: copiaWasm,
         tCompilaMs,
         tEjecutaMs,
         stdout,
@@ -784,7 +1097,7 @@ self.onmessage = async (ev) => {
         cronosResumen,
         estadoHost: { archivos: fsVirtual, entorno: envVirtual, kv: kvVirtual }
       },
-      [wasmOut.buffer]
+      [copiaWasm.buffer]
     );
   } catch (err) {
     self.postMessage({
