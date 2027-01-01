@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="stylesheet" href="styles.css?v=5.6.0-r1" />
+  <link rel="stylesheet" href="styles.css?v=5.6.0-r2" />
 </head>
 <body>
   <header class="topbar">
@@ -65,6 +65,7 @@
       <input type="checkbox" id="perm-sistema" checked /> sistema (args)
     </label>
     <button id="btn-estado-host" type="button" class="btn-small">⚙ Estado virtual</button>
+    <button id="btn-sintaxis" type="button" class="btn-small" title="Abrir chuleta interactiva de sintaxis Lux">📖 Sintaxis rápida</button>
   </section>
 
   <section id="panel-espectro" class="espectro-drawer hidden" aria-label="Receptor y emisor acústico Lux Espectro">
@@ -183,6 +184,20 @@
     </div>
   </section>
 
+  <section id="panel-sintaxis" class="syntax-drawer hidden" aria-label="Referencia rápida de sintaxis Lux">
+    <div class="syntax-head">
+      <div>
+        <strong>📖 Sintaxis rápida de Lux v5.6.0</strong>
+        <span class="syntax-sub">Haz clic en <code>+ Insertar</code> para añadir un bloque en el cursor del editor.</span>
+      </div>
+      <div class="syntax-controls">
+        <input id="sintaxis-buscar" type="search" class="syntax-search" placeholder="Filtrar (ej. leer, si, funcion, cronos, cripto)..." autocomplete="off" />
+        <button id="btn-cerrar-sintaxis" type="button" class="btn-small" title="Cerrar referencia">✕</button>
+      </div>
+    </div>
+    <div id="sintaxis-grid" class="syntax-grid"></div>
+  </section>
+
   <section id="panel-host" class="host-drawer hidden" aria-label="Estado virtual del host">
     <div class="host-grid">
       <div class="host-box">
@@ -256,6 +271,18 @@
           <span id="estado-ejecucion"></span>
         </div>
         <pre id="salida" class="output ok">Cargando compilador Lux en WebAssembly...</pre>
+        <form id="terminal-stdin-bar" class="terminal-stdin hidden" autocomplete="off">
+          <div class="terminal-stdin-meta">
+            <span id="terminal-stdin-badge" class="terminal-badge">stdin #1</span>
+            <span id="terminal-stdin-prompt" class="terminal-prompt-text">Ingresa un valor para leer():</span>
+          </div>
+          <div class="terminal-stdin-row">
+            <span class="terminal-caret" aria-hidden="true">❯</span>
+            <input id="terminal-stdin-input" type="text" class="terminal-stdin-input" placeholder="Escribe y pulsa Enter..." spellcheck="false" />
+            <button type="submit" class="btn-primary btn-small">Enviar ↵</button>
+            <button id="btn-stdin-eof" type="button" class="btn-small" title="Enviar fin de entrada (EOF / Esc)">EOF</button>
+          </div>
+        </form>
         <div id="acciones-rapidas" class="quick-actions hidden"></div>
       </section>
 
@@ -271,7 +298,7 @@
     </div>
   </main>
 
-  <script src="ejemplos.js?v=5.6.0-r1"></script>
-  <script src="app.js?v=5.6.0-r1"></script>
+  <script src="ejemplos.js?v=5.6.0-r2"></script>
+  <script src="app.js?v=5.6.0-r2"></script>
 </body>
 </html>

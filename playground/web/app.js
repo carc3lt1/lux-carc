@@ -48,8 +48,18 @@ const nombreArchivoEl = document.getElementById("nombre-archivo");
 const btnDescargar = document.getElementById("btn-descargar");
 const btnCompartir = document.getElementById("btn-compartir");
 const btnEstadoHost = document.getElementById("btn-estado-host");
+const btnSintaxis = document.getElementById("btn-sintaxis");
+const btnCerrarSintaxis = document.getElementById("btn-cerrar-sintaxis");
 const btnResetHost = document.getElementById("btn-reset-host");
 const panelHost = document.getElementById("panel-host");
+const panelSintaxis = document.getElementById("panel-sintaxis");
+const sintaxisBuscarEl = document.getElementById("sintaxis-buscar");
+const sintaxisGridEl = document.getElementById("sintaxis-grid");
+const terminalStdinBar = document.getElementById("terminal-stdin-bar");
+const terminalStdinBadge = document.getElementById("terminal-stdin-badge");
+const terminalStdinPrompt = document.getElementById("terminal-stdin-prompt");
+const terminalStdinInput = document.getElementById("terminal-stdin-input");
+const btnStdinEof = document.getElementById("btn-stdin-eof");
 const hostStdinEl = document.getElementById("host-stdin");
 const hostArgsEl = document.getElementById("host-args");
 const hostArchivosEl = document.getElementById("host-archivos");
@@ -82,6 +92,98 @@ let reqId = 0;
 let timerId = null;
 let ultimoWasm = null;
 let ejecucionActiva = null;
+let esperaEntradaSesion = null;
+
+const SINTAXIS_RAPIDA = [
+  {
+    titulo: "Declarar permisos (pide)",
+    tag: "seguridad",
+    claves: "pide permisos consola teclado archivos cripto cronos sandbox",
+    codigo: `pide consola
+pide teclado`
+  },
+  {
+    titulo: "Variables, constantes e interpolación",
+    tag: "básico",
+    claves: "sea fijo variable constante texto interpolacion muestra",
+    codigo: `fijo PROYECTO = "Lux"
+sea contador = 10
+muestra "\${PROYECTO} -> \${contador}"`
+  },
+  {
+    titulo: "Leer teclado y convertir",
+    tag: "teclado",
+    claves: "leer teclado stdin a_entero a_decimal a_texto input",
+    codigo: `muestra "Ingresa un número:"
+sea n = a_entero(leer())
+muestra "Doble: \${n * 2}"`
+  },
+  {
+    titulo: "Condicional si / sino",
+    tag: "flujo",
+    claves: "si sino if else condicion comparar",
+    codigo: `si nota >= 60 {
+    muestra "Aprobado"
+} sino {
+    muestra "Pendiente"
+}`
+  },
+  {
+    titulo: "Bucle mientras",
+    tag: "flujo",
+    claves: "mientras while ciclo bucle iterar romper continuar",
+    codigo: `sea i = 1
+mientras i <= 5 {
+    muestra "Paso \${i}"
+    i = i + 1
+}`
+  },
+  {
+    titulo: "Función tipada",
+    tag: "funciones",
+    claves: "funcion retorna entero texto decimal booleano parametro",
+    codigo: `funcion sumar(a: entero, b: entero) -> entero {
+    retorna a + b
+}`
+  },
+  {
+    titulo: "Texto y JSON nativos",
+    tag: "texto/json",
+    claves: "json_ruta recortar a_mayusculas reemplazar longitud subcadena",
+    codigo: `sea txt = a_mayusculas(recortar("  lux  "))
+sea ok = json_ruta("{\\"ok\\":\\"si\\"}", "ok")
+muestra "\${txt} | ok=\${ok}"`
+  },
+  {
+    titulo: "Errores: intentar / capturar",
+    tag: "errores",
+    claves: "intentar capturar lanzar try catch excepcion error",
+    codigo: `intentar {
+    lanzar "Dato inválido"
+} capturar e {
+    muestra "Error: " + e
+}`
+  },
+  {
+    titulo: "Criptografía en navegador",
+    tag: "cripto",
+    claves: "cripto sha256 hmac_sha256 base64 uuid_v4 comparar_constante",
+    codigo: `pide consola
+pide cripto
+muestra sha256("hola lux")
+muestra uuid_v4()`
+  },
+  {
+    titulo: "Lux Cronos (multiverso)",
+    tag: "cronos",
+    claves: "cronos cronos_elegir cronos_exigir cronos_puntuar backtracking",
+    codigo: `pide consola
+pide cronos
+sea x = cronos_elegir(1, 9)
+cronos_exigir(x * x == 49)
+muestra "Solución: x = \${x}"`
+  }
+];
 
 function escaparHtml(s) {
   return String(s)
@@ -321,7 +423,7 @@ function clasificarCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.6.0-r1");
+  worker = new Worker("worker.js?v=5.6.0-r2");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -355,6 +457,117 @@ function mostrarSalida(texto, clase) {
 function limpiarAccionesRapidas() {
   accionesRapidasEl.innerHTML = "";
   accionesRapidasEl.classList.add("hidden");
+}
+
+function ocultarTerminalEntrada() {
+  esperaEntradaSesion = null;
+  if (!terminalStdinBar) return;
+  terminalStdinBar.classList.add("hidden");
+  if (terminalStdinInput) terminalStdinInput.value = "";
+}
+
+function mostrarTerminalEntrada(sesion, promptTexto) {
+  esperaEntradaSesion = sesion;
+  if (!terminalStdinBar || !terminalStdinInput) return;
+  const num = sesion.stdinLineas.length + 1;
+  if (terminalStdinBadge) terminalStdinBadge.textContent = `stdin #${num}`;
+  if (terminalStdinPrompt) terminalStdinPrompt.textContent = promptTexto || "Ingresa un valor para leer():";
+  terminalStdinInput.value = "";
+  terminalStdinBar.classList.remove("hidden");
+  terminalStdinBar.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  terminalStdinInput.focus();
+}
+
+function enviarEntradaTerminal(esEof) {
+  const sesion = esperaEntradaSesion;
+  if (!sesion || sesion.id !== reqId) {
+    ocultarTerminalEntrada();
+    return;
+  }
+  const valor = terminalStdinInput ? terminalStdinInput.value : "";
+  ocultarTerminalEntrada();
+  if (esEof) {
+    sesion.stdinEof = true;
+  } else {
+    sesion.stdinLineas.push(valor);
+  }
+  btnEjecutar.disabled = true;
+  estadoEl.textContent = "Ejecutando en WebAssembly...";
+  estadoEjecucionEl.textContent = "Ejecutando...";
+  programarTimerEjecucion(sesion.id);
+  worker.postMessage({
+    id: sesion.id,
+    codigo: sesion.codigo,
+    permisos: sesion.permisos,
+    estadoHost: sesion.estadoHost,
+    stdinLineas: sesion.stdinLineas,
+    stdinEof: sesion.stdinEof,
+    reusarWasm: true
+  });
+}
+
+function insertarEnEditor(fragmento) {
+  const ini = editor.selectionStart ?? editor.value.length;
+  const fin = editor.selectionEnd ?? ini;
+  const antes = editor.value.slice(0, ini);
+  const despues = editor.value.slice(fin);
+  const prefijo = antes.length > 0 && !antes.endsWith("\n") ? "\n" : "";
+  const sufijo = despues.length > 0 && !despues.startsWith("\n") ? "\n" : "";
+  const bloque = prefijo + fragmento + sufijo;
+  editor.value = antes + bloque + despues;
+  const pos = antes.length + bloque.length;
+  editor.focus();
+  editor.setSelectionRange(pos, pos);
+  marcarComoPersonalizado();
+  guardarBorradorLocal();
+  actualizarEditorVisual();
+}
+
+function renderizarSintaxisRapida(filtro = "") {
+  if (!sintaxisGridEl) return;
+  const q = String(filtro || "").trim().toLowerCase();
+  const items = q
+    ? SINTAXIS_RAPIDA.filter((s) =>
+        `${s.titulo} ${s.tag} ${s.claves} ${s.codigo}`.toLowerCase().includes(q)
+      )
+    : SINTAXIS_RAPIDA;
+
+  sintaxisGridEl.innerHTML = "";
+  if (items.length === 0) {
+    sintaxisGridEl.innerHTML = `<div class="syntax-empty">Sin coincidencias para "${escaparHtml(q)}".</div>`;
+    return;
+  }
+
+  for (const item of items) {
+    const card = document.createElement("article");
+    card.className = "syntax-card";
+    card.innerHTML = `
+      <div class="syntax-card-head">
+        <span>${escaparHtml(item.titulo)}</span>
+        <span class="syntax-tag">${escaparHtml(item.tag)}</span>
+      </div>
+      <pre class="syntax-code"><code>${escaparHtml(item.codigo)}</code></pre>
+      <div class="syntax-actions">
+        <button type="button" class="btn-small btn-primary" data-accion="insertar">+ Insertar</button>
+        <button type="button" class="btn-small" data-accion="copiar">Copiar</button>
+      </div>
+    `;
+    card.querySelector('[data-accion="insertar"]').addEventListener("click", () => {
+      insertarEnEditor(item.codigo);
+      estadoEl.textContent = `Bloque "${item.titulo}" insertado`;
+    });
+    const btnCopiar = card.querySelector('[data-accion="copiar"]');
+    btnCopiar.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(item.codigo);
+        btnCopiar.textContent = "✓ Copiado";
+        setTimeout(() => { btnCopiar.textContent = "Copiar"; }, 1200);
+      } catch (_e) {
+        insertarEnEditor(item.codigo);
+      }
+    });
+    sintaxisGridEl.appendChild(card);
+  }
 }
 
 function renderizarAuditoria(meta, bloqueados, cronosResumen) {
@@ -459,16 +672,14 @@ function manejarRespuesta(res) {
   btnDescargar.disabled = false;
 
   if (res.necesitaEntrada && ejecucionActiva && ejecucionActiva.id === res.id) {
-    btnEjecutar.disabled = true;
-    estadoEl.textContent = "Esperando entrada de teclado...";
+    btnEjecutar.disabled = false;
+    estadoEl.textContent = "Esperando entrada en la consola...";
     estadoEjecucionEl.textContent = "Esperando stdin";
-    if (res.stdoutParcial) {
-      mostrarSalida(res.stdoutParcial, "ok");
-    }
+    mostrarSalida(res.stdoutParcial || "(Programa esperando lectura de teclado...)", "ok");
     renderizarAuditoria(res.meta, []);
 
     if (ejecucionActiva.stdinLineas.length >= MAX_LECTURAS_INTERACTIVAS) {
-      btnEjecutar.disabled = false;
+      ocultarTerminalEntrada();
       estadoEl.textContent = "Límite de lecturas interactivas alcanzado";
       estadoEjecucionEl.textContent = "Detenido";
       mostrarSalida(
@@ -478,30 +689,11 @@ function manejarRespuesta(res) {
       return;
     }
 
-    const sesion = ejecucionActiva;
-    setTimeout(() => {
-      if (sesion.id !== reqId) return;
-      const entrada = window.prompt(res.prompt || "Ingresa un valor para leer():", "");
-      if (sesion.id !== reqId) return;
-      if (entrada === null) {
-        sesion.stdinEof = true;
-      } else {
-        sesion.stdinLineas.push(entrada);
-      }
-      estadoEl.textContent = "Ejecutando en WebAssembly...";
-      programarTimerEjecucion(sesion.id);
-      worker.postMessage({
-        id: sesion.id,
-        codigo: sesion.codigo,
-        permisos: sesion.permisos,
-        estadoHost: sesion.estadoHost,
-        stdinLineas: sesion.stdinLineas,
-        stdinEof: sesion.stdinEof,
-        reusarWasm: true
-      });
-    }, 0);
+    mostrarTerminalEntrada(ejecucionActiva, res.prompt);
     return;
   }
+
+  ocultarTerminalEntrada();
 
   if (res.bloqueadoPorHost) {
     estadoEl.textContent = "Compilado · Ejecución denegada por el sandbox del host";
@@ -575,6 +767,7 @@ function ejecutar() {
   reqId += 1;
   const actual = reqId;
   btnEjecutar.disabled = true;
+  ocultarTerminalEntrada();
   limpiarAccionesRapidas();
   estadoEl.textContent = "Compilando en WebAssembly...";
   estadoEjecucionEl.textContent = "";
@@ -792,8 +985,53 @@ if (luxFileInput) {
 }
 
 btnEstadoHost.addEventListener("click", () => {
+  if (panelSintaxis) panelSintaxis.classList.add("hidden");
   panelHost.classList.toggle("hidden");
 });
+
+if (btnSintaxis && panelSintaxis) {
+  renderizarSintaxisRapida("");
+  btnSintaxis.addEventListener("click", () => {
+    panelHost.classList.add("hidden");
+    const abrir = panelSintaxis.classList.toggle("hidden") === false;
+    if (abrir && sintaxisBuscarEl) {
+      sintaxisBuscarEl.focus();
+      sintaxisBuscarEl.select();
+    }
+  });
+}
+
+if (btnCerrarSintaxis && panelSintaxis) {
+  btnCerrarSintaxis.addEventListener("click", () => {
+    panelSintaxis.classList.add("hidden");
+  });
+}
+
+if (sintaxisBuscarEl) {
+  sintaxisBuscarEl.addEventListener("input", () => {
+    renderizarSintaxisRapida(sintaxisBuscarEl.value);
+  });
+}
+
+if (terminalStdinBar) {
+  terminalStdinBar.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    enviarEntradaTerminal(false);
+  });
+}
+
+if (btnStdinEof) {
+  btnStdinEof.addEventListener("click", () => enviarEntradaTerminal(true));
+}
+
+if (terminalStdinInput) {
+  terminalStdinInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      enviarEntradaTerminal(true);
+    }
+  });
+}
 
 btnResetHost.addEventListener("click", () => {
   cargarEstadoHostInicial();
@@ -972,7 +1210,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.6.0-r1");
+    espWorker = new Worker("worker.js?v=5.6.0-r2");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);
