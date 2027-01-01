@@ -209,15 +209,51 @@ pub(crate) fn formatear_auditoria_json_boveda(
     )
 }
 
+fn formatear_estado_sello_lxz1_json(res: &Result<crate::sello::EstadoSello, String>) -> String {
+    match res {
+        Ok(crate::sello::EstadoSello::SinSello) => "{\"presente\": false, \"valido\": false, \"estado\": \"sin_sello\", \"autor\": null, \"id_firmante\": null, \"timestamp_unix\": null, \"sha256_contenido\": null, \"error\": null}".to_string(),
+        Ok(crate::sello::EstadoSello::Valido(info)) => format!(
+            "{{\"presente\": true, \"valido\": true, \"estado\": \"valido\", \"autor\": \"{}\", \"id_firmante\": \"{}\", \"timestamp_unix\": {}, \"sha256_contenido\": \"{}\", \"error\": null}}",
+            escapar_json(&info.autor),
+            escapar_json(&info.id_firmante),
+            info.timestamp_unix,
+            luxnet::a_hex(&info.sha256_contenido),
+        ),
+        Err(err) => format!(
+            "{{\"presente\": true, \"valido\": false, \"estado\": \"invalido\", \"autor\": null, \"id_firmante\": null, \"timestamp_unix\": null, \"sha256_contenido\": null, \"error\": \"{}\"}}",
+            escapar_json(err),
+        ),
+    }
+}
+
+fn imprimir_estado_sello_lxz1_texto(res: &Result<crate::sello::EstadoSello, String>) {
+    match res {
+        Ok(crate::sello::EstadoSello::Valido(info)) => {
+            println!("Sello criptográfico Ed25519 (LXZ1): VÁLIDO");
+            println!("  Autor       : {}", info.autor);
+            println!("  ID firmante : {}", info.id_firmante);
+            println!("  Timestamp   : {} (Unix)", info.timestamp_unix);
+            println!("  SHA-256     : {}", luxnet::a_hex(&info.sha256_contenido));
+        }
+        Ok(crate::sello::EstadoSello::SinSello) => {
+            println!("Sello criptográfico Ed25519 (LXZ1): SIN SELLO (sin firma criptográfica)");
+        }
+        Err(err) => {
+            println!("Sello criptográfico Ed25519 (LXZ1): INVÁLIDO ({})", err);
+        }
+    }
+}
+
 fn formatear_cabecera_lxz1_json(
     cab: &compresion::CabeceraLxz1,
     stats: &compresion::EstadisticasCompresion,
 ) -> String {
     format!(
-        "{{\"tipo\": \"{}\", \"nivel_zstd\": {}, \"con_diccionario\": {}, \"sha256\": \"{}\", \"sha256_valido\": true, \"bytes_originales\": {}, \"bytes_comprimidos\": {}, \"ahorro_porcentaje\": {:.2}}}",
+        "{{\"tipo\": \"{}\", \"nivel_zstd\": {}, \"con_diccionario\": {}, \"con_sello\": {}, \"sha256\": \"{}\", \"sha256_valido\": true, \"bytes_originales\": {}, \"bytes_comprimidos\": {}, \"ahorro_porcentaje\": {:.2}}}",
         cab.tipo.como_str(),
         cab.nivel,
         cab.con_diccionario,
+        cab.con_sello,
         luxnet::a_hex(&cab.sha256),
         stats.bytes_originales,
         stats.bytes_comprimidos,
@@ -232,6 +268,7 @@ pub(crate) fn formatear_auditoria_json_lxz1_wasm(
     stats: &compresion::EstadisticasCompresion,
     bytes_wasm: usize,
     reporte: &WasmReporte,
+    res_sello_lxz: &Result<crate::sello::EstadoSello, String>,
 ) -> String {
     let (riesgo, advertencias) = clasificar_riesgo(caps);
     let etiqueta_compilador = reporte
@@ -239,7 +276,10 @@ pub(crate) fn formatear_auditoria_json_lxz1_wasm(
         .as_deref()
         .map(|f| format!("\"{}\"", escapar_json(f)))
         .unwrap_or_else(|| "null".to_string());
-    let sello_json = formatear_sello_json(Some(reporte));
+    let sello_json = match res_sello_lxz {
+        Ok(crate::sello::EstadoSello::SinSello) => formatear_sello_json(Some(reporte)),
+        otro => formatear_estado_sello_lxz1_json(otro),
+    };
     let lxz1_json = formatear_cabecera_lxz1_json(cab, stats);
     format!(
         "{{\n  \"archivo\": \"{}\",\n  \"formato\": \"lxz1_wasm\",\n  \"riesgo\": \"{}\",\n  \"contenedor_bytes\": {},\n  \"wasm_bytes\": {},\n  \"etiqueta_compilador\": {},\n  \"lxz1\": {},\n  \"sello_criptografico\": {},\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
@@ -262,9 +302,11 @@ pub(crate) fn formatear_auditoria_json_lxz1_aot(
     stats: &compresion::EstadisticasCompresion,
     aot_bytes: usize,
     consume_fuel: bool,
+    res_sello_lxz: &Result<crate::sello::EstadoSello, String>,
 ) -> String {
     let (riesgo, advertencias) = clasificar_riesgo(caps);
     let lxz1_json = formatear_cabecera_lxz1_json(cab, stats);
+    let sello_json = formatear_estado_sello_lxz1_json(res_sello_lxz);
     let lxa1_json = format!(
         "{{\"presente\": true, \"consume_fuel\": {}, \"permisos\": \"{}\", \"aot_bytes\": {}}}",
         consume_fuel,
@@ -272,7 +314,7 @@ pub(crate) fn formatear_auditoria_json_lxz1_aot(
         aot_bytes,
     );
     format!(
-        "{{\n  \"archivo\": \"{}\",\n  \"formato\": \"lxz1_aot\",\n  \"riesgo\": \"{}\",\n  \"contenedor_bytes\": {},\n  \"aot_bytes\": {},\n  \"wasm_bytes\": null,\n  \"etiqueta_compilador\": null,\n  \"lxz1\": {},\n  \"lxa1\": {},\n  \"sello_criptografico\": null,\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
+        "{{\n  \"archivo\": \"{}\",\n  \"formato\": \"lxz1_aot\",\n  \"riesgo\": \"{}\",\n  \"contenedor_bytes\": {},\n  \"aot_bytes\": {},\n  \"wasm_bytes\": null,\n  \"etiqueta_compilador\": null,\n  \"lxz1\": {},\n  \"lxa1\": {},\n  \"sello_criptografico\": {sello_json},\n  \"capacidades\": {},\n  \"advertencias\": {}\n}}",
         escapar_json(ruta),
         riesgo,
         stats.bytes_comprimidos,
@@ -523,6 +565,7 @@ pub(crate) fn inspeccionar_lxz1_texto(ruta: &str, bytes: &[u8]) -> Result<(), St
         stats.ahorro_porcentaje
     );
     println!("SHA-256      : {} (VÁLIDO)", luxnet::a_hex(&cab.sha256));
+    imprimir_estado_sello_lxz1_texto(&crate::sello::verificar_lxz1(bytes, None));
 
     match cab.tipo {
         compresion::TipoPayloadLxz::Wasm => {
@@ -575,6 +618,7 @@ pub(crate) fn auditar_lxz1_bytes(
     bytes: &[u8],
     en_json: bool,
 ) -> Result<Option<String>, String> {
+    let res_sello_lxz = crate::sello::verificar_lxz1(bytes, None);
     let (cab, datos) = compresion::descomprimir_lxz1(bytes)?;
     let stats =
         compresion::EstadisticasCompresion::calcular(cab.tamano_original as usize, bytes.len());
@@ -597,6 +641,7 @@ pub(crate) fn auditar_lxz1_bytes(
                     &stats,
                     datos.len(),
                     &rep,
+                    &res_sello_lxz,
                 )));
             }
             let (riesgo, _) = clasificar_riesgo(&caps);
@@ -614,7 +659,10 @@ pub(crate) fn auditar_lxz1_bytes(
                 datos.len(),
                 luxnet::a_hex(&cab.sha256)
             );
-            imprimir_estado_sello_texto(&rep);
+            match &res_sello_lxz {
+                Ok(crate::sello::EstadoSello::SinSello) => imprimir_estado_sello_texto(&rep),
+                otro => imprimir_estado_sello_lxz1_texto(otro),
+            }
             imprimir_capacidades_y_advertencias_texto(&caps);
             Ok(None)
         }
@@ -634,6 +682,7 @@ pub(crate) fn auditar_lxz1_bytes(
                     &stats,
                     sobre.aot_bytes.len(),
                     sobre.consume_fuel,
+                    &res_sello_lxz,
                 )));
             }
             let (riesgo, _) = clasificar_riesgo(&caps);
@@ -659,9 +708,7 @@ pub(crate) fn auditar_lxz1_bytes(
                     "deshabilitado"
                 }
             );
-            println!(
-                "Sello Ed25519: no aplica a artefactos AOT (integridad verificada por SHA-256 LXZ1)"
-            );
+            imprimir_estado_sello_lxz1_texto(&res_sello_lxz);
             imprimir_capacidades_y_advertencias_texto(&caps);
             Ok(None)
         }
@@ -1224,6 +1271,46 @@ muestra "hola lxz1"
         .unwrap();
         let err = auditar_lxz1_bytes("inseguro.lxz", &aot_sin_lxa1, true).unwrap_err();
         assert!(err.contains("LXA1"), "{}", err);
+
+        // Firmar AOT LXZ1 con Ed25519 y verificar auditoría JSON + política estricta
+        let id = luxnet::IdentidadLux::generar().expect("identidad Ed25519");
+        let lxz_aot_firmado =
+            crate::sello::firmar_lxz1(&lxz_aot, &id, "CARC3LT").expect("firmar AOT LXZ1");
+        let json_firmado = auditar_lxz1_bytes("app_aot_firmado.lxz", &lxz_aot_firmado, true)
+            .expect("auditar AOT firmado")
+            .expect("JSON");
+        assert!(
+            json_firmado.contains("\"con_sello\": true"),
+            "{}",
+            json_firmado
+        );
+        assert!(
+            json_firmado.contains("\"estado\": \"valido\""),
+            "{}",
+            json_firmado
+        );
+        assert!(
+            json_firmado.contains("\"autor\": \"CARC3LT\""),
+            "{}",
+            json_firmado
+        );
+
+        let pol_ok = crate::cli::boveda::PoliticaFirmaWasm {
+            exigir_firma: true,
+            clave_publica: Some(*id.clave_publica()),
+        };
+        assert!(crate::cli::boveda::validar_sello_antes_de_cargar_lxz1(
+            &lxz_aot,
+            &pol_ok,
+            "app_aot.lxz"
+        )
+        .is_err());
+        crate::cli::boveda::validar_sello_antes_de_cargar_lxz1(
+            &lxz_aot_firmado,
+            &pol_ok,
+            "app_aot_firmado.lxz",
+        )
+        .expect("AOT firmado con clave esperada debe pasar");
     }
 
     #[cfg(feature = "turbo")]

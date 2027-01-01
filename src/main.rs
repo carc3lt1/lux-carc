@@ -1262,9 +1262,9 @@ fn mostrar_ayuda() {
                                                       Compila a WebAssembly nativo (.wasm), edge ESM (.wasm + .mjs) o bóveda (.luxb)\n\
            lux empaquetar <archivo.lux|.wasm> [-o <salida>]\n\
                                                       Empaqueta un programa en ejecutable nativo autónomo (LUXPACK1)\n\
-           lux firmar <archivo.wasm> [--clave ruta] [--autor texto] [--salida ruta]\n\
-                                                      Firma criptográficamente un .wasm con Ed25519 (lux.sello)\n\
-           lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]\n\
+           lux firmar <archivo.wasm|.lxz> [--clave ruta] [--autor texto] [--salida ruta]\n\
+                                                      Firma criptográficamente un .wasm o .lxz con Ed25519 (lux.sello / LXZ1)\n\
+           lux verificar <archivo.wasm|.lxz|.luxb> [--clave-publica <@hex|hex|ruta>]\n\
                                                       Verifica sello Ed25519 e integridad SHA-256 sin descifrar\n\
            lux web <archivo.lux>                      Compila y genera index.html autocontenido\n\
            lux inspeccionar <archivo.wasm|.lxz|.luxb> Audita permisos, imports/exports o cabecera LXZ1/.luxb\n\

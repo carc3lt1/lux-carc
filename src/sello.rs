@@ -10,6 +10,7 @@ pub const SECCION_SELLO: &str = "lux.sello";
 pub const MAGIC_SELLO: &[u8] = b"LUXS\x01";
 pub const ALG_ED25519_SHA256: u8 = 0x01;
 pub const DOMINIO_SELLO: &[u8] = b"LUX-SELLO-V1\0";
+pub const DOMINIO_SELLO_LXZ1: &[u8] = b"LUX-SELLO-LXZ1-V1\0";
 pub const AUTOR_POR_DEFECTO: &str = "CARC3LT";
 pub const MAX_AUTOR_BYTES: usize = 128;
 
@@ -193,7 +194,8 @@ fn calcular_sha256(datos: &[u8]) -> [u8; 32] {
     out
 }
 
-fn construir_mensaje_sello(
+fn construir_mensaje_sello_con_dominio(
+    dominio: &[u8],
     alg: u8,
     timestamp_unix: u64,
     clave_publica: &[u8; TAM_CLAVE_PUB],
@@ -201,10 +203,9 @@ fn construir_mensaje_sello(
     sha256: &[u8; 32],
 ) -> Vec<u8> {
     let autor_len = autor_bytes.len() as u16;
-    let mut msg = Vec::with_capacity(
-        DOMINIO_SELLO.len() + 1 + 8 + TAM_CLAVE_PUB + 2 + autor_bytes.len() + 32,
-    );
-    msg.extend_from_slice(DOMINIO_SELLO);
+    let mut msg =
+        Vec::with_capacity(dominio.len() + 1 + 8 + TAM_CLAVE_PUB + 2 + autor_bytes.len() + 32);
+    msg.extend_from_slice(dominio);
     msg.push(alg);
     msg.extend_from_slice(&timestamp_unix.to_le_bytes());
     msg.extend_from_slice(clave_publica);
@@ -214,21 +215,17 @@ fn construir_mensaje_sello(
     msg
 }
 
-fn timestamp_actual_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-pub fn firmar_wasm(wasm: &[u8], identidad: &IdentidadLux, autor: &str) -> Result<Vec<u8>, String> {
-    let autor_bytes = validar_autor(autor)?;
-    let analizado = parsear_wasm_estricto(wasm)?;
-    let sha256 = calcular_sha256(&analizado.contenido_sin_sello);
+fn construir_payload_sello(
+    dominio: &[u8],
+    contenido_a_hashear: &[u8],
+    identidad: &IdentidadLux,
+    autor_bytes: &[u8],
+) -> Vec<u8> {
+    let sha256 = calcular_sha256(contenido_a_hashear);
     let timestamp_unix = timestamp_actual_unix();
     let clave_pub = identidad.clave_publica();
-
-    let msg = construir_mensaje_sello(
+    let msg = construir_mensaje_sello_con_dominio(
+        dominio,
         ALG_ED25519_SHA256,
         timestamp_unix,
         clave_pub,
@@ -248,32 +245,23 @@ pub fn firmar_wasm(wasm: &[u8], identidad: &IdentidadLux, autor: &str) -> Result
     payload.extend_from_slice(&autor_len.to_le_bytes());
     payload.extend_from_slice(autor_bytes);
     payload.extend_from_slice(&firma);
-
-    let mut salida = analizado.contenido_sin_sello;
-    let seccion = CustomSection {
-        name: Cow::Borrowed(SECCION_SELLO),
-        data: Cow::Borrowed(&payload),
-    };
-    seccion.append_to(&mut salida);
-    Ok(salida)
+    payload
 }
 
-pub fn verificar_wasm(
-    wasm: &[u8],
+fn verificar_payload_sello(
+    payload: &[u8],
+    dominio: &[u8],
+    etiqueta: &str,
+    contenido_a_hashear: &[u8],
     clave_esperada: Option<&[u8; TAM_CLAVE_PUB]>,
 ) -> Result<EstadoSello, String> {
-    let analizado = parsear_wasm_estricto(wasm)?;
-    let Some(payload) = analizado.payload_sello else {
-        return Ok(EstadoSello::SinSello);
-    };
-
     let cabecera_min = MAGIC_SELLO.len() + 1 + 8 + TAM_CLAVE_PUB + 2;
     if payload.len() < cabecera_min + 1 + TAM_FIRMA {
-        return Err("Payload de sección 'lux.sello' truncado".to_string());
+        return Err(format!("Payload de sello '{}' truncado", etiqueta));
     }
 
     if &payload[..MAGIC_SELLO.len()] != MAGIC_SELLO {
-        return Err("Magic o versión inválida en sección 'lux.sello'".to_string());
+        return Err(format!("Magic o versión inválida en sello '{}'", etiqueta));
     }
     let mut cursor = MAGIC_SELLO.len();
 
@@ -281,8 +269,8 @@ pub fn verificar_wasm(
     cursor += 1;
     if alg != ALG_ED25519_SHA256 {
         return Err(format!(
-            "Algoritmo de firma no soportado en 'lux.sello': 0x{:02x}",
-            alg
+            "Algoritmo de firma no soportado en '{}': 0x{:02x}",
+            etiqueta, alg
         ));
     }
 
@@ -302,26 +290,26 @@ pub fn verificar_wasm(
 
     if autor_len == 0 || autor_len > MAX_AUTOR_BYTES {
         return Err(format!(
-            "Longitud de autor inválida en 'lux.sello': {}",
-            autor_len
+            "Longitud de autor inválida en '{}': {}",
+            etiqueta, autor_len
         ));
     }
 
     let esperado_total = cursor
         .checked_add(autor_len)
         .and_then(|n| n.checked_add(TAM_FIRMA))
-        .ok_or_else(|| "Desbordamiento leyendo payload de 'lux.sello'".to_string())?;
+        .ok_or_else(|| format!("Desbordamiento leyendo payload de '{}'", etiqueta))?;
 
     if payload.len() < esperado_total {
-        return Err("Payload de sección 'lux.sello' truncado".to_string());
+        return Err(format!("Payload de sello '{}' truncado", etiqueta));
     }
     if payload.len() > esperado_total {
-        return Err("Bytes sobrantes en el payload de 'lux.sello'".to_string());
+        return Err(format!("Bytes sobrantes en el payload de '{}'", etiqueta));
     }
 
     let autor_slice = &payload[cursor..cursor + autor_len];
     let autor = std::str::from_utf8(autor_slice)
-        .map_err(|_| "Campo autor en 'lux.sello' no es UTF-8 válido".to_string())?;
+        .map_err(|_| format!("Campo autor en '{}' no es UTF-8 válido", etiqueta))?;
     let _ = validar_autor(autor)?;
     cursor += autor_len;
 
@@ -338,8 +326,9 @@ pub fn verificar_wasm(
         }
     }
 
-    let sha256_contenido = calcular_sha256(&analizado.contenido_sin_sello);
-    let msg = construir_mensaje_sello(
+    let sha256_contenido = calcular_sha256(contenido_a_hashear);
+    let msg = construir_mensaje_sello_con_dominio(
+        dominio,
         alg,
         timestamp_unix,
         &clave_publica,
@@ -348,8 +337,10 @@ pub fn verificar_wasm(
     );
 
     IdentidadLux::verificar_firma(&clave_publica, &msg, &firma).map_err(|_| {
-        "Firma Ed25519 inválida en 'lux.sello': el binario fue alterado o el sello es corrupto"
-            .to_string()
+        format!(
+            "Firma Ed25519 inválida en '{}': el binario fue alterado o el sello es corrupto",
+            etiqueta
+        )
     })?;
 
     Ok(EstadoSello::Valido(SelloVerificado {
@@ -359,6 +350,92 @@ pub fn verificar_wasm(
         timestamp_unix,
         sha256_contenido,
     }))
+}
+
+fn timestamp_actual_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn firmar_wasm(wasm: &[u8], identidad: &IdentidadLux, autor: &str) -> Result<Vec<u8>, String> {
+    let autor_bytes = validar_autor(autor)?;
+    let analizado = parsear_wasm_estricto(wasm)?;
+    let payload = construir_payload_sello(
+        DOMINIO_SELLO,
+        &analizado.contenido_sin_sello,
+        identidad,
+        autor_bytes,
+    );
+
+    let mut salida = analizado.contenido_sin_sello;
+    let seccion = CustomSection {
+        name: Cow::Borrowed(SECCION_SELLO),
+        data: Cow::Borrowed(&payload),
+    };
+    seccion.append_to(&mut salida);
+    Ok(salida)
+}
+
+pub fn verificar_wasm(
+    wasm: &[u8],
+    clave_esperada: Option<&[u8; TAM_CLAVE_PUB]>,
+) -> Result<EstadoSello, String> {
+    let analizado = parsear_wasm_estricto(wasm)?;
+    let Some(payload) = analizado.payload_sello else {
+        return Ok(EstadoSello::SinSello);
+    };
+    verificar_payload_sello(
+        payload,
+        DOMINIO_SELLO,
+        SECCION_SELLO,
+        &analizado.contenido_sin_sello,
+        clave_esperada,
+    )
+}
+
+/// Firma un contenedor `LXZ1` (WASM, Cranelift AOT o genérico) con Ed25519 + SHA-256.
+/// Si el contenedor ya tenía un sello LXZ1 previo, lo reemplaza de forma idempotente.
+pub fn firmar_lxz1(lxz: &[u8], identidad: &IdentidadLux, autor: &str) -> Result<Vec<u8>, String> {
+    let autor_bytes = validar_autor(autor)?;
+    let (base_lxz1, _) = crate::compresion::separar_sello_lxz1(lxz)?;
+    let mut canonico = base_lxz1.to_vec();
+    canonico[5] &= !crate::compresion::FLAG_CON_SELLO;
+
+    let payload = construir_payload_sello(DOMINIO_SELLO_LXZ1, &canonico, identidad, autor_bytes);
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| "Payload de sello LXZ1 excede u32".to_string())?;
+    if payload.len() > crate::compresion::MAX_SELLO_LXZ1_BYTES {
+        return Err("Payload de sello LXZ1 excede el máximo permitido".to_string());
+    }
+
+    let mut salida = canonico;
+    salida[5] |= crate::compresion::FLAG_CON_SELLO;
+    salida.extend_from_slice(&payload);
+    salida.extend_from_slice(&payload_len.to_le_bytes());
+    salida.extend_from_slice(crate::compresion::MAGIC_TRAILER_SELLO_LXZ1);
+    Ok(salida)
+}
+
+/// Verifica el sello Ed25519 + SHA-256 de un contenedor `LXZ1` antes de descomprimir su payload.
+pub fn verificar_lxz1(
+    lxz: &[u8],
+    clave_esperada: Option<&[u8; TAM_CLAVE_PUB]>,
+) -> Result<EstadoSello, String> {
+    let (base_lxz1, opt_payload) = crate::compresion::separar_sello_lxz1(lxz)?;
+    let Some(payload) = opt_payload else {
+        return Ok(EstadoSello::SinSello);
+    };
+    let mut canonico = base_lxz1.to_vec();
+    canonico[5] &= !crate::compresion::FLAG_CON_SELLO;
+    verificar_payload_sello(
+        payload,
+        DOMINIO_SELLO_LXZ1,
+        "LXZ1/lux.sello",
+        &canonico,
+        clave_esperada,
+    )
 }
 
 fn intentar_hex_clave_publica(texto: &str) -> Option<Result<[u8; TAM_CLAVE_PUB], String>> {
@@ -409,6 +486,96 @@ pub fn parsear_clave_publica(spec: &str) -> Result<[u8; TAM_CLAVE_PUB], String> 
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn test_sello_lxz1_wasm_y_aot_roundtrip_manipulacion_y_refirma() {
+        let id1 = IdentidadLux::generar().expect("generar identidad 1");
+        let id2 = IdentidadLux::generar().expect("generar identidad 2");
+
+        // 1. Contenedor LXZ1 de tipo AotCranelift envuelto en LXA1
+        let caps = crate::ast::Capacidades {
+            consola: true,
+            ..Default::default()
+        };
+        let aot_falso = vec![0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, 0x90, 0xC3];
+        let lxa1 = crate::compresion::envolver_lxa1(&aot_falso, &caps, true).unwrap();
+        let lxz_aot = crate::compresion::comprimir_lxz1(
+            &lxa1,
+            crate::compresion::TipoPayloadLxz::AotCranelift,
+            3,
+        )
+        .unwrap();
+
+        // Sin sello -> SinSello
+        assert_eq!(
+            verificar_lxz1(&lxz_aot, None).unwrap(),
+            EstadoSello::SinSello
+        );
+
+        // Firmar y verificar
+        let firmado = firmar_lxz1(&lxz_aot, &id1, "CARC3LT").unwrap();
+        match verificar_lxz1(&firmado, Some(id1.clave_publica())).unwrap() {
+            EstadoSello::Valido(info) => {
+                assert_eq!(info.autor, "CARC3LT");
+                assert_eq!(info.clave_publica, *id1.clave_publica());
+            }
+            EstadoSello::SinSello => panic!("se esperaba sello válido"),
+        }
+
+        // Descompresión transparente del LXZ1 firmado
+        let (cab, dec) = crate::compresion::descomprimir_lxz1(&firmado).unwrap();
+        assert!(cab.con_sello);
+        assert_eq!(dec, lxa1);
+
+        // Clave pública incorrecta debe fallar
+        assert!(verificar_lxz1(&firmado, Some(id2.clave_publica())).is_err());
+
+        // Alterar cabecera (nivel Zstd en byte 6)
+        let mut alt_cab = firmado.clone();
+        alt_cab[6] ^= 0x01;
+        assert!(verificar_lxz1(&alt_cab, None).is_err());
+
+        // Alterar payload comprimido
+        let mut alt_body = firmado.clone();
+        alt_body[crate::compresion::CABECERA_LXZ1_LEN] ^= 0xFF;
+        assert!(verificar_lxz1(&alt_body, None).is_err());
+
+        // Alterar autor dentro del sello
+        let mut alt_autor = firmado.clone();
+        let pos_autor = buscar_subslice(&alt_autor, b"CARC3LT").expect("autor presente");
+        alt_autor[pos_autor] = b'X';
+        assert!(verificar_lxz1(&alt_autor, None).is_err());
+
+        // Bytes sobrantes tras LXS1 deben rechazarse
+        let mut con_basura = firmado.clone();
+        con_basura.push(0x00);
+        assert!(verificar_lxz1(&con_basura, None).is_err());
+
+        // Re-firma idempotente con segunda identidad
+        let refirmado = firmar_lxz1(&firmado, &id2, "CARC3LT-V2").unwrap();
+        match verificar_lxz1(&refirmado, Some(id2.clave_publica())).unwrap() {
+            EstadoSello::Valido(info) => assert_eq!(info.autor, "CARC3LT-V2"),
+            EstadoSello::SinSello => panic!("se esperaba sello re-firmado válido"),
+        }
+        assert!(verificar_lxz1(&refirmado, Some(id1.clave_publica())).is_err());
+
+        // 2. Separación de dominio: un payload firmado para WASM no puede reutilizarse en LXZ1
+        let (wasm, _) = crate::compilar_fuente("pide consola\nmuestra 1\n").unwrap();
+        let lxz_wasm =
+            crate::compresion::comprimir_lxz1(&wasm, crate::compresion::TipoPayloadLxz::Wasm, 3)
+                .unwrap();
+        let payload_dominio_wasm =
+            construir_payload_sello(DOMINIO_SELLO, &lxz_wasm, &id1, b"CARC3LT");
+        let mut replay = lxz_wasm.clone();
+        replay[5] |= crate::compresion::FLAG_CON_SELLO;
+        replay.extend_from_slice(&payload_dominio_wasm);
+        replay.extend_from_slice(&(payload_dominio_wasm.len() as u32).to_le_bytes());
+        replay.extend_from_slice(crate::compresion::MAGIC_TRAILER_SELLO_LXZ1);
+        assert!(
+            verificar_lxz1(&replay, None).is_err(),
+            "la separación de dominio debe rechazar replay entre WASM y LXZ1"
+        );
+    }
 
     fn buscar_subslice(pajar: &[u8], aguja: &[u8]) -> Option<usize> {
         pajar.windows(aguja.len()).position(|w| w == aguja)

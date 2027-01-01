@@ -76,12 +76,7 @@ fn ejecutar_aot_lxz1_cli(
     permisos_bloqueados: Option<&[String]>,
     capturar: bool,
 ) -> Result<String, String> {
-    if politica.requiere_firma() {
-        return Err(format!(
-            "El artefacto Cranelift AOT '{}' no admite validación Ed25519 (--exigir-firma); usa .wasm firmado o .luxb",
-            ruta_display
-        ));
-    }
+    crate::cli::boveda::validar_sello_antes_de_cargar_lxz1(bytes, politica, ruta_display)?;
     #[cfg(feature = "turbo")]
     {
         let caps = ejecutor::turbo::inspeccionar_aot_lxz1(bytes)?;
@@ -223,8 +218,21 @@ pub(crate) fn ejecutar_binario_desde_bytes_con_motor(
                 )
             }
             compresion::TipoPayloadLxz::Wasm => {
+                let sello_lxz =
+                    crate::sello::verificar_lxz1(&bytes, politica.clave_publica.as_ref())?;
                 let wasm_bytes = compresion::descomprimir_wasm_si_lxz1(&bytes)?;
-                validar_sello_antes_de_cargar_wasm(&wasm_bytes, politica, ruta_display)?;
+                let sello_wasm =
+                    crate::sello::verificar_wasm(&wasm_bytes, politica.clave_publica.as_ref())?;
+                if politica.requiere_firma()
+                    && matches!(sello_lxz, crate::sello::EstadoSello::SinSello)
+                    && matches!(sello_wasm, crate::sello::EstadoSello::SinSello)
+                {
+                    return Err(format!(
+                        "Ejecución bloqueada: '{}' no tiene firma criptográfica Ed25519 (ni sello LXZ1 ni sección '{}' presentes)",
+                        ruta_display,
+                        crate::sello::SECCION_SELLO
+                    ));
+                }
                 let rep = inspeccionar_wasm(&wasm_bytes)?;
                 if !rep.inconsistencias_permisos.is_empty() {
                     return Err(format!(
@@ -555,12 +563,6 @@ pub(crate) fn ejecutar_cli_construir_en(
                 .to_string(),
         );
     }
-    if usar_aot && debe_firmar {
-        return Err(
-            "La opción --aot es incompatible con --firmar (Ed25519 en sección WASM); usa --sin-firma o --zstd"
-                .to_string(),
-        );
-    }
     if usar_aot && cfg!(not(feature = "turbo")) {
         return Err(
             "La opción '--aot' requiere compilar Lux con el motor Cranelift (--features turbo)"
@@ -654,12 +656,27 @@ pub(crate) fn ejecutar_cli_construir_en(
     if usar_aot {
         #[cfg(feature = "turbo")]
         {
-            let (aot_lxz1, stats) = ejecutor::turbo::precompilar_aot_lxz1_con_caps(
+            let (mut aot_lxz1, mut stats) = ejecutor::turbo::precompilar_aot_lxz1_con_caps(
                 &wasm_bytes,
                 &caps,
                 ejecutor::LimitesEjecucion::desde_entorno(),
                 nivel_zstd,
             )?;
+            let info_sello_aot = if debe_firmar {
+                let (firmado, id_firmante, autor_txt) = crate::cli::luxnet::firmar_lxz1_automatico(
+                    &aot_lxz1,
+                    clave_efectiva.as_deref(),
+                    autor_efectivo.as_deref(),
+                )?;
+                stats = compresion::EstadisticasCompresion::calcular(
+                    stats.bytes_originales,
+                    firmado.len(),
+                );
+                aot_lxz1 = firmado;
+                Some((id_firmante, autor_txt))
+            } else {
+                None
+            };
             fs::write(&destino, &aot_lxz1)
                 .map_err(|e| format!("No se pudo escribir '{}': {}", destino.display(), e))?;
             println!(
@@ -673,6 +690,12 @@ pub(crate) fn ejecutar_cli_construir_en(
                 stats.ahorro_porcentaje,
                 resumen_permisos
             );
+            if let Some((id_firmante, autor_txt)) = info_sello_aot {
+                println!(
+                    "Sello Ed25519 (LXZ1) aplicado: autor='{}' | firmante={}",
+                    autor_txt, id_firmante
+                );
+            }
             return Ok(());
         }
         #[cfg(not(feature = "turbo"))]
@@ -685,8 +708,16 @@ pub(crate) fn ejecutar_cli_construir_en(
     }
 
     if usar_zstd {
-        let comprimido =
+        let mut comprimido =
             compresion::comprimir_lxz1(&wasm_bytes, compresion::TipoPayloadLxz::Wasm, nivel_zstd)?;
+        if debe_firmar {
+            let (firmado, _, _) = crate::cli::luxnet::firmar_lxz1_automatico(
+                &comprimido,
+                clave_efectiva.as_deref(),
+                autor_efectivo.as_deref(),
+            )?;
+            comprimido = firmado;
+        }
         let stats =
             compresion::EstadisticasCompresion::calcular(wasm_bytes.len(), comprimido.len());
         fs::write(&destino, &comprimido)
@@ -704,7 +735,7 @@ pub(crate) fn ejecutar_cli_construir_en(
         );
         if let Some((id_firmante, autor_txt)) = info_firma {
             println!(
-                "Sello Ed25519 (lux.sello) aplicado antes de comprimir: autor='{}' | firmante={}",
+                "Sello Ed25519 (lux.sello + LXZ1) aplicado: autor='{}' | firmante={}",
                 autor_txt, id_firmante
             );
         }

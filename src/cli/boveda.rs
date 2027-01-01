@@ -723,6 +723,26 @@ pub(crate) fn validar_sello_antes_de_cargar_wasm(
     }
 }
 
+pub(crate) fn validar_sello_antes_de_cargar_lxz1(
+    bytes: &[u8],
+    politica: &PoliticaFirmaWasm,
+    ruta: &str,
+) -> Result<(), String> {
+    match sello::verificar_lxz1(bytes, politica.clave_publica.as_ref())? {
+        sello::EstadoSello::Valido(_) => Ok(()),
+        sello::EstadoSello::SinSello => {
+            if politica.requiere_firma() {
+                Err(format!(
+                    "Ejecución bloqueada: '{}' no tiene firma criptográfica Ed25519 (sello LXZ1 ausente)",
+                    ruta
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(crate) fn escribir_archivo_atomico(
     destino: &std::path::Path,
     bytes: &[u8],
@@ -765,7 +785,7 @@ pub(crate) fn ejecutar_cli_firmar(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux firmar <archivo.wasm> [--clave <ruta>] [--autor <texto>] [--salida <ruta>]"
+                    "Uso: lux firmar <archivo.wasm|.lxz> [--clave <ruta>] [--autor <texto>] [--salida <ruta>]"
                 );
                 return Ok(());
             }
@@ -808,15 +828,40 @@ pub(crate) fn ejecutar_cli_firmar(args: &[String]) -> Result<(), String> {
     }
 
     let ruta_entrada = archivo.ok_or(
-        "Uso: lux firmar <archivo.wasm> [--clave <ruta>] [--autor <texto>] [--salida <ruta>]",
+        "Uso: lux firmar <archivo.wasm|.lxz> [--clave <ruta>] [--autor <texto>] [--salida <ruta>]",
     )?;
     let bytes = fs::read(&ruta_entrada)
         .map_err(|e| format!("No se pudo leer '{}': {}", ruta_entrada, e))?;
     let identidad = cargar_o_crear_identidad_cli(clave)?;
     let autor_final = autor.as_deref().unwrap_or(sello::AUTOR_POR_DEFECTO);
-    let firmado = sello::firmar_wasm(&bytes, &identidad, autor_final)?;
-
     let destino = salida.unwrap_or_else(|| ruta_entrada.clone());
+
+    if crate::compresion::es_lxz1(&bytes) {
+        let (cab, _) = crate::compresion::descomprimir_lxz1(&bytes)?;
+        let firmado = sello::firmar_lxz1(&bytes, &identidad, autor_final)?;
+        escribir_archivo_atomico(std::path::Path::new(&destino), &firmado)?;
+        if let sello::EstadoSello::Valido(info) = sello::verificar_lxz1(&firmado, None)? {
+            println!(
+                "Contenedor LXZ1 ({}) firmado: {} ({} bytes)",
+                cab.tipo.como_str(),
+                destino,
+                firmado.len()
+            );
+            println!("  Autor       : {}", info.autor);
+            println!("  ID firmante : {}", info.id_firmante);
+            println!("  Timestamp   : {} (Unix)", info.timestamp_unix);
+            println!("  SHA-256     : {}", luxnet::a_hex(&info.sha256_contenido));
+        }
+        return Ok(());
+    }
+    if ruta_entrada.ends_with(".lxz") {
+        return Err(format!(
+            "El archivo '{}' no tiene cabecera válida de contenedor LXZ1",
+            ruta_entrada
+        ));
+    }
+
+    let firmado = sello::firmar_wasm(&bytes, &identidad, autor_final)?;
     escribir_archivo_atomico(std::path::Path::new(&destino), &firmado)?;
 
     if let sello::EstadoSello::Valido(info) = sello::verificar_wasm(&firmado, None)? {
@@ -842,7 +887,7 @@ pub(crate) fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--ayuda" | "-h" => {
                 println!(
-                    "Uso: lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]"
+                    "Uso: lux verificar <archivo.wasm|.lxz|.luxb> [--clave-publica <@hex|hex|ruta>]"
                 );
                 return Ok(());
             }
@@ -875,7 +920,7 @@ pub(crate) fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
     }
 
     let ruta = archivo
-        .ok_or("Uso: lux verificar <archivo.wasm|.luxb> [--clave-publica <@hex|hex|ruta>]")?;
+        .ok_or("Uso: lux verificar <archivo.wasm|.lxz|.luxb> [--clave-publica <@hex|hex|ruta>]")?;
     let clave_esperada = clave_pub_spec
         .as_deref()
         .map(sello::parsear_clave_publica)
@@ -895,6 +940,59 @@ pub(crate) fn ejecutar_cli_verificar(args: &[String]) -> Result<(), String> {
     if ruta.ends_with(".luxb") {
         return Err(format!(
             "El archivo '{}' no tiene cabecera válida .luxb",
+            ruta
+        ));
+    }
+
+    if crate::compresion::es_lxz1(&bytes) {
+        let estado_lxz = sello::verificar_lxz1(&bytes, clave_esperada.as_ref())?;
+        let (cab, datos) = crate::compresion::descomprimir_lxz1(&bytes)?;
+        let info = match cab.tipo {
+            crate::compresion::TipoPayloadLxz::Wasm => {
+                let estado_wasm = sello::verificar_wasm(&datos, clave_esperada.as_ref())?;
+                match (estado_lxz, estado_wasm) {
+                    (sello::EstadoSello::Valido(info), _) => info,
+                    (sello::EstadoSello::SinSello, sello::EstadoSello::Valido(info)) => info,
+                    (sello::EstadoSello::SinSello, sello::EstadoSello::SinSello) => {
+                        return Err(format!(
+                            "El archivo LXZ1 '{}' no tiene sello criptográfico Ed25519 (ni sello LXZ1 ni sección '{}')",
+                            ruta,
+                            sello::SECCION_SELLO
+                        ));
+                    }
+                }
+            }
+            _ => match estado_lxz {
+                sello::EstadoSello::Valido(info) => info,
+                sello::EstadoSello::SinSello => {
+                    return Err(format!(
+                        "El archivo LXZ1 '{}' no tiene sello criptográfico Ed25519",
+                        ruta
+                    ));
+                }
+            },
+        };
+        println!(
+            "Estado      : VÁLIDO (Ed25519 + SHA-256 | LXZ1 {})",
+            cab.tipo.como_str()
+        );
+        println!("Archivo     : {}", ruta);
+        println!("Autor       : {}", info.autor);
+        println!("ID firmante : {}", info.id_firmante);
+        println!("SHA-256     : {}", luxnet::a_hex(&info.sha256_contenido));
+        println!("Timestamp   : {} (Unix)", info.timestamp_unix);
+        if clave_esperada.is_some() {
+            println!("Confianza   : coincide exactamente con la clave pública esperada");
+        } else {
+            println!(
+                "Nota        : se verificó integridad con la clave incrustada; pasa --clave-publica <@hex|ruta> para validar una identidad confiable"
+            );
+        }
+        return Ok(());
+    }
+    if ruta.ends_with(".lxz") {
+        return Err(format!(
+            "El archivo '{}' no tiene cabecera válida de contenedor LXZ1",
             ruta
         ));
     }

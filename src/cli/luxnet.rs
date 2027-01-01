@@ -359,6 +359,22 @@ pub(crate) fn env_autor_firma() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn firmar_lxz1_automatico(
+    lxz_bytes: &[u8],
+    clave_explicita: Option<&std::path::Path>,
+    autor_explicito: Option<&str>,
+) -> Result<(Vec<u8>, String, String), String> {
+    let clave_str = clave_explicita.map(|p| p.to_string_lossy().into_owned());
+    let identidad = cargar_o_crear_identidad_cli(clave_str)?;
+    let autor_env = env_autor_firma();
+    let autor_final = autor_explicito
+        .or(autor_env.as_deref())
+        .unwrap_or(sello::AUTOR_POR_DEFECTO);
+    let firmado = sello::firmar_lxz1(lxz_bytes, &identidad, autor_final)?;
+    let id_firmante = format!("@{}", luxnet::a_hex(identidad.clave_publica()));
+    Ok((firmado, id_firmante, autor_final.to_string()))
+}
+
 pub(crate) fn firmar_wasm_automatico(
     wasm_bytes: &[u8],
     clave_explicita: Option<&std::path::Path>,

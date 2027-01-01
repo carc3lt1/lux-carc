@@ -8,7 +8,11 @@ pub const NIVEL_ZSTD_DEFECTO: i32 = 3;
 #[allow(dead_code)]
 pub const NIVEL_ZSTD_MAX: i32 = 19;
 pub const MAX_TAMANO_LXZ1: u64 = 128 * 1024 * 1024;
-const FLAG_CON_DICCIONARIO: u8 = 0x01;
+pub const FLAG_CON_DICCIONARIO: u8 = 0x01;
+pub const FLAG_CON_SELLO: u8 = 0x02;
+pub const MAGIC_TRAILER_SELLO_LXZ1: &[u8; 4] = b"LXS1";
+pub const TAM_TRAILER_FIJO_LXZ1: usize = 8;
+pub const MAX_SELLO_LXZ1_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -43,6 +47,7 @@ impl TipoPayloadLxz {
 pub struct CabeceraLxz1 {
     pub tipo: TipoPayloadLxz,
     pub con_diccionario: bool,
+    pub con_sello: bool,
     pub nivel: u8,
     pub tamano_original: u64,
     pub sha256: [u8; 32],
@@ -95,6 +100,7 @@ pub fn leer_cabecera_lxz1(datos: &[u8]) -> Result<CabeceraLxz1, String> {
     let tipo = TipoPayloadLxz::desde_byte(datos[4])?;
     let flags = datos[5];
     let con_diccionario = (flags & FLAG_CON_DICCIONARIO) != 0;
+    let con_sello = (flags & FLAG_CON_SELLO) != 0;
     let nivel = datos[6];
 
     let mut len_arr = [0u8; 8];
@@ -113,10 +119,52 @@ pub fn leer_cabecera_lxz1(datos: &[u8]) -> Result<CabeceraLxz1, String> {
     Ok(CabeceraLxz1 {
         tipo,
         con_diccionario,
+        con_sello,
         nivel,
         tamano_original,
         sha256,
     })
+}
+
+/// Separa un contenedor `LXZ1` en `(contenedor_sin_trailer, Some(payload_sello))` si `FLAG_CON_SELLO` está activo.
+pub fn separar_sello_lxz1(contenedor: &[u8]) -> Result<(&[u8], Option<&[u8]>), String> {
+    let cab = leer_cabecera_lxz1(contenedor)?;
+    if !cab.con_sello {
+        return Ok((contenedor, None));
+    }
+    let min_len = CABECERA_LXZ1_LEN + TAM_TRAILER_FIJO_LXZ1;
+    if contenedor.len() < min_len {
+        return Err("Contenedor LXZ1 sellado truncado: falta bloque de firma".to_string());
+    }
+    let total = contenedor.len();
+    if &contenedor[total - 4..total] != MAGIC_TRAILER_SELLO_LXZ1 {
+        return Err(
+            "Contenedor LXZ1 sellado inválido: marcador final 'LXS1' ausente o alterado"
+                .to_string(),
+        );
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&contenedor[total - TAM_TRAILER_FIJO_LXZ1..total - 4]);
+    let sello_len = u32::from_le_bytes(len_bytes) as usize;
+    if sello_len == 0 || sello_len > MAX_SELLO_LXZ1_BYTES {
+        return Err(format!(
+            "Longitud de sello LXZ1 inválida: {} bytes",
+            sello_len
+        ));
+    }
+    let fin_sello = total - TAM_TRAILER_FIJO_LXZ1;
+    let inicio_sello = fin_sello.checked_sub(sello_len).ok_or_else(|| {
+        "Contenedor LXZ1 sellado truncado: longitud de sello excede el archivo".to_string()
+    })?;
+    if inicio_sello < CABECERA_LXZ1_LEN {
+        return Err(
+            "Contenedor LXZ1 sellado inválido: el sello invade la cabecera LXZ1".to_string(),
+        );
+    }
+    Ok((
+        &contenedor[..inicio_sello],
+        Some(&contenedor[inicio_sello..fin_sello]),
+    ))
 }
 
 fn escribir_cabecera(
@@ -200,7 +248,8 @@ pub fn descomprimir_lxz1_con_diccionario(
         );
     }
 
-    let cuerpo = &contenedor[CABECERA_LXZ1_LEN..];
+    let (base_lxz1, _) = separar_sello_lxz1(contenedor)?;
+    let cuerpo = &base_lxz1[CABECERA_LXZ1_LEN..];
     let cursor = Cursor::new(cuerpo);
     let limite_lectura = cab
         .tamano_original
