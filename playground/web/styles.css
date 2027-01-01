@@ -1013,3 +1013,42 @@ button:disabled {
   font-size: 0.82rem;
   padding: 8px 2px;
 }
+
+/* Verificador criptográfico de sellos Ed25519 (.wasm / .lxz) */
+.audit-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sello-key-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 8px;
+}
+.sello-key-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #2c3142);
+  background: var(--bg-panel, #11141d);
+  color: inherit;
+}
+.sello-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+.badge-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.pane.drag-over {
+  outline: 2px dashed #f5c542;
+  outline-offset: -3px;
+}

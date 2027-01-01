@@ -2254,3 +2254,606 @@ if ("serviceWorker" in navigator) {
       .catch(() => {});
   });
 }
+
+
+// =========================================================================
+// Verificador criptográfico Ed25519 + SHA-256 (.wasm y .lxz) 100 % local
+// =========================================================================
+const CLAVE_OFICIAL_CARC3LT =
+  "@f9733c1a7443e00547ed7b3ba73fcdb972142c527e1300f96c2a58da78ab7f6b";
+const MAGIC_SELLO_LUX = new Uint8Array([0x4c, 0x55, 0x58, 0x53, 0x01]); // "LUXS\x01"
+const DOMINIO_SELLO_WASM = new TextEncoder().encode("LUX-SELLO-V1\0");
+const DOMINIO_SELLO_LXZ1 = new TextEncoder().encode("LUX-SELLO-LXZ1-V1\0");
+const SPKI_ED25519_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
+let ultimoArchivoVerificado = null;
+
+function bytesAHex(u8) {
+  let out = "";
+  for (let i = 0; i < u8.length; i++) {
+    out += u8[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function normalizarClavePublicaHex(texto) {
+  const limpio = (texto || "").trim();
+  if (!limpio) return null;
+  const sinArroba = limpio.startsWith("@") ? limpio.slice(1) : limpio;
+  if (!/^[0-9a-fA-F]{64}$/.test(sinArroba)) {
+    throw new Error("Clave pública inválida: debe tener formato @<64 caracteres hex>");
+  }
+  return "@" + sinArroba.toLowerCase();
+}
+
+function concatenarU8(partes) {
+  let total = 0;
+  for (const p of partes) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of partes) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function leerU32LebAcotado(bytes, st, limite) {
+  let res = 0;
+  let shift = 0;
+  for (let paso = 0; paso < 5; paso++) {
+    if (st.pos >= limite) throw new Error("WASM truncado al leer entero LEB128");
+    const b = bytes[st.pos++];
+    const bits = b & 0x7f;
+    if (paso === 4 && ((b & 0x80) !== 0 || bits > 0x0f)) {
+      throw new Error("Entero LEB128 u32 con desbordamiento");
+    }
+    res |= bits << shift;
+    if ((b & 0x80) === 0) return res >>> 0;
+    shift += 7;
+  }
+  throw new Error("Entero LEB128 u32 excede 5 bytes");
+}
+
+function parsearWasmParaSello(bytes) {
+  if (
+    bytes.length < 8 ||
+    bytes[0] !== 0x00 ||
+    bytes[1] !== 0x61 ||
+    bytes[2] !== 0x73 ||
+    bytes[3] !== 0x6d ||
+    bytes[4] !== 0x01 ||
+    bytes[5] !== 0x00 ||
+    bytes[6] !== 0x00 ||
+    bytes[7] !== 0x00
+  ) {
+    throw new Error("Cabecera WASM inválida (se esperaba \\0asm\\x01\\0\\0\\0)");
+  }
+
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  const partesSinSello = [bytes.subarray(0, 8)];
+  const st = { pos: 8 };
+  let payloadSello = null;
+  let permisosLux = null;
+  let firmaLux = null;
+  let vioSello = false;
+  let vioPermisos = false;
+  let vioFirma = false;
+  const vioEstandar = new Uint8Array(13);
+
+  while (st.pos < bytes.length) {
+    const secInicio = st.pos;
+    const id = bytes[st.pos++];
+    if (id > 12) throw new Error(`ID de sección WASM inválido: 0x${id.toString(16)}`);
+    const secLen = leerU32LebAcotado(bytes, st, bytes.length);
+    const payloadInicio = st.pos;
+    const secFin = payloadInicio + secLen;
+    if (secFin > bytes.length) {
+      throw new Error("Sección WASM truncada o bytes sobrantes al final");
+    }
+
+    if (id === 0) {
+      const sub = { pos: payloadInicio };
+      const nameLen = leerU32LebAcotado(bytes, sub, secFin);
+      const nameFin = sub.pos + nameLen;
+      if (nameFin > secFin) throw new Error("Nombre de sección custom WASM truncado");
+      let nombre;
+      try {
+        nombre = dec.decode(bytes.subarray(sub.pos, nameFin));
+      } catch {
+        throw new Error("Nombre de sección custom WASM no es UTF-8 válido");
+      }
+      const datosSec = bytes.subarray(nameFin, secFin);
+      if (nombre === "lux.sello") {
+        if (vioSello) throw new Error("Sección custom 'lux.sello' duplicada en el módulo WASM");
+        vioSello = true;
+        payloadSello = datosSec;
+      } else {
+        if (nombre === "lux.permisos") {
+          if (vioPermisos) throw new Error("Sección custom 'lux.permisos' duplicada");
+          vioPermisos = true;
+          try { permisosLux = dec.decode(datosSec); } catch { permisosLux = "(no UTF-8)"; }
+        } else if (nombre === "lux.firma") {
+          if (vioFirma) throw new Error("Sección custom 'lux.firma' duplicada");
+          vioFirma = true;
+          try { firmaLux = dec.decode(datosSec); } catch { firmaLux = "(no UTF-8)"; }
+        }
+        partesSinSello.push(bytes.subarray(secInicio, secFin));
+      }
+    } else {
+      if (vioEstandar[id]) {
+        throw new Error(`Sección WASM estándar duplicada (id=${id})`);
+      }
+      vioEstandar[id] = 1;
+      partesSinSello.push(bytes.subarray(secInicio, secFin));
+    }
+    st.pos = secFin;
+  }
+
+  return {
+    contenidoSinSello: concatenarU8(partesSinSello),
+    payloadSello,
+    permisosLux,
+    firmaLux,
+  };
+}
+
+function parsearLxz1ParaSello(bytes) {
+  if (
+    bytes.length < 48 ||
+    bytes[0] !== 0x4c ||
+    bytes[1] !== 0x58 ||
+    bytes[2] !== 0x5a ||
+    bytes[3] !== 0x31
+  ) {
+    throw new Error("Cabecera LXZ1 inválida");
+  }
+  const tipoByte = bytes[4];
+  const tipo =
+    tipoByte === 1
+      ? "wasm"
+      : tipoByte === 2
+      ? "aot_cranelift"
+      : tipoByte === 3
+      ? "generico"
+      : null;
+  if (!tipo) throw new Error(`Tipo de payload LXZ1 desconocido: ${tipoByte}`);
+
+  const flags = bytes[5];
+  const conSello = (flags & 0x02) !== 0;
+  const nivelZstd = bytes[6];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tamanoOriginal = Number(dv.getBigUint64(8, true));
+  const sha256Payload = bytesAHex(bytes.subarray(16, 48));
+
+  if (!conSello) {
+    return { tipo, nivelZstd, tamanoOriginal, sha256Payload, payloadSello: null, canonico: null };
+  }
+
+  if (bytes.length < 48 + 8) {
+    throw new Error("Contenedor LXZ1 sellado truncado: falta bloque de firma");
+  }
+  const total = bytes.length;
+  if (
+    bytes[total - 4] !== 0x4c ||
+    bytes[total - 3] !== 0x58 ||
+    bytes[total - 2] !== 0x53 ||
+    bytes[total - 1] !== 0x31
+  ) {
+    throw new Error("Contenedor LXZ1 sellado inválido: marcador final 'LXS1' ausente o alterado");
+  }
+  const selloLen = dv.getUint32(total - 8, true);
+  if (selloLen === 0 || selloLen > 4096) {
+    throw new Error(`Longitud de sello LXZ1 inválida: ${selloLen} bytes`);
+  }
+  const finSello = total - 8;
+  const inicioSello = finSello - selloLen;
+  if (inicioSello < 48) {
+    throw new Error("Contenedor LXZ1 sellado inválido: el sello invade la cabecera LXZ1");
+  }
+  const canonico = bytes.slice(0, inicioSello);
+  canonico[5] &= ~0x02;
+  return {
+    tipo,
+    nivelZstd,
+    tamanoOriginal,
+    sha256Payload,
+    payloadSello: bytes.subarray(inicioSello, finSello),
+    canonico,
+  };
+}
+
+async function importarClavePublicaEd25519(pubBytes) {
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error("Este navegador no expone Web Crypto API (crypto.subtle)");
+  }
+  try {
+    return await crypto.subtle.importKey("raw", pubBytes, { name: "Ed25519" }, false, ["verify"]);
+  } catch {
+    const spki = new Uint8Array(44);
+    spki.set(SPKI_ED25519_PREFIX, 0);
+    spki.set(pubBytes, 12);
+    try {
+      return await crypto.subtle.importKey("spki", spki, { name: "Ed25519" }, false, ["verify"]);
+    } catch {
+      throw new Error(
+        "Tu navegador actual no soporta verificación Ed25519 en Web Crypto; usa Chrome/Edge/Firefox/Safari reciente o 'lux verificar' en CLI"
+      );
+    }
+  }
+}
+
+async function verificarPayloadSelloWeb(payload, dominio, etiqueta, contenidoAHashear) {
+  const cabeceraMin = 5 + 1 + 8 + 32 + 2;
+  if (payload.length < cabeceraMin + 1 + 64) {
+    throw new Error(`Payload de sello '${etiqueta}' truncado`);
+  }
+  for (let i = 0; i < 5; i++) {
+    if (payload[i] !== MAGIC_SELLO_LUX[i]) {
+      throw new Error(`Magic o versión inválida en sello '${etiqueta}'`);
+    }
+  }
+  const alg = payload[5];
+  if (alg !== 0x01) {
+    throw new Error(`Algoritmo de firma no soportado en '${etiqueta}': 0x${alg.toString(16)}`);
+  }
+
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const timestampUnix = Number(dv.getBigUint64(6, true));
+  const tsBytes = payload.subarray(6, 14);
+  const clavePublica = payload.subarray(14, 46);
+  const autorLenBytes = payload.subarray(46, 48);
+  const autorLen = dv.getUint16(46, true);
+  if (autorLen === 0 || autorLen > 128) {
+    throw new Error(`Longitud de autor inválida en '${etiqueta}': ${autorLen}`);
+  }
+  const esperadoTotal = 48 + autorLen + 64;
+  if (payload.length !== esperadoTotal) {
+    throw new Error(
+      payload.length < esperadoTotal
+        ? `Payload de sello '${etiqueta}' truncado`
+        : `Bytes sobrantes en el payload de '${etiqueta}'`
+    );
+  }
+
+  const autorBytes = payload.subarray(48, 48 + autorLen);
+  let autor;
+  try {
+    autor = new TextDecoder("utf-8", { fatal: true }).decode(autorBytes);
+  } catch {
+    throw new Error(`Campo autor en '${etiqueta}' no es UTF-8 válido`);
+  }
+  if (!autor.trim()) throw new Error("El autor del sello no puede estar vacío");
+
+  const firma = payload.subarray(48 + autorLen, 48 + autorLen + 64);
+  const sha256Buf = await crypto.subtle.digest("SHA-256", contenidoAHashear);
+  const sha256 = new Uint8Array(sha256Buf);
+
+  const msg = concatenarU8([
+    dominio,
+    new Uint8Array([alg]),
+    tsBytes,
+    clavePublica,
+    autorLenBytes,
+    autorBytes,
+    sha256,
+  ]);
+
+  const cryptoKey = await importarClavePublicaEd25519(clavePublica);
+  const firmaValida = await crypto.subtle.verify({ name: "Ed25519" }, cryptoKey, firma, msg);
+  if (!firmaValida) {
+    throw new Error(
+      `Firma Ed25519 inválida en '${etiqueta}': el binario fue alterado o el sello es corrupto`
+    );
+  }
+
+  return {
+    autor,
+    idFirmante: "@" + bytesAHex(clavePublica),
+    timestampUnix,
+    sha256Contenido: bytesAHex(sha256),
+  };
+}
+
+async function verificarBinarioLuxLocal(nombreArchivo, bytes, claveEsperadaTexto) {
+  const claveEsperada = normalizarClavePublicaHex(claveEsperadaTexto);
+  const esWasm =
+    bytes.length >= 4 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x61 &&
+    bytes[2] === 0x73 &&
+    bytes[3] === 0x6d;
+  const esLxz1 =
+    bytes.length >= 4 &&
+    bytes[0] === 0x4c &&
+    bytes[1] === 0x58 &&
+    bytes[2] === 0x5a &&
+    bytes[3] === 0x31;
+  const esLuxb =
+    bytes.length >= 4 &&
+    bytes[0] === 0x4c &&
+    bytes[1] === 0x55 &&
+    bytes[2] === 0x58 &&
+    bytes[3] === 0x42;
+
+  if (esLuxb) {
+    return {
+      estado: "info",
+      formato: "Bóveda .luxb",
+      mensaje:
+        "Archivo reconocido como bóveda cifrada .luxb. Verifícala desde la CLI con: lux verificar <archivo.luxb> --clave-publica " +
+        (claveEsperada || CLAVE_OFICIAL_CARC3LT),
+      detalles: { tamano: bytes.length },
+      claveEsperada,
+    };
+  }
+
+  if (esWasm) {
+    const parsed = parsearWasmParaSello(bytes);
+    if (!parsed.payloadSello) {
+      return {
+        estado: "sin_sello",
+        formato: "Módulo WASM (.wasm)",
+        detalles: {
+          tamano: bytes.length,
+          permisosLux: parsed.permisosLux,
+          firmaLux: parsed.firmaLux,
+        },
+        claveEsperada,
+      };
+    }
+    const info = await verificarPayloadSelloWeb(
+      parsed.payloadSello,
+      DOMINIO_SELLO_WASM,
+      "lux.sello",
+      parsed.contenidoSinSello
+    );
+    const coincide = !claveEsperada || info.idFirmante === claveEsperada;
+    return {
+      estado: coincide ? "valido" : "otro_firmante",
+      formato: "Módulo WASM (.wasm · lux.sello)",
+      info,
+      detalles: {
+        tamano: bytes.length,
+        permisosLux: parsed.permisosLux,
+        firmaLux: parsed.firmaLux,
+      },
+      claveEsperada,
+    };
+  }
+
+  if (esLxz1) {
+    const parsed = parsearLxz1ParaSello(bytes);
+    if (!parsed.payloadSello) {
+      return {
+        estado: "sin_sello",
+        formato: `Contenedor LXZ1 (${parsed.tipo})`,
+        detalles: {
+          tamano: bytes.length,
+          nivelZstd: parsed.nivelZstd,
+          tamanoOriginal: parsed.tamanoOriginal,
+          sha256Payload: parsed.sha256Payload,
+          notaLxz:
+            parsed.tipo === "wasm"
+              ? "Este .lxz no tiene sello externo LXS1 (si fue firmado solo dentro del WASM comprimido, re-fírmalo con 'lux firmar archivo.lxz' o verifícalo con 'lux verificar')."
+              : "Este contenedor .lxz no tiene sello criptográfico Ed25519 (usa 'lux firmar archivo.lxz').",
+        },
+        claveEsperada,
+      };
+    }
+    const info = await verificarPayloadSelloWeb(
+      parsed.payloadSello,
+      DOMINIO_SELLO_LXZ1,
+      "LXZ1/lux.sello",
+      parsed.canonico
+    );
+    const coincide = !claveEsperada || info.idFirmante === claveEsperada;
+    return {
+      estado: coincide ? "valido" : "otro_firmante",
+      formato: `Contenedor LXZ1 (${parsed.tipo} · LXS1)`,
+      info,
+      detalles: {
+        tamano: bytes.length,
+        nivelZstd: parsed.nivelZstd,
+        tamanoOriginal: parsed.tamanoOriginal,
+        sha256Payload: parsed.sha256Payload,
+      },
+      claveEsperada,
+    };
+  }
+
+  throw new Error(
+    `El archivo '${nombreArchivo}' no es un módulo WebAssembly (.wasm) ni un contenedor Lux (.lxz)`
+  );
+}
+
+function renderizarResultadoVerificacionSello(nombreArchivo, resultado, claveInputValor) {
+  const esClaveOficial =
+    (resultado.claveEsperada || "").toLowerCase() === CLAVE_OFICIAL_CARC3LT;
+
+  let badgeHtml = "";
+  if (resultado.estado === "valido") {
+    badgeHtml = esClaveOficial
+      ? `<span class="badge badge-safe">✅ Sello oficial CARC3LT verificado (Ed25519 + SHA-256)</span>`
+      : resultado.claveEsperada
+      ? `<span class="badge badge-safe">✅ Sello Ed25519 verificado (clave confiable)</span>`
+      : `<span class="badge badge-caps">✓ Integridad Ed25519 válida (sin clave esperada fijada)</span>`;
+  } else if (resultado.estado === "otro_firmante") {
+    badgeHtml = `<span class="badge badge-warn">⚠️ Firma íntegra, pero NO pertenece a la clave esperada${esClaveOficial ? " (no es oficial CARC3LT)" : ""}</span>`;
+  } else if (resultado.estado === "sin_sello") {
+    badgeHtml = `<span class="badge badge-warn">⚪ Sin sello criptográfico Ed25519</span>`;
+  } else if (resultado.estado === "info") {
+    badgeHtml = `<span class="badge badge-caps">ℹ ${escaparHtml(resultado.formato)}</span>`;
+  } else {
+    badgeHtml = `<span class="badge badge-block">✖ ALTERADO / Firma Ed25519 inválida</span>`;
+  }
+
+  const filas = [
+    ["Archivo", escaparHtml(nombreArchivo)],
+    ["Formato", escaparHtml(resultado.formato || "Desconocido")],
+  ];
+  if (resultado.detalles && resultado.detalles.tamano != null) {
+    filas.push(["Tamaño", `${resultado.detalles.tamano} bytes`]);
+  }
+  if (resultado.detalles && resultado.detalles.permisosLux != null) {
+    filas.push(["lux.permisos", escaparHtml(resultado.detalles.permisosLux || "(ninguno)")]);
+  }
+  if (resultado.detalles && resultado.detalles.firmaLux != null) {
+    filas.push([
+      "lux.firma (etiqueta)",
+      `${escaparHtml(resultado.detalles.firmaLux)} (informativa, no criptográfica)`,
+    ]);
+  }
+  if (resultado.detalles && resultado.detalles.nivelZstd != null) {
+    filas.push([
+      "Zstd LXZ1",
+      `nivel ${resultado.detalles.nivelZstd} · original ${resultado.detalles.tamanoOriginal} bytes`,
+    ]);
+  }
+  if (resultado.info) {
+    const fechaIso = resultado.info.timestampUnix
+      ? new Date(resultado.info.timestampUnix * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC"
+      : "0";
+    filas.push(["Autor sellado", escaparHtml(resultado.info.autor)]);
+    filas.push([
+      "ID firmante",
+      `<span class="sello-mono">${escaparHtml(resultado.info.idFirmante)}</span>`,
+    ]);
+    filas.push(["Fecha sello", `${escaparHtml(fechaIso)} (${resultado.info.timestampUnix})`]);
+    filas.push([
+      "SHA-256 sellado",
+      `<span class="sello-mono">${escaparHtml(resultado.info.sha256Contenido)}</span>`,
+    ]);
+  }
+  if (resultado.estado === "otro_firmante" && resultado.claveEsperada) {
+    filas.push([
+      "Clave esperada",
+      `<span class="sello-mono">${escaparHtml(resultado.claveEsperada)}</span>`,
+    ]);
+  }
+  if (resultado.detalles && resultado.detalles.notaLxz) {
+    filas.push(["Nota", escaparHtml(resultado.detalles.notaLxz)]);
+  }
+  if (resultado.mensaje) {
+    filas.push(["Detalle", escaparHtml(resultado.mensaje)]);
+  }
+
+  const gridHtml = filas
+    .map(([k, v]) => `<span class="meta-key">${k}</span><span class="meta-val">${v}</span>`)
+    .join("");
+
+  tamanoWasmEl.textContent =
+    resultado.detalles && resultado.detalles.tamano != null
+      ? `${resultado.detalles.tamano} bytes`
+      : "";
+
+  auditoriaEl.innerHTML = `
+    ${badgeHtml}
+    <div class="meta-grid">${gridHtml}</div>
+    <div class="sello-key-row">
+      <input
+        id="sello-clave-esperada"
+        type="text"
+        class="sello-key-input"
+        value="${escaparHtml(claveInputValor)}"
+        placeholder="Clave pública esperada @<64 hex> (vacío = solo integridad)"
+        spellcheck="false"
+      />
+      <button id="btn-sello-recheck" type="button" class="btn-small">↻ Comprobar</button>
+      <button id="btn-sello-oficial" type="button" class="btn-small" title="Restaurar clave pública oficial de CARC3LT">CARC3LT oficial</button>
+    </div>
+    <div class="meta-key" style="margin-top:6px;">
+      Verificación 100 % local en tu navegador (Web Crypto Ed25519 + SHA-256). El archivo nunca sale de tu dispositivo.
+    </div>
+  `;
+
+  const inp = document.getElementById("sello-clave-esperada");
+  const btnRecheck = document.getElementById("btn-sello-recheck");
+  const btnOficial = document.getElementById("btn-sello-oficial");
+  if (btnRecheck && inp) {
+    btnRecheck.addEventListener("click", () => {
+      if (ultimoArchivoVerificado) {
+        ejecutarVerificacionArchivoLocal(
+          ultimoArchivoVerificado.nombre,
+          ultimoArchivoVerificado.bytes,
+          inp.value
+        );
+      }
+    });
+  }
+  if (btnOficial && inp) {
+    btnOficial.addEventListener("click", () => {
+      inp.value = CLAVE_OFICIAL_CARC3LT;
+      if (ultimoArchivoVerificado) {
+        ejecutarVerificacionArchivoLocal(
+          ultimoArchivoVerificado.nombre,
+          ultimoArchivoVerificado.bytes,
+          CLAVE_OFICIAL_CARC3LT
+        );
+      }
+    });
+  }
+}
+
+async function ejecutarVerificacionArchivoLocal(nombre, bytes, claveTexto) {
+  const claveActual = claveTexto !== undefined ? claveTexto : CLAVE_OFICIAL_CARC3LT;
+  ultimoArchivoVerificado = { nombre, bytes };
+  try {
+    const res = await verificarBinarioLuxLocal(nombre, bytes, claveActual);
+    renderizarResultadoVerificacionSello(nombre, res, claveActual);
+  } catch (err) {
+    renderizarResultadoVerificacionSello(
+      nombre,
+      {
+        estado: "invalido",
+        formato: nombre.endsWith(".lxz") ? "Contenedor LXZ1" : "Binario Lux",
+        mensaje: err && err.message ? err.message : String(err),
+        detalles: { tamano: bytes.length },
+        claveEsperada: null,
+      },
+      claveActual
+    );
+  }
+}
+
+const selloFileInputEl = document.getElementById("sello-file-input");
+if (selloFileInputEl) {
+  selloFileInputEl.addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const inp = document.getElementById("sello-clave-esperada");
+    await ejecutarVerificacionArchivoLocal(
+      file.name,
+      new Uint8Array(buf),
+      inp ? inp.value : CLAVE_OFICIAL_CARC3LT
+    );
+    selloFileInputEl.value = "";
+  });
+}
+
+const paneAuditoriaEl = auditoriaEl ? auditoriaEl.closest(".pane") : null;
+if (paneAuditoriaEl) {
+  paneAuditoriaEl.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    paneAuditoriaEl.classList.add("drag-over");
+  });
+  paneAuditoriaEl.addEventListener("dragleave", () => {
+    paneAuditoriaEl.classList.remove("drag-over");
+  });
+  paneAuditoriaEl.addEventListener("drop", async (ev) => {
+    ev.preventDefault();
+    paneAuditoriaEl.classList.remove("drag-over");
+    const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const inp = document.getElementById("sello-clave-esperada");
+    await ejecutarVerificacionArchivoLocal(
+      file.name,
+      new Uint8Array(buf),
+      inp ? inp.value : CLAVE_OFICIAL_CARC3LT
+    );
+  });
+}

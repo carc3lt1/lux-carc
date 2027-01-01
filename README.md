@@ -711,6 +711,36 @@ cargo build --release --locked
 python3 benchmarks/correr_benchmarks.py
 ```
 
+## Verificación criptográfica y procedencia oficial
+
+El código fuente de Lux es abierto bajo licencia MIT, pero **solo los binarios y artefactos que pasen verificación criptográfica** contra la identidad oficial de `CARC3LT` o la atestación de este repositorio deben considerarse lanzamientos oficiales. Ningún fork puede falsificar estas firmas.
+
+### 1. Clave pública oficial Ed25519 (`CARC3LT`)
+
+* **ID público oficial:** `@f9733c1a7443e00547ed7b3ba73fcdb972142c527e1300f96c2a58da78ab7f6b`
+* **Aplica a:** módulos `.wasm` (`lux.sello`), contenedores comprimidos `.lxz` (WASM y Cranelift AOT, marcador `LXS1`) y bóvedas blindadas `.luxb`.
+
+```bash
+# Verificar un artefacto firmado (.wasm, .lxz o .luxb) contra la clave oficial de CARC3LT
+lux verificar app.lxz --clave-publica @f9733c1a7443e00547ed7b3ba73fcdb972142c527e1300f96c2a58da78ab7f6b
+
+# Bloquear la ejecución si el archivo no está firmado por CARC3LT o si fue alterado
+lux ejecutar app.lxz --exigir-firma --clave-publica @f9733c1a7443e00547ed7b3ba73fcdb972142c527e1300f96c2a58da78ab7f6b
+```
+
+### 2. Procedencia de ejecutables y paquetes (GitHub Attestation / SLSA + GPG)
+
+Cada binario y paquete `.deb` publicado en GitHub Releases incluye atestación criptográfica OIDC emitida por GitHub para `carc3lt1/lux-carc`:
+
+```bash
+gh attestation verify <archivo-descargado> --repo carc3lt1/lux-carc
+```
+
+* **Huella GPG del repositorio APT / Termux (`Lux APT Repository`):** `572D B35F C0EF 34FC E6EF 81C2 A081 4A59 0D9F 4B0E`
+* **SHA-256 de `lux-archive-keyring.gpg`:** `bb201cdb74ead22fcf7f6722174944205c2474bf9aa752547b814d5e171e0a30`
+
+> **Nota sobre forks:** el campo `lux.firma` (`CARC3LT`) incrustado por el compilador es una etiqueta informativa del compilador. Para garantizar autoría e integridad inalterable, verifica siempre el sello criptográfico Ed25519 (`lux verificar --clave-publica`) o la atestación SLSA del release.
+
 ## Licencia
 
 MIT — creado por **CARC3LT**.

@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="stylesheet" href="styles.css?v=5.7.0" />
+  <link rel="stylesheet" href="styles.css?v=5.7.0-sello1" />
 </head>
 <body>
   <header class="topbar">
@@ -289,7 +289,13 @@
       <section class="pane">
         <div class="pane-header">
           <span>Auditoría WASM en vivo</span>
-          <span id="tamano-wasm"></span>
+          <div class="audit-header-actions">
+            <label class="btn-file btn-small" title="Verifica firma Ed25519 de un archivo .wasm o .lxz localmente en tu navegador">
+              🔐 Verificar .wasm/.lxz
+              <input type="file" id="sello-file-input" accept=".wasm,.lxz" hidden />
+            </label>
+            <span id="tamano-wasm"></span>
+          </div>
         </div>
         <div id="auditoria" class="audit-body">
           <span class="meta-key">Ejecuta un programa para inspeccionar lux.permisos, imports y exports reales del binario.</span>
@@ -299,6 +305,6 @@
   </main>
 
   <script src="ejemplos.js?v=5.7.0"></script>
-  <script src="app.js?v=5.7.0"></script>
+  <script src="app.js?v=5.7.0-sello1"></script>
 </body>
 </html>
