@@ -1,3 +1,13 @@
+## [5.7.0] - 2027-01-01
+
+### Añadido
+- `pide` agrupado en una sola línea (ej. `pide consola, teclado, cripto`).
+- `muestra` con múltiples argumentos sin concatenación manual con `a_texto(...)`.
+- `leer("mensaje")`, `leer_entero("mensaje")` y `leer_decimal("mensaje")` con prompt opcional.
+- Operador tubería `|>` para encadenar transformaciones de izquierda a derecha.
+- Sugerencias amigables en errores del verificador para nombres comunes (`leer_linea`, `len`, `imprimir`, `print`, `int`, `str`, `trim`, etc.).
+- Compilador embebido actualizado a Lux `v5.7.0`.
+
 ## [5.6.0] - 2026-12-28
 
 ### Paridad completa en motor Cranelift (179/179 hostcalls)

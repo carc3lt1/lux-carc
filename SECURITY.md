@@ -8,8 +8,8 @@ Este documento describe de forma directa qué fronteras de seguridad impone **Lu
 
 | Serie | Soporte de seguridad | Notas |
 | --- | --- | --- |
-| `5.6.x` | Activo | Rama actual: paridad 100 % en motor Cranelift (`--turbo`/AOT `LXA1`, 179/179 hostcalls), contenedores `LXZ1` (Zstd+SHA-256), `mimalloc` en CLI, Lux Cronos, Lux Espectro v4.1/NFC, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
-| `< 5.6.0` | Sin soporte | Se recomienda actualizar a `5.6.x` |
+| `5.7.x` | Activo | Rama actual: paridad 100 % en motor Cranelift (`--turbo`/AOT `LXA1`, 179/179 hostcalls), contenedores `LXZ1` (Zstd+SHA-256), `mimalloc` en CLI, Lux Cronos, Lux Espectro v4.1/NFC, Bóveda `.luxb`, LXP/2 y blindaje *fail-closed* |
+| `< 5.7.0` | Sin soporte | Se recomienda actualizar a `5.7.x` |
 
 ---
 

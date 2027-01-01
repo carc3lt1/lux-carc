@@ -4,13 +4,13 @@ const ESTADO_HOST_INICIAL = {
   stdin: "",
   args: ["--modo", "playground"],
   archivos: {
-    "/datos/config.txt": "proyecto=Lux\nversion=5.6.0\nmodo=sandbox-virtual",
+    "/datos/config.txt": "proyecto=Lux\nversion=5.7.0\nmodo=sandbox-virtual",
     "/datos/notas.txt": "Archivo virtual en RAM del Playground"
   },
   entorno: {
     MODO: "web-sandbox",
     USUARIO: "CARC3LT",
-    VERSION_LUX: "5.6.0"
+    VERSION_LUX: "5.7.0"
   },
   kv: {
     visitas: "0"
@@ -435,7 +435,7 @@ function clasificarCapacidadesBloqueadas(importsBloqueados) {
 
 function crearWorker() {
   if (worker) worker.terminate();
-  worker = new Worker("worker.js?v=5.6.0-r4");
+  worker = new Worker("worker.js?v=5.7.0");
   worker.onmessage = (ev) => {
     const d = ev.data || {};
     if (d.accion === "espectro-res") {
@@ -1234,7 +1234,7 @@ for (const tabBtn of document.querySelectorAll(".esp-tab")) {
 
 function obtenerEspWorker() {
   if (!espWorker) {
-    espWorker = new Worker("worker.js?v=5.6.0-r4");
+    espWorker = new Worker("worker.js?v=5.7.0");
     espWorker.onmessage = (ev) => {
       const d = ev.data || {};
       if (d.accion === "espectro-res") manejarResultadoEspectro(d);

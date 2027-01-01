@@ -6,9 +6,9 @@
 
 <p align="center">
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.6.0-informational.svg" alt="Lux v5.6.0" /></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/badge/VS%20Code-v5.6.0-007ACC?logo=visual-studio-code&logoColor=white" alt="VS Code Marketplace" /></a>
-  <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.6.0-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
+  <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/badge/version-v5.7.0-informational.svg" alt="Lux v5.7.0" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=CARC3LT.lux-wasm"><img src="https://img.shields.io/badge/VS%20Code-v5.7.0-007ACC?logo=visual-studio-code&logoColor=white" alt="VS Code Marketplace" /></a>
+  <a href="https://open-vsx.org/extension/CARC3LT/lux-wasm"><img src="https://img.shields.io/badge/Open%20VSX-v5.7.0-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX" /></a>
   <a href="https://github.com/carc3lt1/lux-carc/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/pruebas-485%20en%20verde-brightgreen.svg" alt="485 pruebas en verde" /></a>
   <a href="https://crates.io/crates/lux-compiler"><img src="https://img.shields.io/crates/v/lux-compiler.svg" alt="Crates.io" /></a>
   <a href="https://lux.carc3lt.com/"><img src="https://img.shields.io/badge/playground-en%20vivo-f0b429.svg" alt="Lux Playground" /></a>
@@ -77,7 +77,9 @@ cargo build --release
 
 ---
 
-## Características principales (v5.6.0)
+## Características principales (v5.7.0)
+
+* **Ergonomía del lenguaje y Playground interactivo (`v5.7.0`):** `pide` agrupado en una línea (`pide consola, teclado`), `muestra` con múltiples argumentos, lectura directa con mensaje (`leer("...")`, `leer_entero("...")`, `leer_decimal("...")`), operador tubería `|>`, sugerencias amigables en errores del verificador, consola `stdin` inline con eco y cajón de **Sintaxis rápida** en `lux.carc3lt.com`.
 
 * **Paridad 100 % en Motor Cranelift (`--turbo` / `--aot` `LXZ1`, `v5.6.0`):**
   * **179/179 hostcalls portados con paridad verificada `wasmi` ↔ Cranelift JIT ↔ AOT `LXZ1`:** `base_datos` (SQLite), `red` (62 hostcalls HTTP/HTTPS/TCP/TLS/WS/MQTT/Edge en `turbo_red.rs`), `estado` (18 hostcalls KV/colas/DLQ/Prometheus/enjambre en `turbo_estado.rs`), `kernel` (24 hostcalls microkernel/IPC/memoria compartida en `turbo_kernel.rs`), `luxnet` (17 hostcalls LXP/1 y salas en `turbo_luxnet.rs`), y `puente`, `docker` y `cronos` (16 hostcalls en `turbo_integracion.rs`).
