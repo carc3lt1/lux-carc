@@ -808,7 +808,12 @@ pub(super) fn registrar_hostcalls_red_turbo(
                 }
             },
         )
-        .map_err(|e| format!("Error enlazando http_peticion_bytes_timeout en Cranelift: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "Error enlazando http_peticion_bytes_timeout en Cranelift: {}",
+                e
+            )
+        })?;
 
     linker
         .func_wrap(

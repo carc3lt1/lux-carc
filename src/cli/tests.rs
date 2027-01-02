@@ -6690,6 +6690,118 @@ sea _r = http_peticion("GET", "http://127.0.0.1:9/prohibido", h, "", 500)
         .expect_err("http_peticion fuera de pide red debe fallar por sandbox");
     assert!(err.contains("permiso denegado"), "error: {}", err);
 }
+
+#[test]
+fn test_http_peticion_bytes_binario_y_sandbox() {
+    use std::fmt::Write as _;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http bytes");
+    let puerto = listener.local_addr().unwrap().port();
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = &buf[header_end..buf.len().min(header_end + content_len)];
+            let mut hex = String::with_capacity(body.len() * 2);
+            for b in body {
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                hex.len(),
+                hex
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let codigo = format!(
+        r#"
+pide consola
+pide cripto
+pide red "127.0.0.1"
+
+sea bin = hex_decodificar("0061736d01000000fffe00ab")
+sea cab: mapa<texto> = {{}}
+cab["Content-Type"] = "application/wasm"
+
+sea r1 = http_peticion_bytes("PUT", "http://127.0.0.1:{puerto}/wasm", cab, bin)
+sea r2 = http_peticion_bytes("POST", "http://127.0.0.1:{puerto}/wasm2", cab, bin, 4000)
+sea r3 = http_peticion_bytes("POST", "http://127.0.0.1:1/caido", cab, bin, 400)
+
+muestra r1["ok"] + "|" + r1["estado"] + "|" + r1["cuerpo"]
+muestra r2["ok"] + "|" + r2["estado"] + "|" + r2["cuerpo"]
+muestra r3["ok"] + "|" + r3["estado"]
+si longitud(r3["error"]) > 0 {{
+    muestra "err-bytes-ok"
+}}
+"#,
+        puerto = puerto
+    );
+    let (wasm, caps) = compilar_fuente(&codigo).expect("http_peticion_bytes debe compilar");
+    let out = ejecutor::ejecutar_wasm_capturado(&wasm, &caps, vec![], "")
+        .expect("http_peticion_bytes debe ejecutar sin abortar en error de red");
+    let _ = srv.join();
+    assert_eq!(
+        out.matches("verdadero|200|0061736d01000000fffe00ab")
+            .count(),
+        2,
+        "salida: {}",
+        out
+    );
+    assert!(out.contains("falso|0"), "salida: {}", out);
+    assert!(out.contains("err-bytes-ok"), "salida: {}", out);
+
+    let codigo_denegado = format!(
+        r#"
+pide cripto
+pide red "127.0.0.1:{puerto}"
+sea h: mapa<texto> = {{}}
+sea bin = hex_decodificar("00ff")
+sea _r = http_peticion_bytes("PUT", "http://127.0.0.1:9/prohibido", h, bin, 500)
+"#,
+        puerto = puerto
+    );
+    let (wasm_den, caps_den) =
+        compilar_fuente(&codigo_denegado).expect("debe compilar caso denegado");
+    let err = ejecutor::ejecutar_wasm_capturado(&wasm_den, &caps_den, vec![], "")
+        .expect_err("http_peticion_bytes fuera de pide red debe fallar por sandbox");
+    assert!(err.contains("permiso denegado"), "error: {}", err);
+}
 #[test]
 fn test_v45_firma_automatica_construir_y_ci() {
     let dir = std::env::temp_dir().join(format!(

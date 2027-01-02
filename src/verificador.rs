@@ -3049,7 +3049,11 @@ impl Verificador {
                     }
                     return Ok(firma.retorno.clone());
                 }
-                if (nombre == "http_enviar" || nombre == "http_peticion" || nombre == "http_peticion_bytes") && argumentos.len() == 5 {
+                if (nombre == "http_enviar"
+                    || nombre == "http_peticion"
+                    || nombre == "http_peticion_bytes")
+                    && argumentos.len() == 5
+                {
                     for (i, (arg, esperado)) in
                         argumentos[..4].iter().zip(&firma.parametros).enumerate()
                     {
