@@ -9,3 +9,6 @@ playground/web/lux_playground.wasm
 
 editors/vscode/*.vsix
 editors/vscode/lux_playground.wasm
+notario/node_modules/
+notario/.wrangler/
+notario/src/lux_playground.wasm

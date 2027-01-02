@@ -545,6 +545,29 @@ pub(crate) fn imprimir_estado_sello_texto(rep: &WasmReporte) {
             );
         }
     }
+    match &rep.notario_lux {
+        Ok(sello::EstadoSello::Valido(info)) => {
+            let etiqueta_origen = if info.id_firmante == sello::CLAVE_OFICIAL_NOTARIO {
+                "VÁLIDO (COMPILADOR OFICIAL LUX)"
+            } else {
+                "VÁLIDO (notario externo)"
+            };
+            println!(
+                "Sello Notario Compilador (lux.notario): {}",
+                etiqueta_origen
+            );
+            println!("  Compilador  : {}", info.autor);
+            println!("  ID notario  : {}", info.id_firmante);
+            println!("  Timestamp   : {} (Unix)", info.timestamp_unix);
+            println!("  SHA-256 base: {}", luxnet::a_hex(&info.sha256_contenido));
+        }
+        Ok(sello::EstadoSello::SinSello) => {
+            println!("Sello Notario Compilador (lux.notario): sin certificación de notario");
+        }
+        Err(err) => {
+            println!("Sello Notario Compilador (lux.notario): INVÁLIDO ({})", err);
+        }
+    }
 }
 
 pub(crate) fn inspeccionar_lxz1_texto(ruta: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1021,6 +1044,7 @@ pub(crate) struct WasmReporte {
     pub(crate) permisos_lux: Option<String>,
     pub(crate) firma_lux: Option<String>,
     pub(crate) sello_lux: Result<sello::EstadoSello, String>,
+    pub(crate) notario_lux: Result<sello::EstadoSello, String>,
     pub(crate) imports: Vec<String>,
     pub(crate) exports: Vec<String>,
     pub(crate) inconsistencias_permisos: Vec<String>,
@@ -1111,6 +1135,7 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
     }
 
     let sello_lux = sello::verificar_wasm(bytes, None);
+    let notario_lux = sello::verificar_notario_wasm(bytes, None);
     let caps_declaradas = permisos_a_capacidades(permisos_lux.as_deref());
     let inconsistencias_permisos = ejecutor::detectar_inconsistencias_imports_capacidades(
         imports_pares.iter().map(|(m, n)| (m.as_str(), n.as_str())),
@@ -1122,6 +1147,7 @@ pub(crate) fn inspeccionar_wasm(bytes: &[u8]) -> Result<WasmReporte, String> {
         permisos_lux,
         firma_lux,
         sello_lux,
+        notario_lux,
         imports,
         exports,
         inconsistencias_permisos,

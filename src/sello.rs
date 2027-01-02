@@ -7,11 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wasm_encoder::{CustomSection, Section};
 
 pub const SECCION_SELLO: &str = "lux.sello";
+pub const SECCION_NOTARIO: &str = "lux.notario";
 pub const MAGIC_SELLO: &[u8] = b"LUXS\x01";
 pub const ALG_ED25519_SHA256: u8 = 0x01;
 pub const DOMINIO_SELLO: &[u8] = b"LUX-SELLO-V1\0";
 pub const DOMINIO_SELLO_LXZ1: &[u8] = b"LUX-SELLO-LXZ1-V1\0";
+pub const DOMINIO_NOTARIO: &[u8] = b"LUX-NOTARIO-V1\0";
 pub const AUTOR_POR_DEFECTO: &str = "CARC3LT";
+#[allow(dead_code)]
+pub const CLAVE_OFICIAL_CARC3LT: &str =
+    "@f9733c1a7443e00547ed7b3ba73fcdb972142c527e1300f96c2a58da78ab7f6b";
+pub const CLAVE_OFICIAL_NOTARIO: &str =
+    "@ba0370ad83ba1c1cea9793f891ba8caecf7e107145822c38edfde1bd4c7a624a";
 pub const MAX_AUTOR_BYTES: usize = 128;
 
 const WASM_CABECERA: &[u8; 8] = b"\0asm\x01\0\0\0";
@@ -35,7 +42,9 @@ pub enum EstadoSello {
 
 struct WasmAnalizado<'a> {
     contenido_sin_sello: Vec<u8>,
+    contenido_sin_notario_ni_sello: Vec<u8>,
     payload_sello: Option<&'a [u8]>,
+    payload_notario: Option<&'a [u8]>,
     payload_permisos: Option<&'a [u8]>,
 }
 
@@ -83,11 +92,15 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
 
     let mut contenido_sin_sello = Vec::with_capacity(bytes.len());
     contenido_sin_sello.extend_from_slice(&bytes[..8]);
+    let mut contenido_sin_notario_ni_sello = Vec::with_capacity(bytes.len());
+    contenido_sin_notario_ni_sello.extend_from_slice(&bytes[..8]);
 
     let mut pos = 8usize;
     let mut payload_sello: Option<&[u8]> = None;
+    let mut payload_notario: Option<&[u8]> = None;
     let mut payload_permisos: Option<&[u8]> = None;
     let mut vio_sello = false;
+    let mut vio_notario = false;
     let mut vio_permisos = false;
     let mut vio_firma = false;
     let mut vio_estandar = [false; 13];
@@ -132,6 +145,17 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
                     vio_sello = true;
                     payload_sello = Some(&bytes[name_fin..sec_fin]);
                 }
+                SECCION_NOTARIO => {
+                    if vio_notario {
+                        return Err(format!(
+                            "Sección custom '{}' duplicada en el módulo WASM",
+                            SECCION_NOTARIO
+                        ));
+                    }
+                    vio_notario = true;
+                    payload_notario = Some(&bytes[name_fin..sec_fin]);
+                    contenido_sin_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
+                }
                 SECCION_PERMISOS => {
                     if vio_permisos {
                         return Err(format!(
@@ -142,6 +166,7 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
                     vio_permisos = true;
                     payload_permisos = Some(&bytes[name_fin..sec_fin]);
                     contenido_sin_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
+                    contenido_sin_notario_ni_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
                 }
                 SECCION_FIRMA => {
                     if vio_firma {
@@ -152,9 +177,11 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
                     }
                     vio_firma = true;
                     contenido_sin_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
+                    contenido_sin_notario_ni_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
                 }
                 _ => {
                     contenido_sin_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
+                    contenido_sin_notario_ni_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
                 }
             }
         } else {
@@ -163,6 +190,7 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
             }
             vio_estandar[id as usize] = true;
             contenido_sin_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
+            contenido_sin_notario_ni_sello.extend_from_slice(&bytes[sec_inicio..sec_fin]);
         }
 
         pos = sec_fin;
@@ -170,7 +198,9 @@ fn parsear_wasm_estricto(bytes: &[u8]) -> Result<WasmAnalizado<'_>, String> {
 
     Ok(WasmAnalizado {
         contenido_sin_sello,
+        contenido_sin_notario_ni_sello,
         payload_sello,
+        payload_notario,
         payload_permisos,
     })
 }
@@ -438,6 +468,50 @@ pub fn verificar_lxz1(
     )
 }
 
+/// Aplica el sello criptográfico de notario (`lux.notario`) sobre un módulo WASM base.
+/// Permite que posteriormente un autor aplique `lux.sello` sin invalidar `lux.notario`.
+#[allow(dead_code)]
+pub fn notariar_wasm(
+    wasm: &[u8],
+    identidad: &IdentidadLux,
+    etiqueta_compilador: &str,
+) -> Result<Vec<u8>, String> {
+    let etiqueta_bytes = validar_autor(etiqueta_compilador)?;
+    let analizado = parsear_wasm_estricto(wasm)?;
+    let payload = construir_payload_sello(
+        DOMINIO_NOTARIO,
+        &analizado.contenido_sin_notario_ni_sello,
+        identidad,
+        etiqueta_bytes,
+    );
+
+    let mut salida = analizado.contenido_sin_notario_ni_sello;
+    let seccion = CustomSection {
+        name: Cow::Borrowed(SECCION_NOTARIO),
+        data: Cow::Borrowed(&payload),
+    };
+    seccion.append_to(&mut salida);
+    Ok(salida)
+}
+
+/// Verifica el sello criptográfico del compilador oficial (`lux.notario`) en un módulo WASM.
+pub fn verificar_notario_wasm(
+    wasm: &[u8],
+    clave_esperada: Option<&[u8; TAM_CLAVE_PUB]>,
+) -> Result<EstadoSello, String> {
+    let analizado = parsear_wasm_estricto(wasm)?;
+    let Some(payload) = analizado.payload_notario else {
+        return Ok(EstadoSello::SinSello);
+    };
+    verificar_payload_sello(
+        payload,
+        DOMINIO_NOTARIO,
+        SECCION_NOTARIO,
+        &analizado.contenido_sin_notario_ni_sello,
+        clave_esperada,
+    )
+}
+
 fn intentar_hex_clave_publica(texto: &str) -> Option<Result<[u8; TAM_CLAVE_PUB], String>> {
     let t = texto.trim();
     let hex = t.strip_prefix('@').unwrap_or(t);
@@ -575,6 +649,58 @@ mod tests {
             verificar_lxz1(&replay, None).is_err(),
             "la separación de dominio debe rechazar replay entre WASM y LXZ1"
         );
+    }
+
+    #[test]
+    fn test_notario_wasm_y_coexistencia_con_sello_autor() {
+        let id_notario = IdentidadLux::generar().expect("identidad notario");
+        let id_autor = IdentidadLux::generar().expect("identidad autor");
+        let (wasm_base, _) = crate::compilar_fuente("pide consola\nmuestra 42\n").unwrap();
+
+        assert_eq!(
+            verificar_notario_wasm(&wasm_base, None).unwrap(),
+            EstadoSello::SinSello
+        );
+
+        // 1. Notariar compilación
+        let notariado = notariar_wasm(&wasm_base, &id_notario, "Lux-Oficial/5.7.0").unwrap();
+        match verificar_notario_wasm(&notariado, Some(id_notario.clave_publica())).unwrap() {
+            EstadoSello::Valido(info) => {
+                assert_eq!(info.autor, "Lux-Oficial/5.7.0");
+                assert_eq!(info.clave_publica, *id_notario.clave_publica());
+            }
+            EstadoSello::SinSello => panic!("se esperaba sello de notario válido"),
+        }
+        assert!(verificar_notario_wasm(&notariado, Some(id_autor.clave_publica())).is_err());
+
+        // 2. Firmar después con clave de autor: ambos sellos deben validar en paralelo
+        let doble = firmar_wasm(&notariado, &id_autor, "CARC3LT").unwrap();
+        match verificar_notario_wasm(&doble, Some(id_notario.clave_publica())).unwrap() {
+            EstadoSello::Valido(info) => assert_eq!(info.autor, "Lux-Oficial/5.7.0"),
+            EstadoSello::SinSello => panic!("lux.notario debe seguir válido tras firmar_wasm"),
+        }
+        match verificar_wasm(&doble, Some(id_autor.clave_publica())).unwrap() {
+            EstadoSello::Valido(info) => assert_eq!(info.autor, "CARC3LT"),
+            EstadoSello::SinSello => panic!("lux.sello debe ser válido"),
+        }
+
+        // 3. Alterar lux.firma invalida ambos sellos
+        let mut alterado = doble.clone();
+        let pos_firma = buscar_subslice(&alterado, b"CARC3LT").expect("lux.firma presente");
+        alterado[pos_firma] = b'X';
+        assert!(verificar_notario_wasm(&alterado, None).is_err());
+        assert!(verificar_wasm(&alterado, None).is_err());
+
+        // 4. Separación de dominio: un payload de lux.sello no valida como lux.notario
+        let payload_sello_puro =
+            construir_payload_sello(DOMINIO_SELLO, &wasm_base, &id_notario, b"Lux-Oficial/5.7.0");
+        let mut replay = wasm_base.clone();
+        CustomSection {
+            name: Cow::Borrowed(SECCION_NOTARIO),
+            data: Cow::Borrowed(&payload_sello_puro),
+        }
+        .append_to(&mut replay);
+        assert!(verificar_notario_wasm(&replay, None).is_err());
     }
 
     fn buscar_subslice(pajar: &[u8], aguja: &[u8]) -> Option<usize> {

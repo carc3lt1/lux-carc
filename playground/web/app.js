@@ -2257,13 +2257,18 @@ if ("serviceWorker" in navigator) {
 
 
 // =========================================================================
-// Verificador criptográfico Ed25519 + SHA-256 (.wasm y .lxz) 100 % local
+// Verificador criptográfico Ed25519 + SHA-256 (.wasm y .lxz) + Notario Lux
 // =========================================================================
 const CLAVE_OFICIAL_CARC3LT =
   "@f9733c1a7443e00547ed7b3ba73fcdb972142c527e1300f96c2a58da78ab7f6b";
+const CLAVE_OFICIAL_NOTARIO =
+  "@ba0370ad83ba1c1cea9793f891ba8caecf7e107145822c38edfde1bd4c7a624a";
+const URL_NOTARIO_LUX = "https://notario.carc3lt.com/compilar";
+
 const MAGIC_SELLO_LUX = new Uint8Array([0x4c, 0x55, 0x58, 0x53, 0x01]); // "LUXS\x01"
 const DOMINIO_SELLO_WASM = new TextEncoder().encode("LUX-SELLO-V1\0");
 const DOMINIO_SELLO_LXZ1 = new TextEncoder().encode("LUX-SELLO-LXZ1-V1\0");
+const DOMINIO_SELLO_NOTARIO = new TextEncoder().encode("LUX-NOTARIO-V1\0");
 const SPKI_ED25519_PREFIX = new Uint8Array([
   0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ]);
@@ -2334,11 +2339,14 @@ function parsearWasmParaSello(bytes) {
 
   const dec = new TextDecoder("utf-8", { fatal: true });
   const partesSinSello = [bytes.subarray(0, 8)];
+  const partesBase = [bytes.subarray(0, 8)];
   const st = { pos: 8 };
   let payloadSello = null;
+  let payloadNotario = null;
   let permisosLux = null;
   let firmaLux = null;
   let vioSello = false;
+  let vioNotario = false;
   let vioPermisos = false;
   let vioFirma = false;
   const vioEstandar = new Uint8Array(13);
@@ -2370,6 +2378,11 @@ function parsearWasmParaSello(bytes) {
         if (vioSello) throw new Error("Sección custom 'lux.sello' duplicada en el módulo WASM");
         vioSello = true;
         payloadSello = datosSec;
+      } else if (nombre === "lux.notario") {
+        if (vioNotario) throw new Error("Sección custom 'lux.notario' duplicada en el módulo WASM");
+        vioNotario = true;
+        payloadNotario = datosSec;
+        partesSinSello.push(bytes.subarray(secInicio, secFin));
       } else {
         if (nombre === "lux.permisos") {
           if (vioPermisos) throw new Error("Sección custom 'lux.permisos' duplicada");
@@ -2381,6 +2394,7 @@ function parsearWasmParaSello(bytes) {
           try { firmaLux = dec.decode(datosSec); } catch { firmaLux = "(no UTF-8)"; }
         }
         partesSinSello.push(bytes.subarray(secInicio, secFin));
+        partesBase.push(bytes.subarray(secInicio, secFin));
       }
     } else {
       if (vioEstandar[id]) {
@@ -2388,13 +2402,16 @@ function parsearWasmParaSello(bytes) {
       }
       vioEstandar[id] = 1;
       partesSinSello.push(bytes.subarray(secInicio, secFin));
+      partesBase.push(bytes.subarray(secInicio, secFin));
     }
     st.pos = secFin;
   }
 
   return {
     contenidoSinSello: concatenarU8(partesSinSello),
+    contenidoBase: concatenarU8(partesBase),
     payloadSello,
+    payloadNotario,
     permisosLux,
     firmaLux,
   };
@@ -2592,10 +2609,33 @@ async function verificarBinarioLuxLocal(nombreArchivo, bytes, claveEsperadaTexto
 
   if (esWasm) {
     const parsed = parsearWasmParaSello(bytes);
+    let notario = null;
+    if (parsed.payloadNotario) {
+      const infoNotario = await verificarPayloadSelloWeb(
+        parsed.payloadNotario,
+        DOMINIO_SELLO_NOTARIO,
+        "lux.notario",
+        parsed.contenidoBase
+      );
+      notario = {
+        oficial: infoNotario.idFirmante === CLAVE_OFICIAL_NOTARIO,
+        info: infoNotario,
+      };
+    }
+
+    const etiquetasFormato = [];
+    if (notario) etiquetasFormato.push("lux.notario");
+    if (parsed.payloadSello) etiquetasFormato.push("lux.sello");
+    const formatoTxt =
+      etiquetasFormato.length > 0
+        ? `Módulo WASM (.wasm · ${etiquetasFormato.join(" + ")})`
+        : "Módulo WASM (.wasm)";
+
     if (!parsed.payloadSello) {
       return {
-        estado: "sin_sello",
-        formato: "Módulo WASM (.wasm)",
+        estado: notario ? "solo_notario" : "sin_sello",
+        formato: formatoTxt,
+        notario,
         detalles: {
           tamano: bytes.length,
           permisosLux: parsed.permisosLux,
@@ -2604,6 +2644,7 @@ async function verificarBinarioLuxLocal(nombreArchivo, bytes, claveEsperadaTexto
         claveEsperada,
       };
     }
+
     const info = await verificarPayloadSelloWeb(
       parsed.payloadSello,
       DOMINIO_SELLO_WASM,
@@ -2613,8 +2654,9 @@ async function verificarBinarioLuxLocal(nombreArchivo, bytes, claveEsperadaTexto
     const coincide = !claveEsperada || info.idFirmante === claveEsperada;
     return {
       estado: coincide ? "valido" : "otro_firmante",
-      formato: "Módulo WASM (.wasm · lux.sello)",
+      formato: formatoTxt,
       info,
+      notario,
       detalles: {
         tamano: bytes.length,
         permisosLux: parsed.permisosLux,
@@ -2669,25 +2711,49 @@ async function verificarBinarioLuxLocal(nombreArchivo, bytes, claveEsperadaTexto
   );
 }
 
+function formatearFechaUtc(ts) {
+  return ts
+    ? new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC"
+    : "0";
+}
+
 function renderizarResultadoVerificacionSello(nombreArchivo, resultado, claveInputValor) {
   const esClaveOficial =
     (resultado.claveEsperada || "").toLowerCase() === CLAVE_OFICIAL_CARC3LT;
 
-  let badgeHtml = "";
+  const badges = [];
+  if (resultado.notario) {
+    if (resultado.notario.oficial) {
+      badges.push(
+        `<span class="badge badge-safe">🏛️ Compilador oficial Lux verificado (lux.notario)</span>`
+      );
+    } else {
+      badges.push(
+        `<span class="badge badge-warn">⚠️ Sello lux.notario íntegro, pero de notario externo</span>`
+      );
+    }
+  }
+
   if (resultado.estado === "valido") {
-    badgeHtml = esClaveOficial
-      ? `<span class="badge badge-safe">✅ Sello oficial CARC3LT verificado (Ed25519 + SHA-256)</span>`
-      : resultado.claveEsperada
-      ? `<span class="badge badge-safe">✅ Sello Ed25519 verificado (clave confiable)</span>`
-      : `<span class="badge badge-caps">✓ Integridad Ed25519 válida (sin clave esperada fijada)</span>`;
+    badges.push(
+      esClaveOficial
+        ? `<span class="badge badge-safe">✅ Sello oficial CARC3LT verificado (Ed25519 + SHA-256)</span>`
+        : resultado.claveEsperada
+        ? `<span class="badge badge-safe">✅ Sello Ed25519 de autor verificado (clave confiable)</span>`
+        : `<span class="badge badge-caps">✓ Sello de autor Ed25519 íntegro (sin clave esperada fijada)</span>`
+    );
+  } else if (resultado.estado === "solo_notario") {
+    badges.push(`<span class="badge badge-caps">⚪ Sin sello de autor (lux.sello)</span>`);
   } else if (resultado.estado === "otro_firmante") {
-    badgeHtml = `<span class="badge badge-warn">⚠️ Firma íntegra, pero NO pertenece a la clave esperada${esClaveOficial ? " (no es oficial CARC3LT)" : ""}</span>`;
+    badges.push(
+      `<span class="badge badge-warn">⚠️ Sello de autor íntegro, pero NO pertenece a la clave esperada${esClaveOficial ? " (no es oficial CARC3LT)" : ""}</span>`
+    );
   } else if (resultado.estado === "sin_sello") {
-    badgeHtml = `<span class="badge badge-warn">⚪ Sin sello criptográfico Ed25519</span>`;
+    badges.push(`<span class="badge badge-warn">⚪ Sin sello criptográfico Ed25519</span>`);
   } else if (resultado.estado === "info") {
-    badgeHtml = `<span class="badge badge-caps">ℹ ${escaparHtml(resultado.formato)}</span>`;
+    badges.push(`<span class="badge badge-caps">ℹ ${escaparHtml(resultado.formato)}</span>`);
   } else {
-    badgeHtml = `<span class="badge badge-block">✖ ALTERADO / Firma Ed25519 inválida</span>`;
+    badges.push(`<span class="badge badge-block">✖ ALTERADO / Firma Ed25519 inválida</span>`);
   }
 
   const filas = [
@@ -2712,16 +2778,23 @@ function renderizarResultadoVerificacionSello(nombreArchivo, resultado, claveInp
       `nivel ${resultado.detalles.nivelZstd} · original ${resultado.detalles.tamanoOriginal} bytes`,
     ]);
   }
+  if (resultado.notario && resultado.notario.info) {
+    const n = resultado.notario.info;
+    filas.push(["Notario compilador", escaparHtml(n.autor)]);
+    filas.push(["ID notario", `<span class="sello-mono">${escaparHtml(n.idFirmante)}</span>`]);
+    filas.push(["Fecha notario", `${escaparHtml(formatearFechaUtc(n.timestampUnix))} (${n.timestampUnix})`]);
+    filas.push(["SHA-256 base", `<span class="sello-mono">${escaparHtml(n.sha256Contenido)}</span>`]);
+  }
   if (resultado.info) {
-    const fechaIso = resultado.info.timestampUnix
-      ? new Date(resultado.info.timestampUnix * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC"
-      : "0";
     filas.push(["Autor sellado", escaparHtml(resultado.info.autor)]);
     filas.push([
       "ID firmante",
       `<span class="sello-mono">${escaparHtml(resultado.info.idFirmante)}</span>`,
     ]);
-    filas.push(["Fecha sello", `${escaparHtml(fechaIso)} (${resultado.info.timestampUnix})`]);
+    filas.push([
+      "Fecha sello",
+      `${escaparHtml(formatearFechaUtc(resultado.info.timestampUnix))} (${resultado.info.timestampUnix})`,
+    ]);
     filas.push([
       "SHA-256 sellado",
       `<span class="sello-mono">${escaparHtml(resultado.info.sha256Contenido)}</span>`,
@@ -2750,7 +2823,7 @@ function renderizarResultadoVerificacionSello(nombreArchivo, resultado, claveInp
       : "";
 
   auditoriaEl.innerHTML = `
-    ${badgeHtml}
+    <div style="display:flex;flex-wrap:wrap;gap:6px;">${badges.join("")}</div>
     <div class="meta-grid">${gridHtml}</div>
     <div class="sello-key-row">
       <input
@@ -2758,7 +2831,7 @@ function renderizarResultadoVerificacionSello(nombreArchivo, resultado, claveInp
         type="text"
         class="sello-key-input"
         value="${escaparHtml(claveInputValor)}"
-        placeholder="Clave pública esperada @<64 hex> (vacío = solo integridad)"
+        placeholder="Clave pública de autor @<64 hex> (vacío = solo integridad)"
         spellcheck="false"
       />
       <button id="btn-sello-recheck" type="button" class="btn-small">↻ Comprobar</button>
@@ -2855,5 +2928,51 @@ if (paneAuditoriaEl) {
       new Uint8Array(buf),
       inp ? inp.value : CLAVE_OFICIAL_CARC3LT
     );
+  });
+}
+
+const btnDescargarCert = document.getElementById("btn-descargar-cert");
+if (btnDescargarCert) {
+  btnDescargarCert.addEventListener("click", async () => {
+    const codigo = editor ? editor.value : "";
+    if (!codigo.trim()) {
+      estadoEl.textContent = "Escribe código Lux antes de certificar";
+      return;
+    }
+    const textoOriginal = btnDescargarCert.textContent;
+    btnDescargarCert.disabled = true;
+    btnDescargarCert.textContent = "⏳ Certificando...";
+    estadoEl.textContent = "Compilando y sellando en notario.carc3lt.com...";
+    try {
+      const resp = await fetch(URL_NOTARIO_LUX, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: codigo,
+      });
+      if (!resp.ok) {
+        let detalle = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          if (j && j.error) detalle = j.error;
+        } catch {}
+        throw new Error(detalle);
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      await ejecutarVerificacionArchivoLocal("programa_certificado.wasm", bytes, CLAVE_OFICIAL_CARC3LT);
+
+      const blob = new Blob([bytes], { type: "application/wasm" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "programa_certificado.wasm";
+      a.click();
+      URL.revokeObjectURL(url);
+      estadoEl.textContent = `Certificado por notario.carc3lt.com (${bytes.length} bytes)`;
+    } catch (err) {
+      estadoEl.textContent = `Error del notario: ${err && err.message ? err.message : err}`;
+    } finally {
+      btnDescargarCert.disabled = false;
+      btnDescargarCert.textContent = textoOriginal;
+    }
   });
 }

@@ -1,0 +1,11 @@
+{
+  "name": "lux-notario-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "bash ./sincronizar_wasm.sh",
+    "dev": "bash ./sincronizar_wasm.sh && wrangler dev",
+    "deploy": "bash ./sincronizar_wasm.sh && wrangler deploy"
+  }
+}
