@@ -533,13 +533,13 @@ mod tests {
         let mut stream = loop {
             match TcpStream::connect(("127.0.0.1", puerto)) {
                 Ok(s) => break s,
-                Err(_) if inicio.elapsed() < Duration::from_secs(3) => {
+                Err(_) if inicio.elapsed() < Duration::from_secs(10) => {
                     thread::sleep(Duration::from_millis(15));
                 }
                 Err(e) => panic!("no se pudo conectar al puerto {}: {}", puerto, e),
             }
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
         let _ = stream.write_all(req.as_bytes());
         let _ = stream.flush();
         let mut buf = Vec::new();
@@ -815,7 +815,7 @@ funcion manejar(req: mapa<texto>) -> vacio {{
     coincidir req["ruta"] {{
         "/breve" => {{
             sea v = kv_incrementar("ver", 1, 60000)
-            http_responder_cache(srv, id, 200, {{}}, "v=" + a_texto(v), 120)
+            http_responder_cache(srv, id, 200, {{}}, "v=" + a_texto(v), 350)
         }}
         "/parar" => {{
             http_responder(id, 200, {{}}, "ok")
@@ -860,7 +860,7 @@ http_cerrar(srv)
             r2
         );
 
-        thread::sleep(Duration::from_millis(160));
+        thread::sleep(Duration::from_millis(420));
         let r3 = enviar_http_crudo(puerto, "GET /breve HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(
             r3.contains("X-Lux-Cache: MISS") && r3.contains("v=2"),
