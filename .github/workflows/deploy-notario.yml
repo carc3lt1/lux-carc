@@ -1,0 +1,51 @@
+name: Deploy Lux Notario (Cloudflare Worker)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "notario/**"
+      - "playground/web/lux_playground.wasm"
+      - ".github/workflows/deploy-notario.yml"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: notario
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Sincronizar lux_playground.wasm
+        run: bash ./sincronizar_wasm.sh
+
+      - name: Desplegar Worker en notario.carc3lt.com
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "${CF_ACCOUNT_ID:-}" ]; then
+            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
+          fi
+          npx --yes wrangler@4 deploy
+
+      - name: Actualizar secreto Ed25519 del Notario
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NOTARIO_PKCS8_B64: ${{ secrets.NOTARIO_PKCS8_B64 }}
+        run: |
+          if [ -n "${CF_ACCOUNT_ID:-}" ]; then
+            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
+          fi
+          if [ -z "${NOTARIO_PKCS8_B64:-}" ]; then
+            echo "Falta el secreto NOTARIO_PKCS8_B64 en GitHub Secrets" >&2
+            exit 1
+          fi
+          printf '%s' "$NOTARIO_PKCS8_B64" | npx --yes wrangler@4 secret put NOTARIO_PKCS8_B64
