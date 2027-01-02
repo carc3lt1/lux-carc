@@ -1532,6 +1532,8 @@ fn verificar_imports_soportados(module: &Module, caps: &Capacidades) -> Result<(
                 | "http_enviar_timeout"
                 | "http_peticion"
                 | "http_peticion_timeout"
+                | "http_peticion_bytes"
+                | "http_peticion_bytes_timeout"
                 | "http_escuchar"
                 | "http_puerto"
                 | "http_aceptar"

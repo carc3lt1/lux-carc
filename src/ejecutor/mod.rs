@@ -405,6 +405,8 @@ pub(crate) fn capacidades_requeridas_import(
             | "http_enviar_timeout"
             | "http_peticion"
             | "http_peticion_timeout"
+            | "http_peticion_bytes"
+            | "http_peticion_bytes_timeout"
             | "http_escuchar"
             | "http_puerto"
             | "http_aceptar"

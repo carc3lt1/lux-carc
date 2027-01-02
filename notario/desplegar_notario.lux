@@ -1,0 +1,101 @@
+pide consola
+pide red
+pide entorno
+pide archivos "."
+
+sea cuenta_id = var_entorno("CLOUDFLARE_ACCOUNT_ID")
+sea token = var_entorno("CLOUDFLARE_API_TOKEN")
+sea pkcs8_b64 = var_entorno("NOTARIO_PKCS8_B64")
+
+si cuenta_id == "" o token == "" {
+    lanzar "Faltan CLOUDFLARE_ACCOUNT_ID o CLOUDFLARE_API_TOKEN en el entorno."
+}
+
+si existe_archivo("src/index.js") == falso {
+    lanzar "Ejecuta este script desde notario/ (falta src/index.js)."
+}
+si existe_archivo("src/core.js") == falso {
+    lanzar "Falta src/core.js."
+}
+si existe_archivo("src/lux_playground.wasm") == falso {
+    lanzar "Falta src/lux_playground.wasm (compila playground/wasm primero)."
+}
+
+muestra "=== Despliegue Nativo Lux Notario (sin wrangler) ==="
+
+sea index_bytes = leer_bytes("src/index.js")
+sea core_bytes = leer_bytes("src/core.js")
+sea wasm_bytes = leer_bytes("src/lux_playground.wasm")
+
+sea boundary = "----LuxNotarioBoundary570"
+sea crlf = "\r\n"
+
+sea metadata = "{\"main_module\":\"index.js\",\"compatibility_date\":\"2025-05-01\",\"bindings\":[{\"type\":\"plain_text\",\"name\":\"NOTARIO_PUB_HEX\",\"text\":\"ba0370ad83ba1c1cea9793f891ba8caecf7e107145822c38edfde1bd4c7a624a\"},{\"type\":\"plain_text\",\"name\":\"NOTARIO_ETIQUETA\",\"text\":\"Lux-Oficial/5.7.0\"},{\"type\":\"plain_text\",\"name\":\"ALLOWED_ORIGINS\",\"text\":\"https://lux.carc3lt.com,http://localhost:8080,http://127.0.0.1:8080\"}],\"keep_bindings\":[\"secret_text\"]}"
+
+sea parte_meta = "--" + boundary + crlf
+parte_meta = parte_meta + "Content-Disposition: form-data; name=\"metadata\"" + crlf
+parte_meta = parte_meta + "Content-Type: application/json" + crlf + crlf
+parte_meta = parte_meta + metadata + crlf
+parte_meta = parte_meta + "--" + boundary + crlf
+parte_meta = parte_meta + "Content-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"" + crlf
+parte_meta = parte_meta + "Content-Type: application/javascript+module" + crlf + crlf
+
+sea parte_core = crlf + "--" + boundary + crlf
+parte_core = parte_core + "Content-Disposition: form-data; name=\"core.js\"; filename=\"core.js\"" + crlf
+parte_core = parte_core + "Content-Type: application/javascript+module" + crlf + crlf
+
+sea parte_wasm = crlf + "--" + boundary + crlf
+parte_wasm = parte_wasm + "Content-Disposition: form-data; name=\"lux_playground.wasm\"; filename=\"lux_playground.wasm\"" + crlf
+parte_wasm = parte_wasm + "Content-Type: application/wasm" + crlf + crlf
+
+sea cierre = crlf + "--" + boundary + "--" + crlf
+
+sea cuerpo_deploy = a_bytes(parte_meta) + index_bytes + a_bytes(parte_core) + core_bytes + a_bytes(parte_wasm) + wasm_bytes + a_bytes(cierre)
+
+sea url_deploy = "https://api.cloudflare.com/client/v4/accounts/" + cuenta_id + "/workers/scripts/lux-notario"
+sea cab_deploy: mapa<texto> = {}
+cab_deploy["Authorization"] = "Bearer " + token
+cab_deploy["Content-Type"] = "multipart/form-data; boundary=" + boundary
+
+muestra "Subiendo Worker (index.js + core.js + lux_playground.wasm)..."
+sea resp_deploy = http_peticion_bytes("PUT", url_deploy, cab_deploy, cuerpo_deploy, 60000)
+
+si resp_deploy["ok"] != "verdadero" {
+    lanzar "Error de red desplegando Worker: " + resp_deploy["error"]
+}
+si resp_deploy["estado"] != "200" {
+    lanzar "Cloudflare rechazo el despliegue HTTP " + resp_deploy["estado"] + ": " + resp_deploy["cuerpo"]
+}
+muestra "Worker lux-notario desplegado OK (HTTP " + resp_deploy["estado"] + ")."
+
+si pkcs8_b64 != "" {
+    muestra "Actualizando secreto Ed25519 (NOTARIO_PKCS8_B64)..."
+    sea url_sec = url_deploy + "/secrets"
+    sea cab_sec: mapa<texto> = {}
+    cab_sec["Authorization"] = "Bearer " + token
+    cab_sec["Content-Type"] = "application/json"
+    sea cuerpo_sec = "{\"name\":\"NOTARIO_PKCS8_B64\",\"text\":\"" + pkcs8_b64 + "\",\"type\":\"secret_text\"}"
+    sea resp_sec = http_peticion("PUT", url_sec, cab_sec, cuerpo_sec, 30000)
+    si resp_sec["ok"] != "verdadero" o resp_sec["estado"] != "200" {
+        lanzar "Error actualizando secreto HTTP " + resp_sec["estado"] + ": " + resp_sec["cuerpo"] + " " + resp_sec["error"]
+    }
+    muestra "Secreto NOTARIO_PKCS8_B64 actualizado OK."
+}
+
+muestra "Verificando https://notario.carc3lt.com/salud ..."
+sea cab_vacia: mapa<texto> = {}
+sea resp_salud = http_peticion("GET", "https://notario.carc3lt.com/salud", cab_vacia, "", 15000)
+si resp_salud["ok"] != "verdadero" o resp_salud["estado"] != "200" {
+    lanzar "Fallo /salud HTTP " + resp_salud["estado"] + ": " + resp_salud["cuerpo"] + " " + resp_salud["error"]
+}
+muestra "Notario vivo: " + json_ruta(resp_salud["cuerpo"], "compilador") + " (" + json_ruta(resp_salud["cuerpo"], "id_notario") + ")"
+
+muestra "Probando firma remota en POST /compilar ..."
+sea cab_comp: mapa<texto> = {}
+cab_comp["Content-Type"] = "text/plain; charset=utf-8"
+sea fuente_prueba = "pide consola\nmuestra \"Desplegado 100% con Lux\"\n"
+sea resp_comp = http_peticion("POST", "https://notario.carc3lt.com/compilar", cab_comp, fuente_prueba, 20000)
+si resp_comp["ok"] != "verdadero" o resp_comp["estado"] != "200" {
+    lanzar "Fallo POST /compilar HTTP " + resp_comp["estado"] + ": " + resp_comp["error"]
+}
+muestra "Firma E2E OK en notario.carc3lt.com (HTTP 200)."

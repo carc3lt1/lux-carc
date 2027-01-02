@@ -888,6 +888,12 @@ fn compilar_con_target_interno(
             59,
             Tipo::Mapa(Box::new(Tipo::Texto)),
         );
+        add_host("http_peticion_bytes", 27, Tipo::Mapa(Box::new(Tipo::Texto)));
+        add_host(
+            "http_peticion_bytes_timeout",
+            59,
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        );
         add_host("http_escuchar", 8, Tipo::Entero);
         add_host("http_puerto", 21, Tipo::Entero);
         add_host("http_aceptar", 5, Tipo::Mapa(Box::new(Tipo::Texto)));
@@ -2935,6 +2941,8 @@ impl Generador {
                         "http_enviar_timeout"
                     } else if nombre == "http_peticion" && argumentos.len() == 5 {
                         "http_peticion_timeout"
+                    } else if nombre == "http_peticion_bytes" && argumentos.len() == 5 {
+                        "http_peticion_bytes_timeout"
                     } else if nombre == "puente_lanzar" && argumentos.len() == 4 {
                         "puente_lanzar_politica"
                     } else {

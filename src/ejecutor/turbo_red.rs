@@ -680,6 +680,139 @@ pub(super) fn registrar_hostcalls_red_turbo(
     linker
         .func_wrap(
             "lux",
+            "http_peticion_bytes",
+            |mut caller: Caller<'_, EstadoTurbo>,
+             metodo_ptr: i32,
+             url_ptr: i32,
+             cab_ptr: i32,
+             cuerpo_ptr: i32|
+             -> i32 {
+                let metodo = leer_texto_wasm(&mut caller, metodo_ptr);
+                let url = leer_texto_wasm(&mut caller, url_ptr);
+                let cabeceras = leer_mapa_textos_wasm(&mut caller, cab_ptr);
+                let cuerpo = leer_bytes_wasm(&mut caller, cuerpo_ptr);
+                let permitidos = match exigir_permiso_red(&caller) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                };
+                match caller.data_mut().red.http_enviar_bytes_con_timeout(
+                    &metodo,
+                    &url,
+                    &cabeceras,
+                    &cuerpo,
+                    &permitidos,
+                    30_000,
+                ) {
+                    Ok(resp) => {
+                        let estado = resp.estado.to_string();
+                        escribir_mapa_textos_wasm(
+                            &mut caller,
+                            &[
+                                ("ok", "verdadero"),
+                                ("estado", &estado),
+                                ("cuerpo", &resp.cuerpo),
+                                ("cabeceras", &resp.cabeceras_json),
+                                ("url_final", &resp.url_final),
+                                ("error", ""),
+                            ],
+                        )
+                    }
+                    Err(e) => {
+                        if e.starts_with("permiso denegado:") || e.starts_with("bloqueo anti-") {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        } else {
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("ok", "falso"),
+                                    ("estado", "0"),
+                                    ("cuerpo", ""),
+                                    ("cabeceras", "{}"),
+                                    ("url_final", ""),
+                                    ("error", &e),
+                                ],
+                            )
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(|e| format!("Error enlazando http_peticion_bytes en Cranelift: {}", e))?;
+
+    linker
+        .func_wrap(
+            "lux",
+            "http_peticion_bytes_timeout",
+            |mut caller: Caller<'_, EstadoTurbo>,
+             metodo_ptr: i32,
+             url_ptr: i32,
+             cab_ptr: i32,
+             cuerpo_ptr: i32,
+             timeout_ms: i64|
+             -> i32 {
+                let metodo = leer_texto_wasm(&mut caller, metodo_ptr);
+                let url = leer_texto_wasm(&mut caller, url_ptr);
+                let cabeceras = leer_mapa_textos_wasm(&mut caller, cab_ptr);
+                let cuerpo = leer_bytes_wasm(&mut caller, cuerpo_ptr);
+                let permitidos = match exigir_permiso_red(&caller) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        lanzar_error_host(&mut caller, &e);
+                        return 0;
+                    }
+                };
+                match caller.data_mut().red.http_enviar_bytes_con_timeout(
+                    &metodo,
+                    &url,
+                    &cabeceras,
+                    &cuerpo,
+                    &permitidos,
+                    timeout_ms,
+                ) {
+                    Ok(resp) => {
+                        let estado = resp.estado.to_string();
+                        escribir_mapa_textos_wasm(
+                            &mut caller,
+                            &[
+                                ("ok", "verdadero"),
+                                ("estado", &estado),
+                                ("cuerpo", &resp.cuerpo),
+                                ("cabeceras", &resp.cabeceras_json),
+                                ("url_final", &resp.url_final),
+                                ("error", ""),
+                            ],
+                        )
+                    }
+                    Err(e) => {
+                        if e.starts_with("permiso denegado:") || e.starts_with("bloqueo anti-") {
+                            lanzar_error_host(&mut caller, &e);
+                            0
+                        } else {
+                            escribir_mapa_textos_wasm(
+                                &mut caller,
+                                &[
+                                    ("ok", "falso"),
+                                    ("estado", "0"),
+                                    ("cuerpo", ""),
+                                    ("cabeceras", "{}"),
+                                    ("url_final", ""),
+                                    ("error", &e),
+                                ],
+                            )
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(|e| format!("Error enlazando http_peticion_bytes_timeout en Cranelift: {}", e))?;
+
+    linker
+        .func_wrap(
+            "lux",
             "http_peticion_timeout",
             |mut caller: Caller<'_, EstadoTurbo>,
              metodo_ptr: i32,

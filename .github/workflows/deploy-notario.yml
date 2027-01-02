@@ -27,33 +27,19 @@ jobs:
           cp target/wasm32-unknown-unknown/release/lux_playground.wasm ../../notario/src/lux_playground.wasm
           ls -lh ../../notario/src/lux_playground.wasm
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+      - name: Compilar compilador Lux
+        run: cargo build --release
 
-      - name: Desplegar Worker en notario.carc3lt.com
+      - name: Desplegar y verificar Notario con Lux (sin wrangler)
         working-directory: notario
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          if [ -n "${CF_ACCOUNT_ID:-}" ]; then
-            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
-          fi
-          npx --yes wrangler@4 deploy
-
-      - name: Actualizar secreto Ed25519 del Notario
-        working-directory: notario
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           NOTARIO_PKCS8_B64: ${{ secrets.NOTARIO_PKCS8_B64 }}
         run: |
-          if [ -n "${CF_ACCOUNT_ID:-}" ]; then
-            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
-          fi
           if [ -z "${NOTARIO_PKCS8_B64:-}" ]; then
             echo "Falta el secreto NOTARIO_PKCS8_B64 en GitHub Secrets" >&2
             exit 1
           fi
-          printf '%s' "$NOTARIO_PKCS8_B64" | npx --yes wrangler@4 secret put NOTARIO_PKCS8_B64
+          export NOTARIO_PKCS8_B64="$(printf '%s' "$NOTARIO_PKCS8_B64" | tr -d '\r\n')"
+          cargo run --release --manifest-path ../Cargo.toml -- ejecutar desplegar_notario.lux

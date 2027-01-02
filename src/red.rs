@@ -1572,6 +1572,25 @@ impl GestorRed {
         permitidos: &[String],
         timeout_ms: i64,
     ) -> Result<RespuestaHttp, String> {
+        self.http_enviar_bytes_con_timeout(
+            metodo,
+            url,
+            cabeceras,
+            cuerpo.as_bytes(),
+            permitidos,
+            timeout_ms,
+        )
+    }
+
+    pub fn http_enviar_bytes_con_timeout(
+        &mut self,
+        metodo: &str,
+        url: &str,
+        cabeceras: &[(String, String)],
+        cuerpo: &[u8],
+        permitidos: &[String],
+        timeout_ms: i64,
+    ) -> Result<RespuestaHttp, String> {
         if timeout_ms < 0 {
             return Err("timeout_ms de http_enviar no puede ser negativo".to_string());
         }
@@ -1595,7 +1614,7 @@ impl GestorRed {
         }
 
         let mut url_actual = url.trim().to_string();
-        let mut cuerpo_actual = cuerpo.to_string();
+        let mut cuerpo_actual = cuerpo.to_vec();
         let mut origen_inicial: Option<(bool, String, u16, bool)> = None;
         let mut cambio_origen = false;
 
@@ -1701,7 +1720,7 @@ impl GestorRed {
                 .map_err(|e| format!("error enviando petición HTTP a '{}': {}", url_actual, e))?;
             if !cuerpo_actual.is_empty() {
                 flujo
-                    .write_all(cuerpo_actual.as_bytes())
+                    .write_all(&cuerpo_actual)
                     .map_err(|e| format!("error enviando cuerpo HTTP a '{}': {}", url_actual, e))?;
             }
             flujo

@@ -684,6 +684,16 @@ fn verificar_interno(programa: &Programa) -> Result<Verificador, String> {
             ],
             Tipo::Mapa(Box::new(Tipo::Texto)),
         ),
+        (
+            "http_peticion_bytes",
+            vec![
+                Tipo::Texto,
+                Tipo::Texto,
+                Tipo::Mapa(Box::new(Tipo::Texto)),
+                Tipo::Bytes,
+            ],
+            Tipo::Mapa(Box::new(Tipo::Texto)),
+        ),
         // sistema
         (
             "ejecutar_comando",
@@ -2963,6 +2973,7 @@ impl Verificador {
                     | "http_obtener"
                     | "http_enviar"
                     | "http_peticion"
+                    | "http_peticion_bytes"
                     | "http_escuchar"
                     | "http_puerto"
                     | "http_aceptar"
@@ -3038,7 +3049,7 @@ impl Verificador {
                     }
                     return Ok(firma.retorno.clone());
                 }
-                if (nombre == "http_enviar" || nombre == "http_peticion") && argumentos.len() == 5 {
+                if (nombre == "http_enviar" || nombre == "http_peticion" || nombre == "http_peticion_bytes") && argumentos.len() == 5 {
                     for (i, (arg, esperado)) in
                         argumentos[..4].iter().zip(&firma.parametros).enumerate()
                     {
